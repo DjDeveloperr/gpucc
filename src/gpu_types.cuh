@@ -164,6 +164,7 @@ struct SymRec {
     uint8_t  read_only : 1;
     uint8_t  no_stack_protector : 1;
     uint8_t  retain_object : 1; // used or volatile on any file-scope declaration
+    uint8_t  prior_declaration : 1; // function prototype seen before its definition
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)

@@ -230,6 +230,19 @@ class ParityTest(TestCase):
             self.assertEqual(parity.check(self.options), 1)
             run.assert_not_called()
 
+    def test_source_diagnostics(self):
+        options = ['-Werror=vla', '-Wno-error=vla', '-Werror=date-time',
+                   '-Werror=implicit-function-declaration', '-Werror=return-type',
+                   '-Werror=missing-prototypes', '-Wno-return-type']
+        args = ['gcc', '-Wall', *options, '-Werror=format', '-Werror']
+        self.assertEqual(parity.source_flags(args), options)
+        self.assertEqual(parity.unreplayed_errors(args), args[-2:])
+
+    def test_unreplayed_errors_block_acceptance(self):
+        row = dict(id=0, compiler='clang', status='exact', unreplayed_errors=['-Werror=format'])
+        with mock.patch.object(parity, 'compare_one', return_value=row):
+            self.assertEqual(parity.check(self.options), 1)
+
     def test_source_options(self):
         for flag in ('-UDEBUG', '-Wp,-DMSG', '--sysroot=/other', '@extra.rsp'):
             with self.assertRaises(ValueError):

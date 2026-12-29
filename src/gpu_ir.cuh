@@ -76,6 +76,7 @@ enum IrOpcode : uint8_t {
     IR_A64_GUARD_SAVE, IR_A64_GUARD_CHECK,
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
     IR_A64_PMULL, IR_A64_EOR_Q, IR_A64_LDR_Q, IR_A64_STR_Q,
+    IR_A64_FALLTHROUGH,
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
     IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
 };
@@ -167,6 +168,7 @@ struct X64IrRec {
     __device__ void a64_system(uint32_t word, unsigned site = 0) {
         emit_ir(IR_A64_SYSTEM, 0, 0, word, site);
     }
+    __device__ void a64_fallthrough() { emit_ir(IR_A64_FALLTHROUGH); }
     __device__ void a64_rmw(uint8_t op, uint8_t width, unsigned flags) {
         emit_ir(IR_A64_RMW,op,width,flags);
     }

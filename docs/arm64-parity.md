@@ -45,8 +45,11 @@ are already reflected in the preprocessed source.
 New captures record `unreplayed_flags` for language, optimization, target
 and code-generation options omitted from the GPU invocation. The checker
 summarizes them by compiler and fails the overall check if any are present,
-even if an individual object matches. It does not audit dependency or
-diagnostic output. Re-capture after changing the supported options. Matching
+even if an individual object matches. Source mode also lists the selected warning
+options passed to gpucc in `diagnostics`. The `unreplayed_errors` field
+tracks remaining `-Werror` and `-Werror=...` options and blocks acceptance
+if any were skipped. Preprocessed mode omits these checks. Neither mode
+compares warning text or dependency files. Re-capture after changing the supported options. Matching
 a command-line spelling does not imply identical optimization passes.
 
 The `payloads` field compares nonempty allocated program sections by name

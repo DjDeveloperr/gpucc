@@ -114,6 +114,7 @@ enum VmdExtraFlags : uint8_t {
     VMDX_FUNC_CONST_INT = 1 << 2, // VMD_FUNC_CONST whose body is a simple integer literal (simple_int_val valid!)
     VMDX_SINGLE_IDENT   = 1 << 3, // object-like macro whose trimmed body is a single identifier (alias candidate!)
     VMDX_PAREN_ARG      = 1 << 4, // VMD_FUNC_NO_RESCAN whose trimmed body is literally `param_k` or `(param_k)`!
+    VMDX_DATE_TIME      = 1 << 6, // diagnostic on use of a predefined clock macro
     VMDX_SIMPLE_PASTE   = 1 << 5, // 1-param single `PFX##P` or `P##SFX` template with no other macros -> direct emit!
 };
 
@@ -886,6 +887,7 @@ struct PpExpCtx {
     uint64_t           call_exp_bloom[4];
     uint32_t           counter = 0;
     bool               incomplete = false;
+    bool               clock_macro = false;
 };
 
 // Forward declaration
@@ -1859,6 +1861,7 @@ __device__ __noinline__ void pp_expand_buffer(
                 } else {
                 if (ctx.ccache) pp_exp_bloom_set(ctx.call_exp_bloom, mid);
                 const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
+                if (m0.extra_flags & VMDX_DATE_TIME) ctx.clock_macro = true;
                 if (m0.num_params < 0) {
                     if (m0.flags & VMD_EMPTY) {
                         out.putc(' '); i = j; continue;
@@ -1885,6 +1888,7 @@ __device__ __noinline__ void pp_expand_buffer(
                     }
                 }
                 const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
+                if (m.extra_flags & VMDX_DATE_TIME) ctx.clock_macro = true;
                 if (m.num_params < 0) {
                     if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(' '); i = j; continue; }
                     if (m.flags & VMD_SIMPLE_LIT) {
@@ -3366,6 +3370,7 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
         return pp_iter_dispatch_func_ni(ctx, stk, sp, out, cur_line, i, j, next_sk_s, mid, eff_hs, eff_hs_len, alias_hs_mark, pushed);
     }
 
+    if (m.extra_flags & VMDX_DATE_TIME) ctx.clock_macro = true;
     if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(' '); i = j; return true; }
     if (m.flags & VMD_SIMPLE_LIT) {
         scr.restore(alias_hs_mark);
@@ -3649,6 +3654,7 @@ __device__ __forceinline__ void pp_expand_iter(
                         } else {
                             if (ctx.ccache) pp_exp_bloom_set(ctx.call_exp_bloom, mid);
                             const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
+                            if (m0.extra_flags & VMDX_DATE_TIME) ctx.clock_macro = true;
                             if (m0.num_params < 0 && (m0.flags & (VMD_EMPTY | VMD_SIMPLE_LIT))) {
                                 out.putc(' ');
                                 if (m0.flags & VMD_SIMPLE_LIT) {
@@ -6192,8 +6198,9 @@ __global__ void k_vfs_parse_predefs(
     VfsMacroParam* __restrict__ d_params, uint32_t* d_num_params, uint32_t max_params,
     char* __restrict__ d_text, uint32_t* d_text_used, uint32_t max_text,
     uint32_t* __restrict__ d_global_macro_bloom,
-    uint32_t* __restrict__ d_predef_ids, uint32_t* d_num_predefs, uint32_t max_predefs)
+    uint32_t* __restrict__ d_predef_ids, uint32_t* d_num_predefs, uint32_t max_predefs, bool error_date_time)
 {
+    unsigned seen = 0;
     uint32_t cnt = 0;
     uint32_t p = 0;
     while (p < predefs_len) {
@@ -6208,7 +6215,20 @@ __global__ void k_vfs_parse_predefs(
                 d_params, d_num_params, max_params,
                 d_text, d_text_used, max_text,
                 d_global_macro_bloom);
-            if (id != UINT32_MAX && cnt < max_predefs) d_predef_ids[cnt++] = id;
+            if (id != UINT32_MAX && cnt < max_predefs) {
+                d_predef_ids[cnt++] = id;
+                if (error_date_time) {
+                    // Only mark the first built-in definition. Later -D or
+                    // source definitions after #undef are ordinary macros.
+                    auto& m = d_defs[id];
+                    const char* name = d_text + m.name_off;
+                    unsigned bit = dev_streq_cstr(name,m.name_len,"__DATE__") ? 1 :
+                                   dev_streq_cstr(name,m.name_len,"__TIME__") ? 2 :
+                                   dev_streq_cstr(name,m.name_len,"__TIMESTAMP__") ? 4 : 0;
+                    if (bit && !(seen & bit)) m.extra_flags |= VMDX_DATE_TIME;
+                    seen |= bit;
+                }
+            }
         }
     }
     *d_num_predefs = cnt;
@@ -11345,7 +11365,8 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         // chunks incorrectly. A failed staging allocation also loses text.
         if (counters.failed && (ectx.incomplete || !out.len || out.overflow ||
             (counters.bases && ectx.counter - first != counters.counts[cid])))
-            atomicExch(counters.failed, 1u);
+            atomicOr(counters.failed, 1u);
+        if (counters.failed && ectx.clock_macro) atomicOr(counters.failed, 2u);
         if (claim_fill) {
             bool ok = (!ectx.counter && !ectx.incomplete && dlog && !dlog->overflow && !out.overflow && out.len > 0 && out.len <= 1048576u);
             if (ok) {
@@ -11861,7 +11882,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         d_defs, d_cnts + 0, max_defs,
         d_params, d_cnts + 1, max_params,
         d_text, d_cnts + 2, max_text,
-        d_gbloom, d_pids, d_cnts + 3, 2048);
+        d_gbloom, d_pids, d_cnts + 3, 2048, vfs.error_date_time);
 
     uint32_t h_cnts[4] = {};
     CUDA_CHECK(cudaMemcpy(h_cnts, d_cnts, sizeof(uint32_t) * 4, cudaMemcpyDeviceToHost));
@@ -12350,7 +12371,7 @@ inline bool run_gpu_preprocessor(
         // code is a one-based directive index, including forced headers.
         CUDA_CHECK(cudaMemcpy(h_states.data(), d_states, num_tus * sizeof(PpTuState), cudaMemcpyDeviceToHost));
         for (uint32_t tu = 0; tu < num_tus; ++tu) {
-            int code = C.tmpl_failed ? -12 : h_states[tu].err_code;
+            int code = (C.tmpl_failed & 2) ? -15 : C.tmpl_failed ? -12 : h_states[tu].err_code;
             if (!code) continue;
             if (code > 0 && (uint32_t)code <= C.total_dirs) {
                 VfsDirEntry dir{};
@@ -12379,6 +12400,7 @@ inline bool run_gpu_preprocessor(
             } else {
                 const char* reason = code == -11 ? "macro table full" :
                                      code == -12 ? "forced header expansion overflow" :
+                                     code == -15 ? "date or time macro in forced input [-Werror=date-time]" :
                                      code == -13 ? "source chunk limit exceeded" :
                                      code == -14 ? "include depth or count exceeded" : "preprocessor error";
                 fprintf(stderr, "gpucc: TU %u: %s (%d)\n", tu, reason, code);
@@ -12640,7 +12662,8 @@ inline bool run_gpu_preprocessor(
                 uint32_t failed = 0;
                 CUDA_CHECK(cudaMemcpy(&failed, counters.failed, sizeof(failed), cudaMemcpyDeviceToHost));
                 if (failed) {
-                    fprintf(stderr, "gpucc: incomplete expansion or inconsistent __COUNTER__ use\n");
+                    if (failed & 2) fprintf(stderr, "gpucc: date or time macro expansion [-Werror=date-time]\n");
+                    if (failed & 1) fprintf(stderr, "gpucc: incomplete expansion or inconsistent __COUNTER__ use\n");
                     if (tr) {
                         cudaEventDestroy(et_fr); cudaEventDestroy(et_exp1);
                         cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);

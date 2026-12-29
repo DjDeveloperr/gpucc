@@ -178,12 +178,12 @@ __device__ __forceinline__ uint32_t elf_reloc_type(const RelocRec& r, uint32_t f
 
 __device__ __forceinline__ void elf_resolve_reloc(
     const RelocRec& rr, const uint32_t* __restrict__ sym_map,
-    uint32_t& elf_sym, int64_t& addend)
+    uint32_t& elf_sym, int64_t& addend, uint32_t limit, uint32_t* failed, unsigned tu)
 {
     elf_sym = 0;
     addend = rr.addend;
     if (rr.target_kind == REL_SYM) {
-        elf_sym = __ldg(sym_map + rr.target_id);
+        if (rr.target_id < limit) elf_sym = sym_map[rr.target_id];
     } else if (rr.target_kind == REL_RODATA) {
         elf_sym = ELF_SEC_RODATA;
         addend += (int64_t)rr.target_id;
@@ -194,6 +194,9 @@ __device__ __forceinline__ void elf_resolve_reloc(
         elf_sym = ELF_SEC_BSS;
         addend += (int64_t)rr.target_id;
     }
+    // No symbolic AArch64 relocation emitted here has absolute-zero
+    // semantics. A missing symbol map entry would silently target zero.
+    if (failed && !elf_sym) atomicMin(failed,tu);
 }
 
 // Vectorized 128-bit / 32-bit block copy (handles arbitrary src/dst alignment safely!)
@@ -867,7 +870,7 @@ static __global__ void k_elf_emit_tus(
     uint8_t* __restrict__ d_elf_buf,
     uint32_t* __restrict__ d_sym_to_elf_all,
     uint32_t max_syms_per_tu,
-    uint32_t emit_text_inline = 1u, A64DebugInput debug = {})
+    uint32_t emit_text_inline = 1u, A64DebugInput debug = {}, uint32_t* failed = nullptr)
 {
     uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
@@ -1161,7 +1164,7 @@ static __global__ void k_elf_emit_tus(
                 for (uint32_t k = tid; k < rcnt; k += 256u) {
                     const RelocRec rr = d_reloc_arena[fj.reloc_off + k];
                     uint32_t esym = 0u; int64_t add = 0;
-                    elf_resolve_reloc(rr, sym_map, esym, add);
+                    elf_resolve_reloc(rr, sym_map, esym, add, min(env.num_syms,max_syms_per_tu), failed, tu);
                     elf_write_rela_64(rdst, k, (uint64_t)(fj.text_sec_off + rr.offset),
                                       ((uint64_t)esym << 32) | elf_reloc_type(rr, env.compile_flags), add);
                 }
@@ -1183,7 +1186,7 @@ static __global__ void k_elf_emit_tus(
         for (uint32_t k = tid; k < ndr; k += 256u) {
             const RelocRec rr = env.data_relocs[k];
             uint32_t esym = 0u; int64_t add = 0;
-            elf_resolve_reloc(rr, sym_map, esym, add);
+            elf_resolve_reloc(rr, sym_map, esym, add, min(env.num_syms,max_syms_per_tu), failed, tu);
             elf_write_rela_64(rdata, k, (uint64_t)rr.offset,
                               ((uint64_t)esym << 32) | elf_reloc_type(rr, env.compile_flags), add);
         }
@@ -1220,7 +1223,7 @@ static __global__ void k_elf_emit_tus(
             }
             if (k < ndr) {
                 uint32_t esym = 0u; int64_t add = 0;
-                elf_resolve_reloc(rr, sym_map, esym, add);
+                elf_resolve_reloc(rr, sym_map, esym, add, min(env.num_syms,max_syms_per_tu), failed, tu);
                 if (is_std) {
                     elf_write_rela_64(rdata, rdpos + std_ex, (uint64_t)rr.offset,
                                       ((uint64_t)esym << 32) | elf_reloc_type(rr, env.compile_flags), add);
@@ -1260,7 +1263,7 @@ static __global__ void k_elf_emit_funcs(
     const ElfOutputDesc* __restrict__ d_out,
     uint8_t* __restrict__ d_elf_buf,
     const uint32_t* __restrict__ d_sym_to_elf_all,
-    uint32_t max_syms_per_tu)
+    uint32_t max_syms_per_tu, uint32_t* failed = nullptr)
 {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t w_stride = gridDim.x * 4u;
@@ -1288,7 +1291,7 @@ static __global__ void k_elf_emit_funcs(
             for (uint32_t k = lane; k < rcnt; k += 32u) {
                 const RelocRec rr = d_reloc_arena[fj.reloc_off + k];
                 uint32_t esym = 0u; int64_t add = 0;
-                elf_resolve_reloc(rr, sym_map, esym, add);
+                elf_resolve_reloc(rr, sym_map, esym, add, min(env.num_syms,max_syms_per_tu), failed, tu);
                 elf_write_rela_64(rdst, k, (uint64_t)(fj.text_sec_off + rr.offset),
                                   ((uint64_t)esym << 32) | elf_reloc_type(rr, env.compile_flags), add);
             }

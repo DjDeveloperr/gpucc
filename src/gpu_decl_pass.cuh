@@ -5022,6 +5022,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
                         env.syms[sid].type_id = decl_tid;
+                        env.syms[sid].prior_declaration = 1;
                         env.syms[sid].linkage = link;
                         env.syms[sid].section = fsec;
                         env.syms[sid].is_defined = 1;
@@ -7088,6 +7089,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                 s = tu_add_sym(env, env.sym_hash, sr);
                             } else {
                                 if (env.syms[s].type_id == UINT32_MAX) deferred_arr[(uint32_t)env.syms[s].val].skip = 1;
+                                env.syms[s].prior_declaration = 1;
                                 env.syms[s].type_id = UINT32_MAX; env.syms[s].linkage = link;
                                 env.syms[s].section = SEC_TEXT; env.syms[s].is_defined = 1;
                                 if (qf & SF_WEAK) env.syms[s].is_weak = 1;
@@ -7208,6 +7210,7 @@ __device__ inline void warp_flush_func_batch_inline(
             dst.val        = (int64_t)didx;
         } else {
             // Earlier prototype upgraded to definition!
+            dst.prior_declaration = 1;
             if (dst.type_id == UINT32_MAX) deferred_arr[(uint32_t)dst.val].skip = 1;
             dst.type_id    = UINT32_MAX;
             dst.linkage    = ((qflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
@@ -10397,6 +10400,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     env.syms[sid].val = 0;
                                 }
                                 env.syms[sid].type_id = decl_tid;
+                                env.syms[sid].prior_declaration = 1;
                                 env.syms[sid].linkage = link;
                                 env.syms[sid].section = fsec;
                                 env.syms[sid].is_defined = 1;

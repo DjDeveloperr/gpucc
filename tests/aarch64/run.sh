@@ -14,7 +14,7 @@ echo 'int main(void) { return (char)255 != -1; }' > "$tmp/link.c"
 qemu-aarch64-static "$tmp/link"
 for code in 'long double f(int x, ...) { __builtin_va_list ap; __builtin_va_start(ap, x); return __builtin_va_arg(ap, long double); }' \
             '__asm__("nop");' \
-            'void f(void) { __asm__ volatile("nop"); }' \
+            'void f(void) { __asm__ volatile("invalid_insn"); }' \
             'struct S { float i; }; int f(struct S s) { return s.i; }' \
             'long double f(long double d) { return d; }'; do
     echo "$code" > "$tmp/bad.c"
@@ -786,3 +786,19 @@ int main(void) {
 SRC
 aarch64-linux-gnu-gcc -static "$tmp/relaxed-main.c" "$tmp/relaxed.o" -o "$tmp/relaxed"
 qemu-aarch64-static "$tmp/relaxed"
+"${target[@]}" -O2 -mgeneral-regs-only -mstrict-align -c tests/aarch64/system.c -o "$tmp/system.o"
+aarch64-linux-gnu-objdump -d "$tmp/system.o" >"$tmp/system.s"
+for op in ldarb ldarh ldar stlrb stlrh stlr sp_el0 tpidr_el0 yield; do
+    grep -iw "$op" "$tmp/system.s"
+done
+aarch64-linux-gnu-gcc -O2 -static tests/aarch64/system-check.c "$tmp/system.o" -o "$tmp/system"
+qemu-aarch64-static "$tmp/system"
+for bad in 's/sp_el0/invalid_reg/' 's/ldarb/ldaxrb/' 's/"rZ"/"w"/'; do
+    sed "$bad" tests/aarch64/system.c >"$tmp/invalid.c"
+    if "${target[@]}" -O2 -c "$tmp/invalid.c" -o "$tmp/invalid-system.o"; then exit 1; fi
+    test ! -e "$tmp/invalid-system.o"
+done
+"${target[@]}" -O3 -fno-math-errno -fno-trapping-math -c tests/aarch64/classify.c -o "$tmp/classify.o"
+test -z "$(aarch64-linux-gnu-nm -u "$tmp/classify.o")"
+aarch64-linux-gnu-gcc -O2 -static tests/aarch64/classify-check.c "$tmp/classify.o" -o "$tmp/classify"
+qemu-aarch64-static "$tmp/classify"

@@ -7,6 +7,7 @@
 #include "gpu_a64_bug.cuh"
 #include "gpu_a64_pairs.cuh"
 #include "gpu_a64_atomic.cuh"
+#include "gpu_a64_system.cuh"
 #endif
 
 // ============================================================
@@ -2282,6 +2283,15 @@ struct FuncCompilerT {
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
     __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth, uint32_t unary_param = TID_VOID) {
+        // File-scope symbols are collected before function parsing. Reject
+        // a call preceding the first declaration in the same input stream.
+        if ((env->compile_flags & CF_ERR_IMPLICIT) && direct_sym>=0 &&
+            (uint32_t)direct_sym<env->num_syms && cur.kind()==TK_LPAREN) {
+            const SymRec& s = env->syms[direct_sym];
+            unsigned here = tag_cur_off(cur.tok_off());
+            if (!((here^s.name_off)&0xc0000000u) && s.name_off>here)
+                err_code = -106;
+        }
         // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
         // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
         if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
@@ -3032,6 +3042,33 @@ struct FuncCompilerT {
                         return {TID_U32,false,0,0};
                     }
                 }
+                // Classify binary32/64 from their integer representation.
+                // No floating comparison means signaling NaNs stay quiet
+                // and subnormals are independent of the FPCR flush mode.
+                if (h==decl_fnv1a_cstr("__builtin_signbit") || h==decl_fnv1a_cstr("__builtin_signbitf") ||
+                    h==decl_fnv1a_cstr("__builtin_isnormal") || h==decl_fnv1a_cstr("__builtin_isfinite")) {
+                    cur.pos+=2;
+                    ExprVal v=gen_assign(depth+1);
+                    unsigned kind=env->types[v.type_id].kind;
+                    if (h==decl_fnv1a_cstr("__builtin_signbitf")) {
+                        emit_cast(v.type_id,TID_F32);
+                        kind=TY_F32;
+                    }
+                    if (!cur.match(TK_RPAREN) || (kind!=TY_F32 && kind!=TY_F64)) err_code=-102;
+                    bool single=kind==TY_F32;
+                    if (single) a.movd_rx(RAX,XMM0);
+                    else a.movq_rx(RAX,XMM0);
+                    if (h==decl_fnv1a_cstr("__builtin_isnormal") || h==decl_fnv1a_cstr("__builtin_isfinite")) {
+                        int max_exp=single ? 255 : 2047;
+                        bool normal=h==decl_fnv1a_cstr("__builtin_isnormal");
+                        a.shr_i64(RAX,single ? 23 : 52);
+                        a.and_ri64(RAX,max_exp);
+                        if (normal) a.sub_ri64(RAX,1);
+                        a.cmp_ri64(RAX,max_exp-normal);
+                        a.setcc(CC_B,RAX);
+                    } else a.shr_i64(RAX,single ? 31 : 63);
+                    return {TID_I32,false,0,0};
+                }
                 if (h == decl_fnv1a_cstr("__builtin_aarch64_get_fpcr") ||
                     h == decl_fnv1a_cstr("__builtin_aarch64_set_fpcr")) {
                     bool get = h == decl_fnv1a_cstr("__builtin_aarch64_get_fpcr");
@@ -3214,6 +3251,11 @@ struct FuncCompilerT {
 
             // Implicit external function call (C89/legacy compatibility)
             if (cur.kind() == TK_LPAREN) {
+                if (env->compile_flags & CF_ERR_IMPLICIT) {
+                    err_code = -106;
+                    cur.skip_balanced(TK_LPAREN,TK_RPAREN);
+                    return {TID_I32,false,0,0};
+                }
                 SymRec sr{};
                 sr.name_hash = h; sr.name_off = tag_cur_off(cur.ts->d_off[cur.pos - 1]); sr.name_len = nl;
                 TypeRec ft{}; ft.kind = TY_FUNC; ft.base = TID_I32; ft.is_complete = 1; ft.size = 8; ft.align = 8;
@@ -6497,6 +6539,7 @@ struct FuncCompilerT {
 
             if (is_vla) {
                 needs_guard = true;
+                if (env->compile_flags & CF_ERR_VLA) err_code = -107;
                 name_tok = cur.pos++;
                 cur.match(TK_LBRACK);
                 gen_expr(depth + 1); // count in RAX
@@ -7091,7 +7134,54 @@ struct FuncCompilerT {
                     }
                 }
             }
-            if (!is_goto && dev_streq_cstr(tpl, tpl_len, "mrs %x0, ctr_el0") &&
+            // Only the register operand determines the access width in
+            // Linux's size-switch macros. The Q lvalue can be wider in
+            // unselected branches. Evaluate both operands exactly once.
+            auto matches = [&](const char* text) {
+                return dev_streq_cstr(tpl+first,tpl_len-first,text);
+            };
+            unsigned load = matches("ldarb %w0, %1") ? 1 : matches("ldarh %w0, %1") ? 2 :
+                            matches("ldar %w0, %1") ? 4 :
+                            matches("ldar %0, %1") || matches("ldar %x0, %1") ? 8 : 0;
+            unsigned store = matches("stlrb %w1, %0") ? 1 : matches("stlrh %w1, %0") ? 2 :
+                             matches("stlr %w1, %0") ? 4 :
+                             matches("stlr %1, %0") || matches("stlr %x1, %0") ? 8 : 0;
+            if (!is_goto && (load || store)) {
+                bool ok = cur.match(TK_COLON) && decode_strs(out_c,sizeof(out_c))==2 &&
+                    out_c[0]=='=' && out_c[1]==(load ? 'r' : 'Q') && cur.match(TK_LPAREN);
+                if (ok) {
+                    ExprVal dst = gen_addr(depth+1);
+                    const auto& dt = env->types[dst.type_id];
+                    a.push(RAX);
+                    ok = dst.is_lval && (!load || (dt.size==load && (ty_is_int(dt) || dt.kind==TY_PTR))) &&
+                         cur.match(TK_RPAREN) && cur.match(TK_COLON);
+                    unsigned n = ok ? decode_strs(in_c,sizeof(in_c)) : 0;
+                    ok = ok && (load ? dev_streq_cstr(in_c,n,"Q") :
+                               dev_streq_cstr(in_c,n,"rZ") || dev_streq_cstr(in_c,n,"r")) &&
+                         cur.match(TK_LPAREN);
+                    if (ok) {
+                        ExprVal src = load ? gen_addr(depth+1) : gen_assign(depth+1);
+                        const auto& st = env->types[src.type_id];
+                        char clobber[16];
+                        ok = (load ? src.is_lval : (ty_is_int(st) || st.kind==TY_PTR)) &&
+                             cur.match(TK_RPAREN) && cur.match(TK_COLON) &&
+                             decode_strs(clobber,sizeof(clobber))==6 && dev_streq_cstr(clobber,6,"memory") &&
+                             cur.pos==asm_end;
+                    }
+                    if (ok) {
+                        a.pop(RCX);
+                        a.asm_barrier();
+                        a.a64_atomic(store!=0,load ? load : store,false);
+                        if (load) emit_store(dst.type_id,RCX,0);
+                        a.asm_barrier();
+                    }
+                }
+                if (!ok) err_code=-102;
+                cur = saved_cur;
+                return;
+            }
+            unsigned read_sysreg = a64_mrs(tpl+first,tpl_len-first);
+            if (!is_goto && read_sysreg &&
                 cur.match(TK_COLON) && decode_strs(out_c, sizeof(out_c)) == 2 &&
                 out_c[0] == '=' && out_c[1] == 'r' && cur.match(TK_LPAREN)) {
                 ExprVal dst = gen_addr(depth + 1);
@@ -7099,7 +7189,7 @@ struct FuncCompilerT {
                 if (dst.is_lval && ty_is_int(t) && (t.size == 4 || t.size == 8) &&
                     cur.match(TK_RPAREN) && cur.pos == asm_end) {
                     a.mov_rr64(RCX, RAX);
-                    a.a64_system(0xd53b0028); // mrs x8, ctr_el0
+                    a.a64_system(read_sysreg);
                     emit_store(dst.type_id, RCX, 0);
                     cur = saved_cur;
                     return;
@@ -7113,6 +7203,11 @@ struct FuncCompilerT {
                                dev_streq_cstr(tpl,tpl_len,"dmb ish") ? 0xd5033bbf :
                                dev_streq_cstr(tpl,tpl_len,"dmb ishld") ? 0xd50339bf :
                                dev_streq_cstr(tpl,tpl_len,"dmb ishst") ? 0xd5033abf :
+                               matches("yield") ? 0xd503203f :
+                               matches("wfe") ? 0xd503205f :
+                               matches("sev") ? 0xd503209f :
+                               matches("sevl") ? 0xd50320bf :
+                               matches("nop") ? 0xd503201f :
                                dev_streq_cstr(tpl,tpl_len,"isb") ? 0xd5033fdf :
                                dev_streq_cstr(tpl,tpl_len,"ssbb") ? 0xd503309f :
                                dev_streq_cstr(tpl,tpl_len,"pssbb") ? 0xd503349f :
@@ -8851,6 +8946,8 @@ struct FuncCompilerT {
         if (k == TK_RETURN) {
             cur.pos++;
             bool has_rv = (cur.kind() != TK_SEMI);
+            if (!has_rv && (env->compile_flags & CF_ERR_RETURN) && env->types[ret_tid].kind!=TY_VOID)
+                err_code = -108;
             if (has_rv) {
                 bool fast_ret = false;
                 if (!ty_is_agg(env->types[ret_tid])) {
@@ -8869,9 +8966,14 @@ struct FuncCompilerT {
                         fast_ret = true;
                     }
                 }
+                if (fast_ret && (env->compile_flags & CF_ERR_RETURN) && env->types[ret_tid].kind==TY_VOID)
+                    err_code = -108;
                 if (!fast_ret) {
                     ExprVal rv = gen_expr(depth + 1);
                     uint32_t rvt = ty_decay(*env, rv.type_id);
+                    if ((env->compile_flags & CF_ERR_RETURN) &&
+                        (env->types[ret_tid].kind==TY_VOID) != (env->types[rvt].kind==TY_VOID))
+                        err_code = -108;
                     if (ty_is_agg(env->types[ret_tid]) && env->types[ret_tid].size > 0) {
                         if (!ty_is_agg(env->types[rvt])) {
                             // Already scalar value in RAX (e.g. cast/bit-pattern return of <=8B struct) — do NOT deref!
@@ -9154,6 +9256,15 @@ struct FuncCompilerT {
             }
         }
 
+#ifdef GPUCC_ARCH_D_ONLY
+        if ((env->compile_flags & CF_AARCH64) && !stmt_terminated && env->types[ret_tid].kind!=TY_VOID) {
+            const SymRec& fn = env->syms[func_sym_id];
+            if (fn.name_hash==decl_fnv1a_cstr("main") && fn.linkage!=LINK_STATIC)
+                a.mov_ri32(RAX,0);
+            else if (env->compile_flags & CF_ERR_RETURN)
+                a.a64_fallthrough();
+        }
+#endif
         // Epilogue (all return statements jump here!)
         uint32_t epi_pos = a.pos;
         for (uint32_t r = 0; r < num_rets; r++) a.patch_branch(sc->ret_patches[r], epi_pos);

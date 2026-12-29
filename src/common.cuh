@@ -83,6 +83,13 @@ enum CompileFlags : uint64_t {
     CF_ALIGN_32      = 1ull << 41,
     CF_ALIGN_16      = 1ull << 42,
     CF_A64_DWARF4    = 1ull << 43,
+    CF_ERR_IMPLICIT  = 1ull << 44,
+    CF_ERR_PROTOTYPE = 1ull << 45,
+    CF_ERR_RETURN    = 1ull << 46,
+    CF_ERR_VLA       = 1ull << 47,
+    CF_ERR_DATE_TIME = 1ull << 48,
+    CF_ERR_STRICT_PROTO = 1ull << 49,
+    CF_ERR_EMPTY_BODY = 1ull << 50,
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
@@ -409,6 +416,7 @@ struct GpuVfs {
     char*          d_data;          // all unique file contents concatenated
     uint32_t       data_size;
     bool           strict_pp;
+    bool           error_date_time;
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     char*          d_paths;         // all file paths
     uint32_t       paths_size;

@@ -6298,6 +6298,10 @@ void gpu_run_backend_arch_d(
                                  job.error_code == -103 ? "unsupported type in overflow builtin" :
                                  job.error_code == -104 ? "invalid or out-of-range branch" :
                                  job.error_code == -105 ? "floating point with -mgeneral-regs-only" :
+                                 job.error_code == -106 ? "implicit function declaration [-Werror=implicit-function-declaration]" :
+                                 job.error_code == -107 ? "variable length array [-Werror=vla]" :
+                                 job.error_code == -108 ? "invalid or missing return value [-Werror=return-type]" :
+                                 job.error_code == -109 ? "no previous prototype [-Werror=missing-prototypes]" :
                                  "IR or output buffer error";
             char name[96] = "?";
             if (job.tu_id < num_tus && job.sym_id < MAX_SYMS_TU) {
@@ -6501,6 +6505,18 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D4: Parallel GPU ELF64 `.o` Construction
     // ========================================================
+    if (arm64 && (compile_flags & (CF_ERR_STRICT_PROTO | CF_ERR_EMPTY_BODY))) {
+        uint32_t bad[2];
+        CUDA_CHECK(cudaMemsetAsync(d_bumps+40,0xff,sizeof(bad)));
+        k_a64_declaration_checks<<<num_tus,128>>>(d_envs,d_tus,ts,d_bumps+40);
+        CUDA_CHECK(cudaMemcpy(bad,d_bumps+40,sizeof(bad),cudaMemcpyDeviceToHost));
+        if (bad[0]<num_tus || bad[1]<num_tus) {
+            if (bad[0]<num_tus) fprintf(stderr,"gpucc: TU %u: declaration without a prototype [-Werror=strict-prototypes]\n",bad[0]);
+            if (bad[1]<num_tus) fprintf(stderr,"gpucc: TU %u: empty conditional body [-Werror=empty-body]\n",bad[1]);
+            out.failed=true;
+            return;
+        }
+    }
     if (arm64) {
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
         k_a64_split_sections<<<num_tus, 1>>>(d_envs,ts.d_src,d_bumps+40,d_tus,d_jobs,d_reloc_arena);
@@ -6537,13 +6553,22 @@ void gpu_run_backend_arch_d(
     if (total_elf_bytes > 0u) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     if (tr) CUDA_CHECK(cudaEventRecord(ee_2));
     k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
-                                     ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, MAX_SYMS_TU, 0u, debug_input);
+                                     ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, MAX_SYMS_TU, 0u, debug_input, arm64 ? d_bumps+40 : nullptr);
     if (tr) CUDA_CHECK(cudaEventRecord(ee_3));
     if (total_funcs > 0u) {
         uint32_t fg = (total_funcs + 3u) / 4u;
         if (fg > 65535u) fg = 65535u;
         k_elf_emit_funcs<<<fg, 128>>>(d_envs, d_jobs, total_funcs, d_code_arena, d_reloc_arena,
-                                      d_elf_out, d_elf_buf, d_sym_map, MAX_SYMS_TU);
+                                      d_elf_out, d_elf_buf, d_sym_map, MAX_SYMS_TU, arm64 ? d_bumps+40 : nullptr);
+    }
+    if (arm64) {
+        uint32_t bad;
+        CUDA_CHECK(cudaMemcpy(&bad,d_bumps+40,sizeof(bad),cudaMemcpyDeviceToHost));
+        if (bad<num_tus) {
+            fprintf(stderr,"gpucc: AArch64 relocation has no target symbol in TU %u\n",bad);
+            out.failed=true;
+            return;
+        }
     }
     if (layout.kind) {
         // Keep TU slices independent, including each slice's extra headers,

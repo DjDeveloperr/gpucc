@@ -26,6 +26,17 @@
 
 namespace fs = std::filesystem;
 
+// Debian multiarch places architecture-independent development headers
+// under /usr/include, after the cross sysroot and target-specific headers.
+// Keep host headers out of standalone cross toolchains.
+inline void arm64_system_dirs(std::vector<std::string>& dirs) {
+    dirs.push_back("/usr/aarch64-linux-gnu/include");
+    if (::access("/usr/include/aarch64-linux-gnu", X_OK) == 0) {
+        dirs.push_back("/usr/include/aarch64-linux-gnu");
+        dirs.push_back("/usr/include");
+    }
+}
+
 struct MultiPchPlan {
     std::vector<int32_t> anchor_fids;
     std::vector<std::vector<int32_t>> anchor_groups;
@@ -353,6 +364,7 @@ struct DaemonVfsSnapshot {
 
 struct HostVfsBuilder {
     bool macro_end_line = false;
+    bool error_date_time = false;
     std::vector<std::string> inc_dirs;
     std::vector<int>         inc_dir_fds;
     std::string predefs;
@@ -1709,7 +1721,7 @@ struct HostVfsBuilder {
         if (!nostdinc) inc_dirs.push_back(norm_path(builtin_inc_dir));
         if (!nostdinc) {
             if (compile_flags & CF_AARCH64) {
-                inc_dirs.push_back("/usr/aarch64-linux-gnu/include");
+                arm64_system_dirs(inc_dirs);
             } else {
                 inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
                 inc_dirs.push_back("/usr/include");
@@ -1725,6 +1737,7 @@ struct HostVfsBuilder {
             if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
         }
 
+        error_date_time = compile_flags & CF_ERR_DATE_TIME;
         macro_end_line = is_kernel && (compile_flags & CF_AARCH64);
         std::string pd;
         pd.reserve(4096);
@@ -1741,6 +1754,7 @@ struct HostVfsBuilder {
             pd += (compile_flags & CF_SHORT_WCHAR) ? "#define __ARM_SIZEOF_WCHAR_T 2\n" : "#define __ARM_SIZEOF_WCHAR_T 4\n";
             pd += "#define __WCHAR_MIN__ 0\n";
             pd += "#define __aarch64__ 1\n#define __AARCH64EL__ 1\n"
+                  "#define __USER_LABEL_PREFIX__\n#define __REGISTER_PREFIX__\n"
                   "#define __ARM_ARCH 8\n#define __ARM_ARCH_ISA_A64 1\n"
                   "#define __ARM_64BIT_STATE 1\n#define __ARM_PCS_AAPCS64 1\n"
                   // glibc math.h declares vector entry points even for scalar C.
@@ -1809,6 +1823,7 @@ struct HostVfsBuilder {
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
         if (compile_flags & CF_AARCH64) {
+            if (error_date_time) pd += "#define __TIMESTAMP__ \"\"\n";
             pd += "#define __ATOMIC_RELAXED 0\n#define __ATOMIC_CONSUME 1\n"
                   "#define __ATOMIC_ACQUIRE 2\n#define __ATOMIC_RELEASE 3\n"
                   "#define __ATOMIC_ACQ_REL 4\n#define __ATOMIC_SEQ_CST 5\n";
@@ -2020,6 +2035,7 @@ struct HostVfsBuilder {
         out_vfs.num_files    = (uint32_t)files.size();
         out_vfs.hash_cap     = built_hash_cap;
         out_vfs.num_inc_dirs = (uint32_t)inc_dirs.size();
+        out_vfs.error_date_time = error_date_time;
         out_vfs.macro_end_line = macro_end_line;
         out_vfs.predefs_len  = (uint32_t)predefs.size();
 

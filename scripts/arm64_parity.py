@@ -323,12 +323,24 @@ def capture(options):
     print(counts)
 
 
+ERROR_OPTIONS = {'implicit-function-declaration', 'missing-prototypes', 'return-type',
+                 'vla', 'date-time', 'strict-prototypes', 'empty-body'}
+DIAGNOSTICS = {prefix + name for name in ERROR_OPTIONS
+               for prefix in ('-Werror=', '-Wno-error=', '-Wno-')}
+
+
+def unreplayed_errors(args):
+    return [a for a in args if (a == '-Werror' or a.startswith('-Werror=')) and a not in DIAGNOSTICS]
+
+
 def source_flags(args):
     """Recover preprocessor inputs without replaying output paths or plugin options."""
     it = iter(args[1:])
     result = []
     for arg in it:
-        if arg in ('-I', '-isystem', '-include', '-imacros', '-D'):
+        if arg in DIAGNOSTICS:
+            result.append(arg)
+        elif arg in ('-I', '-isystem', '-include', '-imacros', '-D'):
             value = next(it, None)
             if value is None or value.startswith(('-', '@')):
                 raise ValueError(f'unsafe or missing argument to {arg}')
@@ -386,7 +398,9 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
             flags = flags + source_flags(args) + maps
         except ValueError as error:
             return dict(row, status='unsupported-command', error=str(error))
-        row = dict(row, source_sha256=digest((cwd / source).read_bytes()))
+        row = dict(row, source_sha256=digest((cwd / source).read_bytes()),
+                   diagnostics=[a for a in flags if a in DIAGNOSTICS],
+                   unreplayed_errors=unreplayed_errors(args))
     first = None
     for i in range(repeat):
         # A new output path per invocation makes stale success impossible.
@@ -466,7 +480,8 @@ def check(options):
             counts[row['compiler'], row['status']] += 1
             if 'reference_control' in row:
                 controls[row['compiler'], row['reference_control']['status']] += 1
-            omitted.update((row['compiler'], flag) for flag in set(row.get('unreplayed_flags', [])))
+            for key in ('unreplayed_flags', 'unreplayed_errors'):
+                omitted.update((row['compiler'], flag) for flag in set(row.get(key, [])))
     for (compiler, flag), count in sorted(omitted.items()):
         print(compiler, 'unreplayed', flag, count)
     for (compiler, status), count in sorted(counts.items()):

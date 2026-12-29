@@ -230,7 +230,7 @@ struct A64Emitter {
             return;
         }
         switch (k) {
-        case IR_NOP: case IR_ASM_BARRIER: case IR_CLABEL: break;
+        case IR_NOP: case IR_ASM_BARRIER: case IR_CLABEL: case IR_A64_FALLTHROUGH: break;
         case IR_A64_COPY_PARAM:
             // Copy x10 to x11 without clobbering incoming x0..x7 or v0..v7.
             imm(12,o.imm);
@@ -471,6 +471,41 @@ struct A64Emitter {
 
 #include "gpu_a64_leaf.cuh"
 
+// Check the first file-scope declaration, including unused declarations.
+// Its source offset survives a subsequent upgrade to a definition.
+static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc* tus,
+                                                TokenStreamSoA ts, unsigned* failed) {
+    const TuDesc& td = tus[blockIdx.x];
+    const TuEnv& env = envs[blockIdx.x];
+    unsigned end = td.tok_start + td.tok_count;
+    if (env.compile_flags & CF_ERR_STRICT_PROTO) {
+        for (unsigned i=threadIdx.x; i<env.num_syms && i<env.max_syms; i+=blockDim.x) {
+            const SymRec& s = env.syms[i];
+            if (s.kind!=SYM_FUNC || (s.name_off & 0xc0000000u)) continue;
+            unsigned lo=td.tok_start, hi=end;
+            while (lo<hi) {
+                unsigned mid=lo+(hi-lo)/2;
+                if (ts.d_off[mid]<s.name_off) lo=mid+1;
+                else hi=mid;
+            }
+            if (lo+2<end && ts.d_off[lo]==s.name_off && ts.d_kind[lo+1]==TK_LPAREN &&
+                ts.d_kind[lo+2]==TK_RPAREN && !ts.d_depth[lo])
+                atomicMin(failed,blockIdx.x);
+        }
+    }
+    if (env.compile_flags & CF_ERR_EMPTY_BODY) {
+        for (unsigned i=td.tok_start+threadIdx.x; i+1<end; i+=blockDim.x) {
+            if (ts.d_kind[i]==TK_ELSE && ts.d_kind[i+1]==TK_SEMI)
+                atomicMin(failed+1,blockIdx.x);
+            if (ts.d_kind[i]!=TK_IF || ts.d_kind[i+1]!=TK_LPAREN) continue;
+            unsigned close=ts.d_match[i+1];
+            if (close<end-1 && ts.d_kind[close+1]==TK_SEMI &&
+                (close+2>=end || ts.d_kind[close+2]!=TK_ELSE))
+                atomicMin(failed+1,blockIdx.x);
+        }
+    }
+}
+
 // Assign final, live symbols to individual sections after the declaration
 // and function parsers have finished allocating their TU-local storage.
 static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed,
@@ -696,6 +731,30 @@ struct A64SiblingCall {
     }
 };
 
+// Positions are unused until instruction layout. Use them as an intrusive
+// work list so the return check visits each reachable instruction once.
+static __device__ __noinline__ bool a64_falls_through(const IrOp* ops, unsigned n, unsigned* next) {
+    for (unsigned i=0; i<n; ++i) next[i]=0;
+    unsigned head=0;
+    auto visit = [&](unsigned i) {
+        if (i<n && !next[i]) {
+            next[i]=head+1;
+            head=i+1;
+        }
+    };
+    visit(0);
+    while (head) {
+        unsigned i=head-1;
+        head=next[i]-1;
+        const auto& op=ops[i];
+        if (op.op==IR_A64_FALLTHROUGH) return true;
+        if (op.op==IR_UD2 || op.op==IR_RET) continue;
+        if (op.op==IR_JMP || op.op==IR_JCC) visit(op.imm);
+        if (op.op!=IR_JMP) visit(i+1);
+    }
+    return false;
+}
+
 static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
@@ -739,6 +798,12 @@ static __global__ void k_arch_d_lower_a64(
     for (unsigned i=0; i<ft.members_count; ++i)
         if (!a64_abi_type(env, env.params[ft.members_start+i].type_id)) a.error=-101;
     if (!fm.ir_len) a.error=-98;
+    const SymRec& fn = env.syms[job.sym_id];
+    if ((env.compile_flags & CF_ERR_PROTOTYPE) && fn.linkage==LINK_GLOBAL &&
+        !fn.prior_declaration && fn.name_hash!=decl_fnv1a_cstr("main"))
+        a.error=-109;
+    if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(ops,fm.ir_len,off))
+        a.error=-108;
     A64SiblingCall tail{};
     bool sibling = !a.error && (env.compile_flags & CF_A64_OPT3) &&
         !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);

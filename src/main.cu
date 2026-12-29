@@ -164,7 +164,7 @@ static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<
     auto system_dirs = opt.system_dirs;
     if (!opt.nostdinc) {
         system_dirs.push_back(opt.builtin_inc);
-        if (opt.compile_flags & CF_AARCH64) system_dirs.push_back("/usr/aarch64-linux-gnu/include");
+        if (opt.compile_flags & CF_AARCH64) arm64_system_dirs(system_dirs);
         else system_dirs.push_back("/usr/include");
     }
     for (auto& dir : system_dirs) {
@@ -209,6 +209,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::string pic_mode;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false, unwind_explicit = false;
+    uint64_t error_flags = 0;
     bool tune_x3 = false, dwarf = false;
     bool stack_strong = false, sysreg = false, sp_el0 = false;
     long guard_offset = -1;
@@ -306,6 +307,20 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mcmodel=small") opt.compile_flags &= ~CF_A64_TINY;
         else if (a.rfind("-mcmodel=", 0) == 0) unsupported_arm = a;
         else if (a == "-g" || a == "-gdwarf-4" || a == "-g0") dwarf = a != "-g0";
+        else if (a == "-Werror=implicit-function-declaration") error_flags |= CF_ERR_IMPLICIT;
+        else if (a == "-Wno-error=implicit-function-declaration" || a == "-Wno-implicit-function-declaration") error_flags &= ~CF_ERR_IMPLICIT;
+        else if (a == "-Werror=missing-prototypes") error_flags |= CF_ERR_PROTOTYPE;
+        else if (a == "-Wno-error=missing-prototypes" || a == "-Wno-missing-prototypes") error_flags &= ~CF_ERR_PROTOTYPE;
+        else if (a == "-Werror=return-type") error_flags |= CF_ERR_RETURN;
+        else if (a == "-Wno-error=return-type" || a == "-Wno-return-type") error_flags &= ~CF_ERR_RETURN;
+        else if (a == "-Werror=strict-prototypes") error_flags |= CF_ERR_STRICT_PROTO;
+        else if (a == "-Wno-error=strict-prototypes" || a == "-Wno-strict-prototypes") error_flags &= ~CF_ERR_STRICT_PROTO;
+        else if (a == "-Werror=empty-body") error_flags |= CF_ERR_EMPTY_BODY;
+        else if (a == "-Wno-error=empty-body" || a == "-Wno-empty-body") error_flags &= ~CF_ERR_EMPTY_BODY;
+        else if (a == "-Werror=date-time") error_flags |= CF_ERR_DATE_TIME;
+        else if (a == "-Wno-error=date-time" || a == "-Wno-date-time") error_flags &= ~CF_ERR_DATE_TIME;
+        else if (a == "-Werror=vla") error_flags |= CF_ERR_VLA;
+        else if (a == "-Wno-error=vla" || a == "-Wno-vla") error_flags &= ~CF_ERR_VLA;
         else if (a == "-fcf-protection=none") {} // ARM64 emits no CET instructions
         else if (a == "-fuse-ld=lld") opt.link_flags.push_back(a);
         else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-O") {
@@ -466,6 +481,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
+        opt.compile_flags |= error_flags;
         if (dwarf) opt.compile_flags |= CF_A64_DWARF4;
         if (tune_x3 && !optimize_size && (opt.compile_flags & CF_A64_OPT) &&
             !(opt.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)))
