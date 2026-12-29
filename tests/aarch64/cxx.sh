@@ -112,9 +112,15 @@ reject() {
         echo "unexpected C++ success for $1" >&2
         exit 1
     fi
+    if grep -Fq '[CUDA ERROR]' "$tmp/err"; then cat "$tmp/err" >&2; exit 1; fi
     grep -q 'unsupported C++17 syntax' "$tmp/err"
     test ! -e "$tmp/bad.o"
 }
+reject 'int f(wchar_t); int f(unsigned);'
+reject 'thread_local int value = make_value();'
+reject 'extern thread_local int value;'
+reject 'extern "C" int f(int) noexcept(false);'
+reject 'typedef struct { int f(); } Record;'
 reject 'int f(long); int f(long long);'
 reject 'int f(char); int f(unsigned char);'
 reject 'int f(int); long f(int);'
@@ -135,6 +141,7 @@ reject 'extern "C" int f() { return 1; } namespace { struct X { X(); }; static X
 reject $'#define BODY template <class T> T wrap(T x) { return x; }\nBODY'
 for opts in '-std=c++20' '-std=c11' '-flifetime-dse=2' "-xc++ $tmp/switch.c"; do
     if "${cc[@]}" $opts -c "$tmp/empty.cc" -o "$tmp/bad.o" 2>"$tmp/err"; then exit 1; fi
+    if grep -Fq '[CUDA ERROR]' "$tmp/err"; then cat "$tmp/err" >&2; exit 1; fi
     grep -Eq 'unsupported option|C\+\+ requires' "$tmp/err"
     test ! -e "$tmp/bad.o"
 done

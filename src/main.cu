@@ -1616,7 +1616,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                                             (opt.deps || check_pch) ? &dependencies : nullptr,
                                             opt.preprocess_only || opt.data_asm,
                                             opt.rust ? FrontendLanguage::Rust :
-                                            opt.cxx ? FrontendLanguage::Cxx : FrontendLanguage::C);
+                                            opt.cxx ? FrontendLanguage::Cxx : FrontendLanguage::C,
+                                            bool(opt.compile_flags & CF_SHORT_WCHAR));
         if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }

@@ -3,7 +3,7 @@
 
 typedef unsigned long size_t;
 typedef long ptrdiff_t;
-#ifndef __wchar_t_defined
+#if !defined(__cplusplus) && !defined(__wchar_t_defined)
 #define __wchar_t_defined 1
 typedef __WCHAR_TYPE__ wchar_t;
 #endif

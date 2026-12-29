@@ -163,7 +163,7 @@ bool gpu_run_frontend(
     CompileProfile& prof,
     const int8_t* d_tu_pch_id = nullptr,
     std::vector<uint32_t>* dependencies = nullptr, bool preprocess_only = false,
-    FrontendLanguage language = FrontendLanguage::C);
+    FrontendLanguage language = FrontendLanguage::C, bool short_wchar = false);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,

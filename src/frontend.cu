@@ -11,10 +11,14 @@ static __global__ void k_expression_limits(const uint8_t* kinds, uint32_t n, uin
     if (i<n && excessive_expression_run(kinds,i,n)) atomicExch(failed,1u);
 }
 
-static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu) {
+static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wchar) {
     __shared__ gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
     gpu_cxx::Parser parser{ts, symbols};
-    if (parser.lower()) return;
+    parser.short_wchar = short_wchar;
+    if (parser.lower()) {
+        tu->tok_count = ts.total_tokens;
+        return;
+    }
     tu->error_code = -1;
     if (parser.pos < ts.total_tokens && ts.d_kind[parser.pos] != TK_EOF) {
         uint32_t len = ts.d_len[parser.pos];
@@ -31,7 +35,7 @@ bool gpu_run_frontend(
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id,
-    std::vector<uint32_t>* dependencies, bool preprocess_only, FrontendLanguage language)
+    std::vector<uint32_t>* dependencies, bool preprocess_only, FrontendLanguage language, bool short_wchar)
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     bool rust = language == FrontendLanguage::Rust;
@@ -72,7 +76,7 @@ bool gpu_run_frontend(
         ts.total_tokens = result.tok_count;
     } else if (language == FrontendLanguage::Cxx) {
         if (num_tus != 1) return false;
-        k_cxx_lower<<<1,1>>>(ts, d_tus);
+        k_cxx_lower<<<1,1>>>(ts, d_tus, short_wchar);
         TuDesc result;
         CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
         if (result.error_code) {
@@ -80,6 +84,7 @@ bool gpu_run_frontend(
                     result.error_msg[0] ? result.error_msg : "end of input");
             return false;
         }
+        ts.total_tokens = result.tok_count;
     }
     // Reuse the indexer's counter before its first pass resets it.
     if (ts.total_tokens>=66) {

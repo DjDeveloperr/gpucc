@@ -10,7 +10,7 @@
 // An unrecognized declaration or expression fails the entire translation unit.
 namespace gpu_cxx {
 using a64_mangle::Kind;
-enum Role : uint8_t { Alias, Opaque, Function, Definition, Value };
+enum Role : uint8_t { Alias, Opaque, Record, Function, Definition, Value, ThreadValue, Callback };
 struct Scalar {
     Kind kind; // Invalid for pointers, which remain available to C wrappers
     bool is_const;
@@ -21,12 +21,13 @@ struct Symbol {
     Role role;
     Scalar type;
     bool cxx;
+    bool nothrow;
 };
 constexpr unsigned max_symbols = 256;
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
-// _Z + decimal length + identifier + one byte per parameter + NUL.
+// _Z + decimal length + identifier + up to two bytes per parameter + NUL.
 // One extra slot allows checking a redeclaration even when the table is full.
-constexpr unsigned name_bytes = 2 + 3 + a64_mangle::detail::MaxId + max_params + 1;
+constexpr unsigned name_bytes = 2 + 3 + a64_mangle::detail::MaxId + 2 * max_params + 1;
 constexpr unsigned source_tail = (max_symbols + 1) * name_bytes;
 
 struct Parser {
@@ -34,6 +35,8 @@ struct Parser {
     Symbol* symbols;
     uint32_t pos = 0, count = 0;
     uint32_t next_name = ts.src_size;
+    bool short_wchar = false;
+    uint32_t wide = 0, narrow = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -84,22 +87,29 @@ struct Parser {
     }
     __device__ bool add(Role role, Scalar type = {}) {
         if (kind() != TK_IDENT || count == max_symbols || lookup() || reserved()) return false;
-        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false};
+        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false};
         ++pos;
         return true;
     }
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    __device__ bool type(Scalar& out) {
+    __device__ bool type(Scalar& out, bool field = false) {
         bool prefix = take(TK_CONST);
         bool opaque = false;
         out = {Kind::Invalid, false};
         if (kind() == TK_IDENT && spelling("bool")) ts.d_kind[pos] = TK_BOOL;
-        if (kind() == TK_IDENT) {
+        if (kind() == TK_IDENT && (spelling("wchar_t") || spelling("char16_t") || spelling("char32_t"))) {
+            out.kind = spelling("wchar_t") ? Kind::WChar : spelling("char16_t") ? Kind::Char16 : Kind::Char32;
+            bool half = out.kind == Kind::Char16 || (out.kind == Kind::WChar && short_wchar);
+            // Preserve the original spelling for C linkage redeclaration checks.
+            ts.d_flags[pos++] = TF_WIDE | (half ? TF_UNSIGNED : 0);
+            ++wide;
+            if (half) ++narrow;
+        } else if (kind() == TK_IDENT) {
             Symbol* sym = lookup();
-            if (!sym || (sym->role != Alias && sym->role != Opaque)) return false;
-            opaque = sym->role == Opaque;
+            if (!sym || (sym->role != Alias && sym->role != Opaque && sym->role != Record)) return false;
+            opaque = sym->role == Opaque || (sym->role == Record && !field);
             out = sym->type;
             ++pos;
         } else if (take(TK_VOID)) out.kind = Kind::Void;
@@ -107,26 +117,76 @@ struct Parser {
         else if (take(TK_FLOAT_KW)) out.kind = Kind::Float;
         else if (take(TK_DOUBLE)) out.kind = Kind::Double;
         else {
-            bool uns = take(TK_UNSIGNED);
-            bool sig = !uns && take(TK_SIGNED);
-            if (take(TK_LONG)) {
-                if (take(TK_LONG)) out.kind = uns ? Kind::ULongLong : Kind::LongLong;
-                else out.kind = uns ? Kind::ULong : Kind::Long;
-                take(TK_INT_KW);
-            } else if (take(TK_SHORT)) {
-                out.kind = uns ? Kind::UShort : Kind::Short;
-                take(TK_INT_KW);
-            } else if (take(TK_CHAR_KW)) {
-                out.kind = uns ? Kind::UChar : sig ? Kind::SChar : Kind::Char;
-            } else if (take(TK_INT_KW) || uns || sig) out.kind = uns ? Kind::UInt : Kind::Int;
+            bool uns = false, sig = false, has_int = false, short_int = false, character = false;
+            unsigned longs = 0;
+            for (;;) {
+                if (!sig && !uns && take(TK_UNSIGNED)) uns = true;
+                else if (!sig && !uns && take(TK_SIGNED)) sig = true;
+                else if (!character && !has_int && take(TK_INT_KW)) has_int = true;
+                else if (!character && !short_int && longs < 2 && take(TK_LONG)) ++longs;
+                else if (!character && !longs && !short_int && take(TK_SHORT)) short_int = true;
+                else if (!character && !longs && !short_int && !has_int && take(TK_CHAR_KW)) character = true;
+                else break;
+            }
+            if (character) out.kind = uns ? Kind::UChar : sig ? Kind::SChar : Kind::Char;
+            else if (short_int) out.kind = uns ? Kind::UShort : Kind::Short;
+            else if (longs == 2) out.kind = uns ? Kind::ULongLong : Kind::LongLong;
+            else if (longs == 1) out.kind = uns ? Kind::ULong : Kind::Long;
+            else if (uns || sig || has_int) out.kind = uns ? Kind::UInt : Kind::Int;
             else return false;
         }
         bool suffix = take(TK_CONST);
         if (prefix && suffix) return false;
         out.is_const = out.is_const || prefix || suffix;
         if (opaque && kind() != TK_STAR) return false;
-        while (take(TK_STAR)) out = {Kind::Invalid, take(TK_CONST)};
+        while (take(TK_STAR)) {
+            out = {Kind::Invalid, take(TK_CONST)};
+            if (kind() == TK_RESTRICT && !spelling("restrict")) ++pos;
+        }
         return true;
+    }
+
+    // AAPCS64 wchar_t and char32_t are unsigned int. The short-wchar ABI
+    // and char16_t need two C specifiers. Expand backwards before indexing
+    // so the lexer spans stay valid and all token arrays move together.
+    __device__ bool lower_wide_types() {
+        if (!wide) return true;
+        if (ts.total_tokens > ts.cap_tokens || narrow > ts.cap_tokens - ts.total_tokens) return false;
+        uint32_t dst = ts.total_tokens + narrow;
+        for (uint32_t src = ts.total_tokens; src;) {
+            --src;
+            bool mark = ts.d_kind[src] == TK_IDENT && (ts.d_flags[src] & TF_WIDE);
+            bool half = mark && (ts.d_flags[src] & TF_UNSIGNED);
+            if (mark) {
+                if (!wide || (half && !narrow)) return false;
+                --wide;
+                ts.d_flags[src] = 0;
+                ts.d_kind[src] = half ? TK_SHORT : TK_UNSIGNED;
+            }
+            --dst;
+            if (dst != src) {
+                ts.d_kind[dst] = ts.d_kind[src];
+                ts.d_off[dst] = ts.d_off[src];
+                ts.d_len[dst] = ts.d_len[src];
+                // The lexer writes values only for names and literals.
+                uint8_t k = ts.d_kind[src];
+                ts.d_val[dst] = (k == TK_IDENT || k == TK_INT || k == TK_FLOAT || k == TK_CHAR)
+                    ? ts.d_val[src] : 0;
+                ts.d_flags[dst] = ts.d_flags[src];
+            }
+            if (half) {
+                --narrow;
+                --dst;
+                ts.d_kind[dst] = TK_UNSIGNED;
+                ts.d_off[dst] = ts.d_off[src];
+                ts.d_len[dst] = ts.d_len[src];
+                ts.d_val[dst] = 0;
+                ts.d_flags[dst] = 0;
+                ++ts.total_tokens;
+            }
+        }
+        pos = ts.total_tokens - 1;
+        return !dst && !wide && !narrow;
     }
 
     __device__ void use_name(uint32_t token, const Symbol& fn) {
@@ -232,17 +292,20 @@ struct Parser {
                 if (take(TK_SIZEOF)) {
                     if (!take(TK_LPAREN)) return false;
                     Symbol* s = lookup();
-                    if (!s || s->role != Value) return false;
-                    ++pos;
+                    if (s && (s->role == Value || s->role == ThreadValue || s->role == Record)) ++pos;
+                    else {
+                        Scalar measured;
+                        if (!type(measured) || measured.kind == Kind::Void) return false;
+                    }
                     if (!take(TK_RPAREN)) return false;
                 } else if (k == TK_IDENT && (spelling("true") || spelling("false"))) {
                     ts.d_val[pos] = spelling("true");
                     ts.d_kind[pos++] = TK_INT;
                 } else if (k == TK_IDENT) {
                     Symbol* s = lookup();
-                    if (!s || s->role == Alias || s->role == Opaque) return false;
+                    if (!s || s->role == Alias || s->role == Opaque || s->role == Record) return false;
                     ++pos;
-                    if (s->role == Value) {
+                    if (s->role == Value || s->role == ThreadValue) {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
                     } else {
                         const uint32_t callee = pos - 1;
@@ -301,7 +364,129 @@ struct Parser {
         return take(TK_RBRACE) && take(TK_SEMI);
     }
 
-    __device__ bool declaration(bool single, bool block) {
+    // C-compatible header records, including the unnamed max_align_t and
+    // nested unions in libc typedefs. Leave the fields and layout to the
+    // declaration pass. Do not admit constructors or by-value record ABI.
+    __device__ bool record_typedef() {
+        if (kind() == TK_IDENT) {
+            if (reserved()) return false;
+            ++pos;
+            if (kind() != TK_LBRACE) return add(Opaque);
+        }
+        if (!take(TK_LBRACE)) return false;
+        uint32_t bases[8];
+        unsigned depth = 1;
+        bases[0] = count;
+        for (;;) {
+            const uint32_t field_start = pos;
+            if (take(TK_RBRACE)) {
+                if (count == bases[depth-1]) return false;
+                count = bases[--depth];
+                if (!depth) return add(Record);
+            } else if (take(TK_STRUCT) || take(TK_UNION)) {
+                if (depth == 8 || !take(TK_LBRACE)) return false;
+                bases[depth++] = count;
+                continue;
+            } else if (kind() == TK_LONG && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_DOUBLE) {
+                pos += 2; // layout only, no long double expressions
+            } else {
+                Scalar t;
+                if (!type(t, true) || t.kind == Kind::Void) return false;
+            }
+            const uint32_t field_end = pos;
+            if (!add(Value)) return false;
+            if (take(TK_ATTRIBUTE)) {
+                // GCC's max_align_t repeats each field type in its natural
+                // alignment attribute. Require the exact type and preserve
+                // the expression for the declaration pass.
+                if (ts.d_kind[field_start] == TK_RBRACE || !take(TK_LPAREN) || !take(TK_LPAREN) ||
+                    !spelling("__aligned__") || !take(TK_IDENT) || !take(TK_LPAREN) ||
+                    !take(TK_ALIGNOF) || !take(TK_LPAREN)) return false;
+                for (uint32_t i = field_start; i < field_end; ++i) {
+                    if (kind() == TK_EOF || !same(i, pos) ||
+                        (kind() == TK_IDENT && (ts.d_flags[i] & TF_WIDE))) return false;
+                    ++pos;
+                }
+                for (unsigned i = 0; i < 4; ++i)
+                    if (!take(TK_RPAREN)) return false;
+            }
+            if (take(TK_LBRACK) && (!integer() || !ts.d_val[pos-1] ||
+                ts.d_val[pos-1] > 65535 || !take(TK_RBRACK))) return false;
+            if (!take(TK_SEMI)) return false;
+        }
+    }
+
+    // Only definitions with static initialization. Imported C++ thread
+    // locals can require initialization wrappers, even for scalar types.
+    __device__ bool thread_definition() {
+        ts.d_kind[pos++] = TK_THREAD;
+        Scalar result;
+        if (!type(result)) return false;
+        if (take(TK_LPAREN)) {
+            if (!take(TK_STAR) || !add(Callback, result) || !take(TK_RPAREN) || !take(TK_LPAREN)) return false;
+            Symbol& fn = symbols[count-1];
+            if (kind() != TK_RPAREN) {
+                do {
+                    Scalar param;
+                    if (!type(param) || param.kind == Kind::Void || fn.arity == max_params) return false;
+                    ++fn.arity;
+                } while (take(TK_COMMA));
+            }
+            return take(TK_RPAREN) && take(TK_SEMI);
+        }
+        if (result.kind == Kind::Void || result.is_const || !add(ThreadValue, result)) return false;
+        if (take(TK_ASSIGN)) {
+            if (result.kind == Kind::Float || result.kind == Kind::Double || !integer() ||
+                (result.kind == Kind::Invalid && ts.d_val[pos-1]) ||
+                (result.kind == Kind::Bool && ts.d_val[pos-1] > 1)) return false;
+        }
+        return take(TK_SEMI);
+    }
+
+    // C header prototypes use nonthrowing declarations with GNU access
+    // contracts. They do not change the C call ABI. Keep the attributes in
+    // the token stream and reject unknown names, arguments and definitions.
+    __device__ bool prototype_suffix(Symbol& fn, bool prior) {
+        const uint32_t start = pos;
+        bool nothrow = kind() == TK_IDENT && spelling("noexcept");
+        if (prior && nothrow != fn.nothrow) return false;
+        fn.nothrow = nothrow;
+        if (nothrow) {
+            ++pos;
+            if (take(TK_LPAREN)) {
+                if (kind() != TK_IDENT || !spelling("true")) return false;
+                ++pos;
+                if (!take(TK_RPAREN)) return false;
+            }
+            for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_EXTENSION;
+        }
+        while (take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
+            if (spelling("__pure__") || spelling("__const__")) ++pos;
+            else {
+                bool access = spelling("__access__");
+                if (!access && !spelling("__nonnull__")) return false;
+                ++pos;
+                if (!take(TK_LPAREN)) return false;
+                if (access) {
+                    if (!spelling("__write_only__") && !spelling("__read_only__") &&
+                        !spelling("__read_write__")) return false;
+                    ++pos;
+                    if (!take(TK_COMMA)) return false;
+                }
+                unsigned n = 0;
+                do {
+                    if (!integer() || !ts.d_val[pos-1] || ts.d_val[pos-1] > fn.arity) return false;
+                    ++n;
+                } while (take(TK_COMMA));
+                if ((access && n > 2) || !take(TK_RPAREN)) return false;
+            }
+            if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+        }
+        return start == pos || kind() == TK_SEMI;
+    }
+
+    __device__ bool declaration(bool single, bool block, bool external) {
         uint32_t start = pos;
         Scalar result;
         if (!type(result) || kind() != TK_IDENT) return false;
@@ -309,8 +494,8 @@ struct Parser {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if ((!single && !block) || result.kind == Kind::Void || ts.d_kind[start] == TK_CONST ||
-                ts.d_kind[pos-1] == TK_CONST || ts.d_kind[start] == TK_IDENT || !add(Value)) return false;
+            if ((!single && !block && !external) || result.kind == Kind::Void ||
+                result.is_const || !add(Value, result)) return false;
             if (take(TK_ASSIGN)) {
                 if (!integer()) return false;
             } else if (single) ts.d_kind[start-1] = TK_EXTERN;
@@ -367,6 +552,7 @@ struct Parser {
         fn.start = start;
         fn.arity = arity;
         if (fn.cxx && !entry && !mangle(fn, name, params)) return false;
+        if (!fn.cxx && !prototype_suffix(fn, prior != nullptr)) return false;
         if (!take(TK_SEMI)) {
             if (fn.role == Definition || !take(TK_LBRACE)) return false;
             fn.role = Definition;
@@ -380,8 +566,11 @@ struct Parser {
                     break;
                 }
                 Symbol* s = lookup();
-                if (s && (s->role == Function || s->role == Definition)) {
+                if (s && (s->role == Function || s->role == Definition || s->role == Callback)) {
                     if (!expression(Discard)) return false;
+                } else if (s && s->role == ThreadValue) {
+                    ++pos;
+                    if (!take(TK_ASSIGN) || !expression()) return false;
                 } else if (!local()) return false;
             }
             if ((!returns_void && !returned) || !take(TK_RBRACE)) return false;
@@ -401,22 +590,37 @@ struct Parser {
                 ts.d_kind[pos++] = TK_SEMI;
                 continue;
             }
+            if ((kind() == TK_STRUCT || kind() == TK_UNION) && pos + 2 < ts.total_tokens &&
+                ts.d_kind[pos+1] == TK_IDENT && ts.d_kind[pos+2] == TK_SEMI) {
+                ++pos;
+                if (reserved()) return false;
+                pos += 2; // preserve the forward declaration for the C tag table
+                continue;
+            }
             if (take(TK_TYPEDEF)) {
-                if (take(TK_STRUCT)) {
-                    if (!take(TK_IDENT) || !add(Opaque)) return false;
+                if (take(TK_STRUCT) || take(TK_UNION)) {
+                    if (!record_typedef()) return false;
+                } else if (take(TK_BUILTIN_VA_LIST)) {
+                    if (!add(Opaque)) return false;
                 } else {
                     Scalar t;
-                    if (!type(t) || !add(Alias, t)) return false;
+                    if (!type(t)) return false;
+                    Symbol* prior = lookup();
+                    if (prior) {
+                        if (prior->role != Alias || t.kind == Kind::Invalid ||
+                            prior->type.kind != t.kind || prior->type.is_const != t.is_const) return false;
+                        ++pos;
+                    } else if (!add(Alias, t)) return false;
                 }
                 if (!take(TK_SEMI)) return false;
                 continue;
             }
-            bool single = take(TK_EXTERN);
-            if (single && kind() != TK_STR) {
-                // Ordinary extern is a storage specifier, not C linkage.
-                if (blocks) return false;
-                single = false;
+            if (kind() == TK_IDENT && spelling("thread_local")) {
+                if (!thread_definition()) return false;
+                continue;
             }
+            bool external = take(TK_EXTERN);
+            bool single = external && kind() == TK_STR;
             if (single) {
                 if (!spelling("\"C\"")) return false;
                 ts.d_kind[pos-1] = TK_SEMI;
@@ -427,9 +631,9 @@ struct Parser {
                     continue;
                 }
             }
-            if (!declaration(single, blocks != 0)) return false;
+            if (!declaration(single, blocks != 0, external && !single)) return false;
         }
-        return !blocks && pos + 1 == ts.total_tokens;
+        return !blocks && pos + 1 == ts.total_tokens && lower_wide_types();
     }
 };
 } // namespace gpu_cxx

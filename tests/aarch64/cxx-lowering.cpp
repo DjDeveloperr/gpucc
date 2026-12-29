@@ -14,7 +14,8 @@ void __threadfence() { abort(); }
 #include "lexer-helpers.h"
 
 static bool lower(const std::string& source, const std::string& expected = "",
-                  unsigned tail = gpu_cxx::source_tail) {
+                  unsigned tail = gpu_cxx::source_tail, bool short_wchar = false,
+                  bool no_spare_tokens = false) {
     const unsigned n = source.size() + 1;
     std::vector<char> bytes(n + tail);
     memcpy(bytes.data(), source.c_str(), n);
@@ -37,10 +38,27 @@ static bool lower(const std::string& source, const std::string& expected = "",
         lex_classify_and_store_one(ts.d_src, i, kinds[i], flags[i], offsets[i], lengths[i],
                                    ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags);
     gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
+    ts.cap_tokens = no_spare_tokens ? ts.total_tokens : n;
     gpu_cxx::Parser parser{ts, symbols};
+    parser.short_wchar = short_wchar;
     bool ok = parser.lower();
     assert(!memcmp(ts.d_src, source.c_str(), n));
     if (!ok) return false;
+
+    assert(ts.total_tokens <= ts.cap_tokens);
+    assert(kinds[ts.total_tokens-1] == TK_EOF);
+    for (unsigned i = 0; i+1 < ts.total_tokens; ++i) {
+        auto text = std::string(bytes.data()+offsets[i], lengths[i]);
+        if (text == "thread_local") assert(kinds[i] == TK_THREAD);
+        if (text == "char16_t" || text == "wchar_t" || text == "char32_t") {
+            assert(kinds[i] == TK_UNSIGNED);
+            bool half = text == "char16_t" || (text == "wchar_t" && short_wchar);
+            if (half) {
+                ++i;
+                assert(kinds[i] == TK_SHORT && offsets[i] == offsets[i-1]);
+            }
+        }
+    }
 
     // Index the first occurrence and resolve subsequent prototypes, calls
     // and definitions through the backend's exact string + FNV lookup.
@@ -54,7 +72,8 @@ static bool lower(const std::string& source, const std::string& expected = "",
     env.sym_hash = table.data();
     std::string names;
     for (unsigned i = 0; i + 1 < ts.total_tokens; ++i) {
-        if (kinds[i] != TK_IDENT || kinds[i+1] != TK_LPAREN) continue;
+        if (kinds[i] != TK_IDENT || kinds[i+1] != TK_LPAREN ||
+            (i >= 3 && kinds[i-3] == TK_ATTRIBUTE)) continue;
         assert(offsets[i] + lengths[i] <= ts.src_cap);
         const char* p = ts.d_src + offsets[i];
         assert(fnv1a_hash(p, lengths[i]) == values[i]);
@@ -81,6 +100,30 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    assert(lower("struct Stream; typedef struct Stream File; struct Stream;"
+                 "typedef struct { long long n __attribute__((__aligned__(__alignof__(long long))));"
+                 "long double d __attribute__((__aligned__(__alignof__(long double)))); } MaxAlign;"
+                 "extern \"C\" int flush(File *);", "flush"));
+    assert(lower("typedef long unsigned int Size; typedef unsigned long Size;"
+                 "typedef struct { long long n; long double d; } Aligned;"
+                 "typedef struct Tag { int n; union { unsigned code; char bytes[4]; } u; } State;"
+                 "typedef struct { State first; Aligned second; } Pair;"
+                 "typedef __builtin_va_list Args; extern \"C\" { extern Size total;"
+                 "extern int test(const Pair *__restrict, Args *); }", "test"));
+    assert(lower("extern \"C\" { extern int copy(void *__restrict p, int n) noexcept (true)"
+                 " __attribute__ ((__nonnull__ (1))) __attribute__ ((__access__ (__write_only__, 1, 2)));"
+                 " extern int inspect(int) noexcept __attribute__ ((__pure__)); }"
+                 "int call() { return inspect(7); }", "copy inspect _Z4callv inspect"));
+    for (bool narrow : {false, true}) {
+        assert(lower("typedef wchar_t Wide; int size(Wide, char16_t, char32_t);"
+                     "int size(wchar_t x, char16_t y, char32_t z) { return sizeof(wchar_t)+x+y+z; }",
+                     "_Z4sizewDsDi _Z4sizewDsDi", gpu_cxx::source_tail, narrow));
+    }
+    assert(!lower("int f(char16_t);", "", gpu_cxx::source_tail, false, true));
+    assert(lower("thread_local int (*compare)(const void *, const void *, void *);"
+                 "thread_local void *context; thread_local unsigned count = 3;"
+                 "extern \"C\" int apply(const void *a, const void *b) {"
+                 "count = count + 1; return compare(a, b, context); }", "apply compare"));
     assert(lower("int first(void); int first() { return 2; } int main() { return first(); }",
                  "_Z5firstv _Z5firstv main _Z5firstv"));
     assert(lower("int all(bool, char, signed char, unsigned char, short, unsigned short int,"
@@ -101,9 +144,11 @@ int main() {
     assert(lower("void put(int); void send() { return put(2); }", "_Z3puti _Z4sendv _Z3puti"));
     assert(lower("int f();", "_Z1fv", 6));
     assert(!lower("int f();", "", 5));
-    std::string args = "int";
-    for (unsigned i = 1; i < gpu_cxx::max_params; ++i) args += ",int";
-    assert(lower("int wide(" + args + ");", "_Z4wide" + std::string(64, 'i')));
+    std::string args = "char32_t";
+    for (unsigned i = 1; i < gpu_cxx::max_params; ++i) args += ",char32_t";
+    std::string encoded;
+    for (unsigned i = 0; i < gpu_cxx::max_params; ++i) encoded += "Di";
+    assert(lower("int wide(" + args + ");", "_Z4wide" + encoded));
     assert(!lower("int wide(" + args + ",int);"));
     assert(!lower("int " + std::string(256, 'a') + "();"));
 
@@ -115,12 +160,28 @@ int main() {
         id.resize(255, 'x');
         full += "int " + id + "(" + args + ");";
         if (i) names += " ";
-        names += "_Z255" + id + std::string(64, 'i');
+        names += "_Z255" + id + encoded;
     }
     assert(lower(full, names));
     assert(!lower(full + "int extra();"));
     assert(!lower(full, "", gpu_cxx::source_tail - 1));
     for (const char* bad : {
+        "extern \"C\" { extern int f(int) noexcept(false); }",
+        "extern \"C\" int f(int) noexcept { return 1; }",
+        "extern \"C\" int f(int) noexcept; int f(int);",
+        "extern \"C\" int f(int) __attribute__((unknown));",
+        "extern \"C\" int f(int) __attribute__((__nonnull__(2)));",
+        "int f(wchar_t); int f(unsigned);", "extern \"C\" int f(wchar_t); int f(unsigned);",
+        "int f(char16_t); int f(unsigned short);", "typedef int wchar_t;",
+        "typedef struct { int n __attribute__((__aligned__(__alignof__(double)))); } Bad;",
+        "typedef struct { int n __attribute__((packed)); } Bad;", "struct namespace;",
+        "typedef int Word; typedef long Word;", "typedef struct { int n; int n; } Repeated;",
+        "typedef struct { int n = 1; } Init;", "typedef struct { int fn(); } Class;",
+        "typedef struct { int n; } S; int f(S);", "typedef struct { int a[]; } Flex;",
+        "thread_local int f();", "thread_local int run = f();", "extern thread_local int x;",
+        "thread_local const int x = 1;", "thread_local int (*call)(...);",
+        "thread_local int (*call)(int); int f() { return call(); }",
+        "thread_local void *p = 1;", "int f() { thread_local int n; return n; }",
         "int f(int); int f(unsigned);", "long f(int); int f(int);",
         "int f(char); int f(signed char);", "int f(long); int f(long long);",
         "int f(); int f(int);", "int f() {return 0;} int f() {return 2;}",
