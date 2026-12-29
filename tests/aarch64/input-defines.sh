@@ -22,6 +22,11 @@ cat >"$tmp/second.h" <<'SRC'
 #include SELECTED
 int chosen = TAG + OFFSET + EXTRA + LAST;
 SRC
+# Force the >256-miss expansion path even in one-input waves. Every
+# header chunk depends on the input's private definition.
+for ((i=0; i<300; i++)); do
+    printf '#define VALUE_%d TAG\nint item_%d = VALUE_%d;\n' "$i" "$i" "$i"
+done >>"$tmp/second.h"
 echo '#define OFFSET 100' >"$tmp/left.h"
 echo '#define OFFSET 200' >"$tmp/right.h"
 for unit in a b c; do
@@ -33,9 +38,15 @@ includes=(-I"$tmp" -include "$tmp/first.h" -include "$tmp/second.h")
 "${cc[@]}" "${includes[@]}" -DTAG=11 -DLAST=1 "$tmp/c.c" -o "$tmp/one-c.o"
 for batch in 3 2 1; do
     dir="$tmp/out-$batch"
-    "${cc[@]}" -MD "${includes[@]}" -DTAG=11 --input-define=0:TAG=3 \
+    GPUCC_TRACE=1 "${cc[@]}" -MD "${includes[@]}" -DTAG=11 --input-define=0:TAG=3 \
         --input-define=1:TAG=8 --input-define=0:EXTRA --input-define=1:TAG=7 \
-        --input-define=0:LAST=2 -DLAST=1 --batch-size "$batch" --outdir "$dir" "$tmp"/{a,b,c}.c
+        --input-define=0:LAST=2 -DLAST=1 --batch-size "$batch" --outdir "$dir" "$tmp"/{a,b,c}.c \
+        2>&1 | tee "$dir.trace"
+    if grep -Fq '[CUDA ERROR]' "$dir.trace"; then exit 1; fi
+    # The miss classifier must see work in every wave without sharing any
+    # header expansion across private definitions.
+    waves=$(((3 + batch - 1) / batch))
+    test "$(grep -Ec 'TRACE-PP-SPLIT.* U=[1-9][0-9]* D=0 R=0.* hit=0 fill=0 ' "$dir.trace")" -eq "$waves"
     for unit in a b c; do
         cmp "$tmp/one-$unit.o" "$dir/$unit.o"
         grep -Fq "$tmp/first.h" "$dir/$unit.d"

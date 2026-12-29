@@ -511,6 +511,16 @@ preprocessed inputs. A failed shared invocation records `batch-rejected`
 for all members. Replay its `batch_ids` with size one to isolate failures.
 Every object still needs its own reference and consistent repeated bytes.
 
+For many inputs sharing large headers, use `--source-batch-size 64
+--source-wave-size 4`. This sends up to 64 compatible sources to the driver
+per request. The driver discovers headers and scans VFS directives once
+for the request, then processes up to four translation units per GPU wave.
+The shared VFS still scales with the inputs and their combined headers.
+The default wave size is the whole batch. Each batched row records the
+effective limit in `batch_wave_size`. The driver can reorder waves, so
+`batch_index` identifies the input within the request, independent of
+execution order. A failed wave rejects the shared invocation.
+
 The driver accepts repeated `--input-define=INDEX:NAME[=VALUE]` arguments
 for distinct Linux ARM64 C input paths. Indices start at zero in the
 original input order. Definitions apply before forced includes, even when

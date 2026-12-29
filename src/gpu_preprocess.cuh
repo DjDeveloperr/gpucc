@@ -11202,7 +11202,7 @@ __global__ void k_pp_fast_resolve(
         if (t_idx >= num_tiles) break;
 
         PpTile tile = d_tiles[t_idx];
-        if (tile.tu_id != loaded_tu) {
+        if (hc.state && tile.tu_id != loaded_tu) {
             const uint4* bsrc = (const uint4*)d_states[tile.tu_id].bloom;
             uint4*       bdst = (uint4*)s_bloom;
             for (uint32_t i = threadIdx.x; i < (PP_BLOOM_WORDS >> 2); i += blockDim.x) bdst[i] = bsrc[i];
@@ -11707,7 +11707,7 @@ __global__ void k_pp_dedup_misses(
     if (idx >= num_misses) return;
     uint32_t cid = d_miss_cids[idx];
     PpChunk c = d_chunks[cid];
-    if (c.flags & CHK_CACHEABLE) {
+    if (d_dedup_ht && (c.flags & CHK_CACHEABLE)) {
         uint32_t slot = hc_bucket_of(c.src_off, c.src_len, 65535u);
         uint32_t key = (c.src_off ^ (c.src_len * 2654435761u)) | 1u;
         uint32_t prev = atomicCAS(d_dedup_ht + slot, 0u, key);
@@ -11795,6 +11795,7 @@ struct GpuPpCache {
     uint32_t    cached_num_files = 0;
     uint32_t    cached_predefs_len = 0;
     bool        cached_undef = false;
+    uint32_t    cached_input_defs_base = 0;
 
     // Pass 0 VFS-wide artifacts (built ONCE per process!)
     uint32_t total_dirs = 0;
@@ -11896,7 +11897,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t want_hash_cap = linux_hdrs ? 8192u : 4096u;
     if (C.cached_vfs_data == vfs.d_data && C.cached_num_files == vfs.num_files &&
         C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap &&
-        C.cached_undef == bool(vfs.undef_severity)) {
+        C.cached_input_defs_base == vfs.input_defs_base && C.cached_undef == bool(vfs.undef_severity)) {
         return; // Pass 0 + Template ALREADY CACHED!
     }
     bool tr0 = (getenv("GPUCC_TRACE") != nullptr);
@@ -12257,39 +12258,44 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         }
     }
 
-    // Initialize persistent cross-wave content-keyed 2-way open-addressed header cache!
-    C.hcache_buckets  = heavy_hdrs ? 131072u : 16384u;
-    C.hcache_deps_cap = heavy_hdrs ? 6000000u : 500000u;
-    C.hcache_buf_cap  = heavy_hdrs ? (192u * 1024 * 1024) : (16u * 1024 * 1024);
-    size_t hc_slots = (size_t)C.hcache_buckets * 2u;
-    uint32_t* d_hcs = C.hcache_state.ensure<uint32_t>(hc_slots);
-    C.hcache_meta.ensure<HdrCacheMeta>(hc_slots);
-    C.hcache_deps.ensure<HdrCacheDep>(C.hcache_deps_cap);
-    C.hcache_buf.ensure<char>(C.hcache_buf_cap);
+    // Private definitions already disable Pass 1 replay and CHK_CACHEABLE
+    // in both skeletons. Keep the trace counters, but avoid allocating or
+    // initializing unused cache storage. Retain any prior daemon buffers.
     uint32_t* d_hcb = C.hcache_bumps.ensure<uint32_t>(16);
-    CUDA_CHECK(cudaMemset(d_hcs, 0, sizeof(uint32_t) * hc_slots));
     CUDA_CHECK(cudaMemset(d_hcb, 0, sizeof(uint32_t) * 16));
-
-    // Initialize persistent ftlc-style Pass-1 per-header macro-batch replay cache!
-    C.p1_hdr_acts_cap = heavy_hdrs ? 1572864u : 262144u;
-    C.p1_hdr_deps_cap = heavy_hdrs ? 262144u  : 32768u;
-    uint32_t* d_p1s = C.p1_hdr_state.ensure<uint32_t>(vfs.num_files + 1);
-    C.p1_hdr_meta.ensure<PpP1HdrMeta>(vfs.num_files + 1);
-    C.p1_hdr_acts.ensure<PpP1Act>(C.p1_hdr_acts_cap);
-    C.p1_hdr_deps.ensure<HdrCacheDep>(C.p1_hdr_deps_cap);
     uint32_t* d_p1b = C.p1_hdr_bumps.ensure<uint32_t>(8);
-    CUDA_CHECK(cudaMemset(d_p1s, 0, sizeof(uint32_t) * (vfs.num_files + 1)));
     CUDA_CHECK(cudaMemset(d_p1b, 0, sizeof(uint32_t) * 8));
-
-    // Initialize persistent 2-way dep-verified per-directive #if fallback cache!
-    C.if_fb_deps_cap = heavy_hdrs ? 32768u : 8192u;
-    size_t iffb_slots = ((size_t)total_dirs + 1u) * 2u;
-    uint32_t* d_iffbs = C.if_fb_state.ensure<uint32_t>(iffb_slots);
-    C.if_fb_meta.ensure<PpIfFbMeta>(iffb_slots);
-    C.if_fb_deps.ensure<HdrCacheDep>(C.if_fb_deps_cap);
     uint32_t* d_iffbb = C.if_fb_bump.ensure<uint32_t>(4);
-    CUDA_CHECK(cudaMemset(d_iffbs, 0, sizeof(uint32_t) * iffb_slots));
     CUDA_CHECK(cudaMemset(d_iffbb, 0, sizeof(uint32_t) * 4));
+    if (!vfs.input_defs_base) {
+        // Initialize persistent cross-wave content-keyed 2-way open-addressed header cache!
+        C.hcache_buckets  = heavy_hdrs ? 131072u : 16384u;
+        C.hcache_deps_cap = heavy_hdrs ? 6000000u : 500000u;
+        C.hcache_buf_cap  = heavy_hdrs ? (192u * 1024 * 1024) : (16u * 1024 * 1024);
+        size_t hc_slots = (size_t)C.hcache_buckets * 2u;
+        uint32_t* d_hcs = C.hcache_state.ensure<uint32_t>(hc_slots);
+        C.hcache_meta.ensure<HdrCacheMeta>(hc_slots);
+        C.hcache_deps.ensure<HdrCacheDep>(C.hcache_deps_cap);
+        C.hcache_buf.ensure<char>(C.hcache_buf_cap);
+        CUDA_CHECK(cudaMemset(d_hcs, 0, sizeof(uint32_t) * hc_slots));
+
+        // Initialize persistent ftlc-style Pass-1 per-header macro-batch replay cache!
+        C.p1_hdr_acts_cap = heavy_hdrs ? 1572864u : 262144u;
+        C.p1_hdr_deps_cap = heavy_hdrs ? 262144u  : 32768u;
+        uint32_t* d_p1s = C.p1_hdr_state.ensure<uint32_t>(vfs.num_files + 1);
+        C.p1_hdr_meta.ensure<PpP1HdrMeta>(vfs.num_files + 1);
+        C.p1_hdr_acts.ensure<PpP1Act>(C.p1_hdr_acts_cap);
+        C.p1_hdr_deps.ensure<HdrCacheDep>(C.p1_hdr_deps_cap);
+        CUDA_CHECK(cudaMemset(d_p1s, 0, sizeof(uint32_t) * (vfs.num_files + 1)));
+
+        // Initialize persistent 2-way dep-verified per-directive #if fallback cache!
+        C.if_fb_deps_cap = heavy_hdrs ? 32768u : 8192u;
+        size_t iffb_slots = ((size_t)total_dirs + 1u) * 2u;
+        uint32_t* d_iffbs = C.if_fb_state.ensure<uint32_t>(iffb_slots);
+        C.if_fb_meta.ensure<PpIfFbMeta>(iffb_slots);
+        C.if_fb_deps.ensure<HdrCacheDep>(C.if_fb_deps_cap);
+        CUDA_CHECK(cudaMemset(d_iffbs, 0, sizeof(uint32_t) * iffb_slots));
+    }
 
     if (tr0) {
         cudaEventRecord(p0e[6]);
@@ -12320,6 +12326,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     C.cached_num_files   = vfs.num_files;
     C.cached_predefs_len = vfs.predefs_len;
     C.cached_undef = bool(vfs.undef_severity);
+    C.cached_input_defs_base = vfs.input_defs_base;
 }
 
 // The GNU dialect ignores trigraphs. Scan the original bytes of the
@@ -12708,7 +12715,8 @@ inline bool run_gpu_preprocessor(
 
     uint32_t* d_hcb = (uint32_t*)C.hcache_bumps.ptr;
     PpHdrCacheDev hc{
-        (uint32_t*)C.hcache_state.ptr,
+        // A previous daemon request may have populated these buffers.
+        vfs.input_defs_base ? nullptr : (uint32_t*)C.hcache_state.ptr,
         (HdrCacheMeta*)C.hcache_meta.ptr,
         (HdrCacheDep*)C.hcache_deps.ptr,
         d_hcb + 1,
@@ -12717,7 +12725,7 @@ inline bool run_gpu_preprocessor(
         d_hcb + 0,
         C.hcache_buf_cap,
         (const uint32_t*)C.global_bloom.ptr,
-        C.hcache_buckets - 1u
+        vfs.input_defs_base ? 0u : C.hcache_buckets - 1u
     };
     if (tr) CUDA_CHECK(cudaMemset(d_hcb + 2, 0, sizeof(uint32_t) * 14));
 
@@ -12802,12 +12810,13 @@ inline bool run_gpu_preprocessor(
             };
 
             if (num_misses > 256u) {
-                uint32_t* d_dht   = C.dedup_ht.ensure<uint32_t>(65536u);
+                // Still prioritize heavy expansions when no chunk can be shared.
+                uint32_t* d_dht   = hc.state ? C.dedup_ht.ensure<uint32_t>(65536u) : nullptr;
                 uint32_t* d_heavy = C.heavy_cids.ensure<uint32_t>(num_misses);
                 uint32_t* d_uniq  = C.uniq_cids.ensure<uint32_t>(num_misses);
-                uint32_t* d_dup   = C.dup_cids.ensure<uint32_t>(num_misses);
-                uint32_t* d_rem   = C.rem_cids.ensure<uint32_t>(num_misses);
-                CUDA_CHECK(cudaMemset(d_dht, 0, 65536u * sizeof(uint32_t)));
+                uint32_t* d_dup   = hc.state ? C.dup_cids.ensure<uint32_t>(num_misses) : nullptr;
+                uint32_t* d_rem   = hc.state ? C.rem_cids.ensure<uint32_t>(num_misses) : nullptr;
+                if (d_dht) CUDA_CHECK(cudaMemset(d_dht, 0, 65536u * sizeof(uint32_t)));
                 CUDA_CHECK(cudaMemset(d_cnts + 11, 0, 6 * sizeof(uint32_t))); // [11]=uniq,[12]=dup,[13]=rem,[14]=next2,[15]=heavy
 
                 k_pp_dedup_misses<<<(num_misses + 127u) / 128u, 128u>>>(

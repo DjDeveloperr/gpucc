@@ -64,7 +64,8 @@ class BatchTest(TestCase):
                 dest = Path(cmd[cmd.index('--outdir') + 1])
                 self.assertFalse(list(dest.iterdir()))
                 outputs = [dest / (Path(src).stem + '.o') for src in inputs]
-                self.assertEqual(int(cmd[cmd.index('--batch-size') + 1]), len(inputs))
+                limit = getattr(self.opt, 'source_wave_size', len(inputs))
+                self.assertEqual(int(cmd[cmd.index('--batch-size') + 1]), min(limit, len(inputs)))
             else:
                 self.assertEqual(len(inputs), 1)
                 outputs = [Path(cmd[cmd.index('-o') + 1])]
@@ -102,6 +103,48 @@ class BatchTest(TestCase):
             self.assertEqual(row['mode'], 'source')
             self.assertEqual(row['source_sha256'], row['captured_source_sha256'])
             self.assertEqual((self.opt.objects / f'{i}.o').read_bytes(), self.refs[row['file']])
+
+    def test_many_waves_share_request_and_keep_input_indices(self):
+        for i in range(2, 64):
+            self.add(f'unit{i}')
+        self.opt.source_batch_size = 64
+        self.opt.source_wave_size = 4
+        rows = self.check(0)
+        self.assertEqual(len(self.commands), 3)
+        for cmd in self.commands:
+            inputs = cmd[cmd.index('-c') + 1:cmd.index('--outdir')]
+            self.assertEqual(len(inputs), 64)
+            for index, src in enumerate(inputs):
+                i = rows[0]['batch_ids'][index]
+                self.assertEqual(src, rows[i]['file'])
+                self.assertEqual(rows[i]['batch_index'], index)
+                self.assertEqual(rows[i]['batch_wave_size'], 4)
+                self.assertIn(f'--input-define={index}:COUNT={i + 1}', cmd)
+        self.assertEqual(len(list(self.opt.objects.iterdir())), 64)
+
+    def test_late_wave_failure_discards_earlier_outputs(self):
+        self.add('gamma')
+        self.opt.source_wave_size = 2
+
+        def fail(i, result, outputs):
+            outputs[-1].unlink()
+            result.returncode = 1
+            result.stderr = b'last input rejected'
+
+        rows = self.check(1, fail)
+        self.assertEqual([r['status'] for r in rows], ['batch-rejected'] * 3)
+        self.assertEqual(len(self.commands), 1)
+        self.assertFalse(list(self.opt.objects.iterdir()))
+
+    def test_wave_limit_clamped_after_capture_change(self):
+        self.add('gamma')
+        self.opt.source_wave_size = 3
+        (self.opt.root / '1/reference.o').write_bytes(b'bad')
+        rows = self.check(1)
+        self.assertEqual(rows[1]['status'], 'capture-changed')
+        self.assertEqual(rows[0]['batch_ids'], [0, 2])
+        self.assertEqual(rows[2]['batch_wave_size'], 2)
+        self.assertIn('--input-define=1:COUNT=3', self.commands[0])
 
     def test_isolate_flags_and_duplicate_stems(self):
         self.add('alpha', directory='other')
@@ -188,6 +231,13 @@ class BatchTest(TestCase):
         rows = self.check(1)
         self.assertEqual(rows[0]['reference_control']['status'], 'unstable')
         self.assertEqual(rows[2]['unreplayed_flags'], ['-ffuture'])
+
+    def test_invalid_wave_size(self):
+        for size in (0, -1, 5):
+            self.opt.source_wave_size = size
+            with self.assertRaisesRegex(ValueError, 'source-wave-size'):
+                self.check(1)
+        self.assertFalse(self.commands)
 
     def test_invalid_options(self):
         for size in (0, -1):

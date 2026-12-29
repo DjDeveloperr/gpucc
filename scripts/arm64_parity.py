@@ -771,7 +771,7 @@ def split_defines(flags):
     return tuple(shared), defines
 
 
-def batch_command(units):
+def batch_command(units, wave_size):
     first = units[0]
     shared, _ = split_defines(first.flags)
     defines = [split_defines(unit.flags)[1] for unit in units]
@@ -785,7 +785,7 @@ def batch_command(units):
     flags = [*shared, *('-D' + value for value in defines[0][:common])]
     for index, values in enumerate(defines):
         flags.extend(f'--input-define={index}:{value}' for value in values[common:])
-    return [*first.compiler, '--target=aarch64-linux-gnu', *flags, '--batch-size', str(len(units)),
+    return [*first.compiler, '--target=aarch64-linux-gnu', *flags, '--batch-size', str(wave_size),
             '-c', *(str(unit.source) for unit in units)]
 
 
@@ -799,7 +799,7 @@ def finish_candidate(row, ref, first, repeat, objects):
                 payloads=payload_diff(ref, first), symbols=symbol_diff(ref, first))
 
 
-def compare_group(group, root, work, repeat, objects):
+def compare_group(group, root, work, repeat, objects, wave_size=None):
     units, refs, assemblies = [], [], []
     for unit in group:
         loaded = load_replay(unit, root)
@@ -816,9 +816,12 @@ def compare_group(group, root, work, repeat, objects):
     ids = [unit.row['id'] for unit in units]
     batched = len(units) > 1
     if batched:
-        cmd = batch_command(units)
+        # One VFS and directive scan serve all waves. Index definitions and
+        # outputs by the full request, even when the driver reorders waves.
+        wave_size = min(len(units), wave_size or len(units))
+        cmd = batch_command(units, wave_size)
         for index, unit in enumerate(units):
-            unit.row.update(batch_ids=ids, batch_index=index)
+            unit.row.update(batch_ids=ids, batch_index=index, batch_wave_size=wave_size)
     else:
         cmd = [*head.compiler, '--target=aarch64-linux-gnu', *head.flags, '-c', str(head.source)]
     first = [None] * len(units)
@@ -889,7 +892,7 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
     return next(compare_group([unit], root, work, repeat, objects))
 
 
-def compare_rows(rows, root, compiler, work, options, db, selected, objects, batch_size):
+def compare_rows(rows, root, compiler, work, options, db, selected, objects, batch_size, wave_size):
     pending = {}
     for row in sorted(rows, key=lambda r: r.get('size', -1)):
         if row['status'] != 'ready':
@@ -918,14 +921,14 @@ def compare_rows(rows, root, compiler, work, options, db, selected, objects, bat
         # Avoid aliasing VFS inputs and gpucc's duplicate-stem output numbering.
         if any(other.source.stem == unit.source.stem or
                (unit.cwd / unit.source).samefile(unit.cwd / other.source) for other in group):
-            yield from compare_group(group, root, work, options.repeat, objects)
+            yield from compare_group(group, root, work, options.repeat, objects, wave_size)
             group.clear()
         group.append(unit)
         if len(group) == batch_size:
-            yield from compare_group(group, root, work, options.repeat, objects)
+            yield from compare_group(group, root, work, options.repeat, objects, wave_size)
             del pending[key]
     for group in pending.values():
-        yield from compare_group(group, root, work, options.repeat, objects)
+        yield from compare_group(group, root, work, options.repeat, objects, wave_size)
 
 
 def resident_check(options):
@@ -993,6 +996,9 @@ def check(options):
     batch_size = getattr(options, 'source_batch_size', 1)
     if batch_size < 1 or (batch_size > 1 and db is None):
         raise ValueError('--source-batch-size must be positive and batching requires --source-db')
+    wave_size = getattr(options, 'source_wave_size', None)
+    if wave_size is not None and (db is None or not 1 <= wave_size <= batch_size):
+        raise ValueError('--source-wave-size requires --source-db and a value from 1 to --source-batch-size')
     if db is not None and len(db) != len(rows):
         raise ValueError('source database size differs from capture')
     selected = set(getattr(options, 'ids', None) or [])
@@ -1002,7 +1008,8 @@ def check(options):
     if objects is not None:
         objects.mkdir()
     with tempfile.TemporaryDirectory() as tmp, options.report.open('x') as out:
-        for row in compare_rows(rows, root, compiler, Path(tmp), options, db, selected, objects, batch_size):
+        for row in compare_rows(rows, root, compiler, Path(tmp), options, db, selected, objects,
+                                batch_size, wave_size):
             row['driver_sha256'] = driver_hash
             row['daemon'] = bool(options.socket)
             print(json.dumps(row), file=out, flush=True)
@@ -1054,6 +1061,8 @@ if __name__ == '__main__':
     run.add_argument('--source-db', type=Path, help='run gpucc on original sources in a trusted build tree')
     run.add_argument('--source-batch-size', type=int, default=1, metavar='N',
                      help='compile up to N compatible original C files together per invocation')
+    run.add_argument('--source-wave-size', type=int, metavar='N',
+                     help='limit concurrent inputs within a source batch to N (default: whole batch)')
     run.add_argument('--ids', nargs='+', type=int, help='test these database indices and mark other inputs not-run')
     run.add_argument('--objects', type=Path, help='retain repeat-consistent GPU objects by database index in a new directory')
     run.set_defaults(func=check)
