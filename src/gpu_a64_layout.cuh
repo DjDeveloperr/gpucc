@@ -232,7 +232,7 @@ struct Writer {
     }
 
     __device__ unsigned emit(const uint8_t* src, uint8_t* dst, unsigned cap, const TuEnv& env, const char* path,
-                             unsigned length, const A64LayoutOptions& opts) {
+                             unsigned length, const A64LayoutOptions& opts, const uint32_t* sym_map) {
         const Header& h = *(const Header*)src;
         const Section* in = (const Section*)(src + h.e_shoff);
         if (h.e_shnum + 4u > max_sec) return 0;
@@ -270,7 +270,15 @@ struct Writer {
         unsigned align[5] = {0, 4, 1, 1, 1};
         for (unsigned i = 0; i < env.num_syms && i < env.max_syms; ++i) {
             const SymRec& s = env.syms[i];
-            if (s.kind != SYM_VAR || !s.is_defined || s.section < 2 || s.section > 4) continue;
+            if (s.kind != SYM_VAR || !s.is_defined) continue;
+            // LLVM preserves the identity of every object named by
+            // llvm.compiler.used, even without a relocation to it.
+            if (llvm && opts.addrsig && s.used_object) {
+                unsigned j = sym_map[i];
+                if (j >= ns) return 0;
+                if (j) significant[j] = true;
+            }
+            if (s.section < 2 || s.section > 4) continue;
             unsigned a = s.object_align;
             if (!a && s.type_id < env.num_types) a = env.types[s.type_id].align;
             if (a > align[s.section]) align[s.section] = a;
@@ -481,7 +489,6 @@ struct Writer {
                     s.st_info = 0;
                     s.st_size = 0;
                 }
-                if (named(old, ".discard.addressable")) significant[j] = true;
                 symbol(str + s.st_name, s, j);
                 if (llvm && !mapped && sec[i].sh_size && !s.st_value) {
                     symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, 0, 0});
@@ -705,7 +712,8 @@ struct Writer {
 // Keep the bounded per-worker tables in the GPU scan scratch arena.
 // Reuse them across TUs so memory usage is independent of batch size.
 __global__ void k_write(A64LayoutOptions opts, const TuDesc* tus, const TuEnv* envs, ElfOutputDesc* desc,
-                        const uint8_t* src, uint8_t* dst, Writer* workers, unsigned count) {
+                        const uint8_t* src, uint8_t* dst, Writer* workers, unsigned count,
+                        const uint32_t* sym_map, unsigned stride) {
     Writer& writer = workers[blockIdx.x];
     for (unsigned t=blockIdx.x; t<count; t+=gridDim.x) {
         for (unsigned i=threadIdx.x; i<sizeof(Writer)/4; i+=blockDim.x)
@@ -716,7 +724,7 @@ __global__ void k_write(A64LayoutOptions opts, const TuDesc* tus, const TuEnv* e
             const auto& f = opts.files[tus[t].vfs_file_id];
             unsigned off = 2*d.out_off + t*extra_bytes;
             d.out_size = writer.emit(src+d.out_off, dst+off, 2*d.out_size + extra_bytes, envs[t],
-                                     opts.paths + f.path_off, f.path_len, opts);
+                                     opts.paths + f.path_off, f.path_len, opts, sym_map + (size_t)t * stride);
             d.out_off = off;
         }
         __syncthreads();

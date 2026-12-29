@@ -6767,7 +6767,8 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemsetAsync(formatted, 0, total_elf_bytes));
         unsigned slots = num_tus < 16 ? num_tus : 16;
         auto* writers = P.cub_tmp.ensure<a64_layout::Writer>(slots);
-        a64_layout::k_write<<<slots,128>>>(layout,d_tus,d_envs,d_elf_out,d_elf_buf,formatted,writers,num_tus);
+        a64_layout::k_write<<<slots,128>>>(layout,d_tus,d_envs,d_elf_out,d_elf_buf,formatted,writers,num_tus,
+                                               d_sym_map,MAX_SYMS_TU);
         d_elf_buf = formatted;
     }
     if (tr) CUDA_CHECK(cudaEventRecord(ee_4));

@@ -5258,6 +5258,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     }
 
                     if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
+                    if (sid >= 0 && (dflags & SF_USED)) env.syms[sid].used_object = 1;
                     if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
                     if (has_init && sid >= 0) {
                         const TypeRec& vt = env.types[decl_tid];
@@ -7436,6 +7437,7 @@ __device__ inline bool try_match_addressable_ro(
         __ldg(kinds + cur_pos + 2u) != TK_STAR) return false;
     uint32_t p = cur_pos + 3u;
     while (p < lim && (__ldg(kinds + p) == TK_CONST || __ldg(kinds + p) == TK_VOLATILE || __ldg(kinds + p) == TK_RESTRICT)) p++;
+    bool used = false;
     uint32_t sec_str_tok = UINT32_MAX;
     uint32_t plim = (cur_pos + 64u < lim) ? (cur_pos + 64u) : lim;
     while (p < plim && __ldg(kinds + p) == TK_ATTRIBUTE) {
@@ -7452,7 +7454,7 @@ __device__ inline bool try_match_addressable_ro(
         for (uint32_t i = as; i < ae; i++) {
             if (__ldg(kinds + i) == TK_IDENT) {
                 uint64_t h = __ldg(tvals + i);
-                if (h == H_USED || h == H_PUSED) continue;
+                if (h == H_USED || h == H_PUSED) { used = true; continue; }
                 if ((h == H_SECTION || h == H_PSECTION) &&
                     i + 3u < ae && __ldg(kinds + i + 1u) == TK_LPAREN &&
                     __ldg(kinds + i + 2u) == TK_STR && __ldg(kinds + i + 3u) == TK_RPAREN) {
@@ -7469,7 +7471,7 @@ __device__ inline bool try_match_addressable_ro(
         }
         p = ae;
     }
-    if (sec_str_tok == UINT32_MAX || p + 10u >= plim) return false;
+    if (!used || sec_str_tok == UINT32_MAX || p + 10u >= plim) return false;
     if (__ldg(kinds + p) != TK_IDENT) return false;
     uint32_t name_tok = p++;
     if (__ldg(kinds + p) != TK_ASSIGN) return false;
@@ -7530,6 +7532,7 @@ __device__ inline bool try_exec_addressable_dev(
 
     SymRec sr{};
     sr.name_hash  = nh; sr.name_off = no; sr.name_len = nl;
+    sr.retain_object = sr.used_object = 1;
     sr.type_id    = TID_VOIDPTR; sr.kind = SYM_VAR;
     sr.linkage    = LINK_STATIC; sr.section = cached_vsec;
     sr.val        = (int64_t)doff; sr.is_defined = 1;
@@ -10655,6 +10658,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             }
 
                             if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
+                            if (sid >= 0 && (dflags & SF_USED)) env.syms[sid].used_object = 1;
                             if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
                             if (has_init && sid >= 0) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);

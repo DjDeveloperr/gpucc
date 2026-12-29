@@ -12,6 +12,13 @@ unsigned extract_byte(unsigned char x) {
     return (x & 7) + (x >> 3) * 19;
 }
 SRC
+cat >"$tmp/retained.c" <<'SRC'
+extern void helper(void);
+static void * __attribute__((used,section(".discard.addressable"))) target =
+    (void *)(unsigned long)&helper;
+static const char author[] __attribute__((used,section(".meta"),aligned(1))) = "team";
+static const char mode[] __attribute__((__used__,section(".meta"),aligned(1))) = "test";
+SRC
 cat >"$tmp/tables.c" <<'SRC'
 const unsigned char small[7] = { 1 };
 const unsigned char packed[20] __attribute__((aligned(1))) = { 1 };
@@ -79,6 +86,8 @@ db = []
 for stem, command in [
     ('field', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mbranch-protection=pac-ret', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('retained', ['clang', '--target=aarch64-linux-gnu', '-O2', '-mgeneral-regs-only',
+                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('patched', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                  '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                  '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
