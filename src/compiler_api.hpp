@@ -218,4 +218,5 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint64_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
-    const int8_t* d_tu_pch_id = nullptr, A64LayoutOptions layout = {});
+    const int8_t* d_tu_pch_id = nullptr, A64LayoutOptions layout = {},
+    A64Warnings warnings = {});

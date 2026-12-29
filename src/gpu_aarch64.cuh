@@ -793,7 +793,7 @@ static __global__ void k_arch_d_lower_a64(
     if (j>=count) return;
     FuncJob& job = jobs[j];
     job.code_len = job.reloc_count = job.bug_head = 0;
-    if ((job.func_flags & (16u|64u)) != 0) return;
+    if ((job.func_flags & (16u|64u)) != 0) { job.warnings=0; return; }
     const TuEnv& env = envs[job.tu_id];
     const uint8_t* kinds = ts.d_kind;
     if (env.compile_flags & CF_A64_DWARF4) {
@@ -828,9 +828,9 @@ static __global__ void k_arch_d_lower_a64(
         if (!a64_abi_type(env, env.params[ft.members_start+i].type_id)) a.error=-101;
     if (!fm.ir_len) a.error=-98;
     const SymRec& fn = env.syms[job.sym_id];
-    if ((env.compile_flags & CF_ERR_PROTOTYPE) && fn.linkage==LINK_GLOBAL &&
-        !fn.prior_declaration && ((env.compile_flags & CF_FREESTANDING) || fn.name_hash!=decl_fnv1a_cstr("main")))
-        a.error=-109;
+    if (fn.linkage==LINK_GLOBAL && !fn.prior_declaration &&
+        ((env.compile_flags & CF_FREESTANDING) || fn.name_hash!=decl_fnv1a_cstr("main")))
+        job.warnings |= env.warnings.enabled & (AW_PROTOTYPE | AW_DECLARATION);
     if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(ops,fm.ir_len,off))
         a.error=-108;
     A64SiblingCall tail{};
@@ -851,6 +851,17 @@ static __global__ void k_arch_d_lower_a64(
                 if (kinds[i] == TK_VOLATILE || kinds[i] == TK_ASM) simple=sibling=false;
         }
     }
+    // The fixed frame includes the x29/x30 pair, aligned locals and
+    // register saves after allocation. Frameless paths bypass this IR.
+    if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
+        for (unsigned i=0; i<fm.ir_len; ++i) {
+            if (ops[i].op!=IR_PROLOGUE_SUB_RSP) continue;
+            job.frame_bytes=16u+unsigned(ops[i].imm);
+            if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
+            break;
+        }
+    }
+    if (job.warnings) atomicMin(bumps+41,j);
     bool nonleaf = false;
     if (!a.error && !sibling && !simple && (env.compile_flags & CF_A64_PAC_RET)) {
         for (unsigned i=0; i<fm.ir_len; ++i)

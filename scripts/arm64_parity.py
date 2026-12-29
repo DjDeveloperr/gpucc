@@ -323,22 +323,36 @@ def capture(options):
     print(counts)
 
 
-ERROR_OPTIONS = {'implicit-function-declaration', 'missing-prototypes', 'return-type',
+WARNING_OPTIONS = {'missing-prototypes', 'missing-declarations', 'implicit-fallthrough',
+                   'format', 'format-security', 'missing-include-dirs'}
+ERROR_OPTIONS = WARNING_OPTIONS | {'implicit-function-declaration', 'return-type',
                  'vla', 'date-time', 'strict-prototypes', 'empty-body', 'pointer-arith',
-                 'format', 'sizeof-array-div', 'implicit-fallthrough', 'int-conversion', 'incompatible-pointer-types', 'implicit-int', 'ignored-qualifiers',
+                 'sizeof-array-div', 'int-conversion', 'incompatible-pointer-types', 'implicit-int', 'ignored-qualifiers',
                  'unknown-warning-option', 'unused-command-line-argument', 'option-ignored',
                  'ignored-optimization-argument'}
 DIAGNOSTICS = {prefix + name for name in ERROR_OPTIONS
                for prefix in ('-Werror=', '-Wno-error=', '-Wno-')}
+DIAGNOSTICS.update('-W' + name for name in WARNING_OPTIONS)
+DIAGNOSTICS.update({'-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
+
+
+def is_diagnostic(arg):
+    if arg in DIAGNOSTICS:
+        return True
+    if arg.startswith(('-Wframe-larger-than=', '-Werror=frame-larger-than=')):
+        limit = arg.partition('frame-larger-than=')[2]
+        return (limit.isascii() and limit.isdecimal() and
+                len(limit.lstrip('0')) <= 10 and int(limit.lstrip('0') or '0') <= 0xffffffff)
+    return False
 
 
 def unreplayed_errors(args):
-    return [a for a in args if (a == '-Werror' or a.startswith('-Werror=')) and a not in DIAGNOSTICS]
+    return [a for a in args if (a == '-Werror' or a.startswith('-Werror=')) and not is_diagnostic(a)]
 
 
 def unreplayed_warnings(args):
     """Do not mistake assembler, preprocessor or linker switches for warnings."""
-    return [a for a in args if a.startswith('-W') and a not in DIAGNOSTICS
+    return [a for a in args if a.startswith('-W') and not is_diagnostic(a)
             and not a.startswith(('-Wa,', '-Wp,', '-Wl,', '-Werror=')) and a != '-Werror']
 
 
@@ -347,7 +361,7 @@ def source_flags(args):
     it = iter(args[1:])
     result = []
     for arg in it:
-        if arg in DIAGNOSTICS:
+        if is_diagnostic(arg):
             result.append(arg)
         elif arg in ('-I', '-isystem', '-include', '-imacros', '-D'):
             value = next(it, None)
@@ -408,7 +422,7 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
         except ValueError as error:
             return dict(row, status='unsupported-command', error=str(error))
         row = dict(row, source_sha256=digest((cwd / source).read_bytes()),
-                   diagnostics=[a for a in flags if a in DIAGNOSTICS],
+                   diagnostics=[a for a in flags if is_diagnostic(a)],
                    unreplayed_errors=unreplayed_errors(args),
                    unreplayed_warnings=unreplayed_warnings(args))
     first = None
@@ -425,6 +439,11 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
                 raise RuntimeError(f"GPU failure on {source}: {log[-1024:]}")
             return dict(row, status='rejected' if first is None else 'unstable',
                         exit=result.returncode, error=log[:1024])
+        if i == 0 and result.stderr:
+            warnings = [line for line in result.stderr.decode(errors='replace').splitlines()
+                        if line.startswith('gpucc: AArch64: warning:')]
+            if warnings:
+                row = dict(row, warning_count=len(warnings), warnings=warnings[:16])
         data = output.read_bytes()
         output.unlink()
         if not is_arm_object(data):

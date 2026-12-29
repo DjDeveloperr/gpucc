@@ -84,7 +84,6 @@ enum CompileFlags : uint64_t {
     CF_ALIGN_16      = 1ull << 42,
     CF_A64_DWARF4    = 1ull << 43,
     CF_ERR_IMPLICIT  = 1ull << 44,
-    CF_ERR_PROTOTYPE = 1ull << 45,
     CF_ERR_RETURN    = 1ull << 46,
     CF_ERR_VLA       = 1ull << 47,
     CF_ERR_DATE_TIME = 1ull << 48,
@@ -96,9 +95,7 @@ enum CompileFlags : uint64_t {
     CF_ERR_POINTER_TYPES = 1ull << 54,
     CF_ERR_IMPLICIT_INT = 1ull << 55,
     CF_ERR_IGNORED_QUAL = 1ull << 56,
-    CF_ERR_FORMAT = 1ull << 57,
     CF_ERR_ARRAY_DIV = 1ull << 58,
-    CF_ERR_FALLTHROUGH = 1ull << 59,
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
@@ -510,6 +507,22 @@ struct A64FrameInfo {
     uint8_t frameless;
 };
 
+// Diagnostics with independent warning and error severity. Keep these
+// separate from target flags, including the encoded stack guard offset.
+enum A64Warning : uint32_t {
+    AW_PROTOTYPE = 1u << 0,
+    AW_DECLARATION = 1u << 1,
+    AW_FALLTHROUGH = 1u << 2,
+    AW_FORMAT = 1u << 3,
+    AW_FORMAT_SECURITY = 1u << 4,
+    AW_FRAME = 1u << 5,
+    AW_INCLUDE_DIR = 1u << 6,
+};
+
+struct A64Warnings {
+    uint32_t enabled, errors, frame_limit;
+};
+
 struct FuncJob {
     uint32_t tu_id;
     uint32_t sym_id;        // symbol index in TU's symbol table
@@ -525,6 +538,7 @@ struct FuncJob {
     int32_t  error_code;
     uint32_t func_flags;    // bit 0: static inline candidate for dead-function elimination
     A64FrameInfo frame;
+    uint32_t warnings, frame_bytes;
     uint32_t debug_file, debug_line;
     uint32_t bug_head;     // first lowered arm64 BUG site, one-based byte offset
 };

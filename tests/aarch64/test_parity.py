@@ -244,6 +244,30 @@ class ParityTest(TestCase):
         self.assertEqual(parity.source_flags(args), options)
         self.assertEqual(parity.unreplayed_errors(args), args[-2:])
 
+    def test_warning_replay(self):
+        options = ['-Wimplicit-fallthrough', '-Wformat', '-Wformat-security',
+                   '-Wno-format-security', '-Wmissing-include-dirs', '-Wmissing-prototypes',
+                   '-Wmissing-declarations', '-Werror=missing-declarations',
+                   '-Wframe-larger-than=2048', '-Werror=frame-larger-than=0',
+                   '-Wno-error=frame-larger-than', '-Wno-frame-larger-than']
+        invalid = ['-Wframe-larger-than=', '-Wframe-larger-than=-1',
+                   '-Wframe-larger-than=4294967296', '-Wframe-larger-than=1x']
+        args = ['gcc', *options, *invalid]
+        self.assertEqual(parity.source_flags(args), options)
+        self.assertEqual(parity.unreplayed_warnings(args), invalid)
+        self.assertEqual(parity.unreplayed_errors(args), [])
+
+    def test_warning_report(self):
+        line = b'gpucc: AArch64: warning: no previous prototype in f (TU 0) [-Wmissing-prototypes]'
+        def compile_object(cmd, **kwargs):
+            Path(cmd[cmd.index('-o') + 1]).write_bytes(self.ref)
+            return subprocess.CompletedProcess(cmd, 0, b'', (line + b'\n') * 20)
+        with mock.patch.object(subprocess, 'run', side_effect=compile_object):
+            self.assertEqual(parity.check(self.options), 0)
+        row = json.loads(self.options.report.read_text())
+        self.assertEqual(row['warning_count'], 20)
+        self.assertEqual(row['warnings'], [line.decode()] * 16)
+
     def test_warning_audit(self):
         args = ['gcc', '-Wall', '-Wextra', '-Wno-unused-variable', '-Werror=other',
                 '-Werror=vla', '-Wa,-march=armv8-a', '-Wp,-MD,file.d', '-Wl,-z,now']

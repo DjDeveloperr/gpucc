@@ -325,6 +325,7 @@ struct FuncCompilerT {
     uint32_t     const_memo_epoch;    // bumped whenever cur.ts or any known_kind==1 local changes
     uint32_t     cache_epoch;         // epoch for field_cache & sym_cache (zero per-func clears!)
     int32_t      err_code;
+    uint32_t     warnings;
     FuncProf*    prof;
 #ifdef GPUCC_ARCH_D_ONLY
     ParFuncDesc*             par_desc;
@@ -2398,7 +2399,8 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
         int fmt_idx=-1;
         const char* literal_fmt=nullptr;
-        if ((env->compile_flags & CF_ERR_FORMAT) && direct_sym>=0 &&
+        bool nonliteral_fmt=false;
+        if ((env->warnings.enabled & (AW_FORMAT | AW_FORMAT_SECURITY)) && direct_sym>=0 &&
             (unsigned)direct_sym<env->num_syms && env->syms[direct_sym].linkage!=LINK_STATIC)
             fmt_idx=a64_format_index(env->syms[direct_sym].name_hash);
 #endif
@@ -2413,6 +2415,10 @@ struct FuncCompilerT {
             ExprVal av;
             uint8_t ak0 = cur.kind();
             uint8_t ak1 = cur.kind(1);
+#ifdef GPUCC_ARCH_D_ONLY
+            if (nargs==fmt_idx && ak0==TK_IDENT && ak1==TK_RPAREN)
+                nonliteral_fmt=true;
+#endif
             bool arg_fast = false;
             if (ak1 == TK_COMMA || ak1 == TK_RPAREN) {
                 if (ak0 == TK_INT) {
@@ -2513,8 +2519,10 @@ struct FuncCompilerT {
         cur.match(TK_RPAREN);
 
 #ifdef GPUCC_ARCH_D_ONLY
-        if (literal_fmt && !err_code && !a64_printf_matches(*env,literal_fmt,fmt_idx+1,nargs,args))
-            err_code=-113;
+        if (nonliteral_fmt) warnings |= env->warnings.enabled & AW_FORMAT_SECURITY;
+        if (literal_fmt && (env->warnings.enabled & AW_FORMAT) && !err_code &&
+            !a64_printf_matches(*env,literal_fmt,fmt_idx+1,nargs,args))
+            warnings |= AW_FORMAT;
 #endif
         // Save indirect callee function pointer if not direct call
         int32_t fn_ptr_slot = 0;
@@ -8551,7 +8559,7 @@ struct FuncCompilerT {
             bool block_dead = false;
             bool seen_case = false;
             while (cur.pos < cur.end && cur.kind() != TK_RBRACE && cur.kind() != TK_EOF) {
-                if ((env->compile_flags & CF_ERR_FALLTHROUGH) && switch_depth &&
+                if ((env->warnings.enabled & AW_FALLTHROUGH) && switch_depth &&
                     (cur.kind()==TK_CASE || cur.kind()==TK_DEFAULT)) {
                     // Adjacent labels are consumed together by gen_stmt.
                     // A break, return or goto marks the previous block dead.
@@ -8564,7 +8572,7 @@ struct FuncCompilerT {
                             uint64_t h=cur.vals[cur.pos-4];
                             annotated=h==decl_fnv1a_cstr("fallthrough") || h==decl_fnv1a_cstr("__fallthrough__");
                         }
-                        if (!annotated) err_code=-115;
+                        if (!annotated) warnings |= AW_FALLTHROUGH;
                     }
                     seen_case=true;
                 }

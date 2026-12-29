@@ -4182,6 +4182,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (pdesc) pdesc->skel_ir_off = ir_off;
         d_meta[jid] = {ir_off, actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
+        fj.warnings = fc.warnings;
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
             if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
@@ -5246,7 +5247,7 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint64_t compile_flags,
     const GpuPchContext* pch,
-    const int8_t* d_tu_pch_id, A64LayoutOptions layout)
+    const int8_t* d_tu_pch_id, A64LayoutOptions layout, A64Warnings warnings)
 {
     ArchDPool& P = g_arch_d_pool;
     P.init_events();
@@ -5314,6 +5315,7 @@ void gpu_run_backend_arch_d(
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
+        e.warnings        = arm64 ? warnings : A64Warnings{};
         e.custom_secs     = d_all_csecs   + (size_t)t * section_cap; e.max_custom_secs = section_cap;
         e.cdata_items     = d_all_cdata   + (size_t)t * item_cap; e.max_cdata_items = item_cap;
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
@@ -6284,12 +6286,53 @@ void gpu_run_backend_arch_d(
                 }
             }
         }
-        CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
+        CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, 2*sizeof(uint32_t)));
         k_arch_d_lower_a64<<<(total_funcs+63)/64,64>>>(
             d_jobs, total_funcs, d_envs, d_ir_arena, d_meta, d_ir_to_byte,
             d_code_arena, d_bumps, CODE_ARENA_CAP, d_reloc_arena, RELOC_ARENA_CAP, ts, d_tus);
-        uint32_t bad;
-        CUDA_CHECK(cudaMemcpy(&bad, d_bumps + 40, sizeof(bad), cudaMemcpyDeviceToHost));
+        uint32_t first[2];
+        CUDA_CHECK(cudaMemcpy(first,d_bumps+40,sizeof(first),cudaMemcpyDeviceToHost));
+        auto get_name = [&](const FuncJob& job, char (&name)[96]) {
+            if (job.tu_id>=num_tus || job.sym_id>=MAX_SYMS_TU) return;
+            SymRec sym{};
+            CUDA_CHECK(cudaMemcpy(&sym,h_envs[job.tu_id].syms+job.sym_id,sizeof(sym),cudaMemcpyDeviceToHost));
+            if (sym.name_len && !(sym.name_off & 0xc0000000u)) {
+                unsigned n = sym.name_len < sizeof(name) ? sym.name_len : sizeof(name)-1;
+                CUDA_CHECK(cudaMemcpy(name,ts.d_src+sym.name_off,n,cudaMemcpyDeviceToHost));
+                name[n]=0;
+            }
+        };
+        // No per-function transfer on a clean build. Print in job order,
+        // independent of the order in which GPU workers finish lowering.
+        if (first[1]<total_funcs) {
+            std::vector<FuncJob> jobs(total_funcs-first[1]);
+            CUDA_CHECK(cudaMemcpy(jobs.data(),d_jobs+first[1],jobs.size()*sizeof(FuncJob),cudaMemcpyDeviceToHost));
+            for (const auto& job : jobs) {
+                if (!job.warnings) continue;
+                char name[96]="?";
+                get_name(job,name);
+                auto report = [&](unsigned bit,const char* option,const char* reason) {
+                    if (!(job.warnings & bit)) return;
+                    bool error = warnings.errors & bit;
+                    fprintf(stderr,"gpucc: AArch64: %s: %s in %s (TU %u) [-W%s%s]\n",
+                            error ? "error" : "warning",reason,name,job.tu_id,error ? "error=" : "",option);
+                    if (error) out.failed=true;
+                };
+                report(AW_PROTOTYPE,"missing-prototypes","no previous prototype");
+                report(AW_DECLARATION,"missing-declarations","no previous declaration");
+                report(AW_FALLTHROUGH,"implicit-fallthrough","implicit switch fallthrough");
+                report(AW_FORMAT,"format","printf format and arguments do not match");
+                report(AW_FORMAT_SECURITY,"format-security","nonliteral format without arguments");
+                if (job.warnings & AW_FRAME) {
+                    char reason[96], option[48];
+                    snprintf(reason,sizeof(reason),"stack frame of %u bytes exceeds %u bytes",
+                             job.frame_bytes,warnings.frame_limit);
+                    snprintf(option,sizeof(option),"frame-larger-than=%u",warnings.frame_limit);
+                    report(AW_FRAME,option,reason);
+                }
+            }
+        }
+        uint32_t bad=first[0];
         if (bad < total_funcs) {
             FuncJob job{};
             CUDA_CHECK(cudaMemcpy(&job, d_jobs + bad, sizeof(job), cudaMemcpyDeviceToHost));
@@ -6303,28 +6346,17 @@ void gpu_run_backend_arch_d(
                                  job.error_code == -108 ? "invalid or missing return value [-Werror=return-type]" :
                                  job.error_code == -111 ? "implicit integer/pointer conversion [-Werror=int-conversion]" :
                                  job.error_code == -112 ? "incompatible pointer types [-Werror=incompatible-pointer-types]" :
-                                 job.error_code == -113 ? "printf format and arguments do not match [-Werror=format]" :
                                  job.error_code == -114 ? "divisor differs from array element size [-Werror=sizeof-array-div]" :
-                                 job.error_code == -115 ? "implicit switch fallthrough [-Werror=implicit-fallthrough]" :
                                  job.error_code == -110 ? "arithmetic on a void or function pointer [-Werror=pointer-arith]" :
-                                 job.error_code == -109 ? "no previous prototype [-Werror=missing-prototypes]" :
                                  "IR or output buffer error";
             char name[96] = "?";
-            if (job.tu_id < num_tus && job.sym_id < MAX_SYMS_TU) {
-                SymRec sym{};
-                CUDA_CHECK(cudaMemcpy(&sym, h_envs[job.tu_id].syms + job.sym_id,
-                                      sizeof(sym), cudaMemcpyDeviceToHost));
-                if (sym.name_len && !(sym.name_off & 0xc0000000u)) {
-                    unsigned n = sym.name_len < sizeof(name) ? sym.name_len : sizeof(name)-1;
-                    CUDA_CHECK(cudaMemcpy(name, ts.d_src + sym.name_off, n, cudaMemcpyDeviceToHost));
-                    name[n] = 0;
-                }
-            }
+            get_name(job,name);
             fprintf(stderr, "gpucc: AArch64: %s in %s (TU %u, code %d)\n",
                     reason, name, job.tu_id, job.error_code);
             out.failed = true;
             return;
         }
+        if (out.failed) return;
     } else if (total_funcs > 0) {
         k_arch_d_lower_x86<<<warp_blocks, 128>>>(
             d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,

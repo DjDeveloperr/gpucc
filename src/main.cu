@@ -59,6 +59,7 @@ struct CliOpts {
     bool compile_only = false;
     bool preprocess_only = false;
     A64LayoutOptions layout;
+    A64Warnings warnings{};
     bool nostdinc = false;
     bool is_c11 = false;
     bool show_help = false;
@@ -202,6 +203,43 @@ static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<
     return true;
 }
 
+// A positive option enables a warning without cancelling explicit
+// promotion. -Wno-error= only changes severity and never enables a check.
+static bool parse_a64_warning(const std::string& arg, A64Warnings& opts) {
+    if (arg.rfind("-W",0)!=0) return false;
+    bool promote = arg.rfind("-Werror=",0)==0;
+    bool demote = arg.rfind("-Wno-error=",0)==0;
+    bool disable = !demote && arg.rfind("-Wno-",0)==0;
+    std::string name = arg.substr(promote ? 8 : demote ? 11 : disable ? 5 : 2);
+    static constexpr struct { const char* name; unsigned bit; } checks[] = {
+        {"missing-prototypes", AW_PROTOTYPE}, {"missing-declarations", AW_DECLARATION},
+        {"implicit-fallthrough", AW_FALLTHROUGH}, {"format", AW_FORMAT},
+        {"format-security", AW_FORMAT_SECURITY}, {"missing-include-dirs", AW_INCLUDE_DIR}
+    };
+    unsigned bit=0;
+    for (const auto& check : checks)
+        if (name==check.name) bit=check.bit;
+    if (name.rfind("frame-larger-than=",0)==0 && !demote && !disable) {
+        const char* digits=name.c_str()+sizeof("frame-larger-than=")-1;
+        if (!*digits) return false;
+        unsigned limit=0;
+        for (; *digits; ++digits) {
+            if (*digits<'0' || *digits>'9') return false;
+            unsigned d=*digits-'0';
+            if (limit>(UINT32_MAX-d)/10) return false;
+            limit=limit*10+d;
+        }
+        opts.frame_limit=limit;
+        bit=AW_FRAME;
+    } else if (name=="frame-larger-than" && (disable || demote)) bit=AW_FRAME;
+    if (!bit) return false;
+    if (disable) opts.enabled &= ~bit;
+    else if (!demote) opts.enabled |= bit;
+    if (promote) opts.errors |= bit;
+    else if (demote || disable) opts.errors &= ~bit;
+    return true;
+}
+
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool char_set = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
@@ -313,6 +351,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mcmodel=small") opt.compile_flags &= ~CF_A64_TINY;
         else if (a.rfind("-mcmodel=", 0) == 0) unsupported_arm = a;
         else if (a == "-g" || a == "-gdwarf-4" || a == "-g0") dwarf = a != "-g0";
+        else if (parse_a64_warning(a,opt.warnings)) {}
+        else if (a.rfind("-Wframe-larger-than",0)==0) unsupported_arm = a;
         else if (a.rfind("-Werror=",0)==0 || a.rfind("-Wno-",0)==0) {
             static constexpr struct { const char* name; uint64_t bit; } checks[] = {
                 {"unknown-warning-option", unknown_warning},
@@ -320,16 +360,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 {"option-ignored", ignored_option},
                 {"ignored-optimization-argument", ignored_optimization},
                 {"implicit-function-declaration", CF_ERR_IMPLICIT},
-                {"missing-prototypes", CF_ERR_PROTOTYPE},
                 {"return-type", CF_ERR_RETURN},
                 {"strict-prototypes", CF_ERR_STRICT_PROTO},
                 {"empty-body", CF_ERR_EMPTY_BODY},
                 {"date-time", CF_ERR_DATE_TIME},
                 {"vla", CF_ERR_VLA},
                 {"pointer-arith", CF_ERR_POINTER_ARITH},
-                {"format", CF_ERR_FORMAT},
                 {"sizeof-array-div", CF_ERR_ARRAY_DIV},
-                {"implicit-fallthrough", CF_ERR_FALLTHROUGH},
                 {"implicit-int", CF_ERR_IMPLICIT_INT},
                 {"ignored-qualifiers", CF_ERR_IGNORED_QUAL},
                 {"int-conversion", CF_ERR_INT_CONVERSION},
@@ -511,6 +548,20 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             driver_error(unused_argument,unused_arg,"unused-command-line-argument") ||
             driver_error(ignored_option,ignored_opt,"option-ignored") ||
             driver_error(ignored_optimization,ignored_optimize,"ignored-optimization-argument")) return false;
+        if (opt.warnings.enabled & AW_INCLUDE_DIR) {
+            bool error = opt.warnings.errors & AW_INCLUDE_DIR;
+            bool missing = false;
+            for (const auto* paths : {&opt.inc_dirs,&opt.system_dirs}) {
+                for (const auto& path : *paths) {
+                    std::error_code ec;
+                    if (std::filesystem::is_directory(path,ec)) continue;
+                    missing = true;
+                    fprintf(stderr,"gpucc: AArch64: %s: include directory '%s' unavailable [-W%smissing-include-dirs]\n",
+                            error ? "error" : "warning", path.c_str(), error ? "error=" : "");
+                }
+            }
+            if (missing && error) return false;
+        }
         if (opt.layout.kind == 2) {
             opt.compile_flags |= CF_A64_GNU;
             if (!unwind_explicit) opt.compile_flags |= CF_A64_UNWIND;
@@ -1243,7 +1294,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
-                                                            (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id, layout); break;
+                                                            (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id, layout, opt.warnings); break;
         }
         auto tw_s3 = std::chrono::high_resolution_clock::now();
 

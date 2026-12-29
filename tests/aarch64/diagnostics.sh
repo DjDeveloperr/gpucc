@@ -157,4 +157,43 @@ int f(int n) {
 }
 SRC
 "${target[@]}" -Werror=implicit-fallthrough -Werror=sizeof-array-div -c "$tmp/cases.c" -o "$tmp/ok.o"
+reject missing-declarations 'int f(int v) { return v; }'
+reject format-security 'extern int printf(const char *, ...); int f(const char *s) { return printf(s); }'
+cat >"$tmp/w.c" <<'SRC'
+extern int printf(const char *, ...);
+int warn(const char *s, int x) {
+    volatile char buf[4096];
+    buf[0] = 7;
+    switch (x) {
+        case 1: ++x;
+        case 2: return printf(s);
+        default: return printf("%s", x) + buf[0];
+    }
+}
+SRC
+warn=(-Wframe-larger-than=2048 -Wformat-security -Wimplicit-fallthrough -Wformat
+      -Wmissing-prototypes -Wmissing-declarations -Wmissing-include-dirs)
+"${target[@]}" -O2 -c "$tmp/w.c" -o "$tmp/plain.o"
+"${target[@]}" -O2 -Werror=unknown-warning-option -I"$tmp/missing" "${warn[@]}" \
+    -c "$tmp/w.c" -o "$tmp/warn.o" 2>"$tmp/warnings"
+cmp "$tmp/plain.o" "$tmp/warn.o"
+for option in "${warn[@]}"; do
+    grep -F -- "[$option]" "$tmp/warnings"
+done
+size=$(sed -n 's/.*stack frame of \([0-9]*\) bytes.*/\1/p' "$tmp/warnings")
+test "$size" -ge 4112
+"${target[@]}" -O2 -Wframe-larger-than="$size" -Werror=format-security -Wno-format-security \
+    -Wno-error=missing-prototypes -c "$tmp/w.c" -o "$tmp/equal.o" 2>"$tmp/quiet"
+if grep -F -- '[-W' "$tmp/quiet"; then exit 1; fi
+"${target[@]}" -O2 -Werror=frame-larger-than="$((size-1))" -Wno-error=frame-larger-than \
+    -c "$tmp/w.c" -o "$tmp/demote.o" 2>"$tmp/demote"
+grep -F -- "[-Wframe-larger-than=$((size-1))]" "$tmp/demote"
+for opt in -Werror=frame-larger-than=2048 -Werror=missing-include-dirs \
+           -Wframe-larger-than=-1 -Wframe-larger-than=4294967296 -Wframe-larger-than=; do
+    if "${target[@]}" -O2 "$opt" -I"$tmp/missing" -c "$tmp/w.c" -o "$tmp/bad.o" 2>"$tmp/err"; then
+        exit 1
+    fi
+    grep -F -- "$opt" "$tmp/err"
+    test ! -e "$tmp/bad.o"
+done
 echo 'ARM64 diagnostics passed'

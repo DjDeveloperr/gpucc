@@ -52,9 +52,11 @@ if any were skipped. Likewise `unreplayed_warnings` lists other omitted
 warning options, including groups such as `-Wall`. The driver checks
 apply only to the command gpucc actually receives, so the report fails
 if flags were skipped even when the reduced command passes all checks.
-Preprocessed mode omits these checks. Neither mode
-compares warning text or dependency files. Re-capture after changing the supported options. Matching
-a command-line spelling does not imply identical optimization passes.
+Preprocessed mode omits these checks. For successful invocations, the report
+keeps the first run's ARM64 warning count and up to 16 warning lines if
+present on stderr. Neither mode compares warning text or dependency files.
+Re-capture after changing the supported options. Matching a command-line
+spelling does not imply identical optimization passes.
 
 The `payloads` field compares nonempty allocated program sections by name
 and content, preserving repeated section names. It groups executable code,

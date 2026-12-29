@@ -100,7 +100,7 @@ The frontend distinguishes incomplete trailing arrays from fixed zero- and one-e
 
 The C11 and C17 dialect flags set `__STDC_VERSION__`, with `__STRICT_ANSI__` in ISO mode. For ARM64 userspace the preprocessor advertises GNU C compatibility level 4.4 so glibc can use scalar math builtins. ARM64 builds with `-D__KERNEL__` retain their kernel GNU C compatibility definitions. Multiline macro bodies use the closing line for that configuration, matching Clang, and the opening line in userspace, matching GCC. Arguments keep their own source lines. Active `#error` directives and unresolved includes stop ARM64 compilation. `-nostdinc` also suppresses bundled include paths. Missing forced headers or more than eight forced includes are errors.
 
-The ARM64 driver and GPU implement a [subset of named error checks](docs/arm64-diagnostics.md). Unsupported `-Werror` and `-Werror=...` options stop compilation. The [Mesa runtime checks](docs/arm64-mesa.md) exercise selected utility and math objects from a source comparison.
+The ARM64 driver and GPU implement a [subset of named warnings and error checks](docs/arm64-diagnostics.md). Unsupported `-Werror` and `-Werror=...` options stop compilation. The [Mesa runtime checks](docs/arm64-mesa.md) exercise selected utility and math objects from a source comparison.
 
 For a single input, `-E -P` writes GPU-preprocessed source without line markers to stdout or a file selected by `-o`. It stops before lexing and code generation. ARM64 numbers `__COUNTER__` expansions in ordinary source text in translation-unit order, including forced headers. Counters inside conditional directives and computed include names are outside this subset.
 
