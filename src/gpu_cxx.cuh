@@ -48,6 +48,8 @@ struct Symbol {
     bool cxx;
     bool nothrow;
     bool internal;
+    uint32_t label, alternate; // assembler string and second overload's name token
+    Scalar trailing[2]; // shared second and third parameters of an overload pair
 };
 constexpr unsigned max_symbols = 256;
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
@@ -115,7 +117,7 @@ struct Parser {
     }
     __device__ bool add(Role role, Scalar type = {}) {
         if (kind() != TK_IDENT || count == max_symbols || lookup() || reserved()) return false;
-        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false, false};
+        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false, false, 0, 0, {}};
         ++pos;
         return true;
     }
@@ -225,13 +227,14 @@ struct Parser {
         return !dst && !wide && !narrow;
     }
 
-    __device__ void use_name(uint32_t token, const Symbol& fn) {
-        ts.d_off[token] = ts.d_off[fn.name];
-        ts.d_len[token] = ts.d_len[fn.name];
-        ts.d_val[token] = ts.d_val[fn.name];
+    __device__ void use_name(uint32_t token, uint32_t canonical) {
+        ts.d_off[token] = ts.d_off[canonical];
+        ts.d_len[token] = ts.d_len[canonical];
+        ts.d_val[token] = ts.d_val[canonical];
     }
 
-    __device__ bool mangle(const Symbol& fn, uint32_t token, const a64_mangle::Type* params) {
+    __device__ bool mangle(const Symbol& fn, uint32_t token, uint32_t canonical,
+                           const a64_mangle::Type* params) {
         a64_mangle::Function signature{};
         signature.name.id = {ts.d_src + fn.off, fn.len};
         if (fn.internal) signature.linkage = a64_mangle::Linkage::Internal;
@@ -242,10 +245,9 @@ struct Parser {
         unsigned len = 0;
         if (a64_mangle::mangle(signature, dst, ts.src_cap - next_name, len) !=
             a64_mangle::Status::Ok) return false;
-        if (token != fn.name) {
-            // Exactly one signature per source name. Compare bytes, not hashes.
-            if (!dev_streq(dst, len, ts.d_src + ts.d_off[fn.name], ts.d_len[fn.name])) return false;
-            use_name(token, fn);
+        if (token != canonical) {
+            if (!dev_streq(dst, len, ts.d_src + ts.d_off[canonical], ts.d_len[canonical])) return false;
+            use_name(token, canonical);
         } else {
             ts.d_off[token] = next_name;
             ts.d_len[token] = len;
@@ -253,6 +255,27 @@ struct Parser {
             next_name += len + 1;
         }
         return true;
+    }
+
+    // Two C++ prototypes may share a libc entry point when adding const
+    // to both the first pointer's pointee and the result. Check the entire
+    // signature after undoing just that qualification change. Keep both
+    // source-level identities for overload resolution and both asm labels.
+    __device__ bool qualify_overload(Symbol& fn, uint32_t name, Scalar result,
+                                     Scalar first, a64_mangle::Type* params) {
+        if (result.same_as(fn.type)) return mangle(fn, name, fn.name, params);
+        if (!fn.label || !fn.arity || fn.arity > 3 || fn.internal || result.pointers != 1 ||
+            result.is_const || !first.same_as(result) || kind() != TK_SEMI) return false;
+        result.const_mask ^= 1;
+        if (!result.same_as(fn.type)) return false;
+        if (!fn.alternate) {
+            params[0] = {};
+            if (!result.signature(params[0]) || !mangle(fn, name, fn.name, params)) return false;
+            params[0] = {};
+            if (!first.signature(params[0])) return false;
+            fn.alternate = name;
+        }
+        return mangle(fn, name, fn.alternate, params);
     }
 
     // The C lexer consumes identifier characters as part of a pp-number.
@@ -310,7 +333,41 @@ struct Parser {
     // Parentheses and calls are bounded independently of the GPU call stack.
     // Only declared functions may be called. No implicit C declarations.
     enum Use { NeedValue, Discard, ReturnVoid };
-    __device__ bool expression(Use use = NeedValue) {
+    // Overload resolution is bounded to a direct call with known scalar
+    // arguments. Do not guess the cv-qualification of a compound expression.
+    __device__ bool overload_call(const Symbol& fn, uint32_t callee, Use use, Scalar target) {
+        if (use == ReturnVoid) return false;
+        bool constant = false;
+        for (unsigned i = 0; i < fn.arity; ++i) {
+            if (i && !take(TK_COMMA)) return false;
+            if (i && kind() == TK_INT && fn.trailing[i-1].kind == Kind::Int) {
+                if (!integer() || ts.d_val[pos-1] > 0x7fffffff) return false;
+                continue;
+            }
+            Symbol* arg = lookup();
+            if (!arg || (arg->role != Value && arg->role != ThreadValue) ||
+                ts.d_kind[arg->name+1] == TK_LBRACK) return false;
+            Scalar t = arg->type;
+            if (i == 0) {
+                if (t.pointers != 1 || (t.base != fn.type.base && fn.type.base != Kind::Void))
+                    return false;
+                constant = t.const_mask != 0;
+            } else {
+                Scalar expected = fn.trailing[i-1];
+                t.is_const = expected.is_const; // top-level const is dropped
+                if (t.pointers == 1 && expected.const_mask) t.const_mask |= 1;
+                if (!t.same_as(expected)) return false;
+            }
+            ++pos;
+        }
+        if (use == NeedValue && (target.pointers != 1 ||
+            (target.base != fn.type.base && target.base != Kind::Void) ||
+            (constant && !target.const_mask))) return false;
+        use_name(callee, constant == bool(fn.type.const_mask) ? fn.name : fn.alternate);
+        return take(TK_RPAREN) && take(TK_SEMI);
+    }
+
+    __device__ bool expression(Use use = NeedValue, Scalar target = {}) {
         const uint32_t start = pos;
         bool void_call = false;
         int remaining[32];
@@ -352,7 +409,9 @@ struct Parser {
                             void_call = true;
                         }
                         if (!take(TK_LPAREN)) return false;
-                        if (s->cxx) use_name(callee, *s);
+                        if (s->alternate)
+                            return callee == start && overload_call(*s, callee, use, target);
+                        if (s->cxx) use_name(callee, s->name);
                         if (s->arity) {
                             if (depth == 32) return false;
                             remaining[depth++] = int(s->arity);
@@ -384,7 +443,7 @@ struct Parser {
         if (storage && kind() != TK_CONST) return false;
         Scalar t;
         if (!type(t) || t.kind == Kind::Void || !add(Value, t)) return false;
-        if (!storage && take(TK_ASSIGN)) return expression();
+        if (!storage && take(TK_ASSIGN)) return expression(NeedValue, t);
         if (!take(TK_LBRACK) || !integer()) return false;
         uint64_t size = ts.d_val[pos-1];
         if (!size || !take(TK_RBRACK) || !take(TK_ASSIGN) || !take(TK_LBRACE)) return false;
@@ -483,7 +542,7 @@ struct Parser {
     // Header prototypes use nonthrowing declarations with GNU access
     // contracts. They do not change the call ABI. Keep the attributes in
     // the token stream and reject unknown names, arguments and definitions.
-    __device__ bool prototype_suffix(Symbol& fn, bool prior) {
+    __device__ bool prototype_suffix(Symbol& fn, bool prior, bool needs_label, bool entry) {
         const uint32_t start = pos;
         bool nothrow = kind() == TK_IDENT && spelling("noexcept");
         if (prior && nothrow != fn.nothrow) return false;
@@ -497,6 +556,28 @@ struct Parser {
             }
             for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_EXTENSION;
         }
+        if (take(TK_ASM)) {
+            if (entry || fn.internal || fn.role == Definition || !take(TK_LPAREN)) return false;
+            // Accept a literal identifier, optionally prefixed by an empty
+            // string as in GNU libc redirects. Leave assembly spelling intact
+            // for the declaration pass and ELF writer.
+            if (kind() == TK_STR && spelling("\"\"")) ++pos;
+            uint32_t label = pos;
+            if (!take(TK_STR) || !take(TK_RPAREN)) return false;
+            uint32_t len = ts.d_len[label];
+            const char* text = ts.d_src + ts.d_off[label];
+            if (len < 3 || text[0] != '"' || text[len-1] != '"' ||
+                len - 2 > a64_mangle::detail::MaxId) return false;
+            for (uint32_t i = 1; i + 1 < len; ++i) {
+                char c = text[i];
+                if (c != '_' && !(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+                    !(i > 1 && is_digit_ch(c))) return false;
+            }
+            if (fn.label && !dev_streq(text, len, ts.d_src + ts.d_off[fn.label], ts.d_len[fn.label]))
+                return false;
+            if (!fn.label && needs_label) return false;
+            fn.label = label;
+        } else if (needs_label) return false;
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             if (spelling("__pure__") || spelling("__const__")) ++pos;
@@ -555,7 +636,7 @@ struct Parser {
             fn.internal = internal;
         }
         if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const)) return false;
-        if (fn.cxx && (!result.same_as(fn.type) || result.restricted ||
+        if (fn.cxx && (result.restricted ||
                        (result.pointers && result.base == Kind::Invalid))) return false;
         uint32_t globals = count;
         // C wrappers may have pointer types. Keep exact token matching for
@@ -568,6 +649,7 @@ struct Parser {
         }
         if (!take(TK_LPAREN)) return false;
         a64_mangle::Type params[max_params];
+        Scalar first{};
         unsigned arity = 0;
         if (kind() != TK_RPAREN) {
             do {
@@ -577,6 +659,8 @@ struct Parser {
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
                 if (fn.cxx) {
+                    if (!arity) first = t;
+                    else if (!prior && arity <= 2) fn.trailing[arity-1] = t;
                     if (!t.signature(params[arity])) return false;
                 } else if (prior) {
                     if (arity >= fn.arity) return false;
@@ -592,17 +676,18 @@ struct Parser {
         if (!take(TK_RPAREN) || (prior && arity != fn.arity) || (entry && arity)) return false;
         fn.start = start;
         fn.arity = arity;
-        if (fn.cxx && !entry && !mangle(fn, name, params)) return false;
-        if (!prototype_suffix(fn, prior != nullptr)) return false;
+        bool different = fn.cxx && !result.same_as(fn.type);
+        if (!prototype_suffix(fn, prior != nullptr, different, entry)) return false;
+        if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
         if (!take(TK_SEMI)) {
-            if (fn.role == Definition || !take(TK_LBRACE)) return false;
+            if (fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
             fn.role = Definition;
             bool returned = false;
             while (kind() != TK_RBRACE) {
                 if (take(TK_RETURN)) {
                     if (returns_void) {
                         if (!take(TK_SEMI) && !expression(ReturnVoid)) return false;
-                    } else if (!expression()) return false;
+                    } else if (!expression(NeedValue, result)) return false;
                     returned = true;
                     break;
                 }
@@ -611,7 +696,7 @@ struct Parser {
                     if (!expression(Discard)) return false;
                 } else if (s && s->role == ThreadValue) {
                     ++pos;
-                    if (!take(TK_ASSIGN) || !expression()) return false;
+                    if (!take(TK_ASSIGN) || !expression(NeedValue, s->type)) return false;
                 } else if (!local()) return false;
             }
             if ((!returns_void && !returned) || !take(TK_RBRACE)) return false;

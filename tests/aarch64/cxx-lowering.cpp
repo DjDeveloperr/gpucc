@@ -134,6 +134,30 @@ int main() {
                  "static int part(const void *p, const void *q) { return p == q; }"
                  "extern \"C\" int wrapper(void *p) { return part(p,p); }",
                  "_Z7consumePvPKvS_ use _Z7consumePvPKvS_ _ZL4partPKvS0_ wrapper _ZL4partPKvS0_"));
+    const std::string pair =
+        "extern \"C++\" {"
+        "extern void *locate(void *, int, unsigned long) noexcept(true) __asm (\"search_bytes\");"
+        "extern const void *locate(const void *, int, unsigned long) noexcept(true)"
+        " __asm (\"search_bytes\") __attribute__((__nonnull__(1))); }";
+    assert(lower(pair +
+                 "extern \"C\" void *mutable_part(void *p, int v, unsigned long n) { return locate(p,v,n); }"
+                 "extern \"C\" const void *const_part(const char *p, unsigned long n) { return locate(p,3,n); }",
+                 "_Z6locatePvim _Z6locatePKvim mutable_part _Z6locatePvim const_part _Z6locatePKvim"));
+    assert(lower("const char *at(const char *) asm(\"read_at\"); char *at(char *) asm(\"read_at\");"
+                 "char *at(char *) asm(\"read_at\"); extern \"C\" char *get(char *p) { return at(p); }",
+                 "_Z2atPKc _Z2atPc _Z2atPc get _Z2atPc"));
+    assert(lower("extern \"C\" { extern int read_code(int); extern int read_code(int) __asm__(\"\" \"code_at\"); }"
+                 "int read() { return read_code(0); }", "read_code read_code _Z4readv read_code"));
+    for (const char *bad : {
+        "void *f(const void *p, unsigned long n) { return locate(p,0,n); }",
+        "void *f(void *p, unsigned long n) { return locate(p+1,0,n); }",
+        "void *f(void *p, unsigned long n) { return locate(p,p,n); }",
+        "void *f(void *p, unsigned long n) { return locate(p,0,n)+1; }",
+        "void *f(void *p) { return locate(p,0); }",
+        "void *f(void *p, unsigned long n) { return locate(0,0,n); }",
+        "void *f(void **p, unsigned long n) { return locate(p,0,n); }",
+        "const void *locate(const void *,long,unsigned long) noexcept asm(\"search_bytes\");"
+    }) assert(!lower(pair + bad));
     assert(lower("int first(void); int first() { return 2; } int main() { return first(); }",
                  "_Z5firstv _Z5firstv main _Z5firstv"));
     assert(lower("int all(bool, char, signed char, unsigned char, short, unsigned short int,"
@@ -177,6 +201,16 @@ int main() {
     const unsigned used = (gpu_cxx::max_symbols + 1) * (2 + 3 + 255 + encoded.size() + 1);
     assert(!lower(full, "", used - 1));
     for (const char* bad : {
+        "int f() asm(\"\");", "int f() asm(\"bad-name\");", "int f() asm(\"3x\");",
+        "int f() asm(\"bad\\n\");", "int f() asm(\"a\" \"b\");", "int f() asm(L\"wide\");",
+        "int f() asm(\"one\"); int f() asm(\"two\");", "int f() asm(\"one\") { return 0; }",
+        "int main() asm(\"other\");", "int f() { return 0; } int f() asm(\"one\");",
+        "char *f(char *) asm(\"a\"); const char *f(const char *) asm(\"b\");",
+        "char *f(char *) asm(\"a\"); const char *f(char *) asm(\"a\");",
+        "char *f(char *); const char *f(const char *) asm(\"a\");",
+        "char *f(char *, int) asm(\"a\"); const char *f(const char *, long) asm(\"a\");",
+        "char *f(char *) asm(\"a\"); const char *f(const char *);",
+        "char *f(char *) asm(\"a\"); char *f(const char *) asm(\"a\");",
         "extern \"C\" { extern int f(int) noexcept(false); }",
         "extern \"C\" int f(int) noexcept { return 1; }",
         "extern \"C\" int f(int) noexcept; int f(int);",

@@ -116,6 +116,47 @@ grep -Eq ' t _ZL4partPKvS0_$' "$tmp/ptr.nm"
 aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/use.cpp" "$tmp/ptr.o" -o "$tmp/ptr"
 timeout 15 qemu-aarch64-static "$tmp/ptr"
 
+cat >"$tmp/overloads.cc" <<'SRC'
+typedef long unsigned int Size;
+extern "C" {
+  extern "C++" {
+    extern void *locate(void *p, int value, Size length) noexcept(true)
+        __asm ("search_bytes") __attribute__((__pure__)) __attribute__((__nonnull__(1)));
+    extern const void *locate(const void *p, int value, Size length) noexcept(true)
+        __asm ("search_bytes") __attribute__((__pure__)) __attribute__((__nonnull__(1)));
+  }
+  extern int read_code(int);
+  extern int read_code(int) __asm__ ("" "code_at");
+}
+extern "C" void *mutable_part(void *p, int v, Size n) { return locate(p, v, n); }
+extern "C" const void *const_part(const void *p, int v, Size n) { return locate(p, v, n); }
+extern "C" int indirect(int x) { return read_code(x); }
+SRC
+cat >"$tmp/check-alias.c" <<'SRC'
+extern void *mutable_part(void *, int, unsigned long);
+extern const void *const_part(const void *, int, unsigned long);
+extern int indirect(int);
+int code_at(int x) { return x+1; }
+void *search_bytes(void *p, int v, unsigned long n) {
+    unsigned char *bytes = p;
+    for (unsigned long i = 0; i < n; ++i)
+        if (bytes[i] == v) return bytes + i;
+    return 0;
+}
+int main(void) {
+    unsigned char bytes[] = {4, 7, 3};
+    return mutable_part(bytes, 7, 3) != bytes+1 ||
+        const_part(bytes, 3, 3) != bytes+2 || indirect(12) != 13;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/overloads.cc" -o "$tmp/overloads.o"
+aarch64-linux-gnu-nm -u "$tmp/overloads.o" >"$tmp/overloads.nm"
+grep -Eq ' U search_bytes$' "$tmp/overloads.nm"
+grep -Eq ' U code_at$' "$tmp/overloads.nm"
+if grep -Eq ' U (_Z|read_code$)' "$tmp/overloads.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -static "$tmp/check-alias.c" "$tmp/overloads.o" -o "$tmp/overloads"
+timeout 15 qemu-aarch64-static "$tmp/overloads"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64
@@ -144,6 +185,8 @@ reject() {
     grep -q 'unsupported C++17 syntax' "$tmp/err"
     test ! -e "$tmp/bad.o"
 }
+reject 'char *f(char *) asm("a"); const char *f(const char *) asm("b");'
+reject 'int f() asm("bad-label");'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'
