@@ -199,7 +199,11 @@ struct Writer {
                     unsigned target = r[k].r_info >> 32;
                     if (target < ns) {
                         needed[target] = true;
-                        if ((uint32_t)r[k].r_info == 257) significant[target] = true;
+                        // An assembler-only reference need not take the
+                        // address in C. A separate addressable initializer
+                        // will independently mark the same symbol.
+                        if ((uint32_t)r[k].r_info == 257 && !named(i,".export_symbol"))
+                            significant[target] = true;
                     }
                 }
             }
@@ -313,6 +317,25 @@ struct Writer {
             symbol(nullptr, {0, 3, 0, (uint16_t)attr, 0, 0});
         }
         sec[tab].sh_info = nsym;
+        // LLVM first sees exported globals in module assembly. A header
+        // can declare them in a different order from these references.
+        if (llvm) {
+            for (unsigned i=2; i<comment; ++i) {
+                unsigned old=old_sec[i];
+                if (sec[i].sh_type!=4 || !named(in[old].sh_info, ".export_symbol")) continue;
+                const auto* rel=(const Rela*)(src+in[old].sh_offset);
+                for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k) {
+                    unsigned j=rel[k].r_info>>32;
+                    if (j<first_nonlocal || j>=ns || new_sym[j]) continue;
+                    Symbol s=syms[j];
+                    if (s.st_shndx) {
+                        if (s.st_shndx>=h.e_shnum || !new_sec[s.st_shndx]) return 0;
+                        s.st_shndx=new_sec[s.st_shndx];
+                    }
+                    symbol(str+s.st_name,s,j);
+                }
+            }
+        }
         // GNU as interns undefined targets when their reference is first
         // encountered in the defining function, before later definitions.
         if (!llvm) {
@@ -401,11 +424,19 @@ struct Writer {
         if (sig) {
             sec[sig].sh_link = tab;
             sec[sig].sh_offset = pos;
-            for (int pass = 0; pass < 2; ++pass)
-                for (unsigned i = 1; i < ns; ++i) {
-                    if (!significant[i] || (i < in[table].sh_info) != pass) continue;
-                    unsigned value = new_sym[i];
-                    if (!value || pos + 2 > cap) return 0;
+            // Write address-significant globals in final symbol order.
+            // Section liveness is complete, so reuse its scratch bitmap.
+            for (unsigned i=0; i<nsym; ++i) needed[i]=false;
+            for (unsigned i=1; i<ns; ++i) {
+                if (!significant[i]) continue;
+                if (!new_sym[i] || new_sym[i]>=nsym) return 0;
+                needed[new_sym[i]]=true;
+            }
+            for (int pass=0; pass<2; ++pass)
+                for (unsigned i=1; i<nsym; ++i) {
+                    if (!needed[i] || (i < sec[tab].sh_info) != pass) continue;
+                    if (pos+2>cap) return 0;
+                    unsigned value=i;
                     if (value >= 128) {
                         dst[pos++] = (value & 127) | 128;
                         value >>= 7;

@@ -1,10 +1,11 @@
 #pragma once
+#include "gpu_a64_popcount.cuh"
 
 // Select short, frameless integer expressions after register allocation.
 // Value IDs describe the low 32 bits. Track zero-extension separately:
 // a 64-bit right shift can see the high half, even for a 32-bit result.
 struct A64Leaf {
-    uint32_t code[8];
+    uint32_t code[16];
     unsigned count;
 
     __device__ void emit(A64Emitter& a) const {
@@ -115,6 +116,17 @@ struct A64Leaf {
             }
             code[count++]=base | 0x1000 | src<<5; // clz
             return true;
+        }
+        if (n<=128 && !ft.is_variadic && ft.members_count==1) {
+            const auto& arg=env.types[env.params[ft.members_start].type_id];
+            const auto& result=env.types[ft.base];
+            if ((arg.kind==TY_U32 || arg.kind==TY_U64) && ty_is_int(result) && result.size>=4) {
+                unsigned bits=a64_popcount::match(ops,n,arg.size*8);
+                if (bits) {
+                    count=a64_popcount::select(code,bits);
+                    return true;
+                }
+            }
         }
         if (n>64 || ft.is_variadic || ft.members_count>1) return false;
         unsigned ret = env.types[ft.base].kind;
