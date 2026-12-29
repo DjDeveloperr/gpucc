@@ -1823,6 +1823,16 @@ struct HostVfsBuilder {
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
         if (compile_flags & CF_AARCH64) {
+            // LP64 widths are also used to select algorithms in #if,
+            // even when the corresponding sizeof macros are available.
+            pd += "#define __SHRT_WIDTH__ 16\n#define __INT_WIDTH__ 32\n"
+                  "#define __LONG_WIDTH__ 64\n#define __LONG_LONG_WIDTH__ 64\n"
+                  "#define __LLONG_WIDTH__ 64\n#define __SCHAR_WIDTH__ 8\n"
+                  "#define __SIZE_WIDTH__ 64\n#define __PTRDIFF_WIDTH__ 64\n"
+                  "#define __INTPTR_WIDTH__ 64\n#define __INTMAX_WIDTH__ 64\n"
+                  "#define __UINTPTR_WIDTH__ 64\n#define __UINTMAX_WIDTH__ 64\n"
+                  "#define __POINTER_WIDTH__ 64\n#define __WINT_WIDTH__ 32\n"
+                  "#define __SIG_ATOMIC_WIDTH__ 32\n";
             if (error_date_time) pd += "#define __TIMESTAMP__ \"\"\n";
             pd += "#define __ATOMIC_RELAXED 0\n#define __ATOMIC_CONSUME 1\n"
                   "#define __ATOMIC_ACQUIRE 2\n#define __ATOMIC_RELEASE 3\n"

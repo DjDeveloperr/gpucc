@@ -537,6 +537,12 @@ __device__ inline unsigned a64_simd_count(const TuEnv& env, const TypeRec& t,
     return t.size==count*width && t.align==width ? count : 0;
 }
 
+// AAPCS64 places a 128-bit integer at the next even register
+// number or a 16-byte aligned stack address (rules C.8 and C.14).
+__device__ inline bool a64_wide_int(const TuEnv& env, const TypeRec& t) {
+    return (env.compile_flags & CF_AARCH64) && (t.kind==TY_I128 || t.kind==TY_U128);
+}
+
 // For small integer composites AAPCS64 assigns one or two consecutive
 // general registers. Keep rejecting unclassified FP aggregates.
 __device__ inline bool a64_abi_type(const TuEnv& env, uint32_t tid) {
@@ -544,7 +550,8 @@ __device__ inline bool a64_abi_type(const TuEnv& env, uint32_t tid) {
     if (!ty_is_agg(t)) return t.kind != TY_F80 && t.size <= 8;
     if (a64_simd_count(env,t)) return !(env.compile_flags & CF_NO_SSE);
     if (t.size > 16) return a64_indirect_struct(env,t);
-    if (t.kind == TY_I128 || t.kind == TY_U128 || !t.size || t.align > 8) return false;
+    if (a64_wide_int(env,t)) return true;
+    if (!t.size || t.align > 8) return false;
     SysvClass c = classify_sysv_agg(env, tid);
     return c.lo == SYSV_INT && (c.n_eightbytes == 1 || (c.n_eightbytes == 2 && c.hi == SYSV_INT));
 }

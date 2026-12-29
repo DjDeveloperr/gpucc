@@ -1852,6 +1852,11 @@ struct FuncCompilerT {
         bool f128 = (f.kind == TY_I128 || f.kind == TY_U128);
         bool t128 = (t.kind == TY_I128 || t.kind == TY_U128);
         if (f128 && t128) return;
+        if ((env->compile_flags & CF_AARCH64) &&
+            ((f128 && ty_is_float(t)) || (t128 && ty_is_float(f)))) {
+            err_code=-101;
+            return;
+        }
         if (t128 && !f128) {
             emit_cast(from_tid, (t.kind == TY_U128) ? TID_U64 : TID_I64);
             int32_t s = alloc_stack(16, 16);
@@ -2299,7 +2304,7 @@ struct FuncCompilerT {
                             cur.pos = arg_s[i]; cur.end = arg_e[i];
                             ExprVal av = gen_assign(depth + 1);
                             uint32_t dt = ty_decay(*env, av.type_id);
-                            if (!ty_is_agg(pt)) emit_cast(dt, pr.type_id);
+                            if (!ty_is_agg(pt) || a64_wide_int(*env,pt)) emit_cast(dt, pr.type_id);
                             emit_store(pr.type_id, RBP, pslot[i]);
                         }
                     }
@@ -2645,6 +2650,10 @@ struct FuncCompilerT {
         for (int i = 0; i < nargs; i++) {
             on_stack[i] = false;
             const TypeRec& at = env->types[args[i].tid];
+            if (a64_wide_int(*env,at)) {
+                gp_idx=(gp_idx+1)&~1;
+                if (gp_idx==gp_limit) stack_qwords=(stack_qwords+1)&~1;
+            }
             if (int nq = a64_simd_count(*env, at)) {
                 if (fp_idx + nq <= 8) fp_idx += nq;
                 else {
@@ -2698,7 +2707,7 @@ struct FuncCompilerT {
         for (int i = 0; i < nargs; i++) {
             if (!on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
-            if (a64_vector_count(*env, at)) stk_off = (stk_off + 15) & ~15;
+            if (a64_vector_count(*env, at) || a64_wide_int(*env,at)) stk_off = (stk_off + 15) & ~15;
             if (ty_is_agg(at)) {
                 int nq = (int)((at.size + 7) / 8);
                 for (int q = 0; q < nq; q++) {
@@ -2730,6 +2739,7 @@ struct FuncCompilerT {
             } else
 #endif
             if (ty_is_agg(at)) {
+                if (a64_wide_int(*env,at)) gp_idx=(gp_idx+1)&~1;
                 if (args[i].cls_lo == SYSV_INT) a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);
                 else if (args[i].cls_lo == SYSV_SSE) a.movsd_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off);
                 if (args[i].n_eb == 2) {
@@ -3705,6 +3715,10 @@ struct FuncCompilerT {
                 a.movsxd_rm(RCX, R10, slot);
                 a.cmp_ri32(RCX, 0);
                 uint32_t exhausted = a.jcc_rel32(CC_GE);
+                if (a64_wide_int(*env,vt)) {
+                    a.add_ri64(RCX,15);
+                    a.and_ri64(RCX,-16);
+                }
                 a.lea(R11, RCX, nq ? 16*nq : ty_is_float(vt) ? 16 : step);
                 a.mov_mr32(R10, slot, R11);
                 a.cmp_ri32(R11, 0);
@@ -3731,7 +3745,7 @@ struct FuncCompilerT {
                 a.patch_branch(exhausted, a.pos);
                 a.patch_branch(spill, a.pos);
                 a.mov_rm64(RDX, R10, 0);
-                if (nq && vt.size==16*nq) {
+                if ((nq && vt.size==16*nq) || a64_wide_int(*env,vt)) {
                     a.add_ri64(RDX, 15);
                     a.and_ri64(RDX, -16);
                 }
@@ -4358,6 +4372,11 @@ struct FuncCompilerT {
                     lv = gen_addr(depth + 1);
                 }
                 cur.pos++; // consume ++/--
+                if (a64_wide_int(*env,env->types[lv.type_id])) {
+                    emit_wide_step(lv.type_id,is_inc,true);
+                    v={lv.type_id,false,0,0};
+                    break;
+                }
                 a.push(RAX); // save lvalue address
                 if (ty_is_float(env->types[lv.type_id])) {
                     emit_load(lv.type_id, RAX, 0);
@@ -4393,6 +4412,21 @@ struct FuncCompilerT {
             }
         }
         return v;
+    }
+
+    __device__ void emit_wide_step(uint32_t tid, bool increment, bool postfix) {
+        int32_t saved=0;
+        if (postfix) {
+            saved=alloc_stack(16,16);
+            emit_store(tid,RBP,saved);
+        }
+        a.push(RAX);
+        a.mov_rr64(RCX,RAX);
+        a.mov_ri64(RAX,1);
+        emit_binary_op(increment ? TK_PLUS : TK_MINUS,tid,TID_I64);
+        a.pop(RCX);
+        emit_store(tid,RCX,0);
+        if (postfix) a.lea(RAX,RBP,saved,16);
     }
 
     __device__ __noinline__ ExprVal gen_unary(int depth) {
@@ -4517,6 +4551,11 @@ struct FuncCompilerT {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_decay(*env, v.type_id);
+            if (a64_wide_int(*env,env->types[dt])) {
+                a.xor_rr32(RCX,RCX);
+                emit_binary_op(TK_MINUS,TID_I64,dt);
+                return {dt,false,0,0};
+            }
             if (ty_is_float(env->types[dt])) {
                 a.pxor_xx(XMM1, XMM1);
                 if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
@@ -4535,6 +4574,11 @@ struct FuncCompilerT {
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
             emit_cast(v.type_id, dt);
+            if (a64_wide_int(*env,env->types[dt])) {
+                a.mov_ri64(RCX,UINT64_MAX);
+                emit_binary_op(TK_CARET,TID_I64,dt);
+                return {dt,false,0,0};
+            }
             if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
             else a.not64(RAX);
             return {dt, false, 0, 0};
@@ -4543,6 +4587,7 @@ struct FuncCompilerT {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_decay(*env, v.type_id);
+            if (a64_wide_int(*env,env->types[dt])) emit_cast(dt,TID_BOOL);
             if (ty_is_float(env->types[dt])) {
                 a.pxor_xx(XMM1, XMM1);
                 if (env->types[dt].kind == TY_F32) a.ucomiss(XMM0, XMM1);
@@ -4585,6 +4630,10 @@ struct FuncCompilerT {
             }
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
+            if (a64_wide_int(*env,env->types[lv.type_id])) {
+                emit_wide_step(lv.type_id,is_inc,false);
+                return {lv.type_id,false,0,0};
+            }
             a.push(RAX);
             if (ty_is_float(env->types[lv.type_id])) {
                 emit_load(lv.type_id, RAX, 0);
@@ -5969,8 +6018,11 @@ struct FuncCompilerT {
         uint32_t res_tid = ttid;
         if (env->types[ttid].kind == TY_VOID || env->types[ftid].kind == TY_VOID) {
             res_tid = TID_VOID;
-        } else if (ty_is_arith(env->types[ttid]) && ty_is_arith(env->types[ftid]) && ttid != ftid) {
-            res_tid = ty_usual_arith(*env, ttid, ftid);
+        } else if (ttid!=ftid && ((ty_is_arith(env->types[ttid]) && ty_is_arith(env->types[ftid])) ||
+                                   a64_wide_int(*env,env->types[ttid]) || a64_wide_int(*env,env->types[ftid]))) {
+            if (a64_wide_int(*env,env->types[ttid]) || a64_wide_int(*env,env->types[ftid]))
+                res_tid=(env->types[ttid].kind==TY_U128 || env->types[ftid].kind==TY_U128) ? TID_U128 : TID_I128;
+            else res_tid = ty_usual_arith(*env, ttid, ftid);
             if (ftid != res_tid) emit_cast(ftid, res_tid);
             if (ttid != res_tid) {
                 uint32_t j_skip_fix = a.jmp_rel32();
@@ -9472,6 +9524,10 @@ struct FuncCompilerT {
                     if ((env->compile_flags & CF_ERR_RETURN) &&
                         (env->types[ret_tid].kind==TY_VOID) != (env->types[rvt].kind==TY_VOID))
                         err_code = -108;
+                    if (a64_wide_int(*env,env->types[ret_tid])) {
+                        implicit_cast(rvt,ret_tid);
+                        rvt=ret_tid;
+                    }
                     if (ty_is_agg(env->types[ret_tid]) && env->types[ret_tid].size > 0) {
                         if (!ty_is_agg(env->types[rvt])) {
                             // Already scalar value in RAX (e.g. cast/bit-pattern return of <=8B struct) — do NOT deref!
@@ -9695,6 +9751,10 @@ struct FuncCompilerT {
             } else
 #endif
             if (ty_is_agg(pt)) {
+                if (a64_wide_int(*env,pt)) {
+                    gp_idx=(gp_idx+1)&~1;
+                    if (gp_idx==gp_limit) caller_stk_off=(caller_stk_off+15)&~15;
+                }
                 SysvClass pc = classify_sysv_agg(*env, pr.type_id);
                 int need_gp = (pc.lo == SYSV_INT ? 1 : 0) + (pc.n_eightbytes == 2 && pc.hi == SYSV_INT ? 1 : 0);
                 int need_fp = (pc.lo == SYSV_SSE ? 1 : 0) + (pc.n_eightbytes == 2 && pc.hi == SYSV_SSE ? 1 : 0);
