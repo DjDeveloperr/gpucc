@@ -96,6 +96,12 @@ and emits a frameless loop with conditional selects. The tests include
 a different stride and a strict comparison that must retain its original
 behavior.
 
+The [power tests](tests/aarch64/power.sh) cover binary exponentiation
+with an unsigned 32-bit exponent and a 64-bit product. The optimizer
+checks the zero exit, the taken and skipped multiply, and both loop
+updates. It selects a register-only loop when these conditions hold.
+The tests include a scaled result and a reduction over the second bit.
+
 The [wide arithmetic tests](tests/aarch64/wide.sh) exercise local signed and unsigned 128-bit values. Addition and subtraction propagate carry and borrow, multiplication retains the cross products, and shifts and comparisons use both halves. Signed and unsigned division and remainder use a 128-step integer loop. Direct and variadic calls use even-numbered general register pairs or aligned stack slots. Floating-point conversions of 128-bit integers remain unsupported. Nonzero constant depths up to 64 for frame and return address builtins require a valid frame chain.
 
 The [jump-label tests](tests/aarch64/jump.sh) exercise Linux arm64 static-key templates with a NOP or direct branch and a single alternate label. The ELF writer emits two PREL32 offsets and a PREL64 key with its branch bit in each `__jump_table` record. The test patches both instructions in a QEMU process and verifies both paths.
