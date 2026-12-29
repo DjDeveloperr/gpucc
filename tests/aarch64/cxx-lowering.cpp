@@ -100,6 +100,28 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    assert(lower(R"cpp(extern "C" {
+    struct Slice;
+    struct Slice {
+        struct Slice *next;
+        struct Page *pages[2];
+        int flags:24;
+        char code[1];
+        char scratch[12 * sizeof(int) - 5 * sizeof(void *)];
+    };
+    typedef struct Slice *SlicePtr;
+    typedef SlicePtr Handle;
+    typedef int Reader(void *ctx, char *buf, unsigned long n);
+    typedef struct { Reader *read; Handle handle; } Callbacks;
+    typedef Callbacks Pair;
+    __extension__ extern int release(Handle p);
+    extern Handle acquire(void) __attribute__((__malloc__)) __attribute__((__malloc__(release,1)));
+    extern char *getpath(char path[20]);
+    unsigned report() { return sizeof(Pair); }
+}
+)cpp", "Reader release acquire getpath report"));
+    assert(lower("typedef __builtin_va_list Args; typedef Args MoreArgs;"
+                 "extern \"C\" char *copy(char[20]) __attribute__((__malloc__(__builtin_free,1)));", "copy"));
     assert(lower("struct Stream; typedef struct Stream File; struct Stream;"
                  "typedef struct { long long n __attribute__((__aligned__(__alignof__(long long))));"
                  "long double d __attribute__((__aligned__(__alignof__(long double)))); } MaxAlign;"
@@ -263,6 +285,18 @@ extern "C" const void *search(const void *s, int c, unsigned long n) { return sc
         "extern \"C\" int f(int) __attribute__((__nonnull__(2)));",
         "int f(wchar_t); int f(unsigned);", "extern \"C\" int f(wchar_t); int f(unsigned);",
         "int f(char16_t); int f(unsigned short);", "typedef int wchar_t;",
+        "struct A; union A;", "struct A { int n; }; struct A { int n; };",
+        "struct A { struct A item; };", "struct A { int bits:0; };", "struct A { int bits:33; };",
+        "struct A { double bits:8; };", "struct A { char b[2 - 3]; };",
+        "struct A { char b[9 * sizeof(void)]; };", "struct A { char b[10 * f()]; };",
+        "struct A { int g(); };", "struct A { int n = 3; };", "struct { int n; };",
+        "typedef void F(void,int);", "typedef int F(int x,int x);", "typedef int F(int,...);",
+        "typedef int F(int); int f(F);", "typedef struct A *Pointer; int f(Pointer);",
+        "extern \"C\" int open() __attribute__((__malloc__));",
+        "extern \"C\" char *open() __attribute__((__malloc__(undeclared,1)));",
+        "extern \"C\" { int close(int); char *open() __attribute__((__malloc__(close,1))); }",
+        "extern \"C\" char *open() __attribute__((__malloc__(__builtin_free,2)));",
+        "extern \"C\" void f(int a[8]) {}", "extern \"C\" void f(int a[0]);",
         "typedef struct { int n __attribute__((__aligned__(__alignof__(double)))); } Bad;",
         "typedef struct { int n __attribute__((packed)); } Bad;", "struct namespace;",
         "typedef int Word; typedef long Word;", "typedef struct { int n; int n; } Repeated;",

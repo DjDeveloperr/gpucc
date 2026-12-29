@@ -52,6 +52,7 @@ struct Symbol {
     Scalar trailing[2]; // shared second and third parameters of an overload pair
     uint32_t inline_callee[2]; // body call token, indexed by pointee const
     bool called;
+    bool takes_pointer; // first parameter, for deallocator attributes
 };
 constexpr unsigned max_symbols = 256;
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
@@ -73,6 +74,10 @@ struct Parser {
     uint32_t next_name = ts.src_size;
     bool short_wchar = false;
     uint32_t wide = 0, narrow = 0;
+    // Retain explicit tag spellings for the C declaration pass. A tag may
+    // appear in several forward declarations but have only one definition.
+    uint32_t tag_names[64] = {};
+    unsigned tag_count = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -123,7 +128,13 @@ struct Parser {
     }
     __device__ bool add(Role role, Scalar type = {}) {
         if (kind() != TK_IDENT || count == max_symbols || lookup() || reserved()) return false;
-        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false, false, 0, 0, {}, {}, false};
+        Symbol& sym = symbols[count++];
+        sym = {};
+        sym.name = pos;
+        sym.off = ts.d_off[pos];
+        sym.len = ts.d_len[pos];
+        sym.role = role;
+        sym.type = type;
         ++pos;
         return true;
     }
@@ -473,35 +484,93 @@ struct Parser {
         return take(TK_RBRACE) && take(TK_SEMI);
     }
 
+    __device__ bool tag() {
+        if (kind() != TK_IDENT || reserved() || pos+1 >= ts.total_tokens) return false;
+        for (unsigned i = 0; i < tag_count; ++i) {
+            uint32_t prev = tag_names[i];
+            if (!same(prev, pos)) continue;
+            if (ts.d_kind[prev-1] != ts.d_kind[pos-1]) return false;
+            if (ts.d_kind[pos+1] == TK_LBRACE) {
+                if (ts.d_kind[prev+1] == TK_LBRACE) return false;
+                tag_names[i] = pos;
+            }
+            ++pos;
+            return true;
+        }
+        if (tag_count == 64) return false;
+        tag_names[tag_count++] = pos++;
+        return true;
+    }
+
+    // Keep array expressions in the stream for the declaration pass.
+    // Bound the positive result here using known AAPCS64 scalar sizes.
+    __device__ bool field_bound() {
+        unsigned total = 0;
+        bool subtract = false;
+        for (unsigned i = 0; i < 16; ++i) {
+            if (!integer() || ts.d_val[pos-1] > 65535) return false;
+            unsigned term = unsigned(ts.d_val[pos-1]);
+            if (take(TK_STAR)) {
+                Scalar t;
+                if (!take(TK_SIZEOF) || !take(TK_LPAREN) || !type(t) || !take(TK_RPAREN)) return false;
+                if (t.pointers || t.kind == Kind::Long || t.kind == Kind::ULong ||
+                    t.kind == Kind::LongLong || t.kind == Kind::ULongLong || t.kind == Kind::Double)
+                    term *= 8;
+                else if (t.kind == Kind::Int || t.kind == Kind::UInt || t.kind == Kind::Float)
+                    term *= 4;
+                else if (t.kind == Kind::Short || t.kind == Kind::UShort) term *= 2;
+                else if (t.kind != Kind::Char && t.kind != Kind::SChar && t.kind != Kind::UChar)
+                    return false;
+            }
+            if (subtract && term > total) return false;
+            total = subtract ? total - term : total + term;
+            if (total > 65535) return false;
+            if (take(TK_RBRACK)) return total != 0;
+            subtract = take(TK_MINUS);
+            if (!subtract && !take(TK_PLUS)) return false;
+        }
+        return false;
+    }
+
     // C-compatible header records, including the unnamed max_align_t and
     // nested unions in libc typedefs. Leave the fields and layout to the
     // declaration pass. Do not admit constructors or by-value record ABI.
-    __device__ bool record_typedef() {
+    __device__ bool record(bool alias) {
         if (kind() == TK_IDENT) {
-            if (reserved()) return false;
-            ++pos;
-            if (kind() != TK_LBRACE) return add(Opaque);
-        }
+            if (!tag()) return false;
+            if (kind() != TK_LBRACE) {
+                if (!alias) return kind() == TK_SEMI;
+                if (!take(TK_STAR)) return add(Opaque);
+                Scalar pointer{};
+                pointer.pointers = 1;
+                pointer.is_const = take(TK_CONST);
+                return add(Alias, pointer);
+            }
+        } else if (!alias) return false;
         if (!take(TK_LBRACE)) return false;
         uint32_t bases[8];
         unsigned depth = 1;
         bases[0] = count;
         for (;;) {
             const uint32_t field_start = pos;
+            Scalar field{};
             if (take(TK_RBRACE)) {
                 if (count == bases[depth-1]) return false;
                 count = bases[--depth];
-                if (!depth) return add(Record);
+                if (!depth) return !alias || add(Record);
             } else if (take(TK_STRUCT) || take(TK_UNION)) {
-                if (depth == 8 || !take(TK_LBRACE)) return false;
-                bases[depth++] = count;
-                continue;
+                if (kind() == TK_IDENT) {
+                    if (!tag() || !take(TK_STAR)) return false;
+                    for (unsigned pointers = 1; take(TK_STAR); ++pointers)
+                        if (pointers == 8) return false;
+                } else {
+                    if (depth == 8 || !take(TK_LBRACE)) return false;
+                    bases[depth++] = count;
+                    continue;
+                }
             } else if (kind() == TK_LONG && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_DOUBLE) {
                 pos += 2; // layout only, no long double expressions
-            } else {
-                Scalar t;
-                if (!type(t, true) || t.kind == Kind::Void) return false;
-            }
+            } else if (!type(field, true) || field.kind == Kind::Void) return false;
             const uint32_t field_end = pos;
             if (!add(Value)) return false;
             if (take(TK_ATTRIBUTE)) {
@@ -519,10 +588,33 @@ struct Parser {
                 for (unsigned i = 0; i < 4; ++i)
                     if (!take(TK_RPAREN)) return false;
             }
-            if (take(TK_LBRACK) && (!integer() || !ts.d_val[pos-1] ||
-                ts.d_val[pos-1] > 65535 || !take(TK_RBRACK))) return false;
+            if (take(TK_COLON)) {
+                if ((field.kind != Kind::Int && field.kind != Kind::UInt) || !integer() ||
+                    !ts.d_val[pos-1] || ts.d_val[pos-1] > 32) return false;
+            } else if (take(TK_LBRACK) && !field_bound()) return false;
             if (!take(TK_SEMI)) return false;
         }
+    }
+
+    // A function typedef is an opaque type, usable through pointers only.
+    // Keep its parameters in the stream, with prototype scope for names.
+    __device__ bool function_typedef() {
+        if (!add(Opaque) || !take(TK_LPAREN)) return false;
+        uint32_t globals = count;
+        unsigned arity = 0;
+        if (kind() != TK_RPAREN) {
+            do {
+                uint32_t start = pos;
+                Scalar t;
+                if (!type(t)) return false;
+                if (!arity && pos == start+1 && ts.d_kind[start] == TK_VOID && kind() == TK_RPAREN) break;
+                if (t.kind == Kind::Void || arity == max_params) return false;
+                if (kind() == TK_IDENT && !add(Value, t)) return false;
+                ++arity;
+            } while (take(TK_COMMA));
+        }
+        count = globals;
+        return take(TK_RPAREN);
     }
 
     // Only definitions with static initialization. Imported C++ thread
@@ -595,7 +687,19 @@ struct Parser {
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             if (spelling("__pure__") || spelling("__const__")) ++pos;
-            else {
+            else if (fn.type.pointers && spelling("__malloc__")) {
+                ++pos;
+                if (take(TK_LPAREN)) {
+                    Symbol* release = lookup();
+                    if (release) {
+                        if (release == &fn || release->cxx || release->arity != 1 || !release->takes_pointer ||
+                            (release->role != Function && release->role != Definition)) return false;
+                    } else if (!spelling("__builtin_free")) return false;
+                    ++pos;
+                    if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != 1 || !take(TK_RPAREN))
+                        return false;
+                }
+            } else {
                 bool access = spelling("__access__");
                 if (!access && !spelling("__nonnull__")) return false;
                 ++pos;
@@ -738,6 +842,7 @@ struct Parser {
         if (!take(TK_LPAREN)) return false;
         a64_mangle::Type params[max_params];
         Scalar first{};
+        bool array_parameter = false;
         unsigned arity = 0;
         if (kind() != TK_RPAREN) {
             do {
@@ -746,6 +851,7 @@ struct Parser {
                 if (!type(t)) return false;
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
+                if (!arity) fn.takes_pointer = t.pointers != 0;
                 if (fn.cxx) {
                     if (!arity) first = t;
                     else if (!prior && arity <= 2) fn.trailing[arity-1] = t;
@@ -758,6 +864,10 @@ struct Parser {
                     if (ts.d_kind[prev++] != (arity+1 < fn.arity ? TK_COMMA : TK_RPAREN)) return false;
                 }
                 if (kind() == TK_IDENT && !add(Value, t)) return false;
+                if (take(TK_LBRACK)) {
+                    if (fn.cxx || prior || t.pointers || !field_bound()) return false;
+                    array_parameter = true;
+                }
                 ++arity;
             } while (take(TK_COMMA));
         }
@@ -770,7 +880,7 @@ struct Parser {
         if (inlined) {
             if (!inline_forwarder(fn, name, result, params, globals)) return false;
         } else if (!take(TK_SEMI)) {
-            if (fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
+            if (array_parameter || fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
             fn.role = Definition;
             bool returned = false;
             while (kind() != TK_RBRACE) {
@@ -807,27 +917,34 @@ struct Parser {
                 ts.d_kind[pos++] = TK_SEMI;
                 continue;
             }
-            if ((kind() == TK_STRUCT || kind() == TK_UNION) && pos + 2 < ts.total_tokens &&
-                ts.d_kind[pos+1] == TK_IDENT && ts.d_kind[pos+2] == TK_SEMI) {
-                ++pos;
-                if (reserved()) return false;
-                pos += 2; // preserve the forward declaration for the C tag table
+            if (take(TK_EXTENSION) && kind() != TK_EXTERN && kind() != TK_TYPEDEF) return false;
+            if (take(TK_STRUCT) || take(TK_UNION)) {
+                if (!record(false) || !take(TK_SEMI)) return false;
                 continue;
             }
             if (take(TK_TYPEDEF)) {
                 if (take(TK_STRUCT) || take(TK_UNION)) {
-                    if (!record_typedef()) return false;
+                    if (!record(true)) return false;
                 } else if (take(TK_BUILTIN_VA_LIST)) {
                     if (!add(Opaque)) return false;
                 } else {
-                    Scalar t;
-                    if (!type(t)) return false;
-                    Symbol* prior = lookup();
-                    if (prior) {
-                        if (prior->role != Alias || t.kind == Kind::Invalid ||
-                            prior->type.kind != t.kind || prior->type.is_const != t.is_const) return false;
+                    Symbol* source = lookup();
+                    if (source && (source->role == Record || source->role == Opaque) &&
+                        pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_IDENT) {
                         ++pos;
-                    } else if (!add(Alias, t)) return false;
+                        if (!add(source->role, source->type)) return false;
+                    } else {
+                        Scalar t;
+                        if (!type(t)) return false;
+                        Symbol* prior = lookup();
+                        if (prior) {
+                            if (prior->role != Alias || t.kind == Kind::Invalid ||
+                                !prior->type.same_as(t)) return false;
+                            ++pos;
+                        } else if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN) {
+                            if (!function_typedef()) return false;
+                        } else if (!add(Alias, t)) return false;
+                    }
                 }
                 if (!take(TK_SEMI)) return false;
                 continue;
