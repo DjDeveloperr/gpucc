@@ -495,6 +495,7 @@ struct A64Emitter {
 };
 
 #include "gpu_a64_leaf.cuh"
+#include "gpu_a64_ratio.cuh"
 #include "gpu_a64_locks.cuh"
 
 // A helper called only from discarded static inline bodies still has a
@@ -1178,12 +1179,19 @@ static __global__ void k_arch_d_lower_a64(
                 if (kinds[i] == TK_VOLATILE || kinds[i] == TK_ASM) simple=sibling=false;
         }
     }
+    a64_ratio::Plan ratio{};
+    // The non-PIC kernel model binds definitions locally. Only this
+    // model can substitute a same-TU body for a direct call here.
+    bool guarded = !a.error && !simple && !sibling &&
+        (env.compile_flags & CF_A64_OPT) && (env.compile_flags & CF_KERNEL_MODEL) &&
+        !(env.compile_flags & (CF_A64_PIC | CF_A64_UNWIND | CF_A64_DWARF4)) &&
+        ratio.match(env,ts,tus[job.tu_id],jobs,count,meta,ir,j);
     // The fixed frame includes the x29/x30 pair, aligned locals and
     // register saves after allocation. Frameless paths bypass this IR.
     if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
         for (unsigned i=0; i<fm.ir_len; ++i) {
             if (ops[i].op!=IR_PROLOGUE_SUB_RSP) continue;
-            job.frame_bytes=16u+unsigned(ops[i].imm);
+            job.frame_bytes=guarded ? 32u : 16u+unsigned(ops[i].imm);
             if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
             break;
         }
@@ -1194,9 +1202,10 @@ static __global__ void k_arch_d_lower_a64(
         for (unsigned i=0; i<fm.ir_len; ++i)
             if (ops[i].op == IR_CALL_SYM || ops[i].op == IR_CALL_R64 || ops[i].op == IR_A64_GUARD_CHECK) { nonleaf = true; break; }
     }
-    a.entry(env.compile_flags, nonleaf);
+    a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
     if (sibling) tail.emit(a);
     else if (simple) leaf.emit(a);
+    else if (guarded) ratio.emit(a,nonleaf);
     else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
         if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP_UNARY ||
             (ops[i].op>=IR_A64_PMULL && ops[i].op<=IR_A64_STR_Q))) {
@@ -1215,7 +1224,7 @@ static __global__ void k_arch_d_lower_a64(
             a = {};
             a.code = (uint32_t*)(code+co);
             a.rel = relocs+ro;
-            a.entry(env.compile_flags, nonleaf);
+            a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
             if (env.compile_flags & CF_A64_UNWIND) {
                 job.frame = {};
                 job.frame.pac = a.sign_return;
@@ -1227,6 +1236,7 @@ static __global__ void k_arch_d_lower_a64(
             uint32_t* next_jump = &job.jump_head;
             if (sibling) tail.emit(a);
             else if (simple) leaf.emit(a);
+            else if (guarded) ratio.emit(a,nonleaf);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
                 if (ops[i].op==IR_A64_JUMP_LABEL) {
                     A64JumpSite& site=a64_jump_site(env,ops[i].aux);

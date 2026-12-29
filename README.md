@@ -96,6 +96,13 @@ and emits a frameless loop with conditional selects. The tests include
 a different stride and a strict comparison that must retain its original
 behavior.
 
+The [guarded division tests](tests/aarch64/ratio.sh) exercise a compact
+sequence for unsigned 64-bit division by a helper's return value followed
+by multiplication. The optimizer checks the zero paths and the call
+arguments in GPU IR. In optimized non-PIC kernel builds it can also inline
+this operation into a wrapper that selects a nonzero fallback. This pass
+requires unwind tables and DWARF to be disabled.
+
 The [power tests](tests/aarch64/power.sh) cover binary exponentiation
 with an unsigned 32-bit exponent and a 64-bit product. The optimizer
 checks the zero exit, the taken and skipped multiply, and both loop
