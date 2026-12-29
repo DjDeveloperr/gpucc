@@ -621,6 +621,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         // These options request the existing Arch D behavior. In particular
         // x18 is never allocated, all frames use x29, and aggregate brace
         // initializers zero the entire storage before writing members.
+        // Integer ALU operations and constant folding both wrap at the
+        // promoted width, so -fno-strict-overflow needs no separate mode.
         else if (a == "-ffixed-x18" || a == "-mlittle-endian" || a == "-fno-common" ||
                  a == "-fno-omit-frame-pointer" ||
                  a == "-fno-strict-aliasing" || a == "-fno-strict-overflow" ||

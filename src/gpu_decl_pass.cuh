@@ -946,6 +946,48 @@ struct ConstEval {
         return 2;
     }
 
+    // Both iterative evaluators use the same operator codes and precedence.
+    __device__ static __forceinline__ uint8_t ce_binary_op(uint8_t k) {
+        switch (k) {
+            case TK_STAR:    return 2;
+            case TK_SLASH:   return 3;
+            case TK_PERCENT: return 4;
+            case TK_PLUS:    return 5;
+            case TK_MINUS:   return 6;
+            case TK_SHL:     return 7;
+            case TK_SHR:     return 8;
+            case TK_LT:      return 9;
+            case TK_LE:      return 10;
+            case TK_GT:      return 11;
+            case TK_GE:      return 12;
+            case TK_EQ:      return 13;
+            case TK_NE:      return 14;
+            case TK_AMP:     return 15;
+            case TK_CARET:   return 16;
+            case TK_PIPE:    return 17;
+            case TK_LAND:    return 18;
+            case TK_LOR:     return 19;
+            default:         return 0;
+        }
+    }
+
+    __device__ static __forceinline__ int ce_prec(uint8_t o) {
+        if (o >= 30) return 11;
+        switch (o) {
+            case 2: case 3: case 4: return 10; // * / %
+            case 5: case 6:         return 9;  // + -
+            case 7: case 8:         return 8;  // << >>
+            case 9: case 10: case 11: case 12: return 7; // < <= > >=
+            case 13: case 14:       return 6;  // == !=
+            case 15:                return 5;  // &
+            case 16:                return 4;  // ^
+            case 17:                return 3;  // |
+            case 18:                return 2;  // &&
+            case 19:                return 1;  // ||
+            default:                return 0;
+        }
+    }
+
     __device__ static __forceinline__ void ce_apply_unary(uint8_t o, int64_t& v, uint8_t& ct) {
         switch (o) {
             case 30: break;
@@ -1637,22 +1679,6 @@ struct ConstEval {
         //   2..19 = binary ops
         //   30..42 = unary ops (prec 11, right-assoc):
         //     30=U+, 31=U-, 32=U~, 33=U!, 34=BOOL, 35=I8, 36=U8, 37=I16, 38=U16, 39=I32, 40=U32, 41=I64, 42=U64
-        auto op_prec = [](uint8_t o) -> int {
-            if (o >= 30) return 11;
-            switch (o) {
-                case 2: case 3: case 4: return 10; // * / %
-                case 5: case 6:         return 9;  // + -
-                case 7: case 8:         return 8;  // << >>
-                case 9: case 10: case 11: case 12: return 7; // < <= > >=
-                case 13: case 14:       return 6;  // == !=
-                case 15:                return 5;  // &
-                case 16:                return 4;  // ^
-                case 17:                return 3;  // |
-                case 18:                return 2;  // &&
-                case 19:                return 1;  // ||
-                default:                return 0;
-            }
-        };
         auto apply_top = [&]() -> bool {
             uint8_t o = ops[--osp];
             if (o >= 30) {
@@ -1892,31 +1918,10 @@ struct ConstEval {
                     pos++;
                     continue;
                 }
-                uint8_t bop = 0;
-                switch (k) {
-                    case TK_STAR:    bop = 2;  break;
-                    case TK_SLASH:   bop = 3;  break;
-                    case TK_PERCENT: bop = 4;  break;
-                    case TK_PLUS:    bop = 5;  break;
-                    case TK_MINUS:   bop = 6;  break;
-                    case TK_SHL:     bop = 7;  break;
-                    case TK_SHR:     bop = 8;  break;
-                    case TK_LT:      bop = 9;  break;
-                    case TK_LE:      bop = 10; break;
-                    case TK_GT:      bop = 11; break;
-                    case TK_GE:      bop = 12; break;
-                    case TK_EQ:      bop = 13; break;
-                    case TK_NE:      bop = 14; break;
-                    case TK_AMP:     bop = 15; break;
-                    case TK_CARET:   bop = 16; break;
-                    case TK_PIPE:    bop = 17; break;
-                    case TK_LAND:    bop = 18; break;
-                    case TK_LOR:     bop = 19; break;
-                    default:         bop = 0;  break;
-                }
+                uint8_t bop = ce_binary_op(k);
                 if (bop != 0) {
-                    int pr = op_prec(bop);
-                    while (osp > 0 && ops[osp - 1] != 1 && op_prec(ops[osp - 1]) >= pr) {
+                    int pr = ce_prec(bop);
+                    while (osp > 0 && ops[osp - 1] != 1 && ce_prec(ops[osp - 1]) >= pr) {
                         if (!apply_top()) { cur.pos = save_pos; return false; }
                     }
                     if (osp >= 62) { cur.pos = save_pos; return false; }

@@ -480,6 +480,17 @@ struct FuncCompilerT {
         return off;
     }
 
+    // Cache the value after assignment conversion, before any subsequent
+    // integer promotion. A wider initializer can lose high bits on store.
+    __device__ static __forceinline__ int64_t stored_const(const TypeRec& t, int64_t value) {
+        if (!ty_is_int(t)) return value;
+        if (t.kind == TY_BOOL) return value != 0;
+        if (t.size == 1) return t.is_unsigned ? (uint8_t)value : (int8_t)value;
+        if (t.size == 2) return t.is_unsigned ? (uint16_t)value : (int16_t)value;
+        if (t.size == 4) return t.is_unsigned ? (int64_t)(uint32_t)value : (int32_t)value;
+        return value;
+    }
+
     __device__ inline void add_local(uint64_t nh, uint32_t no, uint32_t nl, uint32_t tid, int32_t rbp_off, uint8_t kind, int64_t eval = 0, uint8_t known_kind = 0, int32_t known_sym_id = -1) {
         if (num_locals < FC_MAX_LOCALS) {
             uint32_t idx = num_locals++;
@@ -496,7 +507,7 @@ struct FuncCompilerT {
             if (kind == 0 && known_kind == 4 && known_sym_id >= 0) has_any_cleanup = true;
             lv.prev_local   = local_hash_ptr[b];
             lv.known_sym_id = known_sym_id;
-            lv.enum_val     = eval;
+            lv.enum_val     = known_kind == 1 ? stored_const(env->types[tid], eval) : eval;
             local_hash_ptr[b] = (int16_t)idx;
         }
     }
@@ -664,64 +675,24 @@ struct FuncCompilerT {
     // Returns: 1 = evaluated cleanly (out_val set), 0 = definitely impure (runtime var/call), -1 = needs ConstEval fallback.
     __device__ __noinline__ int try_eval_fast_const(uint32_t s, uint32_t e, int64_t& out_val) const {
         int64_t vst[24];
-        uint8_t ust[24];
+        // Keep the promoted type at each step. Widening to int64_t before
+        // folding can reverse a branch under -fno-strict-overflow, e.g.
+        // INT_MAX + 1 < 0. ConstEval wraps via unsigned arithmetic.
+        uint8_t vct[24];
         uint8_t ost[24];
-        vst[0] = 0; ust[0] = 0; ost[0] = 0;
         int vsp = 0, osp = 0;
         bool expect_val = true;
-        auto op_prec = [](uint8_t op) -> int {
-            if (op >= 200u) return 11;
-            switch (op) {
-                case TK_STAR: case TK_SLASH: case TK_PERCENT: return 10;
-                case TK_PLUS: case TK_MINUS:                  return 9;
-                case TK_SHL:  case TK_SHR:                    return 8;
-                case TK_LT: case TK_LE: case TK_GT: case TK_GE: return 7;
-                case TK_EQ: case TK_NE:                       return 6;
-                case TK_AMP:                                  return 5;
-                case TK_CARET:                                return 4;
-                case TK_PIPE:                                 return 3;
-                case TK_LAND:                                 return 2;
-                case TK_LOR:                                  return 1;
-                default: return 0;
-            }
-        };
         auto apply_top = [&]() -> bool {
             uint8_t op = ost[--osp];
-            if (op >= 200u) {
+            if (op >= 30) {
                 if (vsp < 1) return false;
-                if (op == 201u) vst[vsp - 1] = -vst[vsp - 1];
-                else if (op == 202u) vst[vsp - 1] = ~vst[vsp - 1];
-                else if (op == 203u) { vst[vsp - 1] = (vst[vsp - 1] == 0) ? 1 : 0; ust[vsp - 1] = 0; }
+                ConstEval::ce_apply_unary(op, vst[vsp - 1], vct[vsp - 1]);
                 return true;
             }
             if (vsp < 2) return false;
-            int64_t r = vst[--vsp]; uint8_t ru = ust[vsp];
-            int64_t l = vst[vsp - 1]; uint8_t lu = ust[vsp - 1];
-            uint8_t cu = lu | ru;
-            int64_t res = 0; uint8_t res_u = cu;
-            switch (op) {
-                case TK_PLUS:    res = l + r; break;
-                case TK_MINUS:   res = l - r; break;
-                case TK_STAR:    res = l * r; break;
-                case TK_SLASH:   if (r == 0) return false; res = cu ? (int64_t)((uint64_t)l / (uint64_t)r) : (l / r); break;
-                case TK_PERCENT: if (r == 0) return false; res = cu ? (int64_t)((uint64_t)l % (uint64_t)r) : (l % r); break;
-                case TK_SHL:     res = (int64_t)((uint64_t)l << ((uint64_t)r & 63u)); res_u = lu; break;
-                case TK_SHR:     res = lu ? (int64_t)((uint64_t)l >> ((uint64_t)r & 63u)) : (l >> ((uint64_t)r & 63u)); res_u = lu; break;
-                case TK_AMP:     res = l & r; break;
-                case TK_CARET:   res = l ^ r; break;
-                case TK_PIPE:    res = l | r; break;
-                case TK_EQ:      res = (l == r) ? 1 : 0; res_u = 0; break;
-                case TK_NE:      res = (l != r) ? 1 : 0; res_u = 0; break;
-                case TK_LT:      res = (cu ? ((uint64_t)l <  (uint64_t)r) : (l <  r)) ? 1 : 0; res_u = 0; break;
-                case TK_LE:      res = (cu ? ((uint64_t)l <= (uint64_t)r) : (l <= r)) ? 1 : 0; res_u = 0; break;
-                case TK_GT:      res = (cu ? ((uint64_t)l >  (uint64_t)r) : (l >  r)) ? 1 : 0; res_u = 0; break;
-                case TK_GE:      res = (cu ? ((uint64_t)l >= (uint64_t)r) : (l >= r)) ? 1 : 0; res_u = 0; break;
-                case TK_LAND:    res = (l != 0 && r != 0) ? 1 : 0; res_u = 0; break;
-                case TK_LOR:     res = (l != 0 || r != 0) ? 1 : 0; res_u = 0; break;
-                default: return false;
-            }
-            vst[vsp - 1] = res;
-            ust[vsp - 1] = res_u;
+            --vsp;
+            if ((op == 3 || op == 4) && !vst[vsp]) return false;
+            ConstEval::ce_apply_binary(op, vst[vsp - 1], vct[vsp - 1], vst[vsp], vct[vsp]);
             return true;
         };
         for (uint32_t p = s; p < e; p++) {
@@ -730,19 +701,19 @@ struct FuncCompilerT {
                 if (k == TK_INT) {
                     if (vsp >= 24) return -1;
                     vst[vsp] = (int64_t)__ldg(cur.vals + p);
-                    ust[vsp] = (__ldg(cur.ts->d_flags + p) & TF_UNSIGNED) ? 1u : 0u;
+                    vct[vsp] = ConstEval::ce_int_lit_ct((uint64_t)vst[vsp], __ldg(cur.ts->d_flags + p));
                     vsp++; expect_val = false;
                 } else if (k == TK_CHAR) {
                     if (vsp >= 24) return -1;
                     vst[vsp] = (int64_t)__ldg(cur.vals + p);
-                    ust[vsp] = 0u;
+                    vct[vsp] = (__ldg(cur.ts->d_flags + p) & TF_WIDE) && wchar_tid(*env) == TID_U32 ? 1 : 0;
                     vsp++; expect_val = false;
                 } else if (k == TK_LPAREN) {
                     if (osp >= 24) return -1;
                     ost[osp++] = 0u; // OP_LPAREN
                 } else if (k == TK_PLUS || k == TK_MINUS || k == TK_TILDE || k == TK_BANG) {
                     if (osp >= 24) return -1;
-                    ost[osp++] = (k == TK_PLUS) ? 200u : (k == TK_MINUS) ? 201u : (k == TK_TILDE) ? 202u : 203u;
+                    ost[osp++] = (k == TK_PLUS) ? 30 : (k == TK_MINUS) ? 31 : (k == TK_TILDE) ? 32 : 33;
                 } else if (k == TK_IDENT) {
                     uint64_t h = __ldg(cur.vals + p);
                     const char* nm = cur.src + __ldg(cur.offs + p);
@@ -753,11 +724,14 @@ struct FuncCompilerT {
                         if (lv.kind == 0 && lv.known_kind == 1) {
                             if (vsp >= 24) return -1;
                             vst[vsp] = lv.enum_val;
-                            ust[vsp] = env->types[lv.type_id].is_unsigned ? 1u : 0u;
+                            const TypeRec& t = env->types[lv.type_id];
+                            if (!ty_is_int(t)) return 0;
+                            vct[vsp] = t.size < 4 ? 0 : (t.size == 8 ? 2 : 0) + t.is_unsigned;
                             vsp++; expect_val = false;
                         } else if (lv.kind == 3) {
                             if (vsp >= 24) return -1;
-                            vst[vsp] = lv.enum_val; ust[vsp] = 0u;
+                            vst[vsp] = lv.enum_val;
+                            vct[vsp] = ConstEval::ce_enum_ct(vst[vsp]);
                             vsp++; expect_val = false;
                         } else if (lv.kind == 2) {
                             return -1; // local typedef (possible cast)
@@ -768,7 +742,8 @@ struct FuncCompilerT {
                         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
                         if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) {
                             if (vsp >= 24) return -1;
-                            vst[vsp] = env->syms[sid].val; ust[vsp] = 0u;
+                            vst[vsp] = env->syms[sid].val;
+                            vct[vsp] = ConstEval::ce_enum_ct(vst[vsp]);
                             vsp++; expect_val = false;
                         } else if (sid >= 0 && (env->syms[sid].kind == SYM_TYPEDEF ||
                                                 (env->syms[sid].kind == SYM_FUNC && env->syms[sid].is_inline_asm == 2))) {
@@ -789,13 +764,14 @@ struct FuncCompilerT {
                     if (osp == 0) return -1;
                     osp--; // pop OP_LPAREN
                 } else {
-                    int pr = op_prec(k);
+                    uint8_t bop = ConstEval::ce_binary_op(k);
+                    int pr = ConstEval::ce_prec(bop);
                     if (pr > 0) {
-                        while (osp > 0 && ost[osp - 1] != 0u && op_prec(ost[osp - 1]) >= pr) {
+                        while (osp > 0 && ost[osp - 1] != 0u && ConstEval::ce_prec(ost[osp - 1]) >= pr) {
                             if (!apply_top()) return -1;
                         }
                         if (osp >= 24) return -1;
-                        ost[osp++] = k;
+                        ost[osp++] = bop;
                         expect_val = true;
                     } else if (k == TK_ARROW || k == TK_DOT || k == TK_LBRACK || k == TK_LPAREN ||
                                k == TK_INC || k == TK_DEC || k == TK_COMMA ||
@@ -6363,18 +6339,15 @@ struct FuncCompilerT {
                             }
                             uint32_t re = cur.pos;
                             if (branch_depth == 0 && !ty_is_float(lt)) {
-                                int64_t rcv = 0;
-                                if (fast_imm) {
+                                int64_t rcv = r_iv;
+                                bool known = fast_imm;
+                                if (!known && !fast_loc) {
+                                    known = a.try_get_single_imm(rhs_ir_s, rcv) ||
+                                            (re - rs <= 48u && is_kernel_model() && is_range_const_bool(rs, re, rcv));
+                                }
+                                if (known) {
                                     sc->locals[li].known_kind = 1;
-                                    sc->locals[li].enum_val   = r_iv;
-                                    register_const_local((uint32_t)li);
-                                } else if (!fast_loc && a.try_get_single_imm(rhs_ir_s, rcv)) {
-                                    sc->locals[li].known_kind = 1;
-                                    sc->locals[li].enum_val   = rcv;
-                                    register_const_local((uint32_t)li);
-                                } else if (!fast_loc && (re - rs <= 48u) && is_kernel_model() && is_range_const_bool(rs, re, rcv)) {
-                                    sc->locals[li].known_kind = 1;
-                                    sc->locals[li].enum_val   = rcv;
+                                    sc->locals[li].enum_val = stored_const(lt, rcv);
                                     register_const_local((uint32_t)li);
                                 }
                             }

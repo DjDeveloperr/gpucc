@@ -52,6 +52,10 @@ qemu-aarch64-static "$tmp/mixed"
 "${target[@]}" -mgeneral-regs-only -c tests/aarch64/overflow.c -o "$tmp/overflow.o"
 aarch64-linux-gnu-gcc -O2 -static tests/aarch64/overflow-check.c "$tmp/overflow.o" -o "$tmp/overflow"
 qemu-aarch64-static "$tmp/overflow"
+"${target[@]}" -O2 -fno-PIE -mgeneral-regs-only -fno-strict-overflow \
+    -c tests/aarch64/wrap-conditions.c -o "$tmp/wrap-conditions.o"
+aarch64-linux-gnu-gcc -static "$tmp/wrap-conditions.o" -o "$tmp/wrap-conditions"
+qemu-aarch64-static "$tmp/wrap-conditions"
 "${target[@]}" -mgeneral-regs-only -falign-functions=8 -mbranch-protection=pac-ret \
     -fpatchable-function-entry=4,2 -fvisibility=hidden -c tests/aarch64/flags.c -o "$tmp/flags.o"
 aarch64-linux-gnu-readelf -n "$tmp/flags.o" | grep 'AArch64 feature: PAC'
