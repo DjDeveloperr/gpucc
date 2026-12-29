@@ -241,6 +241,44 @@ entry:
 .type entry STT_NOTYPE
 .size entry, .-entry
 SRC
+cat >mops.S <<'SRC'
+.arch_extension mops
+helper:
+    mrs x2, dczid_el0
+    tbz x2, 4, 1f
+    tst x3, #((1 << 14) - 1)
+    ret
+1:  dc zva, x0
+    ret
+.type helper, %function
+.size helper, .-helper
+.p2align (5)
+.global bulk
+bulk:
+    b helper
+    cpypwn [x4]!, [x5]!, x6!
+    cpymwn [x4]!, [x5]!, x6!
+    cpyewn [x4]!, [x5]!, x6!
+    cpyp [x12]!, [x3]!, x7!
+    cpym [x12]!, [x3]!, x7!
+    cpye [x12]!, [x3]!, x7!
+    setp [x0]!, x1!, x2
+    setm [x0]!, x1!, x2
+    sete [x0]!, x1!, x2
+    setpt [x3]!, x4!, xzr
+    setmt [x3]!, x4!, xzr
+    setet [x3]!, x4!, xzr
+    ret
+.type bulk, %function
+.size bulk, .-bulk
+.global strong
+.set strong, bulk
+.weak fallback
+.set fallback, strong
+later:
+    b later
+.arch_extension nomops
+SRC
 cat >address.S <<'SRC'
 .macro page_load dst:req, sym:req, tmp=
     .ifb \tmp
@@ -302,7 +340,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -422,7 +460,13 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in 'adrp w0, target' 'adrp sp, target' 'adrp x4, .Llocal' 'adrp x0, 5f' \
+for stmt in 'cpyp [x0]!, [x1]!, x2!' '.arch_extension mops; cpyp [x0], [x1]!, x2!' \
+            '.arch_extension mops; setp [x0]!, x0!, x1' '.arch_extension mops; cpym [x0]!, [x1]!, x1!' \
+            '.arch_extension mops; cpyewn [x0]!, [x0]!, x2!' '.arch_extension mops; setp [x0]!, x2!, x0' \
+            '.arch_extension mops; setmt [x0]!, w1!, x2' '.arch_extension mops; sete [xzr]!, x1!, x2' \
+            '.arch_extension mops; .arch_extension nomops; sete [x0]!, x1!, x2' \
+            'mrs w0, dczid_el0' 'dc zva, w1' 'tst x0, #((1 << 14) - 1' \
+            'adrp w0, target' 'adrp sp, target' 'adrp x4, .Llocal' 'adrp x0, 5f' \
             'adrp x0, sym+8' 'ldr x0,[x0,:lo12:slot]!' 'ldr x0,[x0,:got_lo12:slot]' \
             'ldp w1,w2,[x3,:lo12:slot]' 'ldur x1,[x2,:lo12:slot]' 'str x1,[x2,:lo12:]' \
             'sub x0,x0,:lo12:slot' 'add xzr,x0,:lo12:slot' 'add x0,x1,:lo12:.Llocal' \

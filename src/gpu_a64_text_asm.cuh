@@ -87,6 +87,7 @@ struct Symbol {
     unsigned value, size, index;
     unsigned alias_of;
     bool global, declared, defined, function, constant, sized, weak, export_label;
+    bool named_label, alias;
 };
 struct Export {
     unsigned label, target, offset, size;
@@ -227,7 +228,7 @@ struct Plan {
     Macro macros[max_macros];
     struct Alias { char name[64]; Reg reg; } aliases[64];
     Expansion frames[max_depth];
-    bool crc;
+    bool crc, mops;
     // This plan has one instruction stream. When it is pushed into a
     // named section, the default .text remains an empty ELF section.
     char rela_name[133];
@@ -256,12 +257,11 @@ struct Plan {
         return &s;
     }
     __device__ bool resolve() {
-        // A .weak declaration must be completed by a direct function alias.
+        // .set aliases inherit the final size of the defining function.
         for (unsigned i=0; i<nsym; ++i) {
             auto& s=symbols[i];
-            if (!s.weak) continue;
-            if (!s.defined) return false;
-            s.size=symbols[s.alias_of].size;
+            if (s.weak && !s.alias) return false;
+            if (s.alias) s.size=symbols[s.alias_of].size;
         }
         for (unsigned i=0; i<nfix; ++i) {
             auto& f=fix[i];
@@ -272,6 +272,7 @@ struct Plan {
                 if (!f.relocation) return false;
                 ++nrel;
             } else {
+                if (!f.width) return false;
                 int delta=int(s.value/4)-int(f.pc);
                 int limit=1<<(f.width-1);
                 if (!s.defined || delta < -limit || delta>=limit) return false;
@@ -338,6 +339,12 @@ struct Parser : Cursor {
     __device__ bool mask_value(uint64_t& v, unsigned width) {
         take('#');
         bool neg=take('-'), invert=!neg && take('~');
+        // A page mask frequently groups the entire difference.
+        bool wrapped=false;
+        if (!neg && !invert) {
+            Cursor probe=*this;
+            if (probe.take('(') && probe.take('(')) wrapped=take('(');
+        }
         if (!value(v)) return false;
         if (neg) v=0-v;
         if (invert) v=~v;
@@ -346,6 +353,7 @@ struct Parser : Cursor {
             if (!integer(rhs)) return false;
             v-=rhs;
         }
+        if (wrapped && !take(')')) return false;
         if (width==32) {
             if ((v>>32)!=0 && (v>>32)!=0xffffffffu) return false;
             v=uint32_t(v);
@@ -364,7 +372,7 @@ struct Parser : Cursor {
         }
         auto* s=a.symbol(target,!back,back);
         if (!s || a.nfix==max_fixups) return false;
-        if (!target.local() && !target.numeric()) s->global=true;
+        if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : 0; // CALL26 or JUMP26
         a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),width,a.line,type};
         return a.emit(op);
@@ -376,7 +384,7 @@ struct Parser : Cursor {
         Token name=token();
         if (name.numeric() || name.local() || a.nfix==max_fixups) return false;
         auto* s=a.symbol(name,true);
-        if (!s || s->constant) return false;
+        if (!s || s->constant || (s->defined && !s->global)) return false;
         s->global=true;
         a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type};
         return a.emit(op);
@@ -625,9 +633,38 @@ struct Parser : Cursor {
         unsigned bits=(unsigned(inv || neg)<<30)|(unsigned(inc || neg)<<10);
         return a.emit(d.sf()|0x1a800000|bits|(m.id<<16)|(cond<<12)|(n.id<<5)|d.id);
     }
+    __device__ bool memory_operation(Token op, bool copy) {
+        unsigned stage=op.s[3]=='p' ? 0 : op.s[3]=='m' ? 1 : op.s[3]=='e' ? 2 : 3;
+        if (stage==3) return false;
+        Token mode{op.s+4,op.n-4};
+        Reg dest,src,count;
+        if (!take('[') || !reg(dest,64) || dest.zero() || !take(']') ||
+            !take('!') || !take(',')) return false;
+        unsigned bits;
+        if (copy) {
+            if (mode.n && !mode.is("wn")) return false;
+            if (!take('[') || !reg(src,64) || src.zero() || !take(']') || !take('!') ||
+                !take(',') || !reg(count,64) || !take('!')) return false;
+            bits=0x1d000400|(stage<<22)|(mode.n ? 0x4000 : 0);
+        } else {
+            if (mode.n && !mode.is("t")) return false;
+            if (!reg(count,64) || !take('!') || !take(',') || !reg(src,64)) return false;
+            bits=0x19c00400|(stage<<14)|(mode.n ? 0x1000 : 0);
+        }
+        return dest.id!=src.id && dest.id!=count.id && src.id!=count.id &&
+               a.emit(bits|(src.id<<16)|(count.id<<5)|dest.id);
+    }
     __device__ bool instruction(Token op) {
         Reg d,n,m;
         unsigned imm;
+        if (a.mops && op.n>=4) {
+            if (dev_streq_cstr(op.s,3,"cpy")) return memory_operation(op,true);
+            if (dev_streq_cstr(op.s,3,"set")) return memory_operation(op,false);
+        }
+        if (op.is("mrs"))
+            return reg(d,64) && take(',') && word("dczid_el0") && a.emit(0xd53b00e0|d.id);
+        if (op.is("dc"))
+            return word("zva") && take(',') && reg(d,64) && a.emit(0xd50b7420|d.id);
         if (op.is("nop")) return a.emit(0xd503201f);
         if (op.is("yield")) return a.emit(0xd503203f);
         if (op.is("wfe")) return a.emit(0xd503205f);
@@ -670,7 +707,7 @@ struct Parser : Cursor {
         if (op.is("cbz") || op.is("cbnz"))
             return reg(d) && take(',') && branch(d.sf()|0x34000000|(op.n==4 ? 1<<24 : 0)|d.id,19);
         if (op.is("tbz") || op.is("tbnz"))
-            return reg(d) && take(',') && immediate(imm) && imm<d.bits && take(',') &&
+            return reg(d) && take(',') && immediate(imm,true) && imm<d.bits && take(',') &&
                    branch(0x36000000|(op.n==4 ? 1<<24 : 0)|((imm&32)<<26)|((imm&31)<<19)|d.id,14);
         if (op.n>=3 && (dev_streq_cstr(op.s,2,"ld") || dev_streq_cstr(op.s,2,"st")))
             return memory(op);
@@ -748,8 +785,13 @@ struct Parser : Cursor {
             if (name.n>1 && name.s[0]=='0') return false;
             for (unsigned i=0; i<name.n; ++i) if (!is_digit_ch(name.s[i])) return false;
         }
-        auto* s=a.symbol(name,name.local() || name.numeric());
-        if (!s || s->weak || s->defined || (!s->declared && !name.local() && !name.numeric())) return false;
+        auto* s=a.symbol(name,true);
+        if (!s || s->weak || s->defined) return false;
+        if (!name.local() && !name.numeric()) {
+            if (!s->declared && a.nexport) return false;
+            s->named_label=true;
+            s->global=s->declared;
+        }
         s->value=4*a.count;
         s->defined=true;
         return true;
@@ -791,10 +833,16 @@ struct Parser : Cursor {
             p+=4;
             return !take(',') || (take('%') && word("progbits"));
         }
+        if (op.is(".arch_extension")) {
+            if (word("mops")) a.mops=true;
+            else if (word("nomops")) a.mops=false;
+            else return false;
+            return true;
+        }
         if (op.is(".arch") || op.is(".cpu")) {
             if (op.is(".arch") ? !(word("armv8") && take('-') && word("a")) : !word("generic"))
                 return false;
-            a.crc=false;
+            a.crc=a.mops=false;
             while (take('+')) {
                 if (word("crc")) a.crc=true;
                 else if (!word("crypto")) return false;
@@ -803,7 +851,8 @@ struct Parser : Cursor {
         }
         if (op.is(".balign") || op.is(".p2align") || op.is(".align")) {
             unsigned align;
-            if (!integer(align)) return false;
+            bool paren=take('(');
+            if (!integer(align) || (paren && !take(')'))) return false;
             if (!op.is(".balign")) {
                 if (align>12) return false;
                 align=1u<<align;
@@ -830,10 +879,12 @@ struct Parser : Cursor {
             auto* s=a.symbol(name,name.local());
             if (!s || !take(',')) return false;
             if (!name.local()) {
-                if (!op.is(".set") || !s->weak || s->defined) return false;
+                if (!op.is(".set") || !s->declared || s->defined) return false;
                 auto* target=a.symbol(token(),false);
-                if (!target || !target->defined || !target->function || target->weak) return false;
-                s->alias_of=unsigned(target-a.symbols);
+                if (!target || !target->global || !target->defined || !target->function || target->weak)
+                    return false;
+                s->alias=true;
+                s->alias_of=target->alias ? target->alias_of : unsigned(target-a.symbols);
                 s->value=target->value;
                 s->defined=s->function=true;
                 return true;
@@ -852,7 +903,7 @@ struct Parser : Cursor {
             return true;
         }
         auto* s=a.symbol(name,false);
-        if (!s || !s->global || s->weak) return false;
+        if (!s || (!s->global && !s->named_label) || s->weak || s->alias) return false;
         if (op.is(".type")) {
             take(',');
             if (word("STT_NOTYPE")) return !s->function;
@@ -1076,9 +1127,12 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         exprela=names.add(".rela.export_symbol");
         data_mapping=names.add("$d");
     }
+    unsigned first_local=names.count;
+    for (unsigned i=0; i<a.nsym; ++i)
+        if (a.symbols[i].named_label && !a.symbols[i].global) names.add(a.symbols[i].name);
     unsigned first_export=names.count;
     for (unsigned i=0; i<a.nexport; ++i) names.add(a.symbols[a.exports[i].label].name);
-    unsigned nlocal=a.nexport ? 3+a.nexport : 2;
+    unsigned nlocal=(a.nexport ? 3+a.nexport : 2)+(first_export-first_local);
     unsigned first_global=names.count, nsyms=nlocal;
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
@@ -1112,9 +1166,20 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     }
     sec[symidx]={names.offset[sym],2,0,0,symoff,symsize,1,nlocal,8,sizeof(Elf64_Sym_Dev)};
     auto* tab=(Elf64_Sym_Dev*)(dst+symoff);
-    tab[1]={names.offset[mapping],0,0,codeidx,0,0};
+    // LLVM inserts $x when the first instruction is encountered.
+    unsigned local=1;
+    bool mapped=false;
+    for (unsigned i=0; i<a.nsym; ++i) {
+        auto& s=a.symbols[i];
+        if (!s.named_label || s.global) continue;
+        if (s.value && !mapped) {
+            tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
+            mapped=true;
+        }
+        tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,codeidx,s.value,s.size};
+    }
+    if (!mapped) tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
     // The first export label precedes the section's single $d mapping symbol.
-    unsigned local=2;
     auto* exprel=(Elf64_Rela_Dev*)(dst+expreloff);
     for (unsigned i=0; i<a.nexport; ++i) {
         auto& rec=a.exports[i];
