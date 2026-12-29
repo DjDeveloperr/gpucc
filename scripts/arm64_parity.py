@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import concurrent.futures
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -14,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+from typing import Optional
 
 
 def digest(data):
@@ -670,21 +672,32 @@ def assembly_error(row, assembly, cwd, args):
     return None
 
 
-def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
-    folder = root / str(row['id'])
-    source = folder / Path(row['file']).name
-    ref = (folder / 'reference.o').read_bytes()
-    if digest(ref) != row['reference_sha256'] or not is_arm_object(ref):
-        return dict(row, status='capture-changed')
-    preprocessed = source.read_bytes()
-    if digest(preprocessed) != row['input_sha256']:
-        return dict(row, status='capture-changed')
-    if not row['file'].endswith('.S'):
-        preprocessed = None
-    # .incbin paths are relative to the original build directory. Do
-    # not resolve binary inputs against the comparison process's cwd.
-    if entry is None and preprocessed is not None:
+@dataclass
+class Replay:
+    row: dict
+    compiler: list
+    source: Path
+    flags: list
+    cwd: Optional[Path]
+    args: Optional[list]
+
+    def changed(self, assembly):
+        if self.cwd is None:
+            return None
+        path = self.cwd / self.source
+        if not path.is_file() or digest(path.read_bytes()) != self.row['source_sha256']:
+            return 'source changed'
+        if assembly is not None:
+            return assembly_error(self.row, assembly, self.cwd, self.args)
+        return None
+
+
+def plan_replay(row, root, compiler, entry):
+    """Schedule compatible commands without buffering entire captures in RAM."""
+    source = root / str(row['id']) / Path(row['file']).name
+    if entry is None and row['file'].endswith('.S'):
         return dict(row, status='unsupported-command', error='assembly requires --source-db')
+    args = None
     cwd = None
     flags = row['flags']
     if entry is not None:
@@ -705,47 +718,77 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
             flags = flags + source_flags(args) + maps
         except ValueError as error:
             return dict(row, status='unsupported-command', error=str(error))
-        source_hash = digest((cwd / source).read_bytes())
-        if row.get('captured_source_sha256', source_hash) != source_hash:
-            return dict(row, status='capture-changed')
-        if preprocessed is not None and (error := assembly_error(row, preprocessed, cwd, args)):
-            return dict(row, status='capture-changed', error=error)
-        row = dict(row, source_sha256=source_hash,
-                   diagnostics=[a for a in flags if is_diagnostic(a)],
+        row = dict(row, diagnostics=[a for a in flags if is_diagnostic(a)],
                    unreplayed_flags=unreplayed_flags(args),
                    unreplayed_errors=unreplayed_errors(args),
                    unreplayed_warnings=unreplayed_warnings(args))
-    first = None
-    for i in range(repeat):
-        # A new output path per invocation makes stale success impossible.
-        output = work / f"{row['id']}-{i}.o"
-        cmd = [*compiler, '--target=aarch64-linux-gnu', *flags,
-               '-c', str(source), '-o', str(output)]
-        result = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=90)
-        if result.returncode or not output.is_file():
-            log = plain_diagnostics(result.stderr + result.stdout)
-            if (result.returncode < 0 or 'cuda error' in log.lower()
-                    or (result.returncode and not log.strip()) or 'cannot connect to daemon' in log):
-                raise RuntimeError(f"GPU failure on {source}: {log[-1024:]}")
-            return dict(row, status='rejected' if first is None else 'unstable',
-                        exit=result.returncode, error=log[:1024])
-        if entry is not None and digest((cwd / source).read_bytes()) != source_hash:
+    return Replay(row, compiler, source, flags, cwd, args)
+
+
+def load_replay(unit, root):
+    row = unit.row
+    folder = root / str(row['id'])
+    ref = (folder / 'reference.o').read_bytes()
+    if digest(ref) != row['reference_sha256'] or not is_arm_object(ref):
+        return dict(row, status='capture-changed')
+    pp = (folder / Path(row['file']).name).read_bytes()
+    if digest(pp) != row['input_sha256']:
+        return dict(row, status='capture-changed')
+    assembly = pp if row['file'].endswith('.S') else None
+    if unit.cwd is not None:
+        path = unit.cwd / unit.source
+        if not path.is_file():
+            return dict(row, status='source-unavailable')
+        source_hash = digest(path.read_bytes())
+        if row.get('captured_source_sha256', source_hash) != source_hash:
             return dict(row, status='capture-changed')
-        if preprocessed is not None and (error := assembly_error(row, preprocessed, cwd, args)):
+        row['source_sha256'] = source_hash
+        if assembly is not None and (error := assembly_error(row, assembly, unit.cwd, unit.args)):
             return dict(row, status='capture-changed', error=error)
-        if i == 0 and result.stderr:
-            warnings = [line for line in plain_diagnostics(result.stderr).splitlines()
-                        if line.startswith('gpucc: AArch64: warning:')]
-            if warnings:
-                row = dict(row, warning_count=len(warnings), warnings=warnings[:16])
-        data = output.read_bytes()
-        output.unlink()
-        if not is_arm_object(data):
-            return dict(row, status='invalid-output')
-        if first is None:
-            first = data
-        elif data != first:
-            return dict(row, status='unstable', first=digest(first), second=digest(data))
+    return ref, assembly
+
+
+def split_defines(flags):
+    """Only an ordered suffix of object-like -D options may vary across inputs."""
+    shared, defines = [], []
+    it = iter(flags)
+    for arg in it:
+        if arg in ('-I', '-isystem', '-include', '-imacros', '-mllvm'):
+            shared.extend((arg, next(it)))
+        elif arg.startswith('-D'):
+            value = next(it) if arg == '-D' else arg[2:]
+            name = value.partition('=')[0]
+            if name == '__KERNEL__' or not re.fullmatch(r'[a-zA-Z_][a-zA-Z_0-9]*', name):
+                # __KERNEL__ also configures the VFS and language defaults.
+                shared.extend('-D' + d for d in defines)
+                shared.append('-D' + value)
+                defines.clear()
+            else:
+                defines.append(value)
+        else:
+            shared.append(arg)
+    return tuple(shared), defines
+
+
+def batch_command(units):
+    first = units[0]
+    shared, _ = split_defines(first.flags)
+    defines = [split_defines(unit.flags)[1] for unit in units]
+    common = 0
+    for values in zip(*defines):
+        if len(set(values)) != 1:
+            break
+        common += 1
+    # Preserve repeated definitions and the order of overrides. Forced headers
+    # see both the common prefix and each input's own definitions.
+    flags = [*shared, *('-D' + value for value in defines[0][:common])]
+    for index, values in enumerate(defines):
+        flags.extend(f'--input-define={index}:{value}' for value in values[common:])
+    return [*first.compiler, '--target=aarch64-linux-gnu', *flags, '--batch-size', str(len(units)),
+            '-c', *(str(unit.source) for unit in units)]
+
+
+def finish_candidate(row, ref, first, repeat, objects):
     if objects is not None:
         with (objects / f"{row['id']}.o").open('xb') as out:
             out.write(first)
@@ -753,6 +796,135 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
                 candidate_sha256=digest(first), reference_bytes=len(ref),
                 candidate_bytes=len(first), runs=repeat,
                 payloads=payload_diff(ref, first), symbols=symbol_diff(ref, first))
+
+
+def compare_group(group, root, work, repeat, objects):
+    units, refs, assemblies = [], [], []
+    for unit in group:
+        loaded = load_replay(unit, root)
+        if isinstance(loaded, dict):
+            yield loaded
+            continue
+        ref, assembly = loaded
+        units.append(unit)
+        refs.append(ref)
+        assemblies.append(assembly)
+    if not units:
+        return
+    head = units[0]
+    ids = [unit.row['id'] for unit in units]
+    batched = len(units) > 1
+    if batched:
+        cmd = batch_command(units)
+        for index, unit in enumerate(units):
+            unit.row.update(batch_ids=ids, batch_index=index)
+    else:
+        cmd = [*head.compiler, '--target=aarch64-linux-gnu', *head.flags, '-c', str(head.source)]
+    first = [None] * len(units)
+    failed = {}
+    for i in range(repeat):
+        # Isolate every invocation so earlier runs cannot supply missing files.
+        dest = work / f'{ids[0]}-{i}'
+        if batched:
+            dest.mkdir()
+            outputs = [dest / (unit.source.stem + '.o') for unit in units]
+            output_args = ['--outdir', str(dest)]
+        else:
+            outputs = [dest.with_suffix('.o')]
+            output_args = ['-o', str(outputs[0])]
+        result = subprocess.run(cmd + output_args, cwd=head.cwd, capture_output=True, timeout=90)
+        log = plain_diagnostics(result.stderr + result.stdout)
+        # A daemon or wrapper can return success even after a CUDA fault.
+        fault = re.search(r'cuda[ _]?(?:driver )?error|unspecified launch failure', log, re.I)
+        if (fault or result.returncode < 0 or (result.returncode and not log.strip())
+                or 'cannot connect to daemon' in log):
+            details = log[fault.start():fault.start() + 1024] if fault else log[-1024:]
+            raise RuntimeError(f"GPU failure on inputs {ids} (exit {result.returncode}): {details}")
+        if result.returncode:
+            # A batch rejection is not proof that any particular member failed.
+            status = 'unstable' if i else 'batch-rejected' if batched else 'rejected'
+            for unit in units:
+                yield dict(unit.row, status=status, exit=result.returncode, error=log[:1024])
+            return
+        for unit, assembly in zip(units, assemblies):
+            if error := unit.changed(assembly):
+                # Results of a shared invocation cannot survive an input race.
+                for member in units:
+                    yield dict(member.row, status='capture-changed', error=error)
+                return
+        if i == 0 and result.stderr:
+            warnings = [line for line in plain_diagnostics(result.stderr).splitlines()
+                        if line.startswith('gpucc: AArch64: warning:')]
+            if warnings:
+                prefix = 'batch_' if batched else ''
+                for unit in units:
+                    unit.row[prefix + 'warning_count'] = len(warnings)
+                    unit.row[prefix + 'warnings'] = warnings[:16]
+        for j, (unit, output) in enumerate(zip(units, outputs)):
+            if j in failed:
+                continue
+            if not output.is_file():
+                failed[j] = dict(unit.row, status='unstable' if i else 'rejected',
+                                 exit=0, error=f'missing {output.name}')
+                continue
+            data = output.read_bytes()
+            output.unlink()
+            if not is_arm_object(data):
+                failed[j] = dict(unit.row, status='invalid-output')
+            elif i == 0:
+                first[j] = data
+            elif data != first[j]:
+                failed[j] = dict(unit.row, status='unstable', first=digest(first[j]), second=digest(data))
+        if len(failed) == len(units):
+            break
+    for j, unit in enumerate(units):
+        yield failed[j] if j in failed else finish_candidate(unit.row, refs[j], first[j], repeat, objects)
+
+
+def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
+    unit = plan_replay(row, root, compiler, entry)
+    if isinstance(unit, dict):
+        return unit
+    return next(compare_group([unit], root, work, repeat, objects))
+
+
+def compare_rows(rows, root, compiler, work, options, db, selected, objects, batch_size):
+    pending = {}
+    for row in sorted(rows, key=lambda r: r.get('size', -1)):
+        if row['status'] != 'ready':
+            yield row
+            continue
+        row['mode'] = 'source' if db is not None else 'preprocessed'
+        if ((selected and row['id'] not in selected) or
+                (options.max_bytes is not None and row['size'] > options.max_bytes)):
+            yield dict(row, status='not-run')
+            continue
+        invocation = compiler
+        if getattr(options, 'match_elf', False):
+            layout, ident = elf_profile(row)
+            invocation = compiler + [f'--elf-layout={layout}', f'--elf-ident={ident}']
+            row = dict(row, elf_layout=layout, elf_ident=ident)
+        entry = db[row['id']] if db is not None else None
+        if batch_size == 1 or not row['file'].endswith('.c'):
+            yield compare_one(row, root, invocation, work, options.repeat, entry, objects)
+            continue
+        unit = plan_replay(row, root, invocation, entry)
+        if isinstance(unit, dict):
+            yield unit
+            continue
+        key = (unit.cwd, row['compiler'], row.get('version'), tuple(invocation), split_defines(unit.flags)[0])
+        group = pending.setdefault(key, [])
+        # Avoid aliasing VFS inputs and gpucc's duplicate-stem output numbering.
+        if any(other.source.stem == unit.source.stem or
+               (unit.cwd / unit.source).samefile(unit.cwd / other.source) for other in group):
+            yield from compare_group(group, root, work, options.repeat, objects)
+            group.clear()
+        group.append(unit)
+        if len(group) == batch_size:
+            yield from compare_group(group, root, work, options.repeat, objects)
+            del pending[key]
+    for group in pending.values():
+        yield from compare_group(group, root, work, options.repeat, objects)
 
 
 def check(options):
@@ -778,6 +950,9 @@ def check(options):
         raise ValueError('invalid capture status')
     source_db = getattr(options, 'source_db', None)
     db = json.loads(source_db.read_text()) if source_db else None
+    batch_size = getattr(options, 'source_batch_size', 1)
+    if batch_size < 1 or (batch_size > 1 and db is None):
+        raise ValueError('--source-batch-size must be positive and batching requires --source-db')
     if db is not None and len(db) != len(rows):
         raise ValueError('source database size differs from capture')
     selected = set(getattr(options, 'ids', None) or [])
@@ -787,20 +962,7 @@ def check(options):
     if objects is not None:
         objects.mkdir()
     with tempfile.TemporaryDirectory() as tmp, options.report.open('x') as out:
-        for row in sorted(rows, key=lambda r: r.get('size', -1)):
-            if row['status'] == 'ready':
-                row['mode'] = 'source' if db is not None else 'preprocessed'
-                if ((selected and row['id'] not in selected) or
-                        (options.max_bytes is not None and row['size'] > options.max_bytes)):
-                    row = dict(row, status='not-run')
-                else:
-                    invocation = compiler
-                    if getattr(options, 'match_elf', False):
-                        layout, ident = elf_profile(row)
-                        invocation = compiler + [f'--elf-layout={layout}', f'--elf-ident={ident}']
-                        row = dict(row, elf_layout=layout, elf_ident=ident)
-                    row = compare_one(row, root, invocation, Path(tmp), options.repeat,
-                                      db[row['id']] if db is not None else None, objects)
+        for row in compare_rows(rows, root, compiler, Path(tmp), options, db, selected, objects, batch_size):
             row['driver_sha256'] = driver_hash
             row['daemon'] = bool(options.socket)
             print(json.dumps(row), file=out, flush=True)
@@ -848,6 +1010,8 @@ if __name__ == '__main__':
     run.add_argument('--repeat', type=int, default=2)
     run.add_argument('--max-bytes', type=int, help='record larger inputs as not-run')
     run.add_argument('--source-db', type=Path, help='run gpucc on original sources in a trusted build tree')
+    run.add_argument('--source-batch-size', type=int, default=1, metavar='N',
+                     help='compile up to N compatible original C files together per invocation')
     run.add_argument('--ids', nargs='+', type=int, help='test these database indices and mark other inputs not-run')
     run.add_argument('--objects', type=Path, help='retain repeat-consistent GPU objects by database index in a new directory')
     run.set_defaults(func=check)
