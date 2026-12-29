@@ -5,6 +5,7 @@
 #include "gpu_a64_predicate.cuh"
 #include "gpu_a64_lookup.cuh"
 #include "gpu_a64_fields.cuh"
+#include "gpu_a64_zero_return.cuh"
 
 // Select short, frameless integer expressions after register allocation.
 // Value IDs describe the low 32 bits. Track zero-extension separately:
@@ -168,6 +169,12 @@ struct A64Leaf {
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                        const IrOp* ops, unsigned n) {
+        if ((env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_GNU | CF_A64_COFF))) {
+            if (unsigned word=a64_zero_return::select(env,ft,ops,n)) {
+                code[count++]=word;
+                return true;
+            }
+        }
         if (n==1 && ops[0].op==IR_A64_MEMBERSHIP) {
             count=a64_predicate::select(ops[0].imm,code);
             return true;

@@ -9,6 +9,11 @@ cp tests/aarch64/{count,export-count}.c "$tmp/"
 cp "$tmp/export-count.c" "$tmp/patched.c"
 # Two local tables share .rodata. The second needs a nonzero addend,
 # and two different reductions refer to it across patch sites.
+cat >"$tmp/zero-leaf.c" <<'SRC'
+int available(void *opaque) { return 0; }
+_Bool valid(const unsigned *p, const void *q) { return 0; }
+int mask(const char *a, const char *b, unsigned start, unsigned end) { return 0; }
+SRC
 cat >"$tmp/literal.c" <<'SRC'
 const char *label(void) { return "build identifier"; }
 SRC
@@ -163,6 +168,9 @@ with (root/'dense.c').open('w') as f:
         print('};', file=f)
 db = []
 for stem, command in [
+    ('zero-leaf', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
+                   '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
+                   '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('literal', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                  '-fno-PIE', '-mgeneral-regs-only', '-mbranch-protection=pac-ret',
                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
