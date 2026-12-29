@@ -88,3 +88,26 @@ runtime tests. The directory must be new. Each file is named by database
 index, such as `52.o`. Only valid AArch64 candidates identical across the
 requested runs are retained. This includes candidates marked `different`.
 Check the report and the candidate hash before using an object.
+
+## Capturing builds that use ccache
+
+If the reference build uses ccache with a nonempty `base_dir`, pass the same
+absolute directory to `capture --ccache-base-dir DIR`. The original command
+hash is retained. The capture also hashes the effective command after
+rewriting absolute source and include paths under that directory relative
+to the working directory. This affects `__FILE__` and strings in kernel
+diagnostic tables. Source mode repeats the transformation and maps gpucc's
+absolute VFS paths to the same relative spellings.
+
+Use this setting for databases with a consistent base directory. The
+checker does not reproduce every wrapper transformation. Verify the spelling
+by recompiling representative reference objects in a separate output path
+and comparing them to the originals before interpreting a difference.
+
+Add `--verify-reference` to `capture` to recompile each eligible C file
+twice with the recorded reference compiler. Each attempt writes to a
+fresh temporary path with dependency generation disabled. The manifest
+keeps the original object as the baseline and records both hashes in
+`reference_control`. A reference that fails to compile, changes across
+runs or consistently differs from the baseline prevents acceptance.
+The GPU comparison still runs so its own stability remains visible.

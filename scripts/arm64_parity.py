@@ -5,6 +5,7 @@ from collections import Counter
 import concurrent.futures
 import hashlib
 import json
+import os
 from pathlib import Path
 import shlex
 import struct
@@ -69,7 +70,7 @@ def command(entry):
     return args
 
 
-def preprocess_args(args):
+def input_args(args):
     # Preserve the build's preprocessor, target, optimization macros and include
     # order. Don't let the original dependency or object paths receive writes.
     it = iter(args)
@@ -83,7 +84,25 @@ def preprocess_args(args):
             raise ValueError(f'unhandled output or response argument {arg}')
         else:
             result.append(arg)
-    return result + ['-E', '-P', '-o', '-']
+    return result
+
+
+def preprocess_args(args):
+    return input_args(args) + ['-E', '-P', '-o', '-']
+
+
+def reference_control(args, cwd, reference):
+    """Run the original compiler twice, never writing to the build tree."""
+    hashes = []
+    with tempfile.TemporaryDirectory() as tmp:
+        inputs = input_args(args)
+        for run in range(2):
+            output = Path(tmp) / f'control-{run}.o'
+            subprocess.run([*inputs, '-c', '-o', str(output)], cwd=cwd, capture_output=True, check=True)
+            hashes.append(digest(output.read_bytes()))
+    status = ('unstable' if hashes[0] != hashes[1] else
+              'same' if hashes[0] == reference else 'different')
+    return dict(status=status, hashes=hashes)
 
 
 def target_flags(args):
@@ -135,7 +154,48 @@ def unreplayed_flags(args):
     return missing
 
 
-def capture_one(item, root, versions):
+def relative_inputs(args, cwd, source, base):
+    """Reproduce ccache base_dir path spelling for source and header inputs."""
+    if not base:
+        return args, source, []
+    base = Path(base)
+    if not base.is_absolute() or not cwd.is_absolute():
+        raise ValueError('ccache base and working directory must be absolute')
+    maps = {}
+
+    def rewrite(name):
+        path = Path(name)
+        if not path.is_absolute() or not path.is_relative_to(base):
+            return name
+        rel = os.path.relpath(path, cwd)
+        if rel.startswith(('-', '@')):
+            rel = './' + rel
+        # gpucc's VFS uses absolute keys even for relative includes.
+        # Translate only macro spellings, leaving the actual keys intact.
+        parent = path if path.is_dir() else path.parent
+        prefix = os.path.relpath(parent, cwd)
+        maps[str(parent).rstrip('/') + '/'] = '' if prefix == '.' else prefix + '/'
+        return rel
+
+    result = [args[0]]
+    it = iter(args[1:])
+    for arg in it:
+        if arg in ('-include', '-imacros', '-I', '-isystem', '-iquote', '-idirafter'):
+            result.extend((arg, rewrite(next(it))))
+        elif arg in ('-o', '-MF', '-MQ', '-MT', '-D', '-U', '-mllvm'):
+            result.extend((arg, next(it)))
+        elif arg == source:
+            result.append(rewrite(arg))
+        elif arg.startswith(('-I/', '-isystem/')):
+            index = arg.index('/')
+            result.append(arg[:index] + rewrite(arg[index:]))
+        else:
+            result.append(arg)
+    source = rewrite(source)
+    return result, source, [f'-fmacro-prefix-map={key}={maps[key]}' for key in sorted(maps, key=len)]
+
+
+def capture_one(item, root, versions, base=None, verify=False):
     i, entry = item
     args = command(entry)
     cwd = Path(entry['directory'])
@@ -157,6 +217,16 @@ def capture_one(item, root, versions):
     if not name.endswith('.c'):
         return dict(row, status='unsupported-language')
     try:
+        if base:
+            args, _, _ = relative_inputs(args, cwd, name, base)
+            row['ccache_base_dir'] = str(base)
+            row['effective_sha256'] = digest(json.dumps(args).encode())
+        if verify:
+            try:
+                row['reference_control'] = reference_control(args, cwd, row['reference_sha256'])
+            except (OSError, subprocess.CalledProcessError) as error:
+                msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
+                row['reference_control'] = dict(status='failed', error=msg[:1024])
         pp = subprocess.run(preprocess_args(args), cwd=cwd, capture_output=True, check=True)
     except (ValueError, StopIteration, OSError, subprocess.CalledProcessError) as error:
         msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
@@ -185,7 +255,9 @@ def capture(options):
     root.mkdir(parents=True)
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool, (root / 'manifest.jsonl').open('x') as out:
         counts = Counter()
-        for row in pool.map(lambda item: capture_one(item, root, versions), enumerate(db)):
+        def process(item):
+            return capture_one(item, root, versions, options.ccache_base_dir, options.verify_reference)
+        for row in pool.map(process, enumerate(db)):
             print(json.dumps(row), file=out, flush=True)
             counts[row['status']] += 1
     (root / 'count').write_text(str(len(db)))
@@ -228,13 +300,16 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
                 or target_flags(args) != flags):
             return dict(row, status='capture-changed')
         cwd = Path(entry['directory']).resolve()
-        source = Path(row['file'])
+        args, source, maps = relative_inputs(args, cwd, row['file'], row.get('ccache_base_dir'))
+        if 'effective_sha256' in row and digest(json.dumps(args).encode()) != row['effective_sha256']:
+            return dict(row, status='capture-changed')
+        source = Path(source)
         if str(source).startswith(('-', '@')):
             return dict(row, status='unsupported-command', error='unsafe source path')
         if not (cwd / source).is_file():
             return dict(row, status='source-unavailable')
         try:
-            flags = flags + source_flags(args)
+            flags = flags + source_flags(args) + maps
         except ValueError as error:
             return dict(row, status='unsupported-command', error=str(error))
         row = dict(row, source_sha256=digest((cwd / source).read_bytes()))
@@ -278,6 +353,7 @@ def check(options):
         raise ValueError('repeat must be positive')
     counts = Counter()
     omitted = Counter()
+    controls = Counter()
     compiler = [str(options.gpucc.resolve())]
     if options.socket:
         if not options.socket.is_socket():
@@ -309,12 +385,17 @@ def check(options):
                                       db[row['id']] if db is not None else None, objects)
             print(json.dumps(row), file=out, flush=True)
             counts[row['compiler'], row['status']] += 1
+            if 'reference_control' in row:
+                controls[row['compiler'], row['reference_control']['status']] += 1
             omitted.update((row['compiler'], flag) for flag in set(row.get('unreplayed_flags', [])))
     for (compiler, flag), count in sorted(omitted.items()):
         print(compiler, 'unreplayed', flag, count)
     for (compiler, status), count in sorted(counts.items()):
         print(compiler, status, count)
-    return int(bool(omitted) or any(status != 'exact' for _, status in counts))
+    for (compiler, status), count in sorted(controls.items()):
+        print(compiler, 'reference control', status, count)
+    return int(bool(omitted) or any(status != 'exact' for _, status in counts)
+               or any(status != 'same' for _, status in controls))
 
 
 if __name__ == '__main__':
@@ -324,6 +405,8 @@ if __name__ == '__main__':
     cap.add_argument('database', type=Path)
     cap.add_argument('root', type=Path)
     cap.add_argument('-j', '--jobs', type=int, default=1)
+    cap.add_argument('--ccache-base-dir', type=Path, help='rewrite absolute source and include paths under this base')
+    cap.add_argument('--verify-reference', action='store_true', help='check two clean reference recompilations against the build')
     cap.set_defaults(func=capture)
     run = sub.add_parser('check', help='compare whole objects, returning nonzero for incomplete coverage')
     run.add_argument('root', type=Path)

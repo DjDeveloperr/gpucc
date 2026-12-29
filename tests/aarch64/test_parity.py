@@ -171,6 +171,51 @@ class ParityTest(TestCase):
             with self.assertRaises(ValueError):
                 parity.source_flags(['cc', flag, 'file.c'])
 
+    def test_reference_control(self):
+        args = ['clang', '-MD', '-MF', 'original.d', '-o', 'original.o', '-c', 'unit.c']
+        seen = set()
+
+        def fake_compiler(cmd, **kwargs):
+            self.assertEqual(kwargs['cwd'], self.root)
+            self.assertEqual(cmd[:-1], ['clang', 'unit.c', '-c', '-o'])
+            path = Path(cmd[-1])
+            self.assertNotIn(path, seen)
+            seen.add(path)
+            path.write_bytes(next(outputs))
+
+        for second, expected in [(b'a', 'same'), (b'b', 'unstable'), (b'c', 'different')]:
+            outputs = iter((b'c' if expected == 'different' else b'a', second))
+            with mock.patch.object(subprocess, 'run', side_effect=fake_compiler):
+                result = parity.reference_control(args, self.root, parity.digest(b'a'))
+            self.assertEqual(result['status'], expected)
+            self.assertEqual(len(result['hashes']), 2)
+        self.assertTrue(all(not path.exists() for path in seen))
+
+    def test_reference_control_blocks_acceptance(self):
+        manifest = self.root / 'manifest.jsonl'
+        row = json.loads(manifest.read_text())
+        row['reference_control'] = dict(status='unstable')
+        manifest.write_text(json.dumps(row))
+        with mock.patch.object(parity, 'compare_one', return_value=dict(row, status='exact')):
+            self.assertEqual(parity.check(self.options), 1)
+
+    def test_relative_inputs(self):
+        base = self.root
+        cwd = base / 'lane/obj'
+        inc = base / 'lane/src/include'
+        inc.mkdir(parents=True)
+        src = str(base / 'lane/src/test.c')
+        args = ['clang', '-I' + str(inc), '-include', str(inc / 'input.h'),
+                '-isystem', '/usr/include', '-DNAME=' + src, '-o', str(base / 'original.o'), src]
+        effective, name, maps = parity.relative_inputs(args, cwd, src, base)
+        self.assertEqual(name, '../src/test.c')
+        self.assertEqual(effective[1:4], ['-I../src/include', '-include', '../src/include/input.h'])
+        self.assertEqual(effective[4:-1], args[4:-1])
+        self.assertIn(f'-fmacro-prefix-map={base}/lane/src/=../src/', maps)
+        self.assertEqual(parity.relative_inputs(args, cwd, src, None), (args, src, []))
+        with self.assertRaises(ValueError):
+            parity.relative_inputs(args, cwd, src, 'relative')
+
     def test_commands(self):
         entry = dict(command="/usr/bin/ccache clang -Wp,-MMD,.k.d -c -o k.o '-DVALUE=1 2' k.c")
         self.assertEqual(parity.preprocess_args(parity.command(entry)),
