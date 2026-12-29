@@ -296,6 +296,37 @@ __export_symbol_service: .asciz ""
 .quad service
 .previous
 SRC
+cat >exceptions.S <<'SRC'
+.equ .Lleft, 17
+.equ .Lright, 7
+.macro recover insn, fixup
+    .pushsection __ex_table, "a"
+    .align 2
+    .long ((\insn) - .)
+    .long ((\fixup) - .)
+    .short (5)
+    .short (( (.Lleft << 0) | (.Lright << 5) ))
+    .popsection
+.endm
+.arch_extension mops
+.global transfer
+transfer:
+1:  cpyfprt [x4]!, [x5]!, x6!
+    recover 1b, 2f
+1:  cpyfmrt [x4]!, [x5]!, x6!
+    recover 1b, 2f
+1:  cpyfert [x4]!, [x5]!, x6!
+    recover 1b, 2f
+    cpyfpwt [x7]!, [x8]!, x9!
+    cpyfmwt [x7]!, [x8]!, x9!
+    cpyfewt [x7]!, [x8]!, x9!
+2:  ret
+SRC
+cp exceptions.S max-exceptions.S
+printf 'recover 1b, 2b\n%.0s' {1..125} >>max-exceptions.S
+# Both 12-byte record formats use section-relative relocation offsets.
+sed '/^\.global service/i .macro trap pc, fix; .pushsection __ex_table, "a"; .align 2; .long ((\\pc) - .); .long ((\\fix) - .); .short (4); .short (1); .popsection; .endm
+     /^\.Ldone:/a 9: ldtr x1, [x2]; trap 9b, 8f; 8:' alternatives.S >combined.S
 cat >mops.S <<'SRC'
 .arch_extension mops
 helper:
@@ -395,7 +426,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -411,6 +442,17 @@ reject() {
     test ! -s actual.o
     grep -Eq 'rejected at line|unsupported or invalid' error.log
 }
+cp max-exceptions.S bad.S
+echo 'recover 1b, 2b' >>bad.S
+reject
+for change in 's/\.align 2/.align 3/' 's/\.short (5)/.short (65536)/' \
+              's/\.Lright << 5/.Lright << 16/' 's/\.Lleft << 0/.Lleft << 15/' \
+              's/\.Lleft << 0/.Lmissing << 0/' 's/recover 1b, 2f/recover 1b, 3f/' \
+              's/\.long/\.quad/' 's/ - \.)/ - . + 1)/' 's/\.popsection/.text/' \
+              's/cpyfprt/cpyfpxx/' 's/cpyfmrt/cpyf/'; do
+    sed "$change" exceptions.S >bad.S
+    reject
+done
 # Refuse malformed records, incomplete subsections, invalid .org changes
 # and unsupported repetition bodies instead of shortening the section.
 for change in 's/\.word 13f/\.word 15f/' 's/\.byte 14f-13f/\.byte 14f-11f/' \
