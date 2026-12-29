@@ -6252,7 +6252,7 @@ void gpu_run_backend_arch_d(
             CUDA_CHECK(cudaMemcpy(&job, d_jobs + bad, sizeof(job), cudaMemcpyDeviceToHost));
             const char* reason = job.error_code == -101 ? "unsupported aggregate, wide or variadic ABI" :
                                  job.error_code == -102 ? "unsupported assembly or IR operation" :
-                                 job.error_code == -103 ? "unsupported multiply overflow builtin" :
+                                 job.error_code == -103 ? "unsupported type in overflow builtin" :
                                  job.error_code == -104 ? "invalid or out-of-range branch" :
                                  job.error_code == -105 ? "floating point with -mgeneral-regs-only" :
                                  "IR or output buffer error";

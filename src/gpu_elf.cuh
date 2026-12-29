@@ -266,6 +266,75 @@ __device__ __forceinline__ void elf_copy_warp(
 }
 
 // ============================================================
+// Run once for sizing and once to write the exact same ELF layout. A patch
+// table has SHF_LINK_ORDER, so each input code section needs its own table.
+struct A64Sections {
+    uint32_t pos, names, count;
+    uint8_t* out;
+    char* strings;
+    Elf64_Shdr_Dev* headers;
+
+    __device__ uint32_t name(const char* s) {
+        unsigned off = names;
+        do {
+            if (strings) strings[names] = *s;
+            ++names;
+        } while (*s++);
+        return off;
+    }
+    __device__ void add(const TuEnv& env, const TuDesc& td, const FuncJob* jobs,
+                        unsigned nc, unsigned symtab) {
+        if (env.compile_flags & CF_A64_PAC_RET) {
+            unsigned note = name(".note.gnu.property");
+            pos = (pos+7u) & ~7u;
+            if (out) {
+                const uint32_t property[] = {4,16,5,0x00554e47,0xc0000000,4,2,0};
+                for (unsigned i=0; i<8; ++i) ((uint32_t*)(out+pos))[i] = property[i];
+                headers[count] = {note,7,2,0,pos,32,0,0,8,0};
+            }
+            ++count;
+            pos += 32;
+            unsigned attrs = name(".ARM.attributes");
+            if (out) {
+                // AEABI feature bits, optional ULEB128: BTI=0, PAC=1, GCS=0.
+                const char data[] = "A\x23\0\0\0" "aeabi_feature_and_bits\0\1\0\0\0\1\1\2";
+                static_assert(sizeof(data) == 36);
+                for (unsigned i=0; i<sizeof(data); ++i) out[pos+i] = data[i];
+                headers[count] = {attrs,0x70000003,0,0,pos,sizeof(data),0,0,1,0};
+            }
+            ++count;
+            pos += 36;
+        }
+        if (!(env.compile_flags & CF_A64_PATCH_4_2)) return;
+        for (unsigned sec=1; sec<5+nc; ++sec) {
+            if (sec != ELF_SEC_TEXT && (sec < 5 || !env.custom_secs[sec-5].is_exec)) continue;
+            unsigned n = 0;
+            for (unsigned i=0; i<td.func_count; ++i) {
+                const FuncJob& job = jobs[td.func_start+i];
+                if (!(job.func_flags & (16u|64u)) && env.syms[job.sym_id].section == sec) ++n;
+            }
+            if (!n) continue;
+            unsigned table = name("__patchable_function_entries");
+            unsigned rela = name(".rela__patchable_function_entries");
+            pos = (pos+7u) & ~7u;
+            if (out) {
+                headers[count] = {table,1,0x83,0,pos,8u*n,sec,0,8,0};
+                headers[count+1] = {rela,4,0x40,0,pos+8u*n,24u*n,symtab,count,8,24};
+                auto dst = (Elf64_Rela_Dev*)(out+pos+8u*n);
+                unsigned j = 0;
+                for (unsigned i=0; i<td.func_count; ++i) {
+                    const FuncJob& job = jobs[td.func_start+i];
+                    if (job.func_flags & (16u|64u) || env.syms[job.sym_id].section != sec) continue;
+                    elf_write_rela_64(dst,j,8u*j,((uint64_t)sec<<32)|257,job.text_sec_off);
+                    ++j;
+                }
+            }
+            count += 2;
+            pos += 32u*n;
+        }
+    }
+};
+
 // Stage 1: Block-Parallel Per-TU ELF64 Layout (<<<num_tus, 256>>>)
 // ============================================================
 static __global__ void k_elf_layout_tus(
@@ -328,7 +397,9 @@ static __global__ void k_elf_layout_tus(
     }
     __syncthreads();
 
-    // 1. Assign 16-byte aligned code offsets & exact reloc offsets for all functions!
+    const unsigned func_align = (env.compile_flags & CF_ALIGN_8) ? 8u : 16u;
+    const unsigned prefix = (env.compile_flags & CF_A64_PATCH_4_2) ? 8u : 0u;
+    // 1. Assign aligned code offsets and exact relocation offsets.
     uint32_t fc = td.func_count;
     uint32_t fs_base = td.func_start;
     for (uint32_t base = 0u; base < fc; base += 256u) {
@@ -363,9 +434,9 @@ static __global__ void k_elf_layout_tus(
         int any_cust = __syncthreads_or(fsec >= SEC_FIRST_CUSTOM);
         if (!any_cust) {
             // Fast 256-thread parallel path (100% of zlib/SQLite/FFmpeg & 95%+ of Linux chunks!)
-            uint32_t cur_base     = (s_text_off + 15u) & ~15u;
+            uint32_t cur_base     = (s_text_off + func_align-1) & ~(func_align-1);
             uint32_t trelocs_base = s_trelocs;
-            uint32_t alen  = (fsec == SEC_TEXT) ? ((clen + 15u) & ~15u) : 0u;
+            uint32_t alen  = (fsec == SEC_TEXT) ? ((clen + func_align-1) & ~(func_align-1)) : 0u;
             uint32_t rc_in = (fsec == SEC_TEXT) ? rcnt : 0u;
             uint32_t tot_a = 0u, tot_r = 0u;
             uint32_t ex_a = elf_block_exc_sum_256(alen, s_warp, tot_a);
@@ -381,7 +452,7 @@ static __global__ void k_elf_layout_tus(
                 fj.text_sec_off = my_off;
                 fj.error_code   = (int32_t)(trelocs_base + ex_r); // exact .rela.text start slot!
                 SymRec& fs = env.syms[sym_id];
-                fs.val        = (int64_t)my_off;
+                fs.val        = (int64_t)my_off + prefix;
                 fs.section    = SEC_TEXT;
                 fs.is_defined = 1;
             }
@@ -405,17 +476,17 @@ static __global__ void k_elf_layout_tus(
                     if (sc == 0u) continue;
                     if (sc >= SEC_FIRST_CUSTOM) {
                         uint32_t cidx = (uint32_t)(sc - SEC_FIRST_CUSTOM);
-                        uint32_t al = (s_csec_align[cidx] >= 16u) ? s_csec_align[cidx] : 16u;
+                        uint32_t al = (s_csec_align[cidx] >= func_align) ? s_csec_align[cidx] : func_align;
                         uint32_t sz = (s_csec_size[cidx] + al - 1u) & ~(al - 1u);
                         s_fn_off[k]  = sz;
                         s_fn_roff[k] = s_csec_reloc[cidx];
                         s_csec_size[cidx]  = sz + s_fn_len[k];
                         s_csec_reloc[cidx] += s_fn_rcnt[k];
                         s_csec_exec[cidx]  = 1;
-                        if (s_csec_align[cidx] < 16u) s_csec_align[cidx] = 16u;
+                        s_csec_align[cidx] = al;
                         s_has_cust_exec = 1u;
                     } else {
-                        toff = (toff + 15u) & ~15u;
+                        toff = (toff + func_align-1) & ~(func_align-1);
                         s_fn_off[k]  = toff;
                         s_fn_roff[k] = trel;
                         toff += s_fn_len[k];
@@ -432,7 +503,7 @@ static __global__ void k_elf_layout_tus(
                 fj.text_sec_off = my_off;
                 fj.error_code   = (int32_t)s_fn_roff[tid];
                 SymRec& fs = env.syms[sym_id];
-                fs.val        = (int64_t)my_off;
+                fs.val        = (int64_t)my_off + prefix;
                 fs.section    = fsec;
                 fs.is_defined = 1;
             }
@@ -610,6 +681,13 @@ static __global__ void k_elf_layout_tus(
                 sz = align16(sz) + s_csec_reloc[c] * (uint32_t)sizeof(Elf64_Rela_Dev);
             }
         }
+        if (env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2)) {
+            A64Sections extra{sz,shstr_sz,num_elf_secs,nullptr,nullptr,nullptr};
+            extra.add(env,td,d_jobs,nc,5u+nc);
+            sz = extra.pos;
+            shstr_sz = extra.names;
+            num_elf_secs = extra.count;
+        }
         sz = align16(sz) + shstr_sz;
         sz = align16(sz) + num_elf_secs * (uint32_t)sizeof(Elf64_Shdr_Dev);
 
@@ -734,7 +812,11 @@ static __global__ void k_elf_emit_tus(
             }
         }
 
-        s_shstr_off = align16(cur);
+        unsigned extra_start = cur;
+        A64Sections extra{cur,0,11u+nc+n_crelas,nullptr,nullptr,nullptr};
+        const bool add_extra = env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2);
+        if (add_extra) extra.add(env,td,d_jobs,nc,sec_symtab);
+        s_shstr_off = align16(extra.pos);
         const char base_shstr[] = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.rela.text\0.rela.data\0.shstrtab\0.note.GNU-stack";
         uint32_t shstr_pos = (uint32_t)sizeof(base_shstr);
         for (uint32_t k = 0u; k < shstr_pos; k++) out[s_shstr_off + k] = (uint8_t)base_shstr[k];
@@ -752,6 +834,8 @@ static __global__ void k_elf_emit_tus(
                 out[s_shstr_off + shstr_pos++] = 0;
             }
         }
+        unsigned base_names = shstr_pos;
+        shstr_pos += extra.names;
         cur = s_shstr_off + shstr_pos;
         s_shdr_off = align16(cur);
 
@@ -759,7 +843,7 @@ static __global__ void k_elf_emit_tus(
         d_out[tu].text_off  = s_text_off;
         d_out[tu].relat_off = s_relat_off;
 
-        uint32_t num_elf_secs = 11u + nc + n_crelas;
+        uint32_t num_elf_secs = extra.count;
 
         // Emit ELF64 Header
         Elf64_Ehdr_Dev* eh = (Elf64_Ehdr_Dev*)out;
@@ -776,7 +860,11 @@ static __global__ void k_elf_emit_tus(
 
         // Emit Section Headers
         Elf64_Shdr_Dev* sh = (Elf64_Shdr_Dev*)(out + s_shdr_off);
-        sh[1] = {1,  1, 6, 0, s_text_off,   text_sz,         0, 0, 16, 0};
+        if (add_extra) {
+            A64Sections writer{extra_start,base_names,11u+nc+n_crelas,out,(char*)out+s_shstr_off,sh};
+            writer.add(env,td,d_jobs,nc,sec_symtab);
+        }
+        sh[1] = {1,  1, 6, 0, s_text_off, text_sz, 0, 0, (env.compile_flags & CF_ALIGN_8) ? 8u : 16u, 0};
         sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
         sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, 16, 0};
         sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, 16, 0};
@@ -883,7 +971,9 @@ static __global__ void k_elf_emit_tus(
                 uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
                                   ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
 
-                elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
+                uint8_t visibility = is_def && !is_local && (env.compile_flags & CF_VIS_HIDDEN) ? 2u : 0u;
+                elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt),
+                                 visibility, shndx, st_val, st_sz);
             }
         }
         loc_cur += (packed_tot >> 16);

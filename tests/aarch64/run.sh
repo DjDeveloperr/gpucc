@@ -49,3 +49,20 @@ test ! -e "$tmp/fp.o"
 "${target[@]}" -c tests/aarch64/mixed.c -o "$tmp/mixed.o"
 aarch64-linux-gnu-gcc -O2 -static tests/aarch64/mixed-check.c "$tmp/mixed.o" -o "$tmp/mixed"
 qemu-aarch64-static "$tmp/mixed"
+"${target[@]}" -mgeneral-regs-only -c tests/aarch64/overflow.c -o "$tmp/overflow.o"
+aarch64-linux-gnu-gcc -O2 -static tests/aarch64/overflow-check.c "$tmp/overflow.o" -o "$tmp/overflow"
+qemu-aarch64-static "$tmp/overflow"
+"${target[@]}" -mgeneral-regs-only -falign-functions=8 -mbranch-protection=pac-ret \
+    -fpatchable-function-entry=4,2 -fvisibility=hidden -c tests/aarch64/flags.c -o "$tmp/flags.o"
+aarch64-linux-gnu-readelf -n "$tmp/flags.o" | grep 'AArch64 feature: PAC'
+aarch64-linux-gnu-readelf -Ws "$tmp/flags.o" >"$tmp/syms"
+grep 'GLOBAL.*HIDDEN.*leaf$' "$tmp/syms"
+grep 'GLOBAL.*HIDDEN.*variable$' "$tmp/syms"
+grep 'GLOBAL.*DEFAULT.*UND.*callback$' "$tmp/syms"
+aarch64-linux-gnu-readelf -Wr "$tmp/flags.o" >"$tmp/relocs"
+test "$(grep -Ec 'R_AARCH64_ABS64.*\.(init\.)?text \+' "$tmp/relocs")" = 3
+aarch64-linux-gnu-objdump -d "$tmp/flags.o" >"$tmp/asm"
+test "$(grep -c 'paciasp' "$tmp/asm")" = 1
+test "$(grep -c 'autiasp' "$tmp/asm")" = 1
+aarch64-linux-gnu-gcc -static tests/aarch64/flags-check.c "$tmp/flags.o" -o "$tmp/flags"
+qemu-aarch64-static -cpu max "$tmp/flags"

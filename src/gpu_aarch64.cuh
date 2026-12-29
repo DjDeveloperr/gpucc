@@ -7,7 +7,13 @@ struct A64Emitter {
     uint32_t* code;
     RelocRec* rel;
     uint32_t pos, nr;
-    bool fp_cmp, add_flags;
+    bool fp_cmp, add_flags, sign_return;
+    __device__ void entry(unsigned flags, bool nonleaf) {
+        if (flags & CF_A64_PATCH_4_2)
+            for (int k = 0; k < 4; ++k) emit(0xd503201f); // two NOPs on each side of the symbol
+        sign_return = nonleaf && (flags & CF_A64_PAC_RET);
+        if (sign_return) emit(0xd503233f); // paciasp with caller's SP
+    }
     int error;
 
     __device__ static unsigned reg(unsigned v) {
@@ -70,6 +76,45 @@ struct A64Emitter {
         fp_cmp = false;
         add_flags = op == 0;
     }
+    // Format bits 0..5 encode the highest value bit, bit 6 means unsigned.
+    __device__ void extend(unsigned dst, unsigned src, unsigned fmt) {
+        emit(((fmt & 64) ? 0xd3400000 : 0x93400000) | ((fmt & 63) << 10) | src<<5 | dst);
+    }
+    __device__ void checked_arithmetic(unsigned spec) {
+        unsigned left = spec & 127, right = (spec >> 8) & 127, result = (spec >> 16) & 127;
+        if ((left & 63) != 63) extend(8,8,left);
+        if ((right & 63) != 63) extend(11,11,right);
+        // Compute the full mathematical result in x3:x8. For multiplication
+        // correct the unsigned high word once per negative signed operand.
+        emit((left  & 64) ? 0xaa1f03e9 : 0x937ffd09); // x9  = sign mask of x8
+        emit((right & 64) ? 0xaa1f03ec : 0x937ffd6c); // x12 = sign mask of x11
+        switch (spec >> 24) {
+        case 0:
+            emit(0xab0b0108); // adds x8,x8,x11
+            emit(0x9a0c0123); // adc x3,x9,x12
+            break;
+        case 1:
+            emit(0xeb0b0108); // subs x8,x8,x11
+            emit(0xda0c0123); // sbc x3,x9,x12
+            break;
+        case 2:
+            emit(0x9bcb7d03); // umulh x3,x8,x11
+            emit(0x8a0b0129); // and x9,x9,x11
+            emit(0x8a08018c); // and x12,x12,x8
+            emit(0xcb090063); // sub x3,x3,x9
+            emit(0xcb0c0063); // sub x3,x3,x12
+            emit(0x9b0b7d08); // mul x8,x8,x11
+            break;
+        default: error=-103; return;
+        }
+        // An exact fit round-trips through the destination type in both words.
+        extend(9,8,result);
+        emit((result & 64) ? 0xaa1f03ec : 0x937ffd2c); // x12 = high word of widened destination
+        emit(0xeb08013f); // cmp x9,x8
+        emit(0xfa4c0060); // ccmp x3,x12,#0,eq
+        emit(0x1a9f07e3); // cset w3,ne
+        fp_cmp = add_flags = false;
+    }
     __device__ void frame(const IrFuncMeta& fm, bool restore) {
         int off = fm.callee_save_base;
         for (int i=0; i<5; ++i) if (fm.used_callee_mask & (1u<<i)) {
@@ -117,6 +162,7 @@ struct A64Emitter {
         }
         switch (k) {
         case IR_NOP: case IR_ASM_BARRIER: case IR_CLABEL: break;
+        case IR_A64_OVERFLOW: checked_arithmetic(o.imm); break;
         case IR_UD2: emit(0xd4200000); break; // brk #0
         case IR_PUSH:
             if (x==RBP) {
@@ -141,7 +187,11 @@ struct A64Emitter {
             emit(0x910003bf); // mov sp,x29
             emit(0xa8c17bfd); // ldp x29,x30,[sp],#16
             break;
-        case IR_RET: emit(0xaa0803e0); emit(0xd65f03c0); break;
+        case IR_RET:
+            emit(0xaa0803e0);
+            if (sign_return) emit(0xd50323bf); // autiasp after restoring SP
+            emit(0xd65f03c0);
+            break;
         case IR_MOV_RR64: case IR_MOV_RR32:
             emit((k==IR_MOV_RR64 ? 0xaa0003e0 : 0x2a0003e0) | s<<16 | d);
             if (d==15) sync_sp();
@@ -287,6 +337,12 @@ static __global__ void k_arch_d_lower_a64(
         if (ty_is_agg(t) || t.size>8) a.error=-101;
     }
     if (!fm.ir_len) a.error=-98;
+    bool nonleaf = false;
+    if (!a.error && (env.compile_flags & CF_A64_PAC_RET)) {
+        for (unsigned i=0; i<fm.ir_len; ++i)
+            if (ops[i].op == IR_CALL_SYM || ops[i].op == IR_CALL_R64) { nonleaf = true; break; }
+    }
+    a.entry(env.compile_flags, nonleaf);
     for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
         if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH)) {
             a.error=-105;
@@ -303,6 +359,7 @@ static __global__ void k_arch_d_lower_a64(
             a = {};
             a.code = (uint32_t*)(code+co);
             a.rel = relocs+ro;
+            a.entry(env.compile_flags, nonleaf);
             for (unsigned i=0; i<fm.ir_len && !a.error; ++i) a.lower(ops[i],fm,off);
             job.code_off=co; job.code_len=bytes;
             job.reloc_off=ro; job.reloc_count=nr;

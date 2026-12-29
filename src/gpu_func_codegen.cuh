@@ -3348,6 +3348,28 @@ struct FuncCompilerT {
             a.pop(RAX);           // a
             bool is64 = (rt.size == 8);
             bool is_u = (rt.is_unsigned != 0);
+#ifdef GPUCC_ARCH_D_ONLY
+            if (env->compile_flags & CF_AARCH64) {
+                // Each operand has its own signedness and width. The result
+                // pointer defines the range, not the arithmetic conversions.
+                const TypeRec& left = env->types[va.type_id];
+                const TypeRec& right = env->types[vb.type_id];
+                if (!ty_is_int(left) || !ty_is_int(right) || !ty_is_int(rt) ||
+                    rt.kind == TY_BOOL || rt.kind == TY_ENUM || env->types[dt].kind != TY_PTR) {
+                    err_code = -103;
+                } else {
+                    auto format = [](const TypeRec& t) {
+                        return (t.size * 8 - 1) | (t.is_unsigned ? 64u : 0u);
+                    };
+                    unsigned op = k == TK_BUILTIN_ADD_OVF ? 0 : k == TK_BUILTIN_SUB_OVF ? 1 : 2;
+                    a.checked_arithmetic(format(left) | (format(right) << 8) |
+                              (format(rt) << 16) | (op << 24));
+                    emit_store(res_tid, R10, 0);
+                    a.mov_rr64(RAX, RCX);
+                }
+                return {TID_BOOL, false, 0, 0};
+            }
+#endif
             if (k == TK_BUILTIN_ADD_OVF) {
                 if (is64) a.add_rr64(RAX, R11); else a.add_rr32(RAX, R11);
                 a.setcc(is_u ? CC_B : CC_O, RCX);
@@ -3355,7 +3377,6 @@ struct FuncCompilerT {
                 if (is64) a.sub_rr64(RAX, R11); else a.sub_rr32(RAX, R11);
                 a.setcc(is_u ? CC_B : CC_O, RCX);
             } else {
-                if (env->compile_flags & CF_AARCH64) err_code = -103;
                 // mul overflow: compute product (for 32/64-bit)
                 if (is64) a.imul_rr64(RAX, R11); else a.imul_rr32(RAX, R11);
                 a.setcc(CC_O, RCX);

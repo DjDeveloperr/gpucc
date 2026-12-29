@@ -78,6 +78,8 @@ The default target remains x86-64. The ARM64 target uses LP64, unsigned plain ch
 
 The [CUDA emitter](src/gpu_aarch64.cuh) supports the scalar part of AAPCS64, including stack arguments, indirect calls, 32/64-bit floating point, and integer code with `-mgeneral-regs-only`. It emits direct, GOT, call and initializer relocations. It disables the x86 assembler, identical-code folding, lean parser and multi-PCH paths.
 
+The ARM64 driver supports the kernel options `-falign-functions=8`, `-mbranch-protection=pac-ret` and `-fpatchable-function-entry=4,2`. It emits PAC metadata, signs non-leaf return addresses and creates a linked patch table per code section. Checked addition, subtraction and multiplication support independently signed integer inputs and destinations up to 64 bits. See the [object comparison guide](docs/arm64-parity.md) for testing with compiler databases.
+
 Aggregate and 128-bit call ABIs, variadic function definitions, vector arithmetic, TLS, and general inline assembly are outside the supported subset. The emitter recognizes empty barriers and a constrained scalar `fcvt %s0, %h1` template. System header vector types are opaque declarations. The driver reports errors for detected unsupported operations and does not automatically recompile with GCC. Some unsupported C can still be accepted by the experimental frontend. Validate generated code against a reference before using it.
 
 ## How It Works

@@ -132,6 +132,8 @@ static bool has_suffix(const std::string& s, const char* suf) {
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool char_set = false;
+    std::string unsupported_arm;
+    bool lto = false, fat_lto = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-fsigned-char" || a == "-funsigned-char") char_set = true;
@@ -170,6 +172,22 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
         else if (a == "-mno-sse" || a == "-mno-sse2" || a == "-mgeneral-regs-only") { opt.compile_flags |= CF_NO_SSE; }
+        else if (a == "-mbranch-protection=pac-ret") opt.compile_flags |= CF_A64_PAC_RET;
+        else if (a == "-mbranch-protection=none") opt.compile_flags &= ~CF_A64_PAC_RET;
+        else if (a == "-fpatchable-function-entry=4,2") opt.compile_flags |= CF_A64_PATCH_4_2;
+        else if (a == "-fpatchable-function-entry=0") opt.compile_flags &= ~CF_A64_PATCH_4_2;
+        else if (a == "-fvisibility=hidden") opt.compile_flags |= CF_VIS_HIDDEN;
+        else if (a == "-fvisibility=default") opt.compile_flags &= ~CF_VIS_HIDDEN;
+        else if (a == "-falign-functions=8") opt.compile_flags |= CF_ALIGN_8;
+        else if (a == "-falign-functions=16") opt.compile_flags &= ~CF_ALIGN_8;
+        else if (a == "-flto" || a.rfind("-flto=", 0) == 0) lto = true;
+        else if (a == "-fno-lto") lto = false;
+        else if (a == "-ffat-lto-objects") fat_lto = true;
+        else if (a == "-fno-fat-lto-objects") fat_lto = false;
+        else if (a.rfind("-mbranch-protection=", 0) == 0 || a.rfind("-fvisibility=", 0) == 0 ||
+                 a.rfind("-falign-functions=", 0) == 0 || a.rfind("-fpatchable-function-entry=", 0) == 0 ||
+                 a == "-mbig-endian" || a == "-S" || a == "-E" || a == "-mabi=ilp32")
+            unsupported_arm = a;
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
@@ -195,11 +213,22 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
     }
     if (opt.compile_flags & CF_AARCH64) {
+        if (lto || fat_lto) unsupported_arm = lto ? "-flto" : "-ffat-lto-objects";
+        for (const auto& path : opt.inputs)
+            if (has_suffix(path, ".cc") || has_suffix(path, ".cpp") || has_suffix(path, ".cxx") ||
+                has_suffix(path, ".C") || has_suffix(path, ".S") || has_suffix(path, ".s"))
+                unsupported_arm = path;
+        if (!unsupported_arm.empty()) {
+            fprintf(stderr, "gpucc: AArch64: unsupported option or input '%s'\n", unsupported_arm.c_str());
+            return false;
+        }
         if (opt.arch != ARCH_D_IR_PIPELINE) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
+    } else {
+        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8);
     }
     return !opt.inputs.empty();
 }
