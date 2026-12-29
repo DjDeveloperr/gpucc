@@ -1,10 +1,11 @@
 int classify32(float f) {
     return !!__builtin_signbitf(f) | (!!__builtin_isnormal(f) << 1) |
-           (!!__builtin_isfinite(f) << 2) | (!!__builtin_signbit(f) << 3);
+           (!!__builtin_isfinite(f) << 2) | (!!__builtin_signbit(f) << 3) |
+           (!!__builtin_signbitl(f) << 4);
 }
 int classify64(double f) {
     return !!__builtin_signbit(f) | (!!__builtin_isnormal(f) << 1) |
-           (!!__builtin_isfinite(f) << 2);
+           (!!__builtin_isfinite(f) << 2) | (!!__builtin_signbitl(f) << 3);
 }
 int classify_next(float *a) {
     int i = 0;

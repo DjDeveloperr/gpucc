@@ -9,9 +9,10 @@ static int check(uint32_t u, uint64_t v) {
     memcpy(&f, &u, sizeof f);
     memcpy(&d, &v, sizeof d);
     int small = !!__builtin_signbitf(f) | (!!__builtin_isnormal(f) << 1) |
-                (!!__builtin_isfinite(f) << 2) | (!!__builtin_signbit(f) << 3);
+                (!!__builtin_isfinite(f) << 2) | (!!__builtin_signbit(f) << 3) |
+           (!!__builtin_signbitl(f) << 4);
     int large = !!__builtin_signbit(d) | (!!__builtin_isnormal(d) << 1) |
-                (!!__builtin_isfinite(d) << 2);
+                (!!__builtin_isfinite(d) << 2) | (!!__builtin_signbitl(d) << 3);
     return classify32(f) != small || classify64(d) != large;
 }
 int main(void) {

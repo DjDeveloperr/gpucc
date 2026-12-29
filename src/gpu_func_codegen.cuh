@@ -3122,7 +3122,11 @@ struct FuncCompilerT {
                 // Classify binary32/64 from their integer representation.
                 // No floating comparison means signaling NaNs stay quiet
                 // and subnormals are independent of the FPCR flush mode.
-                if (h==decl_fnv1a_cstr("__builtin_signbit") || h==decl_fnv1a_cstr("__builtin_signbitf") ||
+                // glibc's sizeof dispatch also parses signbitl for a
+                // float or double. Widening preserves the sign bit. Actual
+                // long double expressions still require binary128 support.
+                if (h==decl_fnv1a_cstr("__builtin_signbitl") ||
+                    h==decl_fnv1a_cstr("__builtin_signbit") || h==decl_fnv1a_cstr("__builtin_signbitf") ||
                     h==decl_fnv1a_cstr("__builtin_isnormal") || h==decl_fnv1a_cstr("__builtin_isfinite")) {
                     cur.pos+=2;
                     ExprVal v=gen_assign(depth+1);
@@ -3784,6 +3788,9 @@ struct FuncCompilerT {
         }
         if (k == TK_BUILTIN_UNREACHABLE) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            // Keep a terminator in ARM64 IR for the return-path check,
+            // including in a switch default or do-while macro.
+            if (env->compile_flags & CF_AARCH64) a.ud2();
             return {TID_VOID, false, 0, 0};
         }
         if (k == TK_BUILTIN_TRAP) {
