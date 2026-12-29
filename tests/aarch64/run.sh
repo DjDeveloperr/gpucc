@@ -666,11 +666,15 @@ done
 # where no function reachability pass runs.
 cat >"$tmp/retain.c" <<'SRC'
 static const int unwanted = 33;
+static const char *const ignored_names[] = { "one", "two" };
 static const int explicitly_used __attribute__((used)) = 34;
 static const volatile int device_status = 35;
 static int *const volatile device_address;
 static const int address_taken = 36;
 const int *saved_address = &address_taken;
+static const char *const saved_names[] = { "three", "four" };
+const char *const *names = saved_names;
+static const char *const ignored_tail[] = { "five", "six" };
 const char *message = "saved";
 SRC
 cat >"$tmp/retain-fn.c" <<'SRC'
@@ -682,11 +686,12 @@ SRC
 cat >"$tmp/retain-main.c" <<'SRC'
 #include <string.h>
 extern const int *saved_address;
+extern const char *const *names;
 extern const char *message;
 extern int read_value(unsigned);
 extern const char *label(void);
 int main(void) {
-    return *saved_address != 36 || strcmp(message, "saved") ||
+    return *saved_address != 36 || strcmp(message, "saved") || strcmp(names[1], "four") ||
            read_value(1) != 12 || strcmp(label(), "active");
 }
 SRC
@@ -695,13 +700,17 @@ for opt in -fdata-sections -fno-data-sections; do
         "${target[@]}" -O2 "$opt" -c "$tmp/$src.c" -o "$tmp/$src.o"
     done
     aarch64-linux-gnu-nm "$tmp/retain.o" "$tmp/retain-fn.o" >"$tmp/objects"
-    if grep -E ' (unwanted|unused_table)$' "$tmp/objects"; then exit 1; fi
-    for symbol in explicitly_used device_status device_address address_taken lookup; do
+    if grep -E ' (unwanted|unused_table|ignored_names|ignored_tail)$' "$tmp/objects"; then exit 1; fi
+    for symbol in explicitly_used device_status device_address address_taken lookup saved_names; do
         grep " $symbol$" "$tmp/objects"
     done
     aarch64-linux-gnu-gcc -static "$tmp/retain-main.c" "$tmp/retain.o" "$tmp/retain-fn.o" -o "$tmp/retain"
     qemu-aarch64-static "$tmp/retain"
 done
+echo 'static const char *const labels[] = { "orphan_string", "unused" };' >"$tmp/orphan.c"
+"${target[@]}" -O2 -c "$tmp/orphan.c" -o "$tmp/orphan.o"
+if aarch64-linux-gnu-nm "$tmp/orphan.o" | grep ' labels$'; then exit 1; fi
+if strings "$tmp/orphan.o" | grep -F orphan_string; then exit 1; fi
 cat >"$tmp/volatile.c" <<'SRC'
 extern float convert(double, _Bool);
 float observe(volatile double x) { return convert(x, 0); }

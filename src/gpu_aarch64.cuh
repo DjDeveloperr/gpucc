@@ -547,6 +547,10 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     bool keep_data = false, keep_bss = false;
     const bool split = env.compile_flags & CF_DATA_SECTIONS;
     bool prune = (env.compile_flags & CF_A64_OPT) && !env.num_top_asms && !env.has_real_asm;
+    auto discardable = [](const SymRec& s) {
+        return s.linkage == LINK_STATIC && s.read_only && !s.is_weak &&
+               !s.is_referenced && !s.retain_object;
+    };
     if (prune) {
         // Consult final code and initializer relocations, including TUs
         // with no functions (which skip post-IR reachability). Section
@@ -564,11 +568,37 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             if (job.bug_head) literals = true;
             for (unsigned j=0; j<job.reloc_count; ++j) mark(relocs[job.reloc_off+j]);
         }
-        for (unsigned i=0; i<env.num_data_relocs; ++i) mark(env.data_relocs[i]);
+        for (unsigned i=0; i<env.num_data_relocs; ++i) {
+            const RelocRec& r = env.data_relocs[i];
+            if (r.target_kind != REL_RODATA) mark(r);
+        }
         for (unsigned i=0; i<env.num_syms; ++i) {
             const SymRec& s = env.syms[i];
             if (s.is_alias || (s.asm_name_len && (s.is_defined || s.is_referenced))) prune = false;
             if (s.is_defined && s.section == SEC_RODATA) literals = true;
+        }
+        // Drop the outgoing relocations owned by dead pointer tables
+        // before deciding whether any pooled strings are still live.
+        // Incoming references from other initializers were marked above.
+        if (prune && env.num_data_relocs) {
+            for (unsigned i=0; i<env.num_syms && env.num_data_relocs; ++i) {
+                const SymRec& s = env.syms[i];
+                if (!s.is_defined || s.kind!=SYM_VAR || s.section!=SEC_DATA || !discardable(s)) continue;
+                if (s.type_id>=env.num_types) { fail(); return; }
+                unsigned begin = (unsigned)s.val;
+                unsigned size = s.elf_size ? s.elf_size : env.types[s.type_id].size;
+                if (begin>env.data_size || size>env.data_size-begin) { fail(); return; }
+                unsigned kept = 0;
+                for (unsigned j=0; j<env.num_data_relocs; ++j) {
+                    const RelocRec& r = env.data_relocs[j];
+                    if (r.src_sec<SEC_FIRST_CUSTOM && r.offset>=begin && r.offset-begin<size) continue;
+                    if (kept!=j) env.data_relocs[kept] = r;
+                    ++kept;
+                }
+                env.num_data_relocs = kept;
+            }
+            for (unsigned i=0; i<env.num_data_relocs; ++i)
+                if (env.data_relocs[i].target_kind==REL_RODATA) literals = true;
         }
         // Before splitting, ordinary .rodata contains pooled literals
         // from live and dead functions. Only drop an entirely unused pool.
@@ -607,8 +637,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
                     }
                 }
             }
-            if (prune && !reloc && symbol.linkage == LINK_STATIC && symbol.read_only &&
-                !symbol.is_weak && !symbol.is_referenced && !symbol.retain_object) {
+            if (prune && !reloc && discardable(symbol)) {
                 symbol.is_defined = 0;
                 symbol.linkage = LINK_LOCAL;
                 continue;
