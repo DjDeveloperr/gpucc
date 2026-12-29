@@ -2308,13 +2308,14 @@ struct FuncCompilerT {
                     cur.pos++; arg_fast = true;
                 } else if (ak0 == TK_CHAR) {
                     a.mov_ri64(RAX, cur.tok_val());
-                    av = {TID_I32, false, 0, 0};
+                    av = {(cur.tok_flags() & TF_WIDE) ? wchar_tid(*env) : TID_I32, false, 0, 0};
                     cur.pos++; arg_fast = true;
                 } else if (ak0 == TK_STR) {
+                    uint32_t elem = string_tid(cur, *env);
                     uint32_t slen = 0;
                     uint32_t roff = emit_string_to_rodata(cur, *env, slen);
                     a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-                    av = {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+                    av = {tu_make_array(*env, elem, slen / env->types[elem].size, true), true, 0, 0};
                     arg_fast = true;
                 } else if (ak0 == TK_IDENT) {
                     int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
@@ -2623,10 +2624,11 @@ struct FuncCompilerT {
             return {TID_I32, true, 0, 0};
         }
         if (cur.kind() == TK_STR) {
+            uint32_t elem = string_tid(cur, *env);
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, elem, slen / env->types[elem].size, true), true, 0, 0};
         }
         if (cur.kind() == TK_LPAREN) {
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
@@ -2740,9 +2742,10 @@ struct FuncCompilerT {
         }
         if (k == TK_CHAR) {
             uint64_t val = cur.tok_val();
+            uint32_t tid = (cur.tok_flags() & TF_WIDE) ? wchar_tid(*env) : TID_I32;
             cur.pos++;
             a.mov_ri64(RAX, val);
-            return {TID_I32, false, 0, 0};
+            return {tid, false, 0, 0};
         }
         if (k == TK_FLOAT) {
             uint64_t bits = cur.tok_val();
@@ -2753,10 +2756,11 @@ struct FuncCompilerT {
             return {is_f32 ? TID_F32 : ((fl & TF_LDOUBLE) ? TID_F80 : TID_F64), false, 0, 0};
         }
         if (k == TK_STR) {
+            uint32_t elem = string_tid(cur, *env);
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-            return {tu_make_array(*env, TID_I8, slen, true), true, 0, 0};
+            return {tu_make_array(*env, elem, slen / env->types[elem].size, true), true, 0, 0};
         }
         if (k == TK_IDENT) {
             uint64_t h = cur.tok_val();
@@ -4092,7 +4096,7 @@ struct FuncCompilerT {
         if (k == TK_CHAR) {
             if (cur.kind(1) == TK_LBRACK) return false;
             out_val = (int64_t)cur.tok_val();
-            out_tid = TID_I32;
+            out_tid = (cur.tok_flags() & TF_WIDE) ? wchar_tid(*env) : TID_I32;
             out_next = cur.pos + 1u;
             return true;
         }
@@ -4118,7 +4122,7 @@ struct FuncCompilerT {
             }
             if (ik == TK_CHAR) {
                 out_val = (int64_t)__ldg(cur.vals + in_s);
-                out_tid = TID_I32;
+                out_tid = (__ldg(cur.ts->d_flags + in_s) & TF_WIDE) ? wchar_tid(*env) : TID_I32;
                 out_next = outer_rp + 1u;
                 return true;
             }
@@ -5447,8 +5451,8 @@ struct FuncCompilerT {
             }
         }
 
-        // String literal initializing char[]
-        if (t.kind == TY_ARRAY && (env->types[t.base].kind == TY_I8 || env->types[t.base].kind == TY_U8) && cur.kind() == TK_STR) {
+        if (t.kind == TY_ARRAY && cur.kind() == TK_STR && ty_is_int(env->types[t.base]) &&
+            env->types[t.base].size == env->types[string_tid(cur, *env)].size) {
             if (!zero_done) emit_zero_stack(base_rbp_off, t.size);
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);

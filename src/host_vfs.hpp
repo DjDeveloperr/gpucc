@@ -1732,6 +1732,8 @@ struct HostVfsBuilder {
             "#define __GPUCC__ 1\n";
         if (compile_flags & CF_AARCH64) {
             if (compile_flags & CF_STACK_STRONG) pd += "#define __SSP_STRONG__ 2\n";
+            pd += (compile_flags & CF_SHORT_WCHAR) ? "#define __ARM_SIZEOF_WCHAR_T 2\n" : "#define __ARM_SIZEOF_WCHAR_T 4\n";
+            pd += "#define __WCHAR_MIN__ 0\n";
             if (compile_flags & CF_A64_PIC) pd += "#define __PIC__ 2\n#define __pic__ 2\n";
             pd += "#define __aarch64__ 1\n#define __AARCH64EL__ 1\n"
                   "#define __ARM_ARCH 8\n#define __ARM_ARCH_ISA_A64 1\n"
@@ -1776,7 +1778,6 @@ struct HostVfsBuilder {
             "#define __SIZEOF_INT128__ 16\n"
             "#define __SIZEOF_SIZE_T__ 8\n"
             "#define __SIZEOF_PTRDIFF_T__ 8\n"
-            "#define __SIZEOF_WCHAR_T__ 4\n"
             "#define __CHAR_BIT__ 8\n"
             "#define __SCHAR_MAX__ 127\n"
             "#define __SHRT_MAX__ 32767\n"
@@ -1802,7 +1803,16 @@ struct HostVfsBuilder {
             "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
-        pd += (compile_flags & CF_AARCH64) ? "#define __WCHAR_TYPE__ unsigned int\n" : "#define __WCHAR_TYPE__ int\n";
+        if (compile_flags & CF_SHORT_WCHAR) {
+            pd += "#define __SIZEOF_WCHAR_T__ 2\n#define __WCHAR_WIDTH__ 16\n"
+                  "#define __WCHAR_TYPE__ unsigned short\n#define __WCHAR_MAX__ 65535\n"
+                  "#define __WCHAR_UNSIGNED__ 1\n";
+        } else {
+            pd += "#define __SIZEOF_WCHAR_T__ 4\n#define __WCHAR_WIDTH__ 32\n";
+            pd += (compile_flags & CF_AARCH64)
+                ? "#define __WCHAR_TYPE__ unsigned int\n#define __WCHAR_MAX__ 4294967295U\n#define __WCHAR_UNSIGNED__ 1\n"
+                : "#define __WCHAR_TYPE__ int\n#define __WCHAR_MAX__ 2147483647\n";
+        }
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }

@@ -129,3 +129,8 @@ if command -v qemu-system-aarch64 >/dev/null; then
         >"$tmp/boot.log" 2>&1
     grep GUARD_OK "$tmp/boot.log"
 fi
+for width in -fshort-wchar -fno-short-wchar; do
+    "${target[@]}" -fshort-wchar "$width" -c tests/aarch64/wchar.c -o "$tmp/wchar.o"
+    aarch64-linux-gnu-gcc "$width" -static tests/aarch64/wchar-check.c "$tmp/wchar.o" -o "$tmp/wchar"
+    qemu-aarch64-static "$tmp/wchar"
+done

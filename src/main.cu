@@ -174,6 +174,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; opt.compile_flags &= ~CF_A64_PIC; }
         else if (a == "-mno-sse" || a == "-mno-sse2" || a == "-mgeneral-regs-only") { opt.compile_flags |= CF_NO_SSE; }
+        else if (a == "-fshort-wchar") opt.compile_flags |= CF_SHORT_WCHAR;
+        else if (a == "-fno-short-wchar") opt.compile_flags &= ~CF_SHORT_WCHAR;
         else if (a == "-fstack-protector-strong") stack_strong = true;
         else if (a == "-fno-stack-protector") stack_strong = false;
         else if (a == "-mstack-protector-guard=sysreg") sysreg = true;

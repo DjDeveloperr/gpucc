@@ -69,6 +69,7 @@ enum CompileFlags : uint32_t {
     CF_DATA_SECTIONS = 1u << 9,
     CF_A64_PIC       = 1u << 10,
     CF_AUTO_ZERO     = 1u << 11,
+    CF_SHORT_WCHAR   = 1u << 13,
     CF_STACK_STRONG  = 1u << 12, // A64 kernel sysreg guard, offset in bits 16..30
     CF_AARCH64       = 1u << 3, // ELF64 little-endian Linux AAPCS64
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
@@ -144,9 +145,10 @@ __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32
         case '"': return '"';
         case '?': return '?';
         case 'e': return 27;
-        case 'x': {
-            int val = 0;
-            while (i < end && is_xdigit_ch((unsigned char)s[i])) {
+        case 'u': case 'U': case 'x': {
+            uint32_t val = 0;
+            uint32_t stop = (c == 'x') ? end : i + (c == 'u' ? 4u : 8u);
+            while (i < end && i < stop && is_xdigit_ch((unsigned char)s[i])) {
                 char d = s[i++];
                 int v = (d >= '0' && d <= '9') ? (d - '0') :
                         (d >= 'a' && d <= 'f') ? (d - 'a' + 10) : (d - 'A' + 10);
@@ -164,6 +166,23 @@ __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32
             }
             return (unsigned char)c;
     }
+}
+
+// Decode a UTF-8 source character or a C escape in a wide literal.
+__host__ __device__ inline uint32_t decode_wide_char(const char* s, uint32_t& i, uint32_t end) {
+    unsigned c = (unsigned char)s[i++];
+    if (c == '\\') return decode_escape_char(s, i, end);
+    if (c < 128) return c;
+    if (c < 0xc2 || c > 0xf4) return 0xfffd;
+    unsigned n = c < 0xe0 ? 1 : c < 0xf0 ? 2 : 3;
+    unsigned v = c & (0x3fu >> n);
+    for (unsigned j = 0; j < n; j++) {
+        if (i == end || (s[i] & 0xc0) != 0x80) return 0xfffd;
+        v = (v << 6) | (s[i++] & 63);
+    }
+    if ((n == 2 && v < 0x800) || (n == 3 && v < 0x10000) ||
+        (v >= 0xd800 && v <= 0xdfff) || v > 0x10ffff) return 0xfffd;
+    return v;
 }
 
 // ============================================================

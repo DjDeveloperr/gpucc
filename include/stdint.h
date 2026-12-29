@@ -91,8 +91,12 @@ typedef unsigned long      uintmax_t;
 #define SIZE_MAX    UINT64_MAX
 #define SIG_ATOMIC_MIN INT32_MIN
 #define SIG_ATOMIC_MAX INT32_MAX
+#ifdef __WCHAR_UNSIGNED__
+#define WCHAR_MIN   0
+#else
 #define WCHAR_MIN   INT32_MIN
-#define WCHAR_MAX   INT32_MAX
+#endif
+#define WCHAR_MAX   __WCHAR_MAX__
 #define WINT_MIN    0U
 #define WINT_MAX    UINT32_MAX
 

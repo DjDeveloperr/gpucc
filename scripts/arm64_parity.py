@@ -51,7 +51,8 @@ def target_flags(args):
     exact = {'-mgeneral-regs-only', '-funsigned-char', '-fsigned-char',
              '-fno-PIE', '-fno-pie', '-std=gnu11', '-std=c11', '-std=gnu17',
              '-std=c17', '-ffunction-sections', '-fno-function-sections', '-fdata-sections',
-             '-fno-data-sections', '-fstack-protector-strong', '-fno-stack-protector',
+             '-fno-data-sections', '-fshort-wchar', '-fno-short-wchar',
+             '-fstack-protector-strong', '-fno-stack-protector',
              '-fPIC', '-fno-PIC', '-fno-pic', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
     prefixes = ('-mstack-protector-', '-ftrivial-auto-var-init=', '-mbranch-protection=', '-falign-functions=', '-fvisibility=',
                 '-fpatchable-function-entry=', '-flto=')

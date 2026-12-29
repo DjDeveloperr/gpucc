@@ -187,6 +187,52 @@ struct TokCursor {
     }
 };
 
+__device__ inline uint32_t wchar_tid(const TuEnv& env) {
+    if (env.compile_flags & CF_SHORT_WCHAR) return TID_U16;
+    return (env.compile_flags & CF_AARCH64) ? TID_U32 : TID_I32;
+}
+
+// All adjacent fragments take the prefix of the wide fragment, even when
+// the first one is narrow. Count and emit through the same decoder.
+__device__ inline uint32_t string_tid(TokCursor cur, const TuEnv& env) {
+    for (; cur.kind() == TK_STR; cur.pos++)
+        if (cur.tok_flags() & TF_WIDE) return wchar_tid(env);
+    return TID_I8;
+}
+
+static __device__ __noinline__ uint32_t decode_literal(TokCursor& cur, unsigned width,
+                                                       uint8_t* dst = nullptr, uint32_t cap = 0) {
+    uint32_t used = 0;
+    auto unit = [&](unsigned value) {
+        for (unsigned b = 0; b < width; b++, used++)
+            if (used < cap) dst[used] = (uint8_t)(value >> (8 * b));
+    };
+    for (; cur.kind() == TK_STR; cur.pos++) {
+        const char* s = cur.tok_str();
+        unsigned end = cur.tok_len() ? cur.tok_len() - 1 : 0;
+        unsigned i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
+        while (i < end) {
+            bool ucn = s[i] == '\\' && i + 1 < end && (s[i+1] == 'u' || s[i+1] == 'U');
+            if (width == 1 && !ucn) {
+                unit(s[i] == '\\' ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++]);
+                continue;
+            }
+            unsigned c = decode_wide_char(s, i, end);
+            if (width == 2 && c >= 0x10000 && c <= 0x10ffff) {
+                c -= 0x10000;
+                unit(0xd800 + (c >> 10));
+                unit(0xdc00 + (c & 1023));
+            } else if (width == 1 && c >= 128) {
+                unsigned n = c < 0x800 ? 1 : c < 0x10000 ? 2 : 3;
+                unit((0xffu << (7 - n)) | (c >> (6 * n)));
+                while (n) unit(0x80 | ((c >> (6 * --n)) & 63));
+            } else unit(c);
+        }
+    }
+    unit(0);
+    return used;
+}
+
 // Parsed storage class & specifiers flags
 enum SpecFlags : uint16_t {
     SF_NONE     = 0,
@@ -784,23 +830,16 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
             tc.pos++;
             break;
         }
-        if (tc.kind() == TK_CHAR) { res_tid = TID_I32; tc.pos++; break; }
+        if (tc.kind() == TK_CHAR) {
+            res_tid = (tc.tok_flags() & TF_WIDE) ? wchar_tid(env) : TID_I32;
+            tc.pos++;
+            break;
+        }
         if (tc.kind() == TK_STR) {
-            uint32_t sz = 1;
-            bool is_w = (tc.tok_flags() & TF_WIDE) != 0;
-            while (tc.pos < end_p && tc.kind() == TK_STR) {
-                const char* s = tc.tok_str();
-                uint32_t l = tc.tok_len();
-                uint32_t i = (tc.tok_flags() & TF_WIDE) ? 2 : 1;
-                uint32_t e = (l > 0) ? (l - 1) : 0;
-                while (i < e) {
-                    if (s[i] == '\\') { i++; decode_escape_char(s, i, e); }
-                    else i++;
-                    sz++;
-                }
-                tc.pos++;
-            }
-            res_tid = tu_make_array(env, is_w ? TID_I32 : TID_I8, sz, true);
+            uint32_t tid = string_tid(tc, env);
+            unsigned width = env.types[tid].size;
+            uint32_t bytes = decode_literal(tc, width);
+            res_tid = tu_make_array(env, tid, bytes / width, true);
             break;
         }
         break;
@@ -1275,21 +1314,9 @@ struct ConstEval {
                     return is_al ? env.types[stid].align : env.types[stid].size;
                 }
             } else if (cur.kind() == TK_STR) {
-                // String literal sizeof = decoded length + 1
-                uint32_t sz = 1;
-                while (cur.kind() == TK_STR) {
-                    const char* s = cur.tok_str();
-                    uint32_t l = cur.tok_len();
-                    uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-                    uint32_t end = (l > 0) ? (l - 1) : 0;
-                    while (i < end) {
-                        if (s[i] == '\\') { i++; decode_escape_char(s, i, end); }
-                        else i++;
-                        sz++;
-                    }
-                    cur.pos++;
-                }
-                return (int64_t)sz;
+                unsigned width = env.types[string_tid(cur, env)].size;
+                uint32_t bytes = decode_literal(cur, width);
+                return is_al ? width : bytes;
             } else {
                 cur.pos++;
             }
@@ -3813,38 +3840,11 @@ struct GlobalInitVal {
 };
 
 __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uint32_t& out_str_len) {
-    // Handles adjacent C99 string literal concatenation: "hello " "world"
-    uint32_t save = cur.pos;
-    uint32_t total = 0;
-    while (cur.kind() == TK_STR) {
-        const char* s = cur.tok_str();
-        uint32_t l = cur.tok_len();
-        uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-        uint32_t end = (l > 0) ? (l - 1) : 0;
-        while (i < end) {
-            if (s[i] == '\\') { i++; decode_escape_char(s, i, end); }
-            else i++;
-            total++;
-        }
-        cur.pos++;
-    }
-    uint32_t off = tu_alloc_rodata(env, total + 1, 1);
-    cur.pos = save;
-    uint32_t w = 0;
-    while (cur.kind() == TK_STR) {
-        const char* s = cur.tok_str();
-        uint32_t l = cur.tok_len();
-        uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-        uint32_t end = (l > 0) ? (l - 1) : 0;
-        while (i < end) {
-            int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
-            if (off + w < env.rodata_cap) env.rodata[off + w] = (uint8_t)ch;
-            w++;
-        }
-        cur.pos++;
-    }
-    if (off + w < env.rodata_cap) env.rodata[off + w] = 0;
-    out_str_len = total + 1;
+    unsigned width = env.types[string_tid(cur, env)].size;
+    TokCursor probe = cur;
+    out_str_len = decode_literal(probe, width);
+    uint32_t off = tu_alloc_rodata(env, out_str_len, width);
+    decode_literal(cur, width, env.rodata + off, env.rodata_cap - off);
     return off;
 }
 
@@ -3869,12 +3869,13 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
 
     if (cur.kind() == TK_STR) {
         uint32_t slen = 0;
+        unsigned width = env.types[string_tid(cur, env)].size;
         uint32_t roff = emit_string_to_rodata(cur, env, slen);
         res.has_reloc = true;
         res.reloc_target = roff;
         res.reloc_tkind = REL_RODATA;
         while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
-        if (cur.match(TK_PLUS)) res.ival = parse_const_expr(cur, env, depth + 1);
+        if (cur.match(TK_PLUS)) res.ival = width * parse_const_expr(cur, env, depth + 1);
         return res;
     }
     if (cur.kind() == TK_AMP || cur.kind() == TK_IDENT) {
@@ -4120,21 +4121,11 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
         }
     }
 
-    // String literal initializing char[]
-    if (t.kind == TY_ARRAY && (env.types[t.base].kind == TY_I8 || env.types[t.base].kind == TY_U8) && cur.kind() == TK_STR) {
-        uint32_t w = 0;
-        while (cur.kind() == TK_STR) {
-            const char* s = cur.tok_str();
-            uint32_t l = cur.tok_len();
-            uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-            uint32_t end = (l > 0) ? (l - 1) : 0;
-            while (i < end) {
-                int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, end)) : (unsigned char)s[i++];
-                if (w < t.size && data_off + w < env.data_cap) env.data[data_off + w] = (uint8_t)ch;
-                w++;
-            }
-            cur.pos++;
-        }
+    if (t.kind == TY_ARRAY && cur.kind() == TK_STR && ty_is_int(env.types[t.base]) &&
+        env.types[t.base].size == env.types[string_tid(cur, env)].size) {
+        uint32_t cap = data_off < env.data_cap ? env.data_cap - data_off : 0;
+        decode_literal(cur, env.types[t.base].size, cap ? env.data + data_off : nullptr,
+                       t.size < cap ? t.size : cap);
         return;
     }
 
@@ -4468,20 +4459,8 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
 __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
     if (cur.kind() == TK_STR) {
-        uint32_t len = 1;
-        while (cur.kind() == TK_STR) {
-            const char* s = cur.tok_str();
-            uint32_t l = cur.tok_len();
-            uint32_t i = (cur.tok_flags() & TF_WIDE) ? 2 : 1;
-            uint32_t end = (l > 0) ? (l - 1) : 0;
-            while (i < end) {
-                if (s[i] == '\\') { i++; decode_escape_char(s, i, end); }
-                else i++;
-                len++;
-            }
-            cur.pos++;
-        }
-        return len;
+        unsigned width = env.types[string_tid(cur, env)].size;
+        return decode_literal(cur, width) / width;
     }
     if (cur.kind() != TK_LBRACE) return 1;
     uint32_t end_brace = (cur.ts->d_match[cur.pos] != UINT32_MAX) ? cur.ts->d_match[cur.pos] : cur.end;

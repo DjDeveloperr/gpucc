@@ -458,6 +458,7 @@ __device__ __forceinline__ void lex_classify_and_store_one(
         uint32_t cend = (len > 0) ? (len - 1u) : 0u;
         uint64_t ch = 0;
         while (ci < cend) {
+            if (fl & TF_WIDE) { ch = decode_wide_char(s, ci, cend); continue; }
             int cv;
             if (s[ci] == '\\') { ci++; cv = decode_escape_char(s, ci, cend); }
             else { cv = (unsigned char)s[ci++]; }
@@ -957,6 +958,7 @@ __global__ void k_lex_classify_tokens(
         uint32_t end = (len > 0) ? (len - 1u) : 0u;
         uint64_t ch = 0;
         while (i < end) {
+            if (d_flags[tid] & TF_WIDE) { ch = decode_wide_char(s, i, end); continue; }
             int c;
             if (s[i] == '\\') { i++; c = decode_escape_char(s, i, end); }
             else { c = (unsigned char)s[i++]; }
