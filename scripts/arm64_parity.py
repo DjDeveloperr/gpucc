@@ -633,7 +633,7 @@ def source_flags(args):
             result.extend((arg, value))
         elif arg in ('-o', '-MT', '-MQ', '-MF', '-mllvm'):
             next(it, None)
-        elif arg.startswith(('-I', '-D', '-isystem', '-fmacro-prefix-map=', '-ffile-prefix-map=')) or arg == '-nostdinc':
+        elif arg.startswith(('-I', '-D', '-isystem', '-fmacro-prefix-map=', '-ffile-prefix-map=')) or arg in ('-nostdinc', '-nostdinc++'):
             result.append(arg)
         elif arg.startswith(('-U', '-iquote', '-idirafter', '-isysroot', '--sysroot', '-x', '@')):
             raise ValueError(f'unsupported source option {arg}')

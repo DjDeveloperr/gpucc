@@ -98,7 +98,7 @@ The text assembler accepts power-of-two alignment up to 4096 bytes,
 constants, 512 branch fixups, 64 register aliases and 128 macro definitions.
 Expansion supports up to eight nested calls, 16 macro parameters and
 `.irp` with up to 64 values and 512 bytes per expanded statement.
-Nested expansion, arbitrary expressions, SIMD, literal pools and other
+Nested macro definitions, arbitrary expressions, SIMD, literal pools and other
 section combinations are unsupported. Run `tests/aarch64/text-asm.sh` for
 a CPU test of the device routines against Clang. Set `GPUCC=./build/gpucc`
 to test the complete GPU compilation path instead.
@@ -115,6 +115,15 @@ attributes and oversized statements fail the compilation.
 Run `tests/aarch64/module-asm.sh` to check full LLVM object equality,
 resolve the relative addresses in a linked ARM64 program and exercise
 rejection paths.
+
+For large PAC-ret inputs with address significance enabled, a separate
+device path handles 2,048 or more file-scope assembly statements. It
+requires paired relative exports and flag records, with optional used
+`.modinfo` definitions. The compiler validates the surrounding declaration
+regions before emitting the table. The ordinary ELF section index limit
+allows up to 21,756 exports. String storage, record lengths and output
+capacity also limit the input. Use `tests/aarch64/large-exports.sh` to
+exercise this path, including rejection of unrelated definitions.
 
 New captures record the original source file hash alongside the preprocessed
 input hash. Source mode checks the original file against this value before
@@ -466,3 +475,13 @@ output APIs. LZ4 uses four acceleration settings. The two implementations
 must agree on the compressed length and every encoded byte. Both
 decoders receive exactly the expected output capacity and must restore
 the original data while preserving the byte immediately after the output.
+
+
+### AArch64 C++ headers
+
+The driver searches explicit include directories before the target
+libstdc++ installation. It selects the newest numeric version with both
+generic headers and AArch64 configuration headers in the cross toolchain
+or Debian multiarch tree. Use `-nostdinc++` to disable this search, or
+`-nostdinc` to disable all implicit includes. Resolving a header does
+not imply support for its C++ syntax or library ABI.

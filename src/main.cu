@@ -1,3 +1,4 @@
+#include "arm64_cxx_dirs.hpp"
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
 #include "gpu_a64_data_asm.cuh"
@@ -71,6 +72,7 @@ struct CliOpts {
     A64LayoutOptions layout;
     A64Warnings warnings{};
     bool nostdinc = false;
+    bool nostdincxx = false;
     bool is_c11 = false;
     bool cxx = false;
     bool rust = false;
@@ -550,6 +552,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--no-default-config") {} // gpucc has no implicit driver configuration files.
         else if (a == "-pipe") {} // Preprocessing, IR and object emission already communicate in memory.
         else if (a == "-nostdinc") { opt.nostdinc = true; }
+        else if (a == "-nostdinc++") { opt.nostdincxx = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
         else if (a == "--emit-archive" && i + 1 < argc) { opt.emit_archive = argv[++i]; }
@@ -824,7 +827,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         fprintf(stderr, "gpucc: C++ requires one AArch64 input and a C++17 dialect\n");
         return false;
     }
-    if (!opt.cxx && (cxx_std || lifetime_dse)) {
+    if (!opt.cxx && (cxx_std || lifetime_dse || opt.nostdincxx)) {
         fprintf(stderr, "gpucc: C++ option requires a C++ input\n");
         return false;
     }
@@ -964,6 +967,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO |
                                CF_NO_BUILTIN_MEMCPY | CF_NO_BUILTIN_MEMSET | CF_NO_BUILTIN_MEMMOVE);
     }
+    if (opt.cxx && !opt.nostdinc && !opt.nostdincxx) arm64_cxx_dirs(opt.system_dirs);
     opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());
     if ((opt.layout.kind && !(opt.compile_flags & CF_AARCH64)) ||
         (!opt.layout.kind && strcmp(opt.layout.ident,"gpucc"))) {
