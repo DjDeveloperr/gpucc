@@ -93,7 +93,7 @@ struct Export {
     char data[128]; // License and namespace, including their terminators and padding.
 };
 struct Fixup {
-    unsigned pc, target, width, line;
+    unsigned pc, target, width, line, relocation;
 };
 struct Macro { Token name; Cursor params, body; };
 // A callee may borrow its arguments from the caller's expanded statement.
@@ -102,6 +102,9 @@ struct Expansion {
     Cursor body;
     Token names[max_params], values[max_params];
     unsigned count, required;
+    // One bit per nested .ifb/.ifnb. A parent's inactive bit stays set
+    // across both arms of each of its nested conditions.
+    unsigned nesting, inactive, seen_else;
     char expanded[512];
 
     __device__ unsigned find(Token name) const {
@@ -159,6 +162,7 @@ struct Expansion {
     }
     __device__ bool bind(const Macro& macro, Cursor args) {
         body=macro.body;
+        nesting=inactive=seen_else=0;
         if (!parameters(macro.params)) return false;
         unsigned next=0, assigned=0;
         bool named=false;
@@ -265,7 +269,7 @@ struct Plan {
             line=f.line;
             if (s.constant) return false;
             if (s.global) {
-                if (f.width!=26) return false;
+                if (!f.relocation) return false;
                 ++nrel;
             } else {
                 int delta=int(s.value/4)-int(f.pc);
@@ -361,7 +365,20 @@ struct Parser : Cursor {
         auto* s=a.symbol(target,!back,back);
         if (!s || a.nfix==max_fixups) return false;
         if (!target.local() && !target.numeric()) s->global=true;
-        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),width,a.line};
+        unsigned type=width==26 ? (op>>31 ? 283 : 282) : 0; // CALL26 or JUMP26
+        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),width,a.line,type};
+        return a.emit(op);
+    }
+    // ADRP and low-page operands retain relocations even for globals
+    // defined in the current section. Local section/addend forms need
+    // a different symbol table entry and are rejected here.
+    __device__ bool relocated(unsigned op, unsigned type) {
+        Token name=token();
+        if (name.numeric() || name.local() || a.nfix==max_fixups) return false;
+        auto* s=a.symbol(name,true);
+        if (!s || s->constant) return false;
+        s->global=true;
+        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type};
         return a.emit(op);
     }
     __device__ bool memory_offset(int& offset) {
@@ -433,6 +450,11 @@ struct Parser : Cursor {
         bool imm9_only=unscaled || unprivileged, post=false, pre=false;
         int offset=0;
         if (take(',')) {
+            if (take(':')) {
+                // R_AARCH64_LDST{8,16,32,64}_ABS_LO12_NC, by access size.
+                return !pair && !imm9_only && word("lo12") && take(':') &&
+                       relocated(bits|0x01000000,size ? 283+size : 278) && take(']');
+            }
             spaces();
             if (p<end && (is_ident_start_ch(*p) || *p=='.')) {
                 Reg index;
@@ -472,6 +494,9 @@ struct Parser : Cursor {
         if (!reg(n,d.bits,true) || !take(',')) return false;
         if (cmp) d={31,n.bits,false};
         unsigned bits=d.sf()|(unsigned(sub)<<30)|(unsigned(flags)<<29)|(n.id<<5)|d.id;
+        if (take(':'))
+            return op.is("add") && !d.zero() && !n.zero() && word("lo12") && take(':') &&
+                   relocated(bits|0x11000000,277); // R_AARCH64_ADD_ABS_LO12_NC
         spaces();
         if (starts_immediate()) {
             unsigned imm;
@@ -634,6 +659,9 @@ struct Parser : Cursor {
             unsigned bits=op.is("ret") ? 0xd65f0000 : op.is("br") ? 0xd61f0000 : 0xd63f0000;
             return reg(n,64) && a.emit(bits|(n.id<<5));
         }
+        if (op.is("adrp"))
+            return reg(d,64) && take(',') &&
+                   relocated(0x90000000|d.id,275); // R_AARCH64_ADR_PREL_PG_HI21
         if (op.is("b") || op.is("bl")) return branch(op.n==1 ? 0x14000000 : 0x94000000,26);
         if (op.s[0]=='b' && (op.n==3 || (op.n==4 && op.s[1]=='.'))) {
             int cond=condition({op.s+op.n-2,2});
@@ -934,11 +962,39 @@ struct Parser : Cursor {
         while (depth) {
             auto& frame=a.frames[depth-1];
             if (frame.body.p==frame.body.end) {
+                if (frame.nesting) return false;
                 --depth;
                 continue;
             }
             if (++steps>max_expanded_statements || !frame.substitute(frame.body.next(ignored),*this))
                 return false;
+            Cursor probe=*this;
+            Token control=probe.token();
+            if (control.is(".ifb") || control.is(".ifnb")) {
+                if (frame.nesting==32) return false;
+                unsigned bit=1u<<frame.nesting++;
+                if (probe.done()!=control.is(".ifb")) frame.inactive|=bit;
+                continue;
+            }
+            if (control.is(".else") || control.is(".endif")) {
+                if (!frame.nesting || !probe.done()) return false;
+                unsigned bit=1u<<(frame.nesting-1);
+                if (control.is(".else")) {
+                    if (frame.seen_else&bit) return false;
+                    frame.seen_else|=bit;
+                    frame.inactive^=bit;
+                } else {
+                    frame.seen_else&=~bit;
+                    frame.inactive&=~bit;
+                    --frame.nesting;
+                }
+                continue;
+            }
+            // Never lose the matching .else or .endif to a conditional
+            // directive we cannot parse, even in a skipped branch.
+            if ((control.n>=3 && dev_streq_cstr(control.s,3,".if")) ||
+                control.is(".elseif")) return false;
+            if (frame.inactive) continue;
             Token op{};
             if (!statement(op)) return false;
             if (!op.n) continue;
@@ -974,6 +1030,7 @@ struct Parser : Cursor {
             if (!args.take(',') || ++count>64) return false;
             auto& frame=a.frames[0];
             frame.body=body;
+            frame.nesting=frame.inactive=frame.seen_else=0;
             frame.count=1;
             frame.names[0]=name;
             frame.values[0]=args.token();
@@ -1077,8 +1134,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         auto& f=a.fix[i];
         auto& s=a.symbols[f.target];
         if (!s.global) continue;
-        unsigned type=a.code[f.pc]>>31 ? 283 : 282;
-        *rel++={f.pc*4,(uint64_t(s.index)<<32)|type,0};
+        *rel++={f.pc*4,(uint64_t(s.index)<<32)|f.relocation,0};
     }
     for (unsigned i=0; i<a.count; ++i) ((uint32_t*)(dst+base))[i]=a.code[i];
     return length;

@@ -241,6 +241,34 @@ entry:
 .type entry STT_NOTYPE
 .size entry, .-entry
 SRC
+cat >address.S <<'SRC'
+.macro page_load dst:req, sym:req, tmp=
+    .ifb \tmp
+        adrp \dst, \sym
+        ldr \dst, [\dst, :lo12:\sym]
+    .else
+        .ifnb \tmp
+            adrp \tmp, \sym
+            ldr \dst, [\tmp, :lo12:\sym]
+        .else
+            nop
+        .endif
+    .endif
+.endm
+.global entry
+entry:
+    page_load x16, slot
+    bl work
+    page_load w1, count, x2
+    adrp x0, entry
+    add x0, x0, :lo12:entry
+    ldrsh x3, [x2, :lo12:offset]
+    ldrsw x4, [x2, :lo12:next]
+    strb w5, [x6, :lo12:flag]
+    strh w7, [sp, :lo12:data]
+    str x0, [x16, :lo12:slot]
+    b finish
+SRC
 cat >idle.S <<'SRC'
 .pushsection .hot.idle, "ax", %progbits
 .balign 128
@@ -274,7 +302,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -394,7 +422,15 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in 'neg w0,w1,lsl 32' 'cmp x1,1-2' 'add x0,x0,4294967295+2' \
+for stmt in 'adrp w0, target' 'adrp sp, target' 'adrp x4, .Llocal' 'adrp x0, 5f' \
+            'adrp x0, sym+8' 'ldr x0,[x0,:lo12:slot]!' 'ldr x0,[x0,:got_lo12:slot]' \
+            'ldp w1,w2,[x3,:lo12:slot]' 'ldur x1,[x2,:lo12:slot]' 'str x1,[x2,:lo12:]' \
+            'sub x0,x0,:lo12:slot' 'add xzr,x0,:lo12:slot' 'add x0,x1,:lo12:.Llocal' \
+            '.macro bad; .ifb; ret; .endm; bad' '.macro bad; .endif; .endm; bad' \
+            '.macro bad; .ifb; .else; .else; .endif; .endm; bad' \
+            '.macro bad; .ifnb yes; invalid; .endif; .endm; bad' \
+            '.macro bad; .ifnb; .if 1; .endif; .endif; .endm; bad' \
+            'neg w0,w1,lsl 32' 'cmp x1,1-2' 'add x0,x0,4294967295+2' \
             'smc #65536' 'svc -1' 'hvc #4 extra' 'bne .Lmissing' 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
             'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4096' \
             'add x1,x2,#1 junk' 'ldp x0,x0,[sp]' 'ldr x2,[x2],#8' 'str w1,[xzr]' \
