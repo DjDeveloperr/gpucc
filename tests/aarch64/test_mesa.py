@@ -37,6 +37,20 @@ class MesaInputsTest(TestCase):
         self.assertEqual(flags, ['-Iinc', '-DTEST'])
         self.assertEqual(pairs, {'reference': [self.root / 'foo.o'], 'gpu': [self.root / '0.o']})
 
+    def test_nested_module(self):
+        path = 'src/util/format/foo.c'
+        (self.root / path).parent.mkdir()
+        (self.root / self.row['file']).rename(self.root / path)
+        self.db[0]['file'] = self.row['file'] = path
+        args = self.db[0]['arguments']
+        args[args.index('src/util/foo.c')] = path
+        self.row['command_sha256'] = mesa.digest(json.dumps(args).encode())
+        with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=[], extra=[], changed=[])):
+            _, _, pairs = mesa.inputs(self.db, [self.row], self.root, ['format/foo'])
+        self.assertEqual(pairs['gpu'], [self.root / '0.o'])
+        with self.assertRaises(ValueError):
+            self.load()
+
     def test_stale_or_unverified(self):
         for changes in (dict(runs=1), dict(status='unstable'), dict(mode='preprocessed'),
                         dict(reference_control=dict(status='different')), dict(command_sha256='bad'),

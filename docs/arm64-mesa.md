@@ -27,12 +27,16 @@ module's include paths and defines. Use `--gtest DIR` to reuse ARM64
 the same support archive and differ in their explicitly linked utility
 objects. Each executable runs under `qemu-aarch64-static` with a 120-second
 limit. Use `--link-only` in a cross container and run both `reference` and
-`gpu` on the execution host.
+`gpu` on the execution host. The runner writes `reference.map` and
+`gpu.map` so you can check which object supplied each linked function.
 
 | Suite | Objects under test | Tests |
 | --- | --- | --- |
 | math | float8, half_float, double, softfloat | Mesa's float8 and half_float tests |
 | util | u_queue, u_thread, u_cpu_detect, u_math, ralloc, u_idalloc | Mesa's u_idalloc, u_idalloc_sparse_rollover, gc_alloc and u_cpu_detect tests, plus a 4,096-job queue test |
+| containers | blob, dag, lut, rb_tree, set, sparse_array, string_buffer, u_dynarray, range_minimum_query, u_vector | The corresponding Mesa utility tests, including vector_test |
+| unpack | format/u_format_unpack_neon | BGRA to RGBA conversion at widths 0 through 129 and all 16 byte alignments, with destination guard bytes |
+| division | fast_idiv_by_const | Mesa's fast_idiv_by_const and fast_urem_by_const tests |
 
 Some Mesa branches lack the utility tests listed here. The build fails
 when a requested test source is absent. This covers selected C utilities.

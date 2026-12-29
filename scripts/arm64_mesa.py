@@ -11,6 +11,13 @@ SUITES = {
     'util': (['u_queue', 'u_thread', 'u_cpu_detect', 'u_math', 'ralloc', 'u_idalloc'],
              ['u_idalloc_test', 'u_idalloc_sparse_rollover_test', 'gc_alloc_tests', 'u_cpu_detect_test']),
     'math': (['float8', 'half_float', 'double', 'softfloat'], ['float8_test', 'half_float_test']),
+    'containers': (['blob', 'dag', 'lut', 'rb_tree', 'set', 'sparse_array',
+                    'string_buffer', 'u_dynarray', 'range_minimum_query', 'u_vector'],
+                   ['blob_test', 'dag_test', 'lut_test', 'rb_tree_test', 'set_test',
+                    'sparse_array_test', 'string_buffer_test', 'u_dynarray_test',
+                    'range_minimum_query_test', 'vector_test']),
+    'unpack': (['format/u_format_unpack_neon'], []),
+    'division': (['fast_idiv_by_const'], ['fast_idiv_by_const_test', 'fast_urem_by_const_test']),
 }
 
 
@@ -19,7 +26,8 @@ def inputs(db, records, objects, modules):
     pairs = {'reference': [], 'gpu': []}
     cwd, flags = None, None
     for name in modules:
-        found = [r for r in records if Path(r['file']).parts[-2:] == ('util', name + '.c')
+        suffix = ('util', *Path(name + '.c').parts)
+        found = [r for r in records if Path(r['file']).parts[-len(suffix):] == suffix
                  and r['status'] in ('exact', 'different')]
         if len(found) != 1:
             raise ValueError(f'expected one tested util/{name}.c, found {len(found)}')
@@ -84,8 +92,9 @@ def main():
         else:
             sources.append(src / 'gtest/src' / (unit + '.cc'))
     sources.extend(src / 'util/tests' / (test + '.cpp') for test in tests)
-    if opt.suite == 'util':
-        sources.append(Path(__file__).resolve().parents[1] / 'tests/aarch64/mesa-queue.cpp')
+    extra = {'util': 'mesa-queue.cpp', 'unpack': 'mesa-unpack.cpp'}
+    if opt.suite in extra:
+        sources.append(Path(__file__).resolve().parents[1] / 'tests/aarch64' / extra[opt.suite])
     for source in sources:
         obj = out / (source.stem + '.o')
         subprocess.run([opt.cxx, *flags, '-std=c++20', '-O1', '-c', source, '-o', obj], cwd=cwd, check=True)
@@ -94,7 +103,8 @@ def main():
         exe = out / kind
         # Explicit objects precede the support archive. The archive must not
         # satisfy a missing definition from one of the selected modules.
-        subprocess.run([opt.cxx, '-static', '-pthread', '-Wl,--gc-sections', *common, *selected,
+        subprocess.run([opt.cxx, '-static', '-pthread', '-Wl,--gc-sections',
+                        '-Xlinker', '-Map', '-Xlinker', out / (kind + '.map'), *common, *selected,
                         'src/util/libmesa_util.a', '-lm', '-o', exe], cwd=cwd, check=True)
         if not opt.link_only:
             subprocess.run([opt.runner, exe, '--gtest_print_time=0'], check=True, timeout=120)
