@@ -6301,6 +6301,12 @@ void gpu_run_backend_arch_d(
                                  job.error_code == -106 ? "implicit function declaration [-Werror=implicit-function-declaration]" :
                                  job.error_code == -107 ? "variable length array [-Werror=vla]" :
                                  job.error_code == -108 ? "invalid or missing return value [-Werror=return-type]" :
+                                 job.error_code == -111 ? "implicit integer/pointer conversion [-Werror=int-conversion]" :
+                                 job.error_code == -112 ? "incompatible pointer types [-Werror=incompatible-pointer-types]" :
+                                 job.error_code == -113 ? "printf format and arguments do not match [-Werror=format]" :
+                                 job.error_code == -114 ? "divisor differs from array element size [-Werror=sizeof-array-div]" :
+                                 job.error_code == -115 ? "implicit switch fallthrough [-Werror=implicit-fallthrough]" :
+                                 job.error_code == -110 ? "arithmetic on a void or function pointer [-Werror=pointer-arith]" :
                                  job.error_code == -109 ? "no previous prototype [-Werror=missing-prototypes]" :
                                  "IR or output buffer error";
             char name[96] = "?";
@@ -6505,12 +6511,15 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D4: Parallel GPU ELF64 `.o` Construction
     // ========================================================
-    if (arm64 && (compile_flags & (CF_ERR_STRICT_PROTO | CF_ERR_EMPTY_BODY))) {
-        uint32_t bad[2];
+    if (arm64 && (compile_flags & (CF_ERR_STRICT_PROTO | CF_ERR_EMPTY_BODY |
+                                    CF_ERR_IMPLICIT_INT | CF_ERR_IGNORED_QUAL))) {
+        uint32_t bad[4];
         CUDA_CHECK(cudaMemsetAsync(d_bumps+40,0xff,sizeof(bad)));
         k_a64_declaration_checks<<<num_tus,128>>>(d_envs,d_tus,ts,d_bumps+40);
         CUDA_CHECK(cudaMemcpy(bad,d_bumps+40,sizeof(bad),cudaMemcpyDeviceToHost));
-        if (bad[0]<num_tus || bad[1]<num_tus) {
+        if (bad[0]<num_tus || bad[1]<num_tus || bad[2]<num_tus || bad[3]<num_tus) {
+            if (bad[2]<num_tus) fprintf(stderr,"gpucc: TU %u: missing type specifier [-Werror=implicit-int]\n",bad[2]);
+            if (bad[3]<num_tus) fprintf(stderr,"gpucc: TU %u: qualified function return type [-Werror=ignored-qualifiers]\n",bad[3]);
             if (bad[0]<num_tus) fprintf(stderr,"gpucc: TU %u: declaration without a prototype [-Werror=strict-prototypes]\n",bad[0]);
             if (bad[1]<num_tus) fprintf(stderr,"gpucc: TU %u: empty conditional body [-Werror=empty-body]\n",bad[1]);
             out.failed=true;

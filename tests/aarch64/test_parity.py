@@ -233,13 +233,27 @@ class ParityTest(TestCase):
     def test_source_diagnostics(self):
         options = ['-Werror=vla', '-Wno-error=vla', '-Werror=date-time',
                    '-Werror=implicit-function-declaration', '-Werror=return-type',
-                   '-Werror=missing-prototypes', '-Wno-return-type']
-        args = ['gcc', '-Wall', *options, '-Werror=format', '-Werror']
+                   '-Werror=missing-prototypes', '-Wno-return-type',
+                   '-Werror=pointer-arith', '-Werror=empty-body', '-Werror=strict-prototypes',
+                   '-Werror=incompatible-pointer-types', '-Werror=int-conversion',
+                   '-Werror=implicit-int', '-Werror=ignored-qualifiers', '-Werror=format',
+                   '-Werror=sizeof-array-div', '-Werror=implicit-fallthrough',
+                   '-Werror=unknown-warning-option', '-Werror=unused-command-line-argument',
+                   '-Werror=option-ignored', '-Werror=ignored-optimization-argument']
+        args = ['gcc', '-Wall', *options, '-Werror=other', '-Werror']
         self.assertEqual(parity.source_flags(args), options)
         self.assertEqual(parity.unreplayed_errors(args), args[-2:])
 
+    def test_warning_audit(self):
+        args = ['gcc', '-Wall', '-Wextra', '-Wno-unused-variable', '-Werror=other',
+                '-Werror=vla', '-Wa,-march=armv8-a', '-Wp,-MD,file.d', '-Wl,-z,now']
+        self.assertEqual(parity.unreplayed_warnings(args), args[1:4])
+        row = dict(id=0, compiler='gcc', status='exact', unreplayed_warnings=['-Wall'])
+        with mock.patch.object(parity, 'compare_one', return_value=row):
+            self.assertEqual(parity.check(self.options), 1)
+
     def test_unreplayed_errors_block_acceptance(self):
-        row = dict(id=0, compiler='clang', status='exact', unreplayed_errors=['-Werror=format'])
+        row = dict(id=0, compiler='clang', status='exact', unreplayed_errors=['-Werror=other'])
         with mock.patch.object(parity, 'compare_one', return_value=row):
             self.assertEqual(parity.check(self.options), 1)
 

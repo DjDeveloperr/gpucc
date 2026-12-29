@@ -793,7 +793,8 @@ for op in ldarb ldarh ldar stlrb stlrh stlr sp_el0 tpidr_el0 yield; do
 done
 aarch64-linux-gnu-gcc -O2 -static tests/aarch64/system-check.c "$tmp/system.o" -o "$tmp/system"
 qemu-aarch64-static "$tmp/system"
-for bad in 's/sp_el0/invalid_reg/' 's/ldarb/ldaxrb/' 's/"rZ"/"w"/'; do
+for bad in 's/sp_el0/invalid_reg/' 's/ldarb/ldaxrb/' 's/"rZ"/"w"/' \
+           's/(13) << 12/(16) << 12/' 's/0xd5200000/0xd5000000/'; do
     sed "$bad" tests/aarch64/system.c >"$tmp/invalid.c"
     if "${target[@]}" -O2 -c "$tmp/invalid.c" -o "$tmp/invalid-system.o"; then exit 1; fi
     test ! -e "$tmp/invalid-system.o"

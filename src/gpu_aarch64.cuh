@@ -478,19 +478,48 @@ static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc*
     const TuDesc& td = tus[blockIdx.x];
     const TuEnv& env = envs[blockIdx.x];
     unsigned end = td.tok_start + td.tok_count;
-    if (env.compile_flags & CF_ERR_STRICT_PROTO) {
+    if (env.compile_flags & (CF_ERR_STRICT_PROTO | CF_ERR_IMPLICIT_INT | CF_ERR_IGNORED_QUAL)) {
         for (unsigned i=threadIdx.x; i<env.num_syms && i<env.max_syms; i+=blockDim.x) {
             const SymRec& s = env.syms[i];
-            if (s.kind!=SYM_FUNC || (s.name_off & 0xc0000000u)) continue;
+            if ((s.kind!=SYM_FUNC && s.kind!=SYM_VAR) || (s.name_off & 0xc0000000u)) continue;
             unsigned lo=td.tok_start, hi=end;
             while (lo<hi) {
                 unsigned mid=lo+(hi-lo)/2;
                 if (ts.d_off[mid]<s.name_off) lo=mid+1;
                 else hi=mid;
             }
-            if (lo+2<end && ts.d_off[lo]==s.name_off && ts.d_kind[lo+1]==TK_LPAREN &&
-                ts.d_kind[lo+2]==TK_RPAREN && !ts.d_depth[lo])
+            if (lo>=end || ts.d_off[lo]!=s.name_off || ts.d_depth[lo] || ts.d_kind[lo]!=TK_IDENT) continue;
+            bool fn=s.kind==SYM_FUNC && lo+2<end && ts.d_kind[lo+1]==TK_LPAREN;
+            if ((env.compile_flags & CF_ERR_STRICT_PROTO) && fn && ts.d_kind[lo+2]==TK_RPAREN)
                 atomicMin(failed,blockIdx.x);
+            if (!(env.compile_flags & (CF_ERR_IMPLICIT_INT | CF_ERR_IGNORED_QUAL))) continue;
+            // Only diagnose simple file-scope declarators. Stop at a
+            // pointer star so qualifiers on the pointee remain valid.
+            bool type=false, qualified=false;
+            unsigned j=lo;
+            while (j>td.tok_start) {
+                unsigned k=ts.d_kind[j-1];
+                if (k==TK_SEMI) break;
+                if (k==TK_RBRACE) {
+                    // A declaration may follow either a function body
+                    // or an inline struct, union or enum definition.
+                    unsigned open=ts.d_match[j-1];
+                    if (open<=td.tok_start || open>=j-1 || ts.d_kind[open-1]!=TK_RPAREN)
+                        type=true;
+                    break;
+                }
+                if (k==TK_CONST || k==TK_VOLATILE) qualified=true;
+                else if (k==TK_STAR || k==TK_COMMA || k==TK_RPAREN || k==TK_LPAREN) {
+                    type=true;
+                    break;
+                } else if (k!=TK_EXTERN && k!=TK_STATIC && k!=TK_INLINE && k!=TK_REGISTER &&
+                           k!=TK_NORETURN && k!=TK_THREAD && k!=TK_EXTENSION) type=true;
+                --j;
+            }
+            if (!type && (env.compile_flags & CF_ERR_IMPLICIT_INT))
+                atomicMin(failed+2,blockIdx.x);
+            if (fn && qualified && (env.compile_flags & CF_ERR_IGNORED_QUAL))
+                atomicMin(failed+3,blockIdx.x);
         }
     }
     if (env.compile_flags & CF_ERR_EMPTY_BODY) {
@@ -800,7 +829,7 @@ static __global__ void k_arch_d_lower_a64(
     if (!fm.ir_len) a.error=-98;
     const SymRec& fn = env.syms[job.sym_id];
     if ((env.compile_flags & CF_ERR_PROTOTYPE) && fn.linkage==LINK_GLOBAL &&
-        !fn.prior_declaration && fn.name_hash!=decl_fnv1a_cstr("main"))
+        !fn.prior_declaration && ((env.compile_flags & CF_FREESTANDING) || fn.name_hash!=decl_fnv1a_cstr("main")))
         a.error=-109;
     if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(ops,fm.ir_len,off))
         a.error=-108;

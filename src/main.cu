@@ -210,6 +210,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::string unsupported_arm;
     bool lto = false, fat_lto = false, unwind_explicit = false;
     uint64_t error_flags = 0;
+    // These diagnostics apply to the final invocation, including options
+    // that precede the target or a later -Wno-error override.
+    constexpr uint64_t unknown_warning=1ull<<63, unused_argument=1ull<<62,
+                       ignored_option=1ull<<61, ignored_optimization=1ull<<60;
+    constexpr uint64_t driver_errors=unknown_warning | unused_argument | ignored_option | ignored_optimization;
+    std::string unknown_warn, unused_arg, ignored_opt, ignored_optimize;
     bool tune_x3 = false, dwarf = false;
     bool stack_strong = false, sysreg = false, sp_el0 = false;
     long guard_offset = -1;
@@ -307,20 +313,44 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mcmodel=small") opt.compile_flags &= ~CF_A64_TINY;
         else if (a.rfind("-mcmodel=", 0) == 0) unsupported_arm = a;
         else if (a == "-g" || a == "-gdwarf-4" || a == "-g0") dwarf = a != "-g0";
-        else if (a == "-Werror=implicit-function-declaration") error_flags |= CF_ERR_IMPLICIT;
-        else if (a == "-Wno-error=implicit-function-declaration" || a == "-Wno-implicit-function-declaration") error_flags &= ~CF_ERR_IMPLICIT;
-        else if (a == "-Werror=missing-prototypes") error_flags |= CF_ERR_PROTOTYPE;
-        else if (a == "-Wno-error=missing-prototypes" || a == "-Wno-missing-prototypes") error_flags &= ~CF_ERR_PROTOTYPE;
-        else if (a == "-Werror=return-type") error_flags |= CF_ERR_RETURN;
-        else if (a == "-Wno-error=return-type" || a == "-Wno-return-type") error_flags &= ~CF_ERR_RETURN;
-        else if (a == "-Werror=strict-prototypes") error_flags |= CF_ERR_STRICT_PROTO;
-        else if (a == "-Wno-error=strict-prototypes" || a == "-Wno-strict-prototypes") error_flags &= ~CF_ERR_STRICT_PROTO;
-        else if (a == "-Werror=empty-body") error_flags |= CF_ERR_EMPTY_BODY;
-        else if (a == "-Wno-error=empty-body" || a == "-Wno-empty-body") error_flags &= ~CF_ERR_EMPTY_BODY;
-        else if (a == "-Werror=date-time") error_flags |= CF_ERR_DATE_TIME;
-        else if (a == "-Wno-error=date-time" || a == "-Wno-date-time") error_flags &= ~CF_ERR_DATE_TIME;
-        else if (a == "-Werror=vla") error_flags |= CF_ERR_VLA;
-        else if (a == "-Wno-error=vla" || a == "-Wno-vla") error_flags &= ~CF_ERR_VLA;
+        else if (a.rfind("-Werror=",0)==0 || a.rfind("-Wno-",0)==0) {
+            static constexpr struct { const char* name; uint64_t bit; } checks[] = {
+                {"unknown-warning-option", unknown_warning},
+                {"unused-command-line-argument", unused_argument},
+                {"option-ignored", ignored_option},
+                {"ignored-optimization-argument", ignored_optimization},
+                {"implicit-function-declaration", CF_ERR_IMPLICIT},
+                {"missing-prototypes", CF_ERR_PROTOTYPE},
+                {"return-type", CF_ERR_RETURN},
+                {"strict-prototypes", CF_ERR_STRICT_PROTO},
+                {"empty-body", CF_ERR_EMPTY_BODY},
+                {"date-time", CF_ERR_DATE_TIME},
+                {"vla", CF_ERR_VLA},
+                {"pointer-arith", CF_ERR_POINTER_ARITH},
+                {"format", CF_ERR_FORMAT},
+                {"sizeof-array-div", CF_ERR_ARRAY_DIV},
+                {"implicit-fallthrough", CF_ERR_FALLTHROUGH},
+                {"implicit-int", CF_ERR_IMPLICIT_INT},
+                {"ignored-qualifiers", CF_ERR_IGNORED_QUAL},
+                {"int-conversion", CF_ERR_INT_CONVERSION},
+                {"incompatible-pointer-types", CF_ERR_POINTER_TYPES},
+            };
+            bool enable = a[2]=='e';
+            size_t start = enable ? 8 : a.rfind("-Wno-error=",0)==0 ? 11 : 5;
+            bool found = false;
+            for (const auto& check : checks) {
+                if (a.compare(start, std::string::npos, check.name)) continue;
+                if (enable) error_flags |= check.bit;
+                else error_flags &= ~check.bit;
+                found = true;
+                break;
+            }
+            if (!found) {
+                unknown_warn = a;
+                if (enable) unsupported_arm = a;
+            }
+        }
+        else if (a == "-Werror") unsupported_arm = a;
         else if (a == "-fcf-protection=none") {} // ARM64 emits no CET instructions
         else if (a == "-fuse-ld=lld") opt.link_flags.push_back(a);
         else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-O") {
@@ -443,6 +473,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 if (!line.empty()) opt.inputs.push_back(line);
             }
         } else if (a[0] == '-') {
+            if (a.rfind("-W",0)==0) unknown_warn = a;
+            else if (a.rfind("-O",0)==0 || a.rfind("-fopt",0)==0) ignored_optimize = a;
+            else if (a.rfind("-fdiagnostics-",0)==0) ignored_opt = a;
+            else unused_arg = a;
             // A code-generation option must never silently change the
             // requested ARM ABI or optimization policy.
             if (a != "-g0" && a.rfind("-fdiagnostics-", 0) != 0 &&
@@ -456,6 +490,27 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
     }
     if (opt.compile_flags & CF_AARCH64) {
+        if (opt.preprocess_only || opt.compile_only) {
+            if (!opt.link_inputs.empty()) unused_arg=opt.link_inputs.front();
+            for (const auto& flag : opt.link_flags)
+                if (flag!="-pthread") unused_arg=flag;
+        }
+        if (!opt.deps) {
+            if (!opt.dep_file.empty()) ignored_opt="-MF";
+            if (!opt.dep_targets.empty()) ignored_opt="-MT/-MQ";
+            if (opt.dep_phony) ignored_opt="-MP";
+        }
+        if (!opt.preprocess_only && no_markers) ignored_opt="-P";
+        if (tune_x3 && !(opt.compile_flags & CF_A64_OPT)) ignored_optimize="-mtune=cortex-x3";
+        auto driver_error = [&](uint64_t bit, const std::string& arg, const char* category) {
+            if (!(error_flags & bit) || arg.empty()) return false;
+            fprintf(stderr,"gpucc: AArch64: '%s' [-Werror=%s]\n",arg.c_str(),category);
+            return true;
+        };
+        if (driver_error(unknown_warning,unknown_warn,"unknown-warning-option") ||
+            driver_error(unused_argument,unused_arg,"unused-command-line-argument") ||
+            driver_error(ignored_option,ignored_opt,"option-ignored") ||
+            driver_error(ignored_optimization,ignored_optimize,"ignored-optimization-argument")) return false;
         if (opt.layout.kind == 2) {
             opt.compile_flags |= CF_A64_GNU;
             if (!unwind_explicit) opt.compile_flags |= CF_A64_UNWIND;
@@ -481,7 +536,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
-        opt.compile_flags |= error_flags;
+        opt.compile_flags |= error_flags & ~driver_errors;
         if (dwarf) opt.compile_flags |= CF_A64_DWARF4;
         if (tune_x3 && !optimize_size && (opt.compile_flags & CF_A64_OPT) &&
             !(opt.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)))
@@ -505,6 +560,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                     access((dir + "/arm_acle.h").c_str(), R_OK) == 0) resource = true;
             if (resource) opt.system_dirs.insert(opt.system_dirs.begin(), opt.builtin_inc + "/aarch64");
         }
+        if (freestanding) opt.compile_flags |= CF_FREESTANDING;
         if (freestanding || no_builtin) opt.compile_flags |= CF_NO_BUILTIN;
         if (no_trapping_math) opt.defines.emplace_back("__NO_TRAPPING_MATH__=1");
         if (opt.compile_flags & CF_NO_MATH_ERRNO) opt.defines.emplace_back("__NO_MATH_ERRNO__=1");

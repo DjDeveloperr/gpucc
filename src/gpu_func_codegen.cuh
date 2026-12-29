@@ -8,6 +8,7 @@
 #include "gpu_a64_pairs.cuh"
 #include "gpu_a64_atomic.cuh"
 #include "gpu_a64_system.cuh"
+#include "gpu_a64_format.cuh"
 #endif
 
 // ============================================================
@@ -312,6 +313,7 @@ struct FuncCompilerT {
     uint32_t     fn_local_base;  // local base of current function / inlined helper (for return cleanups)
     int32_t      branch_depth;
     bool         stmt_terminated;
+    unsigned     sizeof_divisor_pos, sizeof_element_bytes;
     bool         has_any_const_local; // O(1) guard for invalidate_mutated_locals!
     bool         has_any_cleanup;     // O(1) guard for has_cleanup_in!
     uint32_t     num_const_locals;    // tracked known_kind==1 locals in sc->const_local_list
@@ -1739,6 +1741,45 @@ struct FuncCompilerT {
     }
 
     // Type conversion: convert value currently in RAX / XMM0 from `from_tid` to `to_tid`
+    // Keep diagnostics at assignment-like conversions. Explicit C casts
+    // and compiler-generated representation changes go through emit_cast.
+    __device__ __noinline__ void check_conversion(unsigned from, unsigned to) {
+        const TypeRec& f = env->types[from];
+        const TypeRec& t = env->types[to];
+        if (env->compile_flags & CF_ERR_INT_CONVERSION) {
+            if (f.kind==TY_PTR && ty_is_int(t) && t.kind!=TY_BOOL) err_code=-111;
+            if (t.kind==TY_PTR && ty_is_int(f)) {
+                int64_t value=0;
+                if (!a.pos || !a.try_get_single_imm(a.pos-1,value) || value!=0)
+                    err_code=-111;
+            }
+        }
+        if (!(env->compile_flags & CF_ERR_POINTER_TYPES) || f.kind!=TY_PTR || t.kind!=TY_PTR) return;
+        unsigned x=f.base, y=t.base;
+        if (env->types[x].kind==TY_VOID || env->types[y].kind==TY_VOID) return;
+        for (unsigned i=0; x!=y && i<16; ++i) {
+            const TypeRec& l=env->types[x];
+            const TypeRec& r=env->types[y];
+            if (l.kind==TY_PTR && r.kind==TY_PTR) {
+                x=l.base;
+                y=r.base;
+                continue;
+            }
+            // GCC treats a signedness-only difference as -Wpointer-sign.
+            if (i==0 && ty_is_int(l) && ty_is_int(r) && l.size==r.size &&
+                l.kind!=TY_BOOL && r.kind!=TY_BOOL) return;
+            if (l.kind!=r.kind || ((l.kind==TY_STRUCT || l.kind==TY_UNION) &&
+                                   l.is_complete && r.is_complete && l.members_start!=r.members_start))
+                err_code=-112;
+            return;
+        }
+    }
+    __device__ __forceinline__ void implicit_cast(unsigned from, unsigned to) {
+        if (from!=to && (env->compile_flags & (CF_ERR_INT_CONVERSION | CF_ERR_POINTER_TYPES)))
+            check_conversion(from,to);
+        emit_cast(from,to);
+    }
+
     __device__ __forceinline__ void emit_cast(uint32_t from_tid, uint32_t to_tid) {
         if (from_tid == to_tid) return;
         uint8_t tk = env->types[to_tid].kind;
@@ -2354,6 +2395,13 @@ struct FuncCompilerT {
             bool     is_agg_mem;
         };
         ArgSlot args[MAX_CALL_ARGS];
+#ifdef GPUCC_ARCH_D_ONLY
+        int fmt_idx=-1;
+        const char* literal_fmt=nullptr;
+        if ((env->compile_flags & CF_ERR_FORMAT) && direct_sym>=0 &&
+            (unsigned)direct_sym<env->num_syms && env->syms[direct_sym].linkage!=LINK_STATIC)
+            fmt_idx=a64_format_index(env->syms[direct_sym].name_hash);
+#endif
         int nargs = 0;
         int32_t f_before_args = frame_used;
         bool any_arg_expr_alloc = false;
@@ -2380,6 +2428,11 @@ struct FuncCompilerT {
                     uint32_t elem = string_tid(cur, *env);
                     uint32_t slen = 0;
                     uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+#ifdef GPUCC_ARCH_D_ONLY
+                    if (nargs==fmt_idx && env->types[elem].size==1 && slen && roff<env->rodata_cap &&
+                        slen<=env->rodata_cap-roff && env->rodata[roff+slen-1]==0)
+                        literal_fmt=(const char*)env->rodata+roff;
+#endif
                     a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
                     av = {tu_make_array(*env, elem, slen / env->types[elem].size, true), true, 0, 0};
                     arg_fast = true;
@@ -2411,7 +2464,7 @@ struct FuncCompilerT {
             if (nargs < (int)nparams) {
                 uint32_t ptid = unary_param != TID_VOID ? unary_param : env->params[ft.members_start + nargs].type_id;
                 if (!ty_is_agg(env->types[ptid]) || env->types[ptid].kind == TY_I128 || env->types[ptid].kind == TY_U128) {
-                    emit_cast(atid, ptid);
+                    implicit_cast(atid, ptid);
                     atid = ptid;
                 }
             } else {
@@ -2459,6 +2512,10 @@ struct FuncCompilerT {
         }
         cur.match(TK_RPAREN);
 
+#ifdef GPUCC_ARCH_D_ONLY
+        if (literal_fmt && !err_code && !a64_printf_matches(*env,literal_fmt,fmt_idx+1,nargs,args))
+            err_code=-113;
+#endif
         // Save indirect callee function pointer if not direct call
         int32_t fn_ptr_slot = 0;
         if (direct_sym < 0) {
@@ -2764,6 +2821,18 @@ struct FuncCompilerT {
         return fv;
     }
 
+    // GNU pointer arithmetic uses a one-byte stride for void and
+    // function pointers. Diagnose these extensions before folding an
+    // immediate offset (including zero) or expanding an increment.
+    __device__ unsigned arithmetic_size(unsigned tid, bool stride=true) {
+        const TypeRec& t = env->types[tid];
+        if (t.kind==TY_VOID || t.kind==TY_FUNC) {
+            if (env->compile_flags & CF_ERR_POINTER_ARITH) err_code=-110;
+            if (env->compile_flags & CF_AARCH64) return 1;
+        }
+        return stride && !t.size ? 1 : t.size;
+    }
+
     __device__ __noinline__ ExprVal gen_postfix_addr(ExprVal v, int depth) {
         while (cur.pos < cur.end) {
             uint8_t k = cur.kind();
@@ -2782,7 +2851,7 @@ struct FuncCompilerT {
                 ExprVal iv = gen_expr(depth + 1);
                 cur.match(TK_RBRACK);
                 if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
-                uint32_t esz = env->types[elem_tid].size;
+                uint32_t esz = arithmetic_size(elem_tid);
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                 a.pop(RCX);
                 a.add_rr64(RAX, RCX);
@@ -3964,7 +4033,7 @@ struct FuncCompilerT {
                     cur.pos += 2;
                     emit_load(ltid, RBP, slot);
                     a.mov_rr64(R11, RAX); // preserve old value in R11 (no stack push/pop!)
-                    int64_t step = (lt.kind == TY_PTR) ? (int64_t)(env->types[lt.base].size ? env->types[lt.base].size : 1) : 1;
+                    int64_t step = (lt.kind == TY_PTR) ? (int64_t)arithmetic_size(lt.base) : 1;
                     if (!is_inc) step = -step;
                     a.add_ri64(RAX, (int32_t)step);
                     emit_cast(TID_I64, ltid);
@@ -3989,7 +4058,7 @@ struct FuncCompilerT {
                             ExprVal iv = gen_expr(depth + 1);
                             cur.match(TK_RBRACK);
                             if (ty_is_float(env->types[iv.type_id])) emit_cast(iv.type_id, TID_I64);
-                            uint32_t esz = env->types[elem_tid].size;
+                            uint32_t esz = arithmetic_size(elem_tid);
                             if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                             a.pop(RCX);
                             a.add_rr64(RAX, RCX);
@@ -4044,12 +4113,12 @@ struct FuncCompilerT {
                     uint32_t dt = ty_decay(*env, iv.type_id);
                     elem_tid = env->types[dt].base;
                     new_as = env->types[elem_tid].addr_space;
-                    uint32_t esz = env->types[elem_tid].size;
+                    uint32_t esz = arithmetic_size(elem_tid);
                     a.pop(RCX);
                     if (esz > 1) a.imul_rri64(RCX, RCX, (int32_t)esz);
                     a.add_rr64(RAX, RCX);
                 } else {
-                    uint32_t esz = env->types[elem_tid].size;
+                    uint32_t esz = arithmetic_size(elem_tid);
                     if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                     a.pop(RCX);
                     a.add_rr64(RAX, RCX);
@@ -4121,7 +4190,7 @@ struct FuncCompilerT {
                     emit_load(lv.type_id, RAX, 0, lv.addr_space);
                     if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
                     a.mov_rr64(R11, RAX); // save OLD value
-                    int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)(env->types[env->types[lv.type_id].base].size ? env->types[env->types[lv.type_id].base].size : 1) : 1;
+                    int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)arithmetic_size(env->types[lv.type_id].base) : 1;
                     if (!is_inc) step = -step;
                     a.add_ri64(RAX, (int32_t)step);
                     a.pop(RCX); // lvalue addr
@@ -4183,6 +4252,22 @@ struct FuncCompilerT {
 
         if (k == TK_SIZEOF || k == TK_ALIGNOF) {
             bool is_al = (k == TK_ALIGNOF);
+            unsigned start=cur.pos;
+            auto size_value = [&](unsigned tid) {
+                const TypeRec& t=env->types[tid];
+                if (is_al) return (unsigned)t.align;
+                unsigned bytes=arithmetic_size(tid,false);
+                if (env->compile_flags & CF_ERR_ARRAY_DIV) {
+                    // Match a direct sizeof(array) / sizeof(...) pair.
+                    // Parenthesizing the divisor suppresses the diagnostic.
+                    if (start==sizeof_divisor_pos && bytes!=sizeof_element_bytes) err_code=-114;
+                    if (t.kind==TY_ARRAY && cur.kind()==TK_SLASH && cur.kind(1)==TK_SIZEOF) {
+                        sizeof_divisor_pos=cur.pos+1;
+                        sizeof_element_bytes=env->types[t.base].size;
+                    }
+                }
+                return bytes;
+            };
             cur.pos++;
             uint32_t tid = TID_I32;
             if (cur.kind() == TK_LPAREN) {
@@ -4194,7 +4279,7 @@ struct FuncCompilerT {
                     tid = parse_type_name(cur, *env, 0, &lt_s);
                     if (cur.kind() == TK_RPAREN) {
                         cur.pos++;
-                        a.mov_ri64(RAX, is_al ? env->types[tid].align : env->types[tid].size);
+                        a.mov_ri64(RAX, size_value(tid));
                         return {TID_U64, false, 0, 0};
                     }
                     cur.pos = save;
@@ -4207,7 +4292,7 @@ struct FuncCompilerT {
             a.pos = save_code;
             a.num_relocs = save_rel;
             tid = v.type_id;
-            a.mov_ri64(RAX, is_al ? env->types[tid].align : env->types[tid].size);
+            a.mov_ri64(RAX, size_value(tid));
             return {TID_U64, false, 0, 0};
         }
 
@@ -4297,7 +4382,7 @@ struct FuncCompilerT {
                             int32_t slot = sc->locals[li].rbp_off;
                             cur.pos += 2;
                             emit_load(ltid, RBP, slot);
-                            int64_t step = (lt.kind == TY_PTR) ? (int64_t)(env->types[lt.base].size ? env->types[lt.base].size : 1) : 1;
+                            int64_t step = (lt.kind == TY_PTR) ? (int64_t)arithmetic_size(lt.base) : 1;
                             if (!is_inc) step = -step;
                             a.add_ri64(RAX, (int32_t)step);
                             emit_cast(TID_I64, ltid);
@@ -4326,7 +4411,7 @@ struct FuncCompilerT {
             } else {
                 emit_load(lv.type_id, RAX, 0, lv.addr_space);
                 if (lv.bit_width > 0) emit_bitfield_extract(lv.type_id, lv.bit_off, lv.bit_width);
-                int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)(env->types[env->types[lv.type_id].base].size ? env->types[env->types[lv.type_id].base].size : 1) : 1;
+                int64_t step = (env->types[lv.type_id].kind == TY_PTR) ? (int64_t)arithmetic_size(env->types[lv.type_id].base) : 1;
                 if (!is_inc) step = -step;
                 a.add_ri64(RAX, (int32_t)step);
                 emit_cast(TID_I64, lv.type_id);
@@ -4416,12 +4501,12 @@ struct FuncCompilerT {
         // Pointer arithmetic!
         if (op == TK_PLUS && (lt.kind == TY_PTR || rt.kind == TY_PTR)) {
             if (lt.kind == TY_PTR) {
-                uint32_t esz = env->types[lt.base].size;
+                uint32_t esz = arithmetic_size(lt.base);
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                 a.add_rr64(RAX, RCX);
                 return ltid;
             } else {
-                uint32_t esz = env->types[rt.base].size;
+                uint32_t esz = arithmetic_size(rt.base);
                 if (esz > 1) a.imul_rri64(RCX, RCX, (int32_t)esz);
                 a.add_rr64(RAX, RCX);
                 return rtid;
@@ -4432,7 +4517,7 @@ struct FuncCompilerT {
                 // ptr - ptr -> ptrdiff_t (signed 64-bit) divided by sizeof(*ptr)
                 a.sub_rr64(RCX, RAX);
                 a.mov_rr64(RAX, RCX);
-                uint32_t esz = env->types[lt.base].size;
+                uint32_t esz = arithmetic_size(lt.base);
                 if (esz > 1) {
                     a.mov_ri64(RCX, esz);
                     a.cqo();
@@ -4440,7 +4525,7 @@ struct FuncCompilerT {
                 }
                 return TID_I64;
             } else {
-                uint32_t esz = env->types[lt.base].size;
+                uint32_t esz = arithmetic_size(lt.base);
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
                 a.sub_rr64(RCX, RAX);
                 a.mov_rr64(RAX, RCX);
@@ -4786,7 +4871,7 @@ struct FuncCompilerT {
         // Pointer +/- imm or ptr ==/!= 0
         if (lt.kind == TY_PTR) {
             if ((op == TK_PLUS || op == TK_MINUS) && rval >= -100000000LL && rval <= 100000000LL) {
-                uint32_t esz = env->types[lt.base].size;
+                uint32_t esz = arithmetic_size(lt.base);
                 int64_t scale = (esz > 1) ? (int64_t)esz : 1LL;
                 if (scale <= 1048576LL) {
                     int64_t delta = rval * scale;
@@ -5748,7 +5833,7 @@ struct FuncCompilerT {
                                 }
                             }
                             uint32_t rtid = ty_decay(*env, rhs.type_id);
-                            emit_cast(rtid, ltid);
+                            implicit_cast(rtid, ltid);
                             emit_store(ltid, RBP, slot);
                             return {ltid, false, 0, 0};
                         }
@@ -5864,7 +5949,7 @@ struct FuncCompilerT {
         if (op == TK_ASSIGN) {
             ExprVal rhs = gen_assign(depth + 1);
             uint32_t rtid = ty_decay(*env, rhs.type_id);
-            if (!ty_is_agg(env->types[lv.type_id]) || env->types[lv.type_id].kind == TY_I128 || env->types[lv.type_id].kind == TY_U128) emit_cast(rtid, lv.type_id);
+            if (!ty_is_agg(env->types[lv.type_id]) || env->types[lv.type_id].kind == TY_I128 || env->types[lv.type_id].kind == TY_U128) implicit_cast(rtid, lv.type_id);
             a.pop(RCX); // lvalue addr
             if (lv.bit_width > 0) emit_bitfield_store(lv.type_id, RCX, lv.bit_off, lv.bit_width, lv.addr_space);
             else emit_store(lv.type_id, RCX, 0, lv.addr_space);
@@ -6146,7 +6231,7 @@ struct FuncCompilerT {
         // Scalar or struct copy initialization
         ExprVal ev = gen_assign(depth + 1);
         uint32_t etid = ty_decay(*env, ev.type_id);
-        if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) emit_cast(etid, tid);
+        if (!ty_is_agg(t) || t.kind == TY_I128 || t.kind == TY_U128) implicit_cast(etid, tid);
         emit_store(tid, RBP, base_rbp_off);
     }
 
@@ -6467,7 +6552,7 @@ struct FuncCompilerT {
                         uint8_t l_kk = (!ty_is_float(vt)) ? 1u : 0u;
                         add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, r_iv, l_kk, -1);
                         a.mov_ri64(RAX, (uint64_t)r_iv);
-                        emit_cast(r_tid, ftid);
+                        implicit_cast(r_tid, ftid);
                         emit_store(ftid, RBP, slot);
                         cur.pos = r_next + 1u;
                         return;
@@ -6478,7 +6563,7 @@ struct FuncCompilerT {
                         int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                         add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                         emit_load(r_tid, RBP, r_slot);
-                        emit_cast(r_tid, ftid);
+                        implicit_cast(r_tid, ftid);
                         emit_store(ftid, RBP, slot);
                         cur.pos = r_next + 1u;
                         return;
@@ -6817,7 +6902,7 @@ struct FuncCompilerT {
                                 uint8_t nk = (r_next < cur.end) ? __ldg(cur.kinds + r_next) : TK_EOF;
                                 if (nk == TK_SEMI || nk == TK_COMMA) {
                                     a.mov_ri64(RAX, (uint64_t)r_iv);
-                                    emit_cast(r_tid, decl_tid);
+                                    implicit_cast(r_tid, decl_tid);
                                     emit_store(decl_tid, RBP, slot);
                                     cur.pos = r_next;
                                     fast_init_done = true;
@@ -6826,7 +6911,7 @@ struct FuncCompilerT {
                                 uint8_t nk = (r_next < cur.end) ? __ldg(cur.kinds + r_next) : TK_EOF;
                                 if (nk == TK_SEMI || nk == TK_COMMA) {
                                     emit_load(r_tid, RBP, r_slot);
-                                    emit_cast(r_tid, decl_tid);
+                                    implicit_cast(r_tid, decl_tid);
                                     emit_store(decl_tid, RBP, slot);
                                     cur.pos = r_next;
                                     fast_init_done = true;
@@ -8464,7 +8549,25 @@ struct FuncCompilerT {
             cur.pos++;
             push_scope();
             bool block_dead = false;
+            bool seen_case = false;
             while (cur.pos < cur.end && cur.kind() != TK_RBRACE && cur.kind() != TK_EOF) {
+                if ((env->compile_flags & CF_ERR_FALLTHROUGH) && switch_depth &&
+                    (cur.kind()==TK_CASE || cur.kind()==TK_DEFAULT)) {
+                    // Adjacent labels are consumed together by gen_stmt.
+                    // A break, return or goto marks the previous block dead.
+                    if (seen_case && !block_dead) {
+                        bool annotated=false;
+                        if (cur.pos>=6 && cur.kinds[cur.pos-1]==TK_SEMI &&
+                            cur.kinds[cur.pos-2]==TK_RPAREN && cur.kinds[cur.pos-3]==TK_RPAREN &&
+                            cur.kinds[cur.pos-4]==TK_IDENT && cur.kinds[cur.pos-5]==TK_LPAREN &&
+                            cur.kinds[cur.pos-6]==TK_LPAREN && cur.pos>=7 && cur.kinds[cur.pos-7]==TK_ATTRIBUTE) {
+                            uint64_t h=cur.vals[cur.pos-4];
+                            annotated=h==decl_fnv1a_cstr("fallthrough") || h==decl_fnv1a_cstr("__fallthrough__");
+                        }
+                        if (!annotated) err_code=-115;
+                    }
+                    seen_case=true;
+                }
 #ifdef GPUCC_ARCH_D_ONLY
                 if (par_desc && par_desc->mode == PAR_SEQ && !par_desc->skel_ok &&
                     !inline_depth && lbrace_pos == par_desc->split_lbrace && cur.pos == par_desc->seq_start_tok) {
@@ -8955,13 +9058,13 @@ struct FuncCompilerT {
                     if (try_peek_imm_leaf(r_next, r_iv, r_tid) &&
                         r_next < cur.end && __ldg(cur.kinds + r_next) == TK_SEMI) {
                         a.mov_ri64(RAX, (uint64_t)r_iv);
-                        emit_cast(r_tid, ret_tid);
+                        implicit_cast(r_tid, ret_tid);
                         cur.pos = r_next;
                         fast_ret = true;
                     } else if (try_peek_local_scalar_leaf(r_next, r_slot, r_tid) &&
                                r_next < cur.end && __ldg(cur.kinds + r_next) == TK_SEMI) {
                         emit_load(r_tid, RBP, r_slot);
-                        emit_cast(r_tid, ret_tid);
+                        implicit_cast(r_tid, ret_tid);
                         cur.pos = r_next;
                         fast_ret = true;
                     }
@@ -9001,7 +9104,7 @@ struct FuncCompilerT {
                             }
                         }
                     } else {
-                        emit_cast(rvt, ret_tid);
+                        implicit_cast(rvt, ret_tid);
                     }
                 }
             }
@@ -9080,6 +9183,7 @@ struct FuncCompilerT {
         last_inval_gen = 0;
         last_inval_end = 0;
         err_code = 0;
+        sizeof_divisor_pos = UINT32_MAX;
         if (!local_hash_ptr)  local_hash_ptr = sc->local_hash;
         if (!sym_cache_ptr)   { sym_cache_ptr = sc->sym_cache; sym_cache_mask = 63u; }
         if (!field_cache_ptr) { field_cache_ptr = sc->field_cache; field_cache_mask = 63u; }
@@ -9259,7 +9363,7 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
         if ((env->compile_flags & CF_AARCH64) && !stmt_terminated && env->types[ret_tid].kind!=TY_VOID) {
             const SymRec& fn = env->syms[func_sym_id];
-            if (fn.name_hash==decl_fnv1a_cstr("main") && fn.linkage!=LINK_STATIC)
+            if (!(env->compile_flags & CF_FREESTANDING) && fn.name_hash==decl_fnv1a_cstr("main") && fn.linkage!=LINK_STATIC)
                 a.mov_ri32(RAX,0);
             else if (env->compile_flags & CF_ERR_RETURN)
                 a.a64_fallthrough();
@@ -9400,6 +9504,7 @@ struct FuncCompilerT {
             cache_epoch = sc->cache_epoch = 1u;
         }
         err_code              = 0;
+        sizeof_divisor_pos = UINT32_MAX;
         par_desc              = nullptr;
         par_chunk_res         = &res;
         par_root_scope_depth  = scope_depth;

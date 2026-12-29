@@ -48,7 +48,11 @@ summarizes them by compiler and fails the overall check if any are present,
 even if an individual object matches. Source mode also lists the selected warning
 options passed to gpucc in `diagnostics`. The `unreplayed_errors` field
 tracks remaining `-Werror` and `-Werror=...` options and blocks acceptance
-if any were skipped. Preprocessed mode omits these checks. Neither mode
+if any were skipped. Likewise `unreplayed_warnings` lists other omitted
+warning options, including groups such as `-Wall`. The driver checks
+apply only to the command gpucc actually receives, so the report fails
+if flags were skipped even when the reduced command passes all checks.
+Preprocessed mode omits these checks. Neither mode
 compares warning text or dependency files. Re-capture after changing the supported options. Matching
 a command-line spelling does not imply identical optimization passes.
 
