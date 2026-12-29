@@ -182,8 +182,66 @@ static void cfg_tests() {
     }
 }
 
+static void alias_tests() {
+    const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
+    const std::string types = "type __count = usize; pub type Count = __count; type Delta = isize;";
+    const std::string valid = api + "id(x:usize)->usize{x}";
+    const std::string id = "unsigned long id(unsigned long x){return x;}";
+    // Reuse source names after multiple functions overwrite the alias tokens.
+    check("// comment\n//! Crate docs.\r\n//!\n" + pre + types +
+          api + "bump(n:Count)->usize{1usize+n}" +
+          api + "delta(n:isize)->Delta{0isize-n}" +
+          api + "max()->__count{18446744073709551615usize}" +
+          api + "min()->Delta{-9223372036854775808isize}" +
+          api + "mask(n:__count)->Count{n & 0xffusize}",
+          "unsigned long bump(unsigned long n){return 1UL+n;}"
+          "unsigned long delta(unsigned long n){return 0UL-n;}"
+          "unsigned long max(void){return 18446744073709551615UL;}"
+          "unsigned long min(void){return -9223372036854775808UL;}"
+          "unsigned long mask(unsigned long n){return n & 255UL;}");
+    check(pre + "type T = i32; pub type U = T;" + api + "f(T:U)->T{T + 1i32}",
+          "unsigned int f(unsigned int T){return T + 1U;}");
+    check(pre + types + "#[cfg(any())]" + api + "disabled(x:Count)->usize{x}" + valid, id);
+    check(pre + types + "#[cfg(any())]" + api + "disabled(x:Count)->u64{x}" + valid);
+
+    check(pre + types); // no active export
+    check(pre + valid + types);
+    check("//! bad\rdoc\n" + pre + valid);
+    check(pre + types + "//! misplaced\n" + valid);
+    check(pre + api + "f()->usize{//! misplaced\n1}");
+    for (auto decl : {"type A = A;", "type A = B; type B = A;", "type A = B; type B = i32;",
+                      "type A = i32; type A = i32;", "type usize = u64;", "type i32 = u32;",
+                      "type A = missing;", "type A = ffi::c_long;", "type A = u8;", "type A = &u32;",
+                      "type A<T> = T;", "type A = [i32; 2];", "type A = i32", "pub type A;",
+                      "type _ = u32;", "type let = u32;", "type A$ = i64;", "#[cfg(any())] type A = i32;"})
+        check(pre + decl + valid);
+    for (auto sig : {"f(x:Count)->u64{x}", "f(x:i64)->Delta{x}", "f(x:__count)->Delta{x}",
+                     "f(x:Count,y:u64)->usize{x}", "f(x:Unknown)->Count{x}", "f()->Count{Count}",
+                     "f(__count:Count)->Count{__count}", "__count()->Count{1}", "f()->Count{1Count}",
+                     "f()->Count{1u64}", "f()->u64{1usize}", "f()->Delta{1i64}", "f()->Count{-1}",
+                     "f()->Count{18446744073709551616usize}", "f()->Delta{9223372036854775808isize}",
+                     "f()->Delta{-9223372036854775809}", "f()->Count{1.0usize}", "f()->Count{1e+2}",
+                     "f()->Delta{1isizee-2}", "f()->Count{0x1p+1}", "f()->Count{1usize+}"})
+        check(pre + types + api + sig);
+
+    std::string chain = pre, last = "usize";
+    for (unsigned i = 0; i < gpu_rust::max_aliases; ++i) {
+        std::string next = "T" + std::to_string(i);
+        chain += "type " + next + " = " + last + ";\n";
+        last = next;
+    }
+    check(chain + api + "id(x:" + last + ")->usize{x}", id);
+    check(chain + "type More = usize;" + valid);
+
+    // C preprocessing numbers still absorb a sign after an exponent marker.
+    Input numbers("1e+2 0x1p-3", false);
+    assert(numbers.ts.total_tokens == 3 && numbers.kinds[0] == TK_FLOAT &&
+           numbers.kinds[1] == TK_FLOAT);
+}
+
 int main() {
     cfg_tests();
+    alias_tests();
     const std::string pre = "#![no_std]\n", api = "#[no_mangle]\npub extern \"C\" fn ";
     const std::string f = api + "f(x:i32)->i32{x}", body = pre + api + "f(x:i32)->i32{";
     check(pre + f, "# 1 \"file\"\nunsigned int f(unsigned int x){return x;}");

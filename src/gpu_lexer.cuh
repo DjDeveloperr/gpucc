@@ -475,6 +475,27 @@ __device__ __forceinline__ void lex_classify_and_store_one(
     }
 }
 
+// Count and emit must agree on the sign after an exponent marker.
+// In Rust integer expressions such as 1usize+x, the 'e' ends the suffix.
+__device__ __forceinline__ uint32_t lex_number_end(
+    const char* src, uint32_t n, uint32_t i, unsigned char c, bool c_mode)
+{
+    unsigned char c1 = (i + 1 < n) ? (unsigned char)__ldg(&src[i + 1]) : 0;
+    bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
+    ++i;
+    while (i < n) {
+        unsigned char nc = (unsigned char)__ldg(&src[i]);
+        if (!lex_is_id_c(nc) && nc != '.') break;
+        ++i;
+        if (c_mode && i < n && ((!hex && (nc == 'e' || nc == 'E')) ||
+                                (hex && (nc == 'p' || nc == 'P')))) {
+            unsigned char sc = (unsigned char)__ldg(&src[i]);
+            if (sc == '+' || sc == '-') ++i;
+        }
+    }
+    return i;
+}
+
 template <bool EMIT, bool SMEM_OUT = false>
 __device__ __forceinline__ uint32_t tokenize_range(
     const char* __restrict__ src, uint32_t n,
@@ -488,7 +509,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
     uint32_t b_src_base = 0,
     uint32_t* s_ol = nullptr,
     uint16_t* s_kf = nullptr,
-    bool skip_line_markers = true)
+    bool c_mode = true)
 {
     uint32_t count = 0;
     uint32_t i = p_start;
@@ -534,7 +555,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
             }
         }
         // Preprocessor line marker '#' (skip line EXCEPT preserved `#pragma pack(...)`!)
-        if (skip_line_markers && c == '#') {
+        if (c_mode && c == '#') {
             unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
             if (prev == '\n' || prev == '\0') {
                 uint32_t j = i + 1;
@@ -588,25 +609,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
             while (i < n && lex_is_id_c((unsigned char)__ldg(&src[i]))) i++;
         } else if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)__ldg(&src[i + 1])))) {
             kind = TK_INT;
-            unsigned char c1 = (i + 1 < n) ? (unsigned char)__ldg(&src[i + 1]) : 0;
-            bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
-            i++;
-            while (i < n) {
-                unsigned char nc = (unsigned char)__ldg(&src[i]);
-                if (lex_is_id_c(nc) || nc == '.') {
-                    if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
-                        i++;
-                        if (i < n) {
-                            unsigned char sc = (unsigned char)__ldg(&src[i]);
-                            if (sc == '+' || sc == '-') i++;
-                        }
-                        continue;
-                    }
-                    i++;
-                } else {
-                    break;
-                }
-            }
+            i = lex_number_end(src, n, i, c, c_mode);
         } else {
             // Punctuators / Operators (C99 maximal munch) — lazy c2/c3 load only for multi-char starters!
             i++;
@@ -736,7 +739,7 @@ __global__ void k_lex_count_chunks(
     const char* __restrict__ src, uint32_t n,
     const uint32_t* __restrict__ chunk_starts,
     uint32_t* __restrict__ chunk_counts,
-    uint32_t num_chunks, bool skip_line_markers)
+    uint32_t num_chunks, bool c_mode)
 {
     uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
     if (cid >= num_chunks) return;
@@ -772,20 +775,7 @@ __global__ void k_lex_count_chunks(
             i++; count++; continue;
         }
         if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)__ldg(&src[i + 1])))) {
-            unsigned char c1 = (i + 1 < n) ? (unsigned char)__ldg(&src[i + 1]) : 0;
-            bool hex = (c == '0' && (c1 == 'x' || c1 == 'X'));
-            i++;
-            while (i < n) {
-                unsigned char nc = (unsigned char)__ldg(&src[i]);
-                if (lex_is_id_c(nc) || nc == '.') {
-                    if ((!hex && (nc == 'e' || nc == 'E')) || (hex && (nc == 'p' || nc == 'P'))) {
-                        i++;
-                        if (i < n) { unsigned char sc = (unsigned char)__ldg(&src[i]); if (sc == '+' || sc == '-') i++; }
-                        continue;
-                    }
-                    i++;
-                } else break;
-            }
+            i = lex_number_end(src, n, i, c, c_mode);
             count++; continue;
         }
         if (c == '"' || c == '\'') {
@@ -815,7 +805,7 @@ __global__ void k_lex_count_chunks(
                 continue;
             }
         }
-        if (skip_line_markers && c == '#') {
+        if (c_mode && c == '#') {
             unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
             if (prev == '\n' || prev == '\0') {
                 uint32_t j = i + 1;
@@ -857,7 +847,7 @@ __global__ void k_lex_emit_chunks(
     uint8_t* __restrict__ d_kind,
     uint32_t* __restrict__ d_off,
     uint32_t* __restrict__ d_len,
-    uint16_t* __restrict__ d_flags, bool skip_line_markers)
+    uint16_t* __restrict__ d_flags, bool c_mode)
 {
     __shared__ uint32_t s_ol[LEX_SMEM_TOKS];
     __shared__ uint16_t s_kf[LEX_SMEM_TOKS];
@@ -885,7 +875,7 @@ __global__ void k_lex_emit_chunks(
                 tokenize_range<true, true>(
                     src, n, s, e, lbase,
                     nullptr, nullptr, nullptr, nullptr, nullptr,
-                    b_base_src, s_ol, s_kf, skip_line_markers);
+                    b_base_src, s_ol, s_kf, c_mode);
             }
         }
         __syncthreads();
@@ -904,7 +894,7 @@ __global__ void k_lex_emit_chunks(
             uint32_t e = (cid + 1 < num_chunks) ? chunk_starts[cid + 1] : n;
             if (s < e) {
                 tokenize_range<true, false>(src, n, s, e, chunk_offsets[cid], d_kind, d_off, d_len, nullptr, d_flags,
-                                            0, nullptr, nullptr, skip_line_markers);
+                                            0, nullptr, nullptr, c_mode);
             }
         }
     }
@@ -1021,7 +1011,7 @@ inline void lex_release_cache() { g_lex_cache.release_all(); }
 inline void run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
-    double& out_dfa_ms, double& out_tok_ms, bool skip_line_markers = true)
+    double& out_dfa_ms, double& out_tok_ms, bool c_mode = true)
 {
     GpuLexCache& L = g_lex_cache;
     L.init_events();
@@ -1059,7 +1049,7 @@ inline void run_gpu_data_parallel_lexer(
     if (tr_lex) { cudaEventCreate(&el_c); cudaEventCreate(&el_s); cudaEventCreate(&el_e); }
 
     // Stage 2b: Parallel Chunk Count -> Prefix Sum -> SMEM-Coalesced Emit -> Early-Exit 48-Warp Classifier
-    k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks, skip_line_markers);
+    k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks, c_mode);
     if (tr_lex) cudaEventRecord(el_c);
     CUDA_CHECK(cudaMemset(d_chunk_counts + num_chunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d_temp, temp_bytes_sum, d_chunk_counts, d_chunk_offsets, num_chunks + 1));
@@ -1092,7 +1082,7 @@ inline void run_gpu_data_parallel_lexer(
 
     if (total_tokens > 0) {
         k_lex_emit_chunks<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_starts, d_chunk_offsets, num_chunks,
-                                                ts.d_kind, ts.d_off, ts.d_len, ts.d_flags, skip_line_markers);
+                                                ts.d_kind, ts.d_off, ts.d_len, ts.d_flags, c_mode);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
         k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);

@@ -6,7 +6,8 @@
 // No macro expansion, implicit declarations, or pass-through Rust tokens.
 namespace gpu_rust {
 constexpr unsigned max_functions = 32, max_params = 8, max_depth = 8, max_expr = 64;
-enum Scalar { Invalid, I32, U32, I64, U64 };
+constexpr unsigned max_aliases = 32;
+enum Scalar { Invalid, I32, U32, I64, U64, ISize, USize };
 
 struct Parser {
     TokenStreamSoA& ts;
@@ -15,6 +16,12 @@ struct Parser {
     unsigned functions[max_functions]{}, params[max_params]{};
     unsigned nfunc = 0, nargs = 0;
     Scalar type = Invalid;
+
+    // In-place emission overwrites the alias tokens before later signatures
+    // are parsed. Retain spans in the immutable source instead of token IDs.
+    struct Alias { unsigned off, len; Scalar target; };
+    Alias aliases[max_aliases]{};
+    unsigned nalias = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -46,12 +53,15 @@ struct Parser {
             while (end < off) {
                 const char* s = ts.d_src + end;
                 if (is_space_ch(*s)) { ++end; continue; }
-                if (off-end < 2 || s[0] != '/' || s[1] != '/' ||
-                    (off-end > 2 && (s[2] == '/' || s[2] == '!'))) return false;
+                if (off-end < 2 || s[0] != '/' || s[1] != '/') return false;
+                // Only leading inner line docs can describe the crate.
+                bool doc = off-end > 2 && s[2] == '!';
+                if ((doc && pos) || (off-end > 2 && s[2] == '/')) return false;
                 end += 2;
                 while (end < off && ts.d_src[end] != '\n') {
                     unsigned char c = ts.d_src[end++];
                     if (!c || c >= 128) return false;
+                    if (doc && c == '\r' && (end == off || ts.d_src[end] != '\n')) return false;
                 }
             }
             end = off + len;
@@ -61,11 +71,11 @@ struct Parser {
         return false;
     }
 
-    __device__ bool name() const {
+    __device__ bool name(bool type_name = false) const {
         if (kind() != TK_IDENT || ts.d_len[pos] > 63) return false;
         const char* s = ts.d_src + ts.d_off[pos];
         unsigned len = ts.d_len[pos];
-        if (len > 1 && s[0] == '_' && s[1] == '_') return false; // backend builtins
+        if (!type_name && len > 1 && s[0] == '_' && s[1] == '_') return false; // backend builtins
         for (unsigned i = 0; i < len; ++i) if (s[i] == '$') return false;
         // Also exclude reserved words which the C lexer treats as identifiers.
         const char* p = "_ as async await become box crate dyn false final fn gen impl in let loop "
@@ -87,15 +97,50 @@ struct Parser {
         }
         return false;
     }
-    __device__ Scalar scalar() {
-        if (word("i32")) return I32;
-        if (word("u32")) return U32;
-        if (word("i64")) return I64;
-        if (word("u64")) return U64;
+    __device__ Scalar primitive(const char* s, unsigned len) const {
+        if (dev_streq_cstr(s, len, "i32")) return I32;
+        if (dev_streq_cstr(s, len, "u32")) return U32;
+        if (dev_streq_cstr(s, len, "i64")) return I64;
+        if (dev_streq_cstr(s, len, "u64")) return U64;
+        if (dev_streq_cstr(s, len, "isize")) return ISize;
+        if (dev_streq_cstr(s, len, "usize")) return USize;
         return Invalid;
     }
-    __device__ bool wide() const { return type == I64 || type == U64; }
-    __device__ bool signed_type() const { return type == I32 || type == I64; }
+    __device__ Scalar lookup_scalar() const {
+        if (kind() != TK_IDENT) return Invalid;
+        const char* s = ts.d_src + ts.d_off[pos];
+        unsigned len = ts.d_len[pos];
+        if (Scalar result = primitive(s, len)) return result;
+        for (unsigned i = 0; i < nalias; ++i) {
+            const Alias& a = aliases[i];
+            if (dev_streq(s, len, ts.d_src + a.off, a.len)) return a.target;
+        }
+        return Invalid;
+    }
+    __device__ Scalar scalar() {
+        Scalar result = lookup_scalar();
+        if (result) ++pos;
+        return result;
+    }
+    __device__ bool type_alias() {
+        word("pub");
+        if (!word("type") || nalias == max_aliases || !name(true) || lookup_scalar()) return false;
+        unsigned id = pos++;
+        if (!take(TK_ASSIGN)) return false;
+        // Resolve against earlier aliases only. A cycle or an unresolved
+        // target fails here even if the alias is never used.
+        Scalar target = scalar();
+        if (!target || !take(TK_SEMI)) return false;
+        aliases[nalias++] = {ts.d_off[id], ts.d_len[id], target};
+        return true;
+    }
+
+    // The AArch64 Linux ABI uses 64-bit pointers. Rust still distinguishes
+    // pointer-sized integers from i64/u64 in signatures and literal suffixes.
+    __device__ bool wide() const {
+        return type == I64 || type == U64 || type == ISize || type == USize;
+    }
+    __device__ bool signed_type() const { return type == I32 || type == I64 || type == ISize; }
 
     // Compact into the consumed prefix. The attribute and ABI qualifiers
     // alone pay for all synthetic tokens. Keep source offsets in order.
@@ -126,8 +171,7 @@ struct Parser {
             value = value*base + digit;
         }
         if (i == first) return false;
-        if (i < len && !dev_streq_cstr(s+i, len-i, type == I32 ? "i32" : type == U32 ? "u32" :
-                                                     type == I64 ? "i64" : "u64")) return false;
+        if (i < len && primitive(s+i, len-i) != type) return false;
         ts.d_val[pos] = value; // Rust leading zeroes are decimal.
         return true;
     }
@@ -151,8 +195,12 @@ struct Parser {
                         if (pos-start >= max_expr) return false;
                         k = kind();
                     }
-                    if (k == TK_INT) {
+                    // The C classifier treats the final 'e' in decimal
+                    // usize/isize literals as an exponent. Reparse the
+                    // entire spelling and emit only verified integers.
+                    if (k == TK_INT || k == TK_FLOAT) {
                         if (!literal(negative)) return false;
+                        k = TK_INT;
                     } else if (k != TK_IDENT || !contains(params, nargs)) return false;
                     operand = false;
                 }
@@ -308,6 +356,7 @@ struct Parser {
         pos = 0;
         if (!take(TK_HASH) || !take(TK_BANG) || !take(TK_LBRACK) ||
             !word("no_std") || !take(TK_RBRACK)) return false;
+        while (spelling("type") || spelling("pub")) if (!type_alias()) return false;
         while (kind() != TK_EOF) if (!function()) return false;
         if (!nfunc) return false;
         emit(TK_EOF, pos);

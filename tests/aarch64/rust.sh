@@ -11,7 +11,15 @@ if (( !$# )); then exit 0; fi
 gpucc=$1
 cc=("$gpucc" --target=aarch64-linux-gnu)
 cat >"$tmp/api.rs" <<'RS'
+//! Scalar ABI checks.
 #![no_std]
+type __count = usize;
+pub type Count = __count;
+type Delta = isize;
+#[no_mangle]
+pub extern "C" fn increment(n: Count) -> usize { 1usize+n }
+#[no_mangle]
+pub extern "C" fn negate(n: isize) -> Delta { 0isize-n }
 #[no_mangle]
 pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
 #[unsafe(no_mangle)]
@@ -26,13 +34,16 @@ pub extern "C" fn mode() -> u32 { if cfg!(CONFIG_FAST) { 1 } else { 2 } }
 pub extern "C" fn mode() -> u32 { 3 }
 RS
 cat >"$tmp/check.c" <<'C'
+extern unsigned long increment(unsigned long);
+extern long negate(long);
 extern int add(int, int);
 extern unsigned long mix(unsigned long, unsigned long);
 extern unsigned answer(void);
 extern unsigned mode(void);
 int main(void) {
     unsigned long a = 0x100000001UL, b = 42;
-    return add(-8, 3) != -5 || add(2147483647, 1) != (-2147483647-1) ||
+    return increment(a) != a + 1 || increment(~0UL) != 0 || negate(-4294967297L) != 4294967297L ||
+           add(-8, 3) != -5 || add(2147483647, 1) != (-2147483647-1) ||
            mix(a, b) != (~a ^ b) * 3UL || answer() != 42 || mode() != 2;
 }
 C
@@ -63,6 +74,9 @@ reject --target=arm64 -c @"$tmp/missing" "$tmp/api.rs"
 printf '%s\n' '-Coverflow-checks=y' >>"$tmp/cfg"
 reject --target=arm64 -c @"$tmp/cfg" "$tmp/api.rs"
 reject --target=aarch64-w64-mingw32 -c "$tmp/api.rs"
+sed 's/type __count = usize;/type __count = u64;/' "$tmp/api.rs" >"$tmp/mismatch.rs"
+reject --target=arm64 -c "$tmp/mismatch.rs"
+grep -q 'unsupported Rust syntax' "$tmp/err"
 printf '\n#[cfg(any())]\n' >>"$tmp/api.rs"
 reject --target=arm64 -c "$tmp/api.rs"
 grep -q 'unsupported Rust syntax' "$tmp/err"
