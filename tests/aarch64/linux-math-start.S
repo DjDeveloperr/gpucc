@@ -41,7 +41,7 @@ __stack_chk_fail:
 __warn_printk:
     adr x1, error
     b report
-success: .asciz "MATH_OK\n"
+success: .asciz "LIB_OK\n"
 error: .asciz "stack protector or warning\n"
 .balign 8
 exit_block: .quad 0x20026,0

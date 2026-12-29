@@ -97,9 +97,9 @@ class ParityTest(TestCase):
                              reference_sha256=parity.digest(self.ref), candidate_sha256=parity.digest(self.ref+b'x'),
                              unreplayed_flags=[], unreplayed_errors=[], unreplayed_warnings=[]))
 
-        def select(data):
+        def select(data, suite='math'):
             self.options.report.write_text(''.join(json.dumps(r) + '\n' for r in data))
-            return list(linux_math.objects(self.root, self.options.report, self.root))
+            return list(linux_math.objects(self.root, self.options.report, self.root, suite))
 
         self.assertEqual([len(side) for side in select(rows[::-1])], [8, 8])
         with self.assertRaises(ValueError):
@@ -110,6 +110,16 @@ class ParityTest(TestCase):
                        dict(flags=['-mstack-protector-guard-offset=4096'])):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 select([dict(rows[0], **change), *rows[1:]])
+
+        for suite in ('crc', 'zlib'):
+            files = linux_math.SUITES[suite]
+            subset = [dict(r, output=path) for r, path in zip(rows[1:], files)]
+            other = dict(rows[0], status='unsupported-language')
+            self.assertEqual([len(side) for side in select([*subset, other], suite)], [len(files)] * 2)
+            for change in (dict(output=files[1]), dict(mode='preprocessed'), dict(id=0),
+                           dict(status='rejected'), dict(candidate_sha256='stale')):
+                with self.subTest(suite=suite, change=change), self.assertRaises(ValueError):
+                    select([other, dict(subset[0], **change), *subset[1:]], suite)
 
     def test_section_diagnostics(self):
         names = b'\0.text\0.bss\0'

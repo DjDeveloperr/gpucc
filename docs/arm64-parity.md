@@ -276,3 +276,20 @@ maps to the `(GNU)` prefix used in its object files.
 This check is separate from the ABI tests because results depend on the
 installed compiler and assembler versions. It intentionally fails on a
 single changed byte.
+
+Use the same runner with a broader Linux capture for the CRC and zlib
+checks. Each suite selects its required objects by full kernel output
+path. Other entries in the report can include unsupported languages.
+Missing or duplicate required objects fail the check.
+
+```sh
+python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite crc
+python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite zlib
+```
+
+The CRC suite covers crc7, crc8, crc16 and crc-itu-t, including all
+256 CRC8 polynomials in both bit orders. The zlib suite links deflate,
+deftree, inffast, inflate and inftrees. It compares compressed bytes,
+lengths, checksums and decoded data across six input sizes and four
+compression levels. These tests exercise the selected library functions
+in a freestanding harness with its own workspace and memory routines.
