@@ -10616,7 +10616,59 @@ __global__ void k_vfs_giant_build_tiles(
     }
 }
 
-// 1 block of 256 threads per 32KB tile (128 bytes/thread across ALL 82 SMs!)
+// Concatenate adjacent slices in source order. A slice transforms an incoming
+// depth d into max(0, d - uc) + uo. Only unmatched opens on the left can
+// cancel unmatched closes on the right, so composition is associative.
+struct GiantTileCompose {
+    __device__ __forceinline__ GiantTileScan operator()(GiantTileScan a, GiantTileScan b) const {
+        int matched = (a.uo < b.uc) ? a.uo : b.uc;
+        return {a.uc + b.uc - matched, a.uo - matched + b.uo, a.flags | b.flags};
+    }
+};
+
+static constexpr uint32_t PP_TILE_THREADS = 256u;
+static_assert(PP_MAX_TILE_CUTS >= 2u * PP_TILE_THREADS, "tile cuts must hold both prefix arrays");
+
+__device__ __forceinline__ uint32_t pp_giant_slice_step(uint32_t len, uint32_t target = 256u) {
+    uint32_t step = (len + PP_TILE_THREADS - 1u) / PP_TILE_THREADS;
+    if (step < target) step = target;
+    return (step + 255u) & ~255u;
+}
+
+// The split slices can be wider than the scan slices. Both grids start at
+// ts and round subsequent boundaries down to absolute 256-byte boundaries.
+// Normally scan_step == 256, so every split starts exactly on a saved prefix.
+__device__ __forceinline__ int pp_giant_split_depth(
+    const char* data, const uint8_t* chunk_st, const uint32_t* prefixes,
+    uint32_t ts, uint32_t te, uint32_t gs, uint32_t start, int depth)
+{
+    uint32_t step = pp_giant_slice_step(te - ts);
+    uint32_t base = ts & ~255u;
+    uint32_t slice = (step == 256u) ? ((start - base) >> 8) : ((start - base) / step);
+    // The last lane takes any tail left by rounding an unaligned tile down.
+    if (slice >= PP_TILE_THREADS) slice = PP_TILE_THREADS - 1u;
+    int closes = (int)prefixes[slice];
+    int opens = (int)prefixes[PP_TILE_THREADS + slice];
+    depth = ((depth > closes) ? depth - closes : 0) + opens;
+
+    // The 256-tile cap can produce tiles larger than 64 KiB. For those
+    // grids, replay only the partial scan slice before this split boundary.
+    uint32_t p = slice ? base + slice * step : ts;
+    if (p < start) {
+        uint8_t st = (p == gs) ? S_CODE : chunk_st[p >> 8];
+        for (; p < start; ++p) {
+            unsigned char ch = (unsigned char)data[p];
+            if (st == S_CODE) {
+                if (ch == '(') depth++;
+                if (ch == ')' && depth > 0) depth--;
+            }
+            st = dfa_apply(dfa_char_trans(ch), st);
+        }
+    }
+    return depth;
+}
+
+// One block per tile. Keep the ordered prefixes for the later split kernel.
 __global__ void k_vfs_giant_tile_scan(
     const char* __restrict__ data,
     const uint8_t* __restrict__ d_chunk_st,
@@ -10625,13 +10677,13 @@ __global__ void k_vfs_giant_tile_scan(
     const GiantTileDesc* __restrict__ d_tiles,
     const GiantGapMeta* __restrict__ d_ggap_meta,
     uint32_t num_tiles,
-    GiantTileScan* __restrict__ d_scans)
+    GiantTileScan* __restrict__ d_scans,
+    uint32_t* __restrict__ d_tile_cuts)
 {
     uint32_t ti = blockIdx.x;
     if (ti >= num_tiles) return;
-    __shared__ int      s_uc[256];
-    __shared__ int      s_uo[256];
-    __shared__ uint32_t s_fl;
+    using Scan = cub::BlockScan<GiantTileScan, PP_TILE_THREADS>;
+    __shared__ typename Scan::TempStorage tmp;
 
     GiantTileDesc td = d_tiles[ti];
     GiantGapMeta  gm = d_ggap_meta[td.gi];
@@ -10640,18 +10692,13 @@ __global__ void k_vfs_giant_tile_scan(
         if (tid == 0) d_scans[ti] = {0, 0, 4u};
         return;
     }
-    if (tid == 0) s_fl = 0u;
-    __syncthreads();
-
     uint32_t ts = td.ts, te = td.te;
     uint32_t L = (te > ts) ? (te - ts) : 0u;
-    uint32_t step = (L + 255u) >> 8;
-    if (step < 256u) step = 256u;
-    step = (step + 255u) & ~255u;
+    uint32_t step = pp_giant_slice_step(L);
     uint32_t s_t = (tid == 0u) ? ts : (((ts + tid * step) & ~255u));
     if (s_t < ts) s_t = ts;
     if (s_t > te) s_t = te;
-    uint32_t e_t = (tid == 255u) ? te : (((ts + (tid + 1u) * step) & ~255u));
+    uint32_t e_t = (tid == PP_TILE_THREADS - 1u) ? te : (((ts + (tid + 1u) * step) & ~255u));
     if (e_t < s_t) e_t = s_t;
     if (e_t > te) e_t = te;
 
@@ -10688,20 +10735,15 @@ __global__ void k_vfs_giant_tile_scan(
         st = dfa_apply(dfa_char_trans(ch), st);
         p++;
     }
-    s_uc[tid] = uc;
-    s_uo[tid] = uo;
     uint32_t my_fl = (my_heavy ? 1u : 0u) | (!my_raw ? 2u : 0u);
-    if (my_fl) atomicOr(&s_fl, my_fl);
-    __syncthreads();
-
-    if (tid == 0) {
-        int t_uc = 0, t_uo = 0;
-        for (int k = 0; k < 256; k++) {
-            int m = (t_uo < s_uc[k]) ? t_uo : s_uc[k];
-            t_uc += (s_uc[k] - m);
-            t_uo = (t_uo - m) + s_uo[k];
-        }
-        d_scans[ti] = {t_uc, t_uo, s_fl};
+    GiantTileScan prefix, total;
+    Scan(tmp).ExclusiveScan(GiantTileScan{uc, uo, my_fl}, prefix, GiantTileScan{},
+                            GiantTileCompose{}, total);
+    if (tid == 0) d_scans[ti] = total;
+    if (s_t < e_t) {
+        uint32_t* prefixes = d_tile_cuts + (size_t)ti * PP_MAX_TILE_CUTS;
+        prefixes[tid] = (uint32_t)prefix.uc;
+        prefixes[PP_TILE_THREADS + tid] = (uint32_t)prefix.uo;
     }
 }
 
@@ -10756,11 +10798,8 @@ __global__ void k_vfs_giant_tile_split(
 {
     uint32_t ti = blockIdx.x;
     if (ti >= num_tiles) return;
-    __shared__ int      s_uc[256];
-    __shared__ int      s_uo[256];
-    __shared__ int      s_pbal[256];
-    __shared__ uint32_t s_cnt[256];
-    __shared__ uint32_t s_off[256];
+    using CutScan = cub::BlockScan<uint32_t, PP_TILE_THREADS>;
+    __shared__ typename CutScan::TempStorage tmp;
 
     GiantTileDesc td = d_tiles[ti];
     GiantGapMeta  gm = d_ggap_meta[td.gi];
@@ -10795,50 +10834,15 @@ __global__ void k_vfs_giant_tile_split(
     uint32_t ts = td.ts, te = td.te;
     uint32_t L = (te > ts) ? (te - ts) : 0u;
     uint32_t target = gm.target;
-    uint32_t step = (L + 255u) >> 8;
-    if (step < target) step = target;
-    step = (step + 255u) & ~255u;
+    uint32_t step = pp_giant_slice_step(L, target);
     uint32_t s_t = (tid == 0u) ? ts : (((ts + tid * step) & ~255u));
     if (s_t < ts) s_t = ts;
     if (s_t > te) s_t = te;
-    uint32_t e_t = (tid == 255u) ? te : (((ts + (tid + 1u) * step) & ~255u));
+    uint32_t e_t = (tid == PP_TILE_THREADS - 1u) ? te : (((ts + (tid + 1u) * step) & ~255u));
     if (e_t < s_t) e_t = s_t;
     if (e_t > te) e_t = te;
 
     uint8_t entry_st = (s_t == gm.gs) ? S_CODE : d_chunk_st[s_t >> 8];
-    int uc = 0, uo = 0;
-    {
-        uint8_t st = entry_st;
-        uint32_t p = s_t;
-        while (p < e_t) {
-            unsigned char ch = (unsigned char)data[p];
-            if (st == S_CODE) {
-                if (ch == '(') { uo++; p++; continue; }
-                if (ch == ')') { if (uo > 0) uo--; else uc++; p++; continue; }
-                if (ch == '/' || ch == '\\' || ch == '"' || ch == '\'') {
-                    st = dfa_apply(dfa_char_trans(ch), st);
-                }
-                p++; continue;
-            }
-            st = dfa_apply(dfa_char_trans(ch), st);
-            p++;
-        }
-    }
-    s_uc[tid] = uc;
-    s_uo[tid] = uo;
-    __syncthreads();
-
-    if (tid == 0) {
-        int bal = d_tile_pbal[ti];
-        for (int k = 0; k < 256; k++) {
-            s_pbal[k] = bal;
-            bal -= s_uc[k];
-            if (bal < 0) bal = 0;
-            bal += s_uo[k];
-        }
-    }
-    __syncthreads();
-
     char init_non_ws = 0;
     if (s_t > gm.gs && s_t < gm.ge) {
         uint32_t q = s_t;
@@ -10855,7 +10859,8 @@ __global__ void k_vfs_giant_tile_split(
     uint32_t my_cnt = 0u;
     if (s_t < e_t) {
         uint8_t st = entry_st;
-        int pdepth = s_pbal[tid];
+        int pdepth = pp_giant_split_depth(data, d_chunk_st, my_cuts_out, ts, te, gm.gs,
+                                          s_t, d_tile_pbal[ti]);
         uint32_t last_cut = s_t;
         bool allow_first = (s_t > gm.gs);
         bool cur_h = false;
@@ -10903,21 +10908,12 @@ __global__ void k_vfs_giant_tile_split(
         }
     }
     if (my_cnt > 16u) my_cnt = 16u;
-    s_cnt[tid] = my_cnt;
+    // All threads must finish reading the prefixes before the same storage
+    // becomes the output cut list. Preserve source order and both cut caps.
     __syncthreads();
-
-    if (tid == 0) {
-        uint32_t acc = 0u;
-        for (int k = 0; k < 256; k++) {
-            s_off[k] = acc;
-            acc += s_cnt[k];
-        }
-        if (acc > PP_MAX_TILE_CUTS) acc = PP_MAX_TILE_CUTS;
-        d_tile_cut_cnt[ti] = acc;
-    }
-    __syncthreads();
-
-    uint32_t wbase = s_off[tid];
+    uint32_t wbase, total;
+    CutScan(tmp).ExclusiveSum(my_cnt, wbase, total);
+    if (tid == 0) d_tile_cut_cnt[ti] = (total > PP_MAX_TILE_CUTS) ? PP_MAX_TILE_CUTS : total;
     for (uint32_t k = 0; k < my_cnt; k++) {
         if (wbase + k < PP_MAX_TILE_CUTS) my_cuts_out[wbase + k] = my_sp[k];
     }
@@ -12060,11 +12056,11 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             CUDA_CHECK(cudaMemset(d_gt_ccnt + total_gtiles, 0, sizeof(uint32_t)));
 
             k_vfs_giant_build_tiles<<<gng, 64u>>>(d_ggid, d_gt_cnt, d_gt_off, d_gg_meta, num_vfs_giants, d_gt_desc);
-            k_vfs_giant_tile_scan<<<total_gtiles, 256u>>>(
-                vfs.d_data, d_chunk_st, d_gbloom, d_hbloom, d_gt_desc, d_gg_meta, total_gtiles, d_gt_scan);
+            k_vfs_giant_tile_scan<<<total_gtiles, PP_TILE_THREADS>>>(
+                vfs.d_data, d_chunk_st, d_gbloom, d_hbloom, d_gt_desc, d_gg_meta, total_gtiles, d_gt_scan, d_gt_cuts);
             k_vfs_giant_reduce<<<gng, 64u>>>(
                 d_gt_cnt, d_gt_off, d_gt_scan, num_vfs_giants, norm_tgt, d_gg_meta, d_gt_pbal);
-            k_vfs_giant_tile_split<<<total_gtiles, 256u>>>(
+            k_vfs_giant_tile_split<<<total_gtiles, PP_TILE_THREADS>>>(
                 vfs.d_data, d_chunk_st, d_hbloom, d_gt_desc, d_gg_meta, d_gt_pbal, total_gtiles, d_gt_ccnt, d_gt_cuts);
 
             size_t tbc = 0;
