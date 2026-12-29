@@ -477,27 +477,6 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     return {cls[0], cls[1], n};
 }
 
-// Large non-homogeneous structs use an indirect argument or result.
-// Requiring a nonempty integer or pointer member excludes FP aggregates.
-__device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
-    if (t.kind != TY_STRUCT || t.size <= 16 || t.align > 8) return false;
-    if (&t == &env.types[TID_VA_LIST]) return true;
-    for (unsigned i=0; i<t.members_count && t.members_start+i<env.max_fields; ++i) {
-        const FieldRec& f = env.fields[t.members_start+i];
-        const TypeRec& m = env.types[f.type_id];
-        if (m.kind == TY_PTR || (ty_is_int(m) && f.name_len)) return true;
-        // A nonempty array of integer or pointer elements likewise
-        // excludes homogeneous floating-point and vector aggregates.
-        // Flexible and zero-length members provide no such evidence.
-        if (m.kind==TY_ARRAY && f.name_len && m.array_len && m.size &&
-            m.base<env.num_types) {
-            const TypeRec& elem=env.types[m.base];
-            if (elem.kind==TY_PTR || ty_is_int(elem)) return true;
-        }
-    }
-    return false;
-}
-
 enum A64VectorOp : uint8_t {
     VQ_EOR, VQ_ADD_4S, VQ_REV32_8H, VQ_SHL_4S, VQ_SRI_4S, VQ_TRN1_4S, VQ_TRN2_4S
 };
@@ -561,6 +540,31 @@ __device__ inline unsigned a64_simd_count(const TuEnv& env, const TypeRec& t,
         width=elem.size;
     }
     return t.size==count*width && t.align==width ? count : 0;
+}
+
+// A nonempty integer or pointer field at any nesting depth excludes
+// homogeneous FP/vector aggregates. Do not inspect the reserved integer
+// storage used for a short vector, or count flexible array members.
+static __device__ __noinline__ bool a64_has_integer_member(
+    const TuEnv& env, const TypeRec& t, unsigned depth)
+{
+    if (!depth || !t.size) return false;
+    if (t.kind==TY_PTR || ty_is_int(t)) return true;
+    if (t.kind==TY_ARRAY)
+        return t.array_len && t.base<env.max_types &&
+               a64_has_integer_member(env,env.types[t.base],depth-1);
+    if (t.kind!=TY_STRUCT || a64_simd_count(env,t)) return false;
+    for (unsigned i=0; i<t.members_count && t.members_start+i<env.max_fields; ++i) {
+        const FieldRec& f = env.fields[t.members_start+i];
+        if ((!f.name_len && !f.is_anon) || f.type_id>=env.max_types) continue;
+        if (a64_has_integer_member(env,env.types[f.type_id],depth-1)) return true;
+    }
+    return false;
+}
+
+__device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
+    if (t.kind!=TY_STRUCT || t.size<=16 || t.align>8) return false;
+    return &t==&env.types[TID_VA_LIST] || a64_has_integer_member(env,t,12);
 }
 
 // AAPCS64 places a 128-bit integer at the next even register
