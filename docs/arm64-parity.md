@@ -28,7 +28,19 @@ above an optional `--max-bytes` limit all prevent success. No reference object
 is used to populate a candidate path. Check that the process exited successfully
 before treating the report as complete. A GPU failure aborts the run.
 
-New captures record the original C file hash alongside the preprocessed
+For preprocessed assembly sources with the `.S` suffix, pass
+`--source-db` to `check`. The original working directory supplies binary
+inputs named by `.incbin`. Keep those files fixed across capture and replay.
+The GPU assembler accepts a single `.section .rodata,"a"` with
+`.global` or `.globl` declarations before their labels, `.incbin` with
+one quoted path, and `.balign`, `.byte` and `.zero` with one unsigned
+decimal argument each. Put one statement on each line. The current
+limits are 512 operations, 64 labels, 16 nonempty binary inputs, 4096-byte
+alignment and 64 MiB of data. Instruction assembly and additional sections
+are rejected. Run `tests/aarch64/data-asm.sh` to compare complete objects
+with Clang, check dependencies and exercise rejection paths.
+
+New captures record the original source file hash alongside the preprocessed
 input hash. Source mode checks the original file against this value before
 compilation and after each successful repeat. Older captures lack this
 initial check. Keep included headers and generated inputs fixed throughout.

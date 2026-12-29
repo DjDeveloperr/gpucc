@@ -87,6 +87,14 @@ class ParityTest(TestCase):
             self.assertEqual(parity.check(self.options), int(expected != 'exact'))
         self.assertEqual(json.loads(self.options.report.read_text())['status'], expected)
 
+    def test_assembly_requires_original_build_directory(self):
+        manifest = self.root / 'manifest.jsonl'
+        row = json.loads(manifest.read_text())
+        (self.root / '0/test.c').rename(self.root / '0/test.S')
+        manifest.write_text(json.dumps(dict(row, file='src/test.S')) + '\n')
+        self.run_gate('unsupported-command')
+        self.assertIn('--source-db', json.loads(self.options.report.read_text())['error'])
+
     def test_linux_math_requires_complete_verified_pairs(self):
         rows = []
         for i, name in enumerate(linux_math.MEMBERS):

@@ -317,7 +317,7 @@ def capture_one(item, root, versions, base=None, verify=False, probe_seed=False)
     row['reference_sha256'] = digest(ref)
     if not is_arm_object(ref):
         return dict(row, status='other-target-or-format')
-    if not name.endswith('.c'):
+    if not name.endswith(('.c', '.S')):
         return dict(row, status='unsupported-language')
     try:
         row['captured_source_sha256'] = digest((cwd / name).read_bytes())
@@ -491,6 +491,10 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
     if (digest(ref) != row['reference_sha256'] or not is_arm_object(ref)
             or digest(source.read_bytes()) != row['input_sha256']):
         return dict(row, status='capture-changed')
+    # .incbin paths are relative to the original build directory. Do
+    # not resolve binary inputs against the comparison process's cwd.
+    if entry is None and source.suffix == '.S':
+        return dict(row, status='unsupported-command', error='assembly requires --source-db')
     cwd = None
     flags = row['flags']
     if entry is not None:

@@ -1,5 +1,6 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
+#include "gpu_a64_data_asm.cuh"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -66,6 +67,7 @@ struct CliOpts {
     bool profile = false;
     bool compile_only = false;
     bool preprocess_only = false;
+    bool data_asm = false;
     A64LayoutOptions layout;
     A64Warnings warnings{};
     bool nostdinc = false;
@@ -244,7 +246,8 @@ static bool check_a64_pch(const CliOpts& opt, const GpuVfs& vfs, const std::vect
 
 static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<uint32_t>& bits,
                        const std::vector<TuDesc>& tus, const std::vector<uint32_t>& order,
-                       const std::vector<std::string>& outputs, unsigned start) {
+                       const std::vector<std::string>& outputs, unsigned start,
+                       const std::vector<std::string>& blobs = {}) {
     namespace fs = std::filesystem;
     std::vector<VfsFileEntry> files(vfs.num_files);
     std::string names(vfs.paths_size, '\0');
@@ -277,6 +280,11 @@ static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<
             if (!opt.dep_system && std::any_of(system_dirs.begin(),system_dirs.end(),
                 [&](const auto& dir) { return name.rfind(dir,0) == 0; })) continue;
             std::string quoted = make_quote(name);
+            line += " " + quoted;
+            if (opt.dep_phony) phony += quoted + ":\n";
+        }
+        for (const auto& blob : blobs) {
+            std::string quoted=make_quote(blob);
             line += " " + quoted;
             if (opt.dep_phony) phony += quoted + ":\n";
         }
@@ -451,7 +459,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                        ignored_option=1ull<<61, ignored_optimization=1ull<<60;
     constexpr uint64_t driver_errors=unknown_warning | unused_argument | ignored_option | ignored_optimization;
     std::string unknown_warn, unused_arg, ignored_opt, ignored_optimize;
-    bool tune_x3 = false, dwarf = false;
+    bool tune_x3 = false, dwarf = false, force_c = false;
     bool stack_strong = false, sysreg = false, sp_el0 = false;
     long guard_offset = -1;
     for (int i = 1; i < argc; i++) {
@@ -699,6 +707,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         else if (a == "-x" && i + 1 < argc) {
             std::string lang = argv[++i];
+            force_c = lang == "c";
             if (lang != "c" && lang != "none") unsupported_arm = "-x " + lang;
         }
         else if (a == "-MD" || a == "-MMD") { opt.deps = true; opt.dep_system = a == "-MD"; }
@@ -792,8 +801,15 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (lto || fat_lto) unsupported_arm = lto ? "-flto" : "-ffat-lto-objects";
         for (const auto& path : opt.inputs)
             if (has_suffix(path, ".cc") || has_suffix(path, ".cpp") || has_suffix(path, ".cxx") ||
-                has_suffix(path, ".C") || has_suffix(path, ".S") || has_suffix(path, ".s"))
+                has_suffix(path, ".C") || has_suffix(path, ".s"))
                 unsupported_arm = path;
+            else if (!force_c && has_suffix(path, ".S")) opt.data_asm = true;
+        if (opt.data_asm) {
+            if (opt.inputs.size()!=1 || (!opt.compile_only && !opt.preprocess_only) ||
+                opt.layout.kind==2 || dwarf || explicit_addrsig)
+                unsupported_arm = "assembly requires one .S input, -c or -E -P, no debug info and native or LLVM layout";
+            opt.defines.emplace_back("__ASSEMBLER__=1");
+        }
         if (!unsupported_arm.empty()) {
             fprintf(stderr, "gpucc: AArch64: unsupported option or input '%s'\n", unsupported_arm.c_str());
             return false;
@@ -1475,7 +1491,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             ? ((opt.warnings.errors & AW_UNKNOWN_PRAGMA) ? 2 : 1) : 0;
         bool check_pch = vfs.strict_pp && (opt.warnings.enabled & AW_INVALID_PCH);
         bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id,
-                                            (opt.deps || check_pch) ? &dependencies : nullptr, opt.preprocess_only);
+                                            (opt.deps || check_pch) ? &dependencies : nullptr, opt.preprocess_only || opt.data_asm);
         if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }
@@ -1520,7 +1536,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             }
         }
 
+        std::vector<std::string> blobs;
         if (!frontend_ok) obj_out.failed = true;
+        else if (opt.data_asm)
+            obj_out.failed = !a64_data_asm::assemble(ts,obj_out,opt.inc_dirs,blobs);
         else switch (opt.arch) {
             case ARCH_A_TU_THREAD:   gpu_run_backend_arch_a(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
@@ -1540,7 +1559,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             async_wait_ms += this_join_ms;
         }
         if (obj_out.failed || (opt.deps &&
-            !write_deps(opt, vfs, dependencies, h_tus, wave_order, all_out_paths, w_start))) {
+            !write_deps(opt, vfs, dependencies, h_tus, wave_order, all_out_paths, w_start, blobs))) {
             writer_err = true;
             break;
         }
