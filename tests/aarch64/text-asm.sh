@@ -360,6 +360,48 @@ vector_end:
  # Require exactly one aligned block.
 .org . - (vector_end - vectors) + 128
 SRC
+cat >serials.S <<'SRC'
+.macro named
+routine\@: nop
+.endm
+named
+.irp n,1,2,3,4,5,6,7,8,9,10,11
+slot\n\@: nop
+named
+.endr
+named
+SRC
+cat >secondary.S <<'SRC'
+.section ".secondary.test", "ax"
+.global walk
+walk:
+    bti c
+.macro path option, extra=
+.Lagain\@:
+    .ifc \option, test
+        tst x1, x2
+    .else
+        cmp x0, x1
+    .endif
+    .pushsection .altinstructions, "a"
+    .word 11f - .
+    .word 13f - .
+    .hword 12
+    .byte 12f-11f
+    .byte 14f-13f
+    .popsection
+11: nop
+12: .subsection 1
+13: cbnz x1, .Lagain\@
+14: .previous
+    .ifnc \extra,
+        add x0, x0, \extra
+    .endif
+.endm
+    path test
+    path compare, x3
+    ret
+SRC
 cat >memtag.S <<'SRC'
 .arch armv8.5-a+memtag
 .global tagged
@@ -504,7 +546,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -543,7 +585,9 @@ for change in 's/\.word 13f/\.word 15f/' 's/\.byte 14f-13f/\.byte 14f-11f/' \
     reject
 done
 # A single instruction stream must never merge multiple sections.
-for stmt in '.popsection' '.pushsection .x,"ax"; nop' '.pushsection .x,"az"; ret; .popsection' \
+for stmt in '.section ".only","ax"; nop; .popsection' '.section ".only","ax"; nop; .text; ret' \
+            '.macro x; .ifc one; nop; .endif; .endm; x' '.macro x; .ifnc one,two; bad; .endif; .endm; x' \
+            '.popsection' '.pushsection .x,"ax"; nop' '.pushsection .x,"az"; ret; .popsection' \
             '.pushsection .x,"ax"; ret; .popsection; nop' '.pushsection .x,"ax"; .text; nop; .popsection' \
             '.pushsection .x,"ax"; .pushsection .y,"ax"; ret; .popsection; .popsection' \
             'nop; .pushsection .x,"ax"; ret; .popsection' '.pushsection .text,"ax"; ret; .popsection' \

@@ -102,6 +102,7 @@ struct RelativePair {
 };
 struct Fixup {
     unsigned pc, target, width, line, relocation;
+    bool secondary;
 };
 struct Macro { Token name; Cursor params, body; };
 // A callee may borrow its arguments from the caller's expanded statement.
@@ -112,7 +113,7 @@ struct Expansion {
     unsigned count, required;
     // One bit per nested .ifb/.ifnb. A parent's inactive bit stays set
     // across both arms of each of its nested conditions.
-    unsigned nesting, inactive, seen_else;
+    unsigned nesting, inactive, seen_else, invocation;
     char expanded[1024];
 
     __device__ unsigned find(Token name) const {
@@ -178,8 +179,9 @@ struct Expansion {
         }
         return true;
     }
-    __device__ bool bind(const Macro& macro, Cursor args) {
+    __device__ bool bind(const Macro& macro, Cursor args, unsigned serial) {
         body=macro.body;
+        invocation=serial;
         nesting=inactive=seen_else=0;
         if (!parameters(macro.params)) return false;
         unsigned next=0, assigned=0;
@@ -221,6 +223,21 @@ struct Expansion {
                 continue;
             }
             ++stmt.p;
+            if (stmt.p<stmt.end && *stmt.p=='@') {
+                ++stmt.p;
+                unsigned v=invocation, begin=n;
+                do {
+                    if (n==sizeof(expanded)) return false;
+                    expanded[n++]=char('0'+v%10);
+                    v/=10;
+                } while (v);
+                for (unsigned i=begin,j=n-1; i<j; ++i,--j) {
+                    char tmp=expanded[i];
+                    expanded[i]=expanded[j];
+                    expanded[j]=tmp;
+                }
+                continue;
+            }
             if (stmt.end-stmt.p>=2 && stmt.p[0]=='(' && stmt.p[1]==')') {
                 stmt.p+=2;
                 continue;
@@ -300,7 +317,8 @@ struct Plan {
     // named section, the default .text remains an empty ELF section.
     char rela_name[133];
     unsigned section_flags;
-    bool popped;
+    bool pushed, popped;
+    unsigned invocations;
     RelativePair records[max_alternatives+max_exceptions];
     unsigned alt_end[max_alternatives][2];
     unsigned nalt, nexcept, alt_field, except_field, nsecondary;
@@ -364,8 +382,9 @@ struct Plan {
             auto& s=symbols[f.target];
             line=f.line;
             if (s.constant) return false;
+            if (f.secondary) f.pc+=count-nsecondary;
             if (s.global) {
-                if (!f.relocation) return false;
+                if (!f.relocation || f.secondary) return false;
                 ++nrel;
             } else {
                 if (!f.width) return false;
@@ -488,10 +507,11 @@ struct Parser : Cursor {
     __device__ bool branch(unsigned op, unsigned width) {
         Token target=token();
         auto* s=target.numeric() ? numeric_reference(target) : a.symbol(target,true);
-        if (a.secondary || !s || a.nfix==max_fixups) return false;
+        if (!s || a.nfix==max_fixups) return false;
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : 0; // CALL26 or JUMP26
-        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),width,a.line,type};
+        a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
+                         width,a.line,type,a.secondary};
         return a.emit(op);
     }
     // ADRP and low-page operands retain relocations even for globals
@@ -503,7 +523,7 @@ struct Parser : Cursor {
         auto* s=a.symbol(name,true);
         if (!s || s->constant || (s->defined && !s->global)) return false;
         s->global=true;
-        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type};
+        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type,false};
         return a.emit(op);
     }
     __device__ bool memory_offset(int& offset) {
@@ -1125,7 +1145,10 @@ struct Parser : Cursor {
                 a.alt_field=1;
                 return true;
             }
+        }
+        if (op.is(".pushsection") || (op.is(".section") && !done() && *p=='"')) {
             if (a.count || a.section_flags || a.alignment!=4 || a.nexport) return false;
+            a.pushed=op.is(".pushsection");
             for (unsigned i=0; i<a.nsym; ++i)
                 if (a.symbols[i].defined && !a.symbols[i].constant) return false;
             bool quoted=take('"');
@@ -1139,7 +1162,8 @@ struct Parser : Cursor {
             start=p;
             Token flags=token();
             a.section_flags=flags.is("ax") ? 6 : flags.is("aw") ? 3 : flags.is("a") ? 2 : 0;
-            if (!a.section_flags || flags.s!=start || p==end || *p++!='"' ||
+            if (!a.section_flags || (!a.pushed && a.section_flags!=6) ||
+                flags.s!=start || p==end || *p++!='"' ||
                 (take(',') && (!take('%') || !word("progbits")))) return false;
             for (unsigned i=0; i<5; ++i) a.rela_name[i]=".rela"[i];
             for (unsigned i=0; i<name.n; ++i) a.rela_name[5+i]=name.s[i];
@@ -1147,7 +1171,7 @@ struct Parser : Cursor {
             return true;
         }
         if (op.is(".popsection")) {
-            if (!a.section_flags || a.popped || !a.count) return false;
+            if (!a.pushed || a.popped || !a.count) return false;
             a.popped=true;
             return true;
         }
@@ -1359,11 +1383,18 @@ struct Parser : Cursor {
                 return false;
             Cursor probe=*this;
             Token control=probe.token();
-            if (control.is(".ifb") || control.is(".ifnb") || control.is(".if")) {
+            if (control.is(".ifb") || control.is(".ifnb") || control.is(".if") ||
+                control.is(".ifc") || control.is(".ifnc")) {
                 if (frame.nesting==32) return false;
                 unsigned bit=1u<<frame.nesting++;
                 bool selected;
-                if (control.is(".if")) {
+                if (control.is(".ifc") || control.is(".ifnc")) {
+                    Token left=probe.token();
+                    if (!probe.take(',')) return false;
+                    Token right=probe.token();
+                    if (!probe.done()) return false;
+                    selected=dev_streq(left.s,left.n,right.s,right.n)==control.is(".ifc");
+                } else if (control.is(".if")) {
                     static_cast<Cursor&>(*this)=probe;
                     uint64_t v;
                     if (!expression(v) || !done()) return false;
@@ -1407,7 +1438,7 @@ struct Parser : Cursor {
                 continue;
             }
             if (auto* macro=lookup(op)) {
-                if (depth==max_depth || !a.frames[depth].bind(*macro,*this)) return false;
+                if (depth==max_depth || !a.frames[depth].bind(*macro,*this,a.invocations++)) return false;
                 ++depth;
             } else if (!simple(op) || !done()) return false;
         }
@@ -1433,11 +1464,14 @@ struct Parser : Cursor {
             a.macros[a.nmacro++]={name,args,body};
             return true;
         }
-        unsigned count=0;
+        // All .irp substitutions see the serial at the start of the
+        // block, even when an earlier iteration invokes another macro.
+        unsigned count=0, serial=a.invocations;
         do {
             if (!args.take(',') || ++count>64) return false;
             auto& frame=a.frames[0];
             frame.body=body;
+            frame.invocation=serial;
             frame.nesting=frame.inactive=frame.seen_else=0;
             frame.count=1;
             frame.names[0]=name;
@@ -1465,17 +1499,18 @@ struct Parser : Cursor {
             Token op{};
             if (!statement(op)) return false;
             if (!op.n) continue;
-            if (op.is(".section") && !done() && *p=='"') {
+            Cursor section=*this;
+            if (op.is(".section") && section.literal("\".export_symbol\"")) {
                 if (a.alt_field || a.except_field || a.secondary || a.section_flags || !export_record(src,line)) return false;
                 continue;
             }
             if (op.is(".macro") || op.is(".irp")) {
                 if (!block(op,src,line)) return false;
             } else if (auto* macro=lookup(op)) {
-                if (!a.frames[0].bind(*macro,*this) || !expand()) return false;
+                if (!a.frames[0].bind(*macro,*this,a.invocations++) || !expand()) return false;
             } else if (!simple(op) || !done()) return false;
         }
-        return (!a.section_flags || a.popped) && a.resolve();
+        return (!a.pushed || a.popped) && a.resolve();
     }
 };
 
