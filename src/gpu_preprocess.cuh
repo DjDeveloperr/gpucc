@@ -1582,10 +1582,13 @@ __device__ __noinline__ int pp_collect_func_args(
     const char* in, uint32_t in_len, uint32_t& k,
     const VfsMacroDef& m,
     uint32_t* arg_off, uint32_t* arg_len, int max_args,
-    uint32_t& out_lines)
+    uint32_t& out_lines, uint32_t prefix_len = 0, int pdepth = 1)
 {
-    int nargs = 0, pdepth = 1;
+    int nargs = 0;
     uint32_t cur_as = k, arg_lines = 0;
+    // The iterative single-argument probe may have already consumed a
+    // prefix with no line breaks, comments, literals or top-level commas.
+    k += prefix_len;
     while (k < in_len && pdepth > 0) {
         while (k < in_len && PP_ARG_CC[(unsigned char)__ldg(in + k)] == 0) k++;
         if (k >= in_len) break;
@@ -3072,14 +3075,16 @@ __device__ __forceinline__ bool pp_slice_needs_expand_fast(
                 h ^= ch; h *= 1099511628211ULL;
                 q++;
             }
-            if (q == len) {
-                if ((gbloom && !bloom_test_ldg(gbloom, PP_GBLOOM_MASK, h)) ||
-                    !bloom_test(bloom, PP_BLOOM_MASK, h) ||
-                    st.hash_head[(uint32_t)(h & hmask)] == PP_HASH_EMPTY) {
-                    return false;
-                }
-                return true;
+            // The general scanner uses the same two Bloom tests for this
+            // token. Keep its conservative answer for compound expressions,
+            // then scan only the suffix if the first identifier missed.
+            if ((!gbloom || bloom_test_ldg(gbloom, PP_GBLOOM_MASK, h)) &&
+                bloom_test(bloom, PP_BLOOM_MASK, h)) {
+                return q != len || st.hash_head[(uint32_t)(h & hmask)] != PP_HASH_EMPTY;
             }
+            if (q == len) return false;
+            s += q;
+            len -= q;
         }
     }
     return pp_slice_needs_expand_ni(s, len, bloom, gbloom, deps);
@@ -3150,28 +3155,24 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     uint32_t* arg_len = nullptr;
     uint32_t arg_lines = 0;
     int nargs = 0;
-    bool fast_1p_done = false;
+    uint32_t fk = k;
+    int pd = 1;
     if (m.num_params == 1 && !m.is_variadic) {
-        uint32_t fk = k;
-        int pd = 1;
-        bool simple = true;
         while (fk < in_len && pd > 0) {
             char ac = in[fk];
-            if (ac == '(') { pd++; fk++; }
-            else if (ac == ')') { pd--; fk++; }
-            else if (ac == '"' || ac == '\'' || ac == '/' || ac == '\\' || ac == '\n' || (ac == ',' && pd == 1)) {
-                simple = false; break;
-            } else fk++;
-        }
-        if (simple && pd == 0) {
-            s_aoff0 = k;
-            s_alen0 = (fk > k + 1u) ? (fk - 1u - k) : 0u;
-            nargs = 1;
-            k = fk;
-            fast_1p_done = true;
+            if (ac == '(') pd++;
+            else if (ac == ')') pd--;
+            else if (ac == '"' || ac == '\'' || ac == '/' || ac == '\\' || ac == '\n' || (ac == ',' && pd == 1)) break;
+            fk++;
         }
     }
-    if (!fast_1p_done) {
+    bool fast_1p_done = (pd == 0);
+    if (fast_1p_done) {
+        s_aoff0 = k;
+        s_alen0 = fk - 1u - k;
+        nargs = 1;
+        k = fk;
+    } else {
         uint32_t acap = 0;
         uint32_t need_a = (uint32_t)(m.num_params + 2);
         if (need_a < 8u) need_a = 8u;
@@ -3181,7 +3182,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         if (max_args > (int)(PP_MAX_PARAMS + 1)) max_args = (int)(PP_MAX_PARAMS + 1);
         arg_off = arg_arr;
         arg_len = arg_arr + max_args;
-        nargs = pp_collect_func_args(in, in_len, k, m, arg_off, arg_len, max_args, arg_lines);
+        nargs = pp_collect_func_args(in, in_len, k, m, arg_off, arg_len, max_args, arg_lines, fk - k, pd);
     }
     uint32_t raw_a_l = (k > raw_a_s) ? (k - 1u - raw_a_s) : 0u;
     uint32_t pk_chk = k;
@@ -3646,30 +3647,21 @@ __device__ __forceinline__ void pp_expand_iter(
                     uint32_t oc = out.cap;
                     uint32_t ol = out.len;
                     uint32_t j = i + 1;
-                    if (ol + 64u <= oc) {
-                        ob[ol++] = (char)c;
-                        while (j < in_len) {
-                            unsigned char ch = (unsigned char)__ldg(in + j);
-                            if ((uint32_t)(PP_CC[ch] - 1u) >= 2u) break;
-                            ih ^= ch; ih *= 1099511628211ULL;
-                            if (ol < oc) ob[ol] = (char)ch;
-                            ol++; j++;
-                        }
-                    } else {
-                        if (ol < oc) ob[ol] = (char)c;
-                        ol++;
-                        while (j < in_len) {
-                            unsigned char ch = (unsigned char)__ldg(in + j);
-                            if ((uint32_t)(PP_CC[ch] - 1u) >= 2u) break;
-                            ih ^= ch; ih *= 1099511628211ULL;
-                            if (ol < oc) ob[ol] = (char)ch;
-                            ol++; j++;
-                        }
+                    if (ol < oc) ob[ol] = (char)c;
+                    ol++;
+                    while (j < in_len) {
+                        unsigned char ch = (unsigned char)__ldg(in + j);
+                        if ((uint32_t)(PP_CC[ch] - 1u) >= 2u) break;
+                        ih ^= ch; ih *= 1099511628211ULL;
+                        if (ol < oc) ob[ol] = (char)ch;
+                        ol++; j++;
                     }
                     uint32_t ilen = j - i;
                     const char* id = in + i;
 
-                    if (c == '_' && ilen >= 8 && id[1] == '_') {
+                    // Match the candidate lengths in pp_is_special_builtin before
+                    // calling the emitter for a double-underscore identifier.
+                    if (c == '_' && (ilen == 8 || ilen == 11 || ilen == 14) && id[1] == '_') {
                         if (pp_emit_special_builtin_ni(ctx, cur_line, id, ilen, i, out)) {
                             i = j; continue;
                         }
@@ -3677,26 +3669,27 @@ __device__ __forceinline__ void pp_expand_iter(
 
                     bool in_gb = (!ctx.gbloom || bloom_test_ldg(ctx.gbloom, PP_GBLOOM_MASK, ih));
                     int32_t mid = -1;
+                    uint32_t def_id = UINT32_MAX;
                     if (in_gb && bloom_test_ldg(bloom, PP_BLOOM_MASK, ih)) {
-                        // Inline 1-hop head check (eliminates ABI call + register spills on 95%+ of macro hits & Bloom FPs!)
+                        // Walk the version chain once, including when the newest
+                        // definition belongs to a later include or a colliding name.
                         uint16_t cur = __ldg(st.hash_head + (uint32_t)(ih & hmask));
-                        if (cur != PP_HASH_EMPTY) {
+                        uint16_t tag = (uint16_t)(ih >> 32);
+                        while (cur != PP_HASH_EMPTY) {
                             uint4 raw = __ldg((const uint4*)(st.macros + cur));
-                            uint16_t tag = (uint16_t)(ih >> 32);
                             if ((uint16_t)(raw.w >> 16) == tag && raw.y <= epoch && epoch < raw.z) {
                                 const VfsMacroDef& hd = sh.defs[raw.x];
                                 if (hd.name_hash == ih && hd.name_len == ilen && pp_streq_fast(sh.text + hd.name_off, id, ilen)) {
                                     mid = (int32_t)cur;
-                                } else if ((uint16_t)(raw.w & 0xFFFFu) != PP_HASH_EMPTY) {
-                                    mid = pp_find_macro_epoch(st, sh, id, ilen, ih, epoch);
+                                    def_id = raw.x;
+                                    break;
                                 }
-                            } else if ((uint16_t)(raw.w & 0xFFFFu) != PP_HASH_EMPTY) {
-                                mid = pp_find_macro_epoch(st, sh, id, ilen, ih, epoch);
                             }
+                            cur = (uint16_t)raw.w;
                         }
                     }
                     if (ctx.deps) {
-                        if (mid >= 0) ctx.deps->record(ih, st.macros[mid].def_id);
+                        if (mid >= 0) ctx.deps->record(ih, def_id);
                         else if (ctx.gbloom && in_gb) ctx.deps->record(ih, UINT32_MAX);
                     }
                     if (mid >= 0) {
@@ -3705,7 +3698,7 @@ __device__ __forceinline__ void pp_expand_iter(
                             if (hidx < ctx.min_hs_hit) ctx.min_hs_hit = hidx;
                         } else {
                             if (ctx.ccache) pp_exp_bloom_set(ctx.call_exp_bloom, mid);
-                            const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
+                            const VfsMacroDef& m0 = sh.defs[def_id];
                             if (m0.extra_flags & VMDX_DATE_TIME) ctx.clock_macro = true;
                             if (m0.num_params < 0 && (m0.flags & (VMD_EMPTY | VMD_SIMPLE_LIT))) {
                                 out.putc(PP_PAD);
