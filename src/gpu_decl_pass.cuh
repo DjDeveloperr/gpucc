@@ -4249,6 +4249,75 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     }
 }
 
+// Nested aggregates bypass the flat floating-expression array evaluator.
+// Recognize a complete floating initializer before the integer constant
+// parser can truncate a quotient or leave the cursor at the slash.
+static __device__ __noinline__ bool try_gnu_fp_init(TokCursor& cur, uint32_t size, uint64_t& bits) {
+    if (size != 4 && size != 8) return false;
+    TokCursor p = cur;
+    auto minus = [&]() {
+        if (p.match(TK_MINUS)) return true;
+        p.match(TK_PLUS);
+        return false;
+    };
+    unsigned parens = 0;
+    bool negative = false, first_minus = minus();
+    while (p.match(TK_LPAREN)) {
+        negative ^= first_minus;
+        ++parens;
+        first_minus = minus();
+    }
+    if (p.kind() == TK_BUILTIN_INF || p.kind() == TK_BUILTIN_NAN) {
+        bool nan = p.kind() == TK_BUILTIN_NAN;
+        p.pos++;
+        if (!p.match(TK_LPAREN)) return false;
+        if (nan) {
+            if (p.kind() != TK_STR || p.tok_len() != 2) return false;
+            p.pos++;
+        }
+        if (!p.match(TK_RPAREN)) return false;
+        // Encode at destination precision to preserve the NaN sign across
+        // device conversions. Only the empty payload is handled here.
+        bits = size == 4 ? (nan ? 0x7fc00000u : 0x7f800000u)
+                         : (nan ? 0x7ff8000000000000ULL : 0x7ff0000000000000ULL);
+        if (negative != first_minus) bits |= 1ULL << (size * 8 - 1);
+    } else {
+        if (p.kind(1) != TK_SLASH) return false;
+        bool floating = false, wide = false;
+        auto operand = [&](double& v, bool neg) {
+            uint64_t raw = p.tok_val();
+            if (p.kind() == TK_FLOAT) {
+                if (p.tok_flags() & TF_LDOUBLE) return false;
+                memcpy(&v, &raw, 8);
+                floating = true;
+                if (p.tok_flags() & TF_FLOAT32) v = (float)v;
+                else wide = true;
+                if (neg) v = -v;
+            } else if (p.kind() == TK_INT && raw <= INT32_MAX) {
+                if (neg && (p.tok_flags() & TF_UNSIGNED)) return false;
+                v = neg ? -(int32_t)raw : (int32_t)raw;
+            } else return false;
+            p.pos++;
+            return true;
+        };
+        double a, b;
+        if (!operand(a, first_minus)) return false;
+        p.pos++; // slash
+        if (!operand(b, minus()) || !floating || b == 0.0) return false;
+        double q = wide ? a / b : (float)a / (float)b;
+        if (negative) q = -q;
+        if (size == 4) {
+            float f = (float)q;
+            memcpy(&bits, &f, 4);
+        } else memcpy(&bits, &q, 8);
+    }
+    for (; parens; --parens) if (!p.match(TK_RPAREN)) return false;
+    uint8_t k = p.kind();
+    if (k != TK_COMMA && k != TK_RBRACE && k != TK_SEMI && k != TK_EOF) return false;
+    cur.pos = p.pos;
+    return true;
+}
+
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint16_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) return;
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
@@ -4290,6 +4359,20 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                        t.size < cap ? t.size : cap);
         return;
     }
+
+    auto emit_scalar = [&]() {
+        uint64_t bits = 0;
+        if ((env.compile_flags & CF_A64_GNU) && (t.kind == TY_F32 || t.kind == TY_F64) &&
+            try_gnu_fp_init(cur, t.size, bits)) {
+            if (data_off <= env.data_cap && t.size <= env.data_cap - data_off) {
+                if (t.size == 4) memcpy(env.data + data_off, &bits, 4);
+                else memcpy(env.data + data_off, &bits, 8);
+            }
+            return;
+        }
+        GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
+        write_data_scalar(env, data_off, tid, v, target_sec);
+    };
 
     auto try_fast_int = [&](uint32_t off, uint32_t etid) -> bool {
         const TypeRec& et = env.types[etid];
@@ -4606,10 +4689,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
         } else {
             // Scalar wrapped in { val }
             if (cur.kind() != TK_RBRACE) {
-                if (!try_fast_int(data_off, tid)) {
-                    GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                    write_data_scalar(env, data_off, tid, v, target_sec);
-                }
+                if (!try_fast_int(data_off, tid)) emit_scalar();
             }
         }
         if (rbrace_end != UINT32_MAX) cur.pos = rbrace_end;
@@ -4618,10 +4698,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
         return;
     }
 
-    if (ty_is_scalar(t)) {
-        GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-        write_data_scalar(env, data_off, tid, v, target_sec);
-    }
+    if (ty_is_scalar(t)) emit_scalar();
 }
 
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`

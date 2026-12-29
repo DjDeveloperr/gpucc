@@ -43,6 +43,16 @@ const unsigned char steps[64] = { 0, 1, 3, 6, 10 };
 const unsigned scale[16] = { 0x100, 0x1000, 0x10000 };
 const unsigned char larger[256] __attribute__((aligned(32))) = { 127, 255 };
 SRC
+cat >"$tmp/ratios.c" <<'SRC'
+struct sample { double values[2][3]; float bounds[2]; };
+const struct sample samples[] = {
+    { {{7.0/11.0, 0x25/63.0, 9}, {1.0f/3.0f, -(5.0/8), 5/2}}, {1.0/7.0, 4} },
+    { {{(__builtin_nanf("")), -(__builtin_nanf("")), 2}, {__builtin_inf(), -__builtin_inff(), 3}},
+      {-__builtin_nanf(""), __builtin_inff()} },
+    { {{-3/7.0, 6.0/-5.0, 1}, {0, 1, 2}}, {3, 4} },
+    { {{1, 2, 3}, {4, 5, 6}}, {7, 8} },
+};
+SRC
 cat >"$tmp/pointers.c" <<'SRC'
 struct coord { unsigned x, y; };
 struct index {
@@ -118,6 +128,7 @@ for stem, command in [
     ('dense', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden',
                '-ffunction-sections', '-fdata-sections']),
     ('anonymous', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fdata-sections', '-fvisibility=hidden']),
+    ('ratios', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('pointers', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('strings', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
