@@ -3280,7 +3280,9 @@ struct FuncCompilerT {
                 // glibc's sizeof dispatch also parses signbitl for a
                 // float or double. Widening preserves the sign bit. Actual
                 // long double expressions still require binary128 support.
-                if (h==decl_fnv1a_cstr("__builtin_signbitl") ||
+                bool inf_sign=h==decl_fnv1a_cstr("__builtin_isinf_sign");
+                bool inf=inf_sign || h==decl_fnv1a_cstr("__builtin_isinf");
+                if (inf || h==decl_fnv1a_cstr("__builtin_signbitl") ||
                     h==decl_fnv1a_cstr("__builtin_signbit") || h==decl_fnv1a_cstr("__builtin_signbitf") ||
                     h==decl_fnv1a_cstr("__builtin_isnormal") || h==decl_fnv1a_cstr("__builtin_isfinite")) {
                     cur.pos+=2;
@@ -3294,7 +3296,21 @@ struct FuncCompilerT {
                     bool single=kind==TY_F32;
                     if (single) a.movd_rx(RAX,XMM0);
                     else a.movq_rx(RAX,XMM0);
-                    if (h==decl_fnv1a_cstr("__builtin_isnormal") || h==decl_fnv1a_cstr("__builtin_isfinite")) {
+                    if (inf) {
+                        // Left-align both formats, then drop the sign bit.
+                        // Requiring a zero fraction excludes all NaN payloads.
+                        if (single) a.shl_i64(RAX,32);
+                        if (inf_sign) {
+                            a.mov_rr64(RCX,RAX);
+                            a.sar_i64(RCX,63);
+                            a.or_ri64(RCX,1);
+                        }
+                        a.shl_i64(RAX,1);
+                        a.mov_ri64(R11,single ? 0xff00000000000000ULL : 0xffe0000000000000ULL);
+                        a.cmp_rr64(RAX,R11);
+                        a.setcc(CC_E,RAX);
+                        if (inf_sign) a.imul_rr64(RAX,RCX);
+                    } else if (h==decl_fnv1a_cstr("__builtin_isnormal") || h==decl_fnv1a_cstr("__builtin_isfinite")) {
                         int max_exp=single ? 255 : 2047;
                         bool normal=h==decl_fnv1a_cstr("__builtin_isnormal");
                         a.shr_i64(RAX,single ? 23 : 52);

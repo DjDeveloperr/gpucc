@@ -14,3 +14,12 @@ int classify_next(float *a) {
     int finite = !!__builtin_isfinite(a[i++]);
     return sign + normal + finite + 10 * i;
 }
+int infinity32(float x) { return __builtin_isinf_sign(x); }
+int infinity64(double x) { return __builtin_isinf_sign(x); }
+int infinite32(float x) { return !!__builtin_isinf(x); }
+int infinite64(double x) { return !!__builtin_isinf(x); }
+int infinity_next(double *a) {
+    int i = 0;
+    int value = __builtin_isinf_sign(a[i++]);
+    return value + 10 * i;
+}
