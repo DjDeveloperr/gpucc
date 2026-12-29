@@ -477,6 +477,7 @@ struct FuncJob {
     int32_t  error_code;
     uint32_t func_flags;    // bit 0: static inline candidate for dead-function elimination
     A64FrameInfo frame;
+    uint32_t bug_head;     // first lowered arm64 BUG site, one-based byte offset
 };
 
 // ============================================================

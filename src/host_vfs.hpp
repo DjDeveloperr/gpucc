@@ -1705,7 +1705,7 @@ struct HostVfsBuilder {
 
         inc_dirs.clear();
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
-        inc_dirs.push_back(norm_path(builtin_inc_dir));
+        if (!nostdinc) inc_dirs.push_back(norm_path(builtin_inc_dir));
         if (!nostdinc) {
             if (compile_flags & CF_AARCH64) {
                 inc_dirs.push_back("/usr/aarch64-linux-gnu/include");
@@ -1824,6 +1824,14 @@ struct HostVfsBuilder {
                   "#define __GNUC_STDC_INLINE__ 1\n"
                   "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
                   "#define __NO_INLINE__ 1\n";
+        } else if (compile_flags & CF_AARCH64) {
+            // GNU C compatibility level for system header selection. In
+            // particular glibc can use __builtin_isnan for float/double
+            // instead of generating a long double dispatch expression.
+            pd += "#define __GNUC__ 4\n"
+                  "#define __GNUC_MINOR__ 4\n"
+                  "#define __GNUC_PATCHLEVEL__ 0\n"
+                  "#define __GNUC_STDC_INLINE__ 1\n";
         }
         for (auto& def : cli_defines) {
             auto eq = def.find('=');
@@ -1865,13 +1873,18 @@ struct HostVfsBuilder {
                     if (fid >= 0) break;
                 }
             }
-            if (fid >= 0) built_force_fids.push_back(fid);
+            if (fid < 0) {
+                fprintf(stderr, "gpucc: cannot open forced include: %s\n", fi.c_str());
+                close_inc_dir_fds();
+                return {};
+            }
+            built_force_fids.push_back(fid);
         }
 
         std::vector<std::string> preload_list;
         preload_list.reserve(user_inc_dirs.size() + 1);
         for (size_t k = 0; k < user_inc_dirs.size(); k++) preload_list.push_back(inc_dirs[k]);
-        preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
+        if (!nostdinc) preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
         preload_project_headers(preload_list, 0, bfs);
 
         while (!bfs.empty()) {

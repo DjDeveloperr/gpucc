@@ -696,7 +696,7 @@ __global__ void k_expand_big_inits(
                     const TypeRec& ft = env.types[f.type_id];
                     uint32_t er = ts.d_match[p];
                     d_inits[base + k++] = { di.tu_id, di.sid, f.type_id, di.doff + f.offset,
-                                            ft.size, di.al, p, er, di.vsec, {0, 0, 0} };
+                                            ft.size, di.al, p, er, di.vsec, {0,0} };
                     fidx++;
                     p = er + 1u;
                     if (p < di.rbrace && __ldg(kinds + p) == TK_COMMA) p++;
@@ -766,7 +766,7 @@ __global__ void k_expand_big_inits(
                         el++;
                     }
                     d_inits[base + s] = { di.tu_id, di.sid, di.decl_tid, di.doff,
-                                          di.sz, di.al, s_tok_start, s_tok_end, di.vsec, {1, 0, 0} };
+                                          di.sz, di.al, s_tok_start, s_tok_end, di.vsec, {1,0} };
                 }
                 d_inits[i].pad[0] = 255u; // mark original expanded!
             }
@@ -798,7 +798,7 @@ __global__ void k_expand_big_inits(
             for (uint32_t r = 0; r < nelems; r++) {
                 uint32_t er = ts.d_match[p];
                 d_inits[base + r] = { di.tu_id, di.sid, vt.base, di.doff + r * et.size,
-                                      et.size, di.al, p, er, di.vsec, {0, 0, 0} };
+                                      et.size, di.al, p, er, di.vsec, {0,0} };
                 p = er + 1u;
                 if (p < di.rbrace && __ldg(kinds + p) == TK_COMMA) p++;
             }
@@ -830,7 +830,7 @@ __global__ void k_expand_big_inits(
                     el++;
                 }
                 d_inits[base + s] = { di.tu_id, di.sid, di.decl_tid, di.doff + s_start_el * et.size,
-                                      di.sz, di.al, s_tok_start, s_tok_end, di.vsec, {1, 0, 0} };
+                                      di.sz, di.al, s_tok_start, s_tok_end, di.vsec, {1,0} };
             }
             d_inits[i].pad[0] = 255u; // mark original expanded!
         }
@@ -4702,7 +4702,7 @@ __global__ void k_mini_gas_count(
         mini_sym_name_slice(env, d_src, fj.sym_id, p, l);
         lstr += l;
         if (fj.sym_id < nsyms) {
-            uint8_t sec = env.syms[fj.sym_id].section;
+            uint16_t sec = env.syms[fj.sym_id].section;
             if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < ncs) {
                 lstr += env.custom_secs[sec - SEC_FIRST_CUSTOM].name_len;
             }
@@ -5069,8 +5069,8 @@ void gpu_build_multi_pch(
     size_t off_drelocs = align256(off_rodata  + (size_t)K * P_RODATA);
     size_t off_synth   = align256(off_drelocs + sizeof(RelocRec) * K * P_DRELOC);
     size_t off_csecs   = align256(off_synth   + (size_t)K * P_SYNTH);
-    size_t off_cdata   = align256(off_csecs   + sizeof(CustomSecRec) * K * MAX_CUSTOM_SECS_TU);
-    size_t off_asmtxt  = align256(off_cdata   + sizeof(CustomDataItem) * K * MAX_CDATA_ITEMS_TU);
+    size_t off_cdata   = align256(off_csecs   + sizeof(CustomSecRec) * K * X86_CUSTOM_SECS_TU);
+    size_t off_asmtxt  = align256(off_cdata   + sizeof(CustomDataItem) * K * X86_CDATA_ITEMS_TU);
     size_t off_envs    = align256(off_asmtxt  + (size_t)K * P_ASMTXT);
     size_t off_jobs    = align256(off_envs    + sizeof(TuEnv) * K);
     // Group 0xFF-initialized hash tables contiguously -> ONE cudaMemsetAsync!
@@ -5121,8 +5121,8 @@ void gpu_build_multi_pch(
         e.synth_names     = (char*)out_pch.d_slab_synth        + (size_t)k * P_SYNTH;   e.synth_cap       = P_SYNTH;
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
-        e.custom_secs     = (CustomSecRec*)out_pch.d_slab_csecs  + (size_t)k * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
-        e.cdata_items     = (CustomDataItem*)out_pch.d_slab_cdata + (size_t)k * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
+        e.custom_secs     = (CustomSecRec*)out_pch.d_slab_csecs  + (size_t)k * X86_CUSTOM_SECS_TU; e.max_custom_secs = X86_CUSTOM_SECS_TU;
+        e.cdata_items     = (CustomDataItem*)out_pch.d_slab_cdata + (size_t)k * X86_CDATA_ITEMS_TU; e.max_cdata_items = X86_CDATA_ITEMS_TU;
         e.asm_text        = (char*)out_pch.d_slab_asmtxt       + (size_t)k * P_ASMTXT;  e.asm_text_cap    = P_ASMTXT;
         e.wave_src        = out_pch.pch_ts.d_src;
         e.pch_src         = out_pch.pch_ts.d_src;
@@ -5279,8 +5279,11 @@ void gpu_run_backend_arch_d(
     uint8_t*      d_all_data    = P.data.ensure<uint8_t>((size_t)num_tus * MAX_DATA_TU);
     RelocRec*     d_all_drelocs = P.drelocs.ensure<RelocRec>((size_t)num_tus * MAX_DRELOC_TU);
     char*         d_all_synth   = P.synth.ensure<char>((size_t)num_tus * MAX_SYNTH_TU);
-    CustomSecRec* d_all_csecs   = P.csecs.ensure<CustomSecRec>((size_t)num_tus * MAX_CUSTOM_SECS_TU);
-    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>((size_t)num_tus * MAX_CDATA_ITEMS_TU);
+    const bool arm64 = (compile_flags & CF_AARCH64) != 0;
+    const unsigned section_cap = arm64 ? MAX_CUSTOM_SECS_TU : X86_CUSTOM_SECS_TU;
+    const unsigned item_cap = arm64 ? MAX_CDATA_ITEMS_TU : X86_CDATA_ITEMS_TU;
+    CustomSecRec* d_all_csecs   = P.csecs.ensure<CustomSecRec>((size_t)num_tus * section_cap);
+    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>((size_t)num_tus * item_cap);
     char*         d_all_asm_txt = P.asm_text.ensure<char>((size_t)num_tus * MAX_ASM_TXT_TU);
     TuEnv*        d_envs        = P.envs.ensure<TuEnv>(num_tus);
 
@@ -5310,8 +5313,8 @@ void gpu_run_backend_arch_d(
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
-        e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
-        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
+        e.custom_secs     = d_all_csecs   + (size_t)t * section_cap; e.max_custom_secs = section_cap;
+        e.cdata_items     = d_all_cdata   + (size_t)t * item_cap; e.max_cdata_items = item_cap;
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
         e.pch_src         = pch_ts.d_src;
@@ -5879,7 +5882,6 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemset(d_par_sched, 0, sizeof(uint32_t) * (32u + PAR_MAX_FUNCS * 2u)));
     uint32_t* d_skel_order = d_par_sched + 32u + PAR_MAX_FUNCS;
 
-    const bool arm64 = (compile_flags & CF_AARCH64) != 0;
     const bool enable_icf = !arm64 && (getenv("GPUCC_NO_ICF") == nullptr) && (num_tus > 1u) && (total_funcs > 0u);
     IcfHtEntry* d_icf_ht      = nullptr;
     uint64_t*   d_icf_keys    = nullptr;

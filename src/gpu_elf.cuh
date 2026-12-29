@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
+#include "gpu_a64_bug.cuh"
 
 // ============================================================
 // Parallel GPU ELF64 Relocatable Object (.o) Builder
@@ -282,6 +283,37 @@ struct A64Sections {
         } while (*s++);
         return off;
     }
+    // Use section symbols for both signed, self-relative pointers.
+    // A BUG record contains two 32-bit displacements, line and flags.
+    __device__ void bug_table(const TuEnv& env, const TuDesc& td, const FuncJob* jobs, unsigned symtab) {
+        unsigned n = 0;
+        for (unsigned i=0; i<td.func_count; ++i)
+            for (unsigned id=jobs[td.func_start+i].bug_head; id; id=a64_bug_site(env,id).next) ++n;
+        if (!n) return;
+        unsigned table = name("__bug_table"), rela = name(".rela__bug_table");
+        pos = (pos+3u) & ~3u;
+        unsigned relpos = (pos+12*n+7u) & ~7u;
+        if (out) {
+            headers[count] = {table,1,3,0,pos,12u*n,0,0,4,0};
+            headers[count+1] = {rela,4,0x40,0,relpos,48u*n,symtab,count,8,24};
+            auto dst = (Elf64_Rela_Dev*)(out+relpos);
+            unsigned j = 0;
+            for (unsigned i=0; i<td.func_count; ++i) {
+                const FuncJob& job = jobs[td.func_start+i];
+                for (unsigned id=job.bug_head; id; id=a64_bug_site(env,id).next) {
+                    const A64BugSite& site = a64_bug_site(env,id);
+                    unsigned sec = env.syms[job.sym_id].section;
+                    unsigned off = 12*j;
+                    *(uint32_t*)(out+pos+off+8) = site.line_flags;
+                    elf_write_rela_64(dst,2*j,off,((uint64_t)sec<<32)|261,job.text_sec_off+site.pc);
+                    elf_write_rela_64(dst,2*j+1,off+4,((uint64_t)ELF_SEC_RODATA<<32)|261,site.file);
+                    ++j;
+                }
+            }
+        }
+        count += 2;
+        pos = relpos + 48*n;
+    }
     // DWARF CFI with a four-byte code alignment factor. Frame pointers
     // keep CFA stable across dynamic allocation and outgoing calls.
     __device__ void unwind(const TuEnv& env, const TuDesc& td, const FuncJob* jobs, unsigned symtab) {
@@ -379,6 +411,7 @@ struct A64Sections {
             ++count;
             pos += 36;
         }
+        if (env.asm_text_used) bug_table(env,td,jobs,symtab);
         if (env.compile_flags & CF_A64_UNWIND) unwind(env,td,jobs,symtab);
         if (!(env.compile_flags & CF_A64_PATCH_4_2)) return;
         for (unsigned sec=1; sec<5+nc; ++sec) {
@@ -455,7 +488,7 @@ static __global__ void k_elf_layout_tus(
     __shared__ uint32_t s_fn_rcnt[256];
     __shared__ uint32_t s_fn_off[256];
     __shared__ uint32_t s_fn_roff[256];
-    __shared__ uint8_t  s_fn_sec[256]; // 0=skip, 1=std .text, >=5=custom sec
+    __shared__ uint16_t  s_fn_sec[256]; // 0=skip, 1=std .text, >=5=custom sec
 
     if (tid == 0u) {
         s_text_off = 0u;
@@ -499,7 +532,7 @@ static __global__ void k_elf_layout_tus(
         uint32_t sym_id = 0u;
         uint32_t clen = 0u;
         uint32_t rcnt = 0u;
-        uint8_t  fsec = 0u; // 0=skip, 1=std .text, >=5=custom
+        uint16_t  fsec = 0u; // 0=skip, 1=std .text, >=5=custom
 
         if (j < fc) {
             FuncJob& fj = d_jobs[fs_base + j];
@@ -513,7 +546,7 @@ static __global__ void k_elf_layout_tus(
                 } else {
                     clen = fj.code_len;
                     rcnt = fj.reloc_count;
-                    uint8_t sec = env.syms[sym_id].section;
+                    uint16_t sec = env.syms[sym_id].section;
                     if (sec >= SEC_FIRST_CUSTOM && (uint32_t)(sec - SEC_FIRST_CUSTOM) < nc) {
                         fsec = sec;
                     } else {
@@ -565,7 +598,7 @@ static __global__ void k_elf_layout_tus(
                 uint32_t toff = s_text_off;
                 uint32_t trel = s_trelocs;
                 for (uint32_t k = 0u; k < chunk_n; k++) {
-                    uint8_t sc = s_fn_sec[k];
+                    uint16_t sc = s_fn_sec[k];
                     if (sc == 0u) continue;
                     if (sc >= SEC_FIRST_CUSTOM) {
                         uint32_t cidx = (uint32_t)(sc - SEC_FIRST_CUSTOM);
@@ -605,7 +638,7 @@ static __global__ void k_elf_layout_tus(
         }
     }
 
-    // 2. Pack custom data/bss section items sequentially with alignment (ncd <= 512)
+    // 2. Pack custom data/bss section items sequentially with alignment (ncd <= MAX_CDATA_ITEMS_TU)
     uint32_t ncd = (env.cdata_items && env.num_cdata_items <= env.max_cdata_items)
                    ? env.num_cdata_items : (env.cdata_items ? env.max_cdata_items : 0u);
     if (ncd > 0u && tid == 0u) {
@@ -634,7 +667,7 @@ static __global__ void k_elf_layout_tus(
         for (uint32_t r = tid; r < ndr; r += 256u) {
             RelocRec& rr = env.data_relocs[r];
             if (rr.src_sec >= SEC_FIRST_CUSTOM && (uint32_t)(rr.src_sec - SEC_FIRST_CUSTOM) < nc) {
-                uint8_t cidx = rr.src_sec - SEC_FIRST_CUSTOM;
+                uint16_t cidx = rr.src_sec - SEC_FIRST_CUSTOM;
                 atomicAdd(&s_csec_reloc[cidx], 1u);
                 for (uint32_t i = 0u; i < ncd; i++) {
                     const CustomDataItem& it = env.cdata_items[i];
@@ -775,7 +808,7 @@ static __global__ void k_elf_layout_tus(
                 sz = align16(sz) + s_csec_reloc[c] * (uint32_t)sizeof(Elf64_Rela_Dev);
             }
         }
-        if (env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_A64_UNWIND)) {
+        if (env.compile_flags & CF_AARCH64) {
             A64Sections extra{sz,shstr_sz,num_elf_secs,nullptr,nullptr,nullptr};
             extra.add(env,td,d_jobs,nc,5u+nc);
             sz = extra.pos;
@@ -852,7 +885,7 @@ static __global__ void k_elf_emit_tus(
     __shared__ uint32_t s_symtab_off, s_strtab_off;
     __shared__ uint32_t s_relat_off, s_relad_off, s_shstr_off, s_shdr_off;
     // Scratch for rare custom data reloc chunks
-    __shared__ uint8_t  s_dr_cidx[256];
+    __shared__ uint16_t  s_dr_cidx[256];
     __shared__ uint32_t s_dr_pos[256];
 
     auto align16 = [](uint32_t v) -> uint32_t { return (v + 15u) & ~15u; };
@@ -908,7 +941,7 @@ static __global__ void k_elf_emit_tus(
 
         unsigned extra_start = cur;
         A64Sections extra{cur,0,11u+nc+n_crelas,nullptr,nullptr,nullptr};
-        const bool add_extra = env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_A64_UNWIND);
+        const bool add_extra = env.compile_flags & CF_AARCH64;
         if (add_extra) extra.add(env,td,d_jobs,nc,sec_symtab);
         s_shstr_off = align16(extra.pos);
         const char base_shstr[] = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.rela.text\0.rela.data\0.shstrtab\0.note.GNU-stack";
@@ -1053,7 +1086,7 @@ static __global__ void k_elf_emit_tus(
 
                 uint8_t is_def  = __ldg(&s.is_defined);
                 uint8_t is_weak = __ldg(&s.is_weak);
-                uint8_t sec     = __ldg(&s.section);
+                uint16_t sec     = __ldg(&s.section);
                 uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);
                 uint8_t stt  = is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
                 uint16_t shndx = ELF_SHN_UNDEF;
@@ -1087,7 +1120,7 @@ static __global__ void k_elf_emit_tus(
         for (uint32_t j = 0u; j < fc; j++) {
             const FuncJob& fj = d_jobs[fs_base + j];
             if (fj.func_flags & (16u | 64u)) continue;
-            uint8_t fsec = env.syms[fj.sym_id].section;
+            uint16_t fsec = env.syms[fj.sym_id].section;
             bool is_cust = (fsec >= SEC_FIRST_CUSTOM && (uint32_t)(fsec - SEC_FIRST_CUSTOM) < nc);
             if (!emit_text_inline && !is_cust) continue;
 
@@ -1132,7 +1165,7 @@ static __global__ void k_elf_emit_tus(
         uint32_t rdpos = 0u;
         for (uint32_t base = 0u; base < ndr; base += 256u) {
             uint32_t k = base + tid;
-            uint8_t cidx = 0xFFu;
+            uint16_t cidx = 0xFFFFu;
             bool is_std = false;
             RelocRec rr{};
             if (k < ndr) {
@@ -1143,7 +1176,7 @@ static __global__ void k_elf_emit_tus(
                     is_std = true;
                 }
             }
-            int any_cust = __syncthreads_or(cidx != 0xFFu);
+            int any_cust = __syncthreads_or(cidx != 0xFFFFu);
             uint32_t std_tot = 0u;
             uint32_t std_ex = elf_block_exc_sum_256(is_std ? 1u : 0u, s_warp, std_tot);
             __syncthreads();
@@ -1153,8 +1186,8 @@ static __global__ void k_elf_emit_tus(
                 if (tid == 0u) {
                     uint32_t cn = (ndr - base < 256u) ? (ndr - base) : 256u;
                     for (uint32_t m = 0u; m < cn; m++) {
-                        uint8_t ci = s_dr_cidx[m];
-                        if (ci != 0xFFu) s_dr_pos[m] = s_crpos[ci]++;
+                        uint16_t ci = s_dr_cidx[m];
+                        if (ci != 0xFFFFu) s_dr_pos[m] = s_crpos[ci]++;
                     }
                 }
                 __syncthreads();

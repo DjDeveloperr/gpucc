@@ -543,7 +543,7 @@ static __global__ void k_arch_d_lower_a64(
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j>=count) return;
     FuncJob& job = jobs[j];
-    job.code_len = job.reloc_count = 0;
+    job.code_len = job.reloc_count = job.bug_head = 0;
     if ((job.func_flags & (16u|64u)) != 0) return;
     const TuEnv& env = envs[job.tu_id];
     const TypeRec& ft = env.types[job.type_id];
@@ -586,7 +586,15 @@ static __global__ void k_arch_d_lower_a64(
                 job.frame.save_base = fm.callee_save_base;
                 a.unwind = &job.frame;
             }
+            uint32_t* next_site = &job.bug_head;
             for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
+                if (ops[i].op == IR_A64_SYSTEM && ops[i].aux) {
+                    *next_site = ops[i].aux;
+                    A64BugSite& site = a64_bug_site(env, ops[i].aux);
+                    if (site.pc != UINT32_MAX) { a.error = -102; break; }
+                    site.pc = 4*a.pos;
+                    next_site = &site.next;
+                }
                 if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
                 a.lower(ops[i],fm,off);
             }

@@ -3,6 +3,10 @@
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_decl_pass.cuh"
+#ifdef GPUCC_ARCH_D_ONLY
+#include "gpu_a64_bug.cuh"
+#include "gpu_a64_pairs.cuh"
+#endif
 
 // ============================================================
 // Arch C: Massively Parallel Function-Per-Thread C99 Compiler
@@ -168,7 +172,7 @@ struct DeferredLocalStaticInit {
     uint32_t rb_pos;
     uint32_t arr_len;
     uint8_t  in_pch;
-    uint8_t  ssec;
+    uint16_t  ssec;
     uint16_t pad;
 };
 
@@ -6367,7 +6371,7 @@ struct FuncCompilerT {
 
                     if (has_init) {
                         uint32_t sec_off_t = tag_cur_off(dattr.sec_off);
-                        uint8_t ssec = (dattr.sec_len > 0)
+                        uint16_t ssec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(*env, cur.src, sec_off_t, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                             : SEC_DATA;
                         uint32_t doff = tu_alloc_data(*env, sz, al);
@@ -6380,7 +6384,7 @@ struct FuncCompilerT {
                         if (sym_idx < env->max_syms) env->syms[sym_idx] = sr;
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
                             uint32_t ci = atomicAdd(&env->num_cdata_items, 1u);
-                            if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, doff, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
+                            if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, doff, sz, al, 0, (uint16_t)(ssec - SEC_FIRST_CUSTOM), {0,0}};
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
                         bool deferred_init = false;
@@ -6414,7 +6418,7 @@ struct FuncCompilerT {
                         }
                     } else {
                         uint32_t sec_off_t = tag_cur_off(dattr.sec_off);
-                        uint8_t ssec = (dattr.sec_len > 0)
+                        uint16_t ssec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(*env, cur.src, sec_off_t, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
                             : SEC_BSS;
                         sr.section = ssec;
@@ -6426,7 +6430,7 @@ struct FuncCompilerT {
                         if (sym_idx < env->max_syms) env->syms[sym_idx] = sr;
                         if (ssec >= SEC_FIRST_CUSTOM && env->cdata_items) {
                             uint32_t ci = atomicAdd(&env->num_cdata_items, 1u);
-                            if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, UINT32_MAX, sz, al, 0, (uint8_t)(ssec - SEC_FIRST_CUSTOM), {0,0,0}};
+                            if (ci < env->max_cdata_items) env->cdata_items[ci] = {sym_idx, UINT32_MAX, sz, al, 0, (uint16_t)(ssec - SEC_FIRST_CUSTOM), {0,0}};
                         }
                         add_local(nh, no, nl, decl_tid, (int32_t)sym_idx, 1);
                     }
@@ -6724,6 +6728,67 @@ struct FuncCompilerT {
             for (uint32_t j = 0; j < tpl_len; ++j) if (tpl[j] == '\t') tpl[j] = ' ';
             unsigned first = 0;
             while (first < tpl_len && tpl[first] == ' ') ++first;
+            if (!is_goto && !(env->compile_flags & CF_NO_SSE) && tpl_len < 4094 &&
+                cur.kind() == TK_COLON && cur.kind(1) == TK_LBRACK) {
+                // Three distinct read/write locals and explicit SIMD,
+                // condition-code and memory clobbers. No implicit inputs.
+                A64PairAsm loop{tpl,tpl_len};
+                const uint8_t registers[] = {RDI, RSI, RDX};
+                int ids[3];
+                bool ok = true;
+                ++cur.pos;
+                for (int j=0; j<3; ++j) {
+                    if ((j && !cur.match(TK_COMMA)) || !cur.match(TK_LBRACK) || cur.kind() != TK_IDENT) {
+                        ok = false;
+                        break;
+                    }
+                    loop.names[j] = cur.tok_str();
+                    loop.sizes[j] = cur.tok_len();
+                    ++cur.pos;
+                    if (!cur.match(TK_RBRACK) || decode_strs(out_c, sizeof(out_c)) != 2 ||
+                        out_c[0] != '+' || out_c[1] != 'r' || !cur.match(TK_LPAREN) || cur.kind() != TK_IDENT) {
+                        ok = false;
+                        break;
+                    }
+                    ids[j] = find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
+                    ++cur.pos;
+                    if (ids[j] < 0 || !cur.match(TK_RPAREN)) { ok = false; break; }
+                    LocalVar& v = sc->locals[ids[j]];
+                    const TypeRec& t = env->types[v.type_id];
+                    if (v.kind || v.known_kind > 1 || t.size != 8 || (t.kind != TY_PTR && !ty_is_int(t))) ok = false;
+                    for (int k=0; k<j; ++k)
+                        if (ids[k] == ids[j] || dev_streq(loop.names[j],loop.sizes[j],loop.names[k],loop.sizes[k])) ok = false;
+                }
+                if (ok && cur.match(TK_COLON) && cur.match(TK_COLON)) {
+                    unsigned clobbers = 0;
+                    do {
+                        char name[16];
+                        unsigned n = decode_strs(name,sizeof(name));
+                        if (dev_streq_cstr(name,n,"memory")) clobbers |= 1;
+                        else if (dev_streq_cstr(name,n,"cc")) clobbers |= 2;
+                        else if (dev_streq_cstr(name,n,"v0")) clobbers |= 4;
+                        else if (dev_streq_cstr(name,n,"v1")) clobbers |= 8;
+                        else ok = false;
+                    } while (cur.match(TK_COMMA));
+                    if (ok && clobbers == 15 && cur.pos == asm_end) {
+                        for (int j=0; j<3; ++j)
+                            a.mov_rm64(registers[j], RBP, sc->locals[ids[j]].rbp_off);
+                        if (loop.assemble(a)) {
+                            for (int j=0; j<3; ++j) {
+                                LocalVar& v = sc->locals[ids[j]];
+                                a.mov_mr64(RBP, v.rbp_off, registers[j]);
+                                v.known_kind = 0;
+                            }
+                            ++const_memo_epoch;
+                            cur = saved_cur;
+                            return;
+                        }
+                    }
+                }
+                err_code = -102;
+                cur = saved_cur;
+                return;
+            }
             if (!is_goto && dev_streq_cstr(tpl+first, tpl_len-first, "svc #0")) {
                 // Linux syscall ABI. Only accept explicitly bound local
                 // operands, one x0 output and the memory clobber.
@@ -6770,6 +6835,14 @@ struct FuncCompilerT {
                 err_code = -102;
                 cur = saved_cur;
                 return;
+            }
+            if (!is_goto && cur.pos == asm_end && tpl_len > 0 && tpl[0] == '.') {
+                unsigned site = a64_parse_bug(*env, tpl, tpl_len);
+                if (site) {
+                    a.a64_system(0xd4210000, site); // brk #0x800
+                    cur = saved_cur;
+                    return;
+                }
             }
             bool rbit32 = dev_streq_cstr(tpl,tpl_len,"rbit %w0, %w1");
             bool rbit64 = dev_streq_cstr(tpl,tpl_len,"rbit %x0, %x1");

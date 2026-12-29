@@ -386,3 +386,56 @@ for word in d50330ff d503245f d503249f d50324df d503309f d503349f d503229f d5033
 done
 if "${target[@]}" -Wa,-march=armv8.5-a -Wa,-march=armv8-a -c "$tmp/as85.c" -o "$tmp/old.o"; then exit 1; fi
 test ! -e "$tmp/old.o"
+# GNU-compatible glibc math headers should select scalar classification builtins.
+cat >"$tmp/classify.c" <<'SRC'
+#include <math.h>
+int classify(float a, double b) { return !!isnan(a) + 2*!!isnan(b); }
+SRC
+cat >"$tmp/classify-check.c" <<'SRC'
+extern int classify(float, double);
+int main(void) {
+    float f = __builtin_nanf("");
+    double d = __builtin_nan("");
+    return classify(3.0f, -0.0) || classify(f, 3.25) != 1 ||
+           classify(0.0f, d) != 2 || classify(f, d) != 3;
+}
+SRC
+"${target[@]}" -O3 -std=c11 -D_GNU_SOURCE -fPIC -c "$tmp/classify.c" -o "$tmp/classify.o"
+aarch64-linux-gnu-gcc -static "$tmp/classify-check.c" "$tmp/classify.o" -o "$tmp/classify"
+qemu-aarch64-static "$tmp/classify"
+if "${target[@]}" -nostdinc -include "$tmp/absent.h" -c "$tmp/link.c" -o "$tmp/absent.o" 2>"$tmp/err"; then
+    exit 1
+fi
+grep 'cannot open forced include' "$tmp/err"
+test ! -e "$tmp/absent.o"
+for flags in "-fno-pie" "-ffunction-sections -fpatchable-function-entry=4,2 -fasynchronous-unwind-tables"; do
+    read -ra mode <<< "$flags"
+    "${target[@]}" -O2 "${mode[@]}" -c tests/aarch64/bug.c -o "$tmp/bug.o"
+    aarch64-linux-gnu-readelf -Wr "$tmp/bug.o" >"$tmp/bug.reloc"
+    grep "'.rela__bug_table'.*6 entries" "$tmp/bug.reloc"
+    aarch64-linux-gnu-gcc -static tests/aarch64/bug-check.c "$tmp/bug.o" -o "$tmp/bug"
+    qemu-aarch64-static "$tmp/bug"
+done
+# Exercise section indices across 255, 512 and 1024, including relocation sources.
+{
+    echo 'int value = 42;'
+    for ((i=0; i<1050; ++i)); do
+        echo "int *ptr$i = &value;"
+    done
+    echo 'int last(void) { return *ptr254 + *ptr511 + *ptr1049; }'
+} >"$tmp/many.c"
+"${target[@]}" -fPIC -ffunction-sections -fdata-sections -c "$tmp/many.c" -o "$tmp/many.o"
+aarch64-linux-gnu-readelf -Wr "$tmp/many.o" >"$tmp/many.reloc"
+test "$(grep -c 'R_AARCH64_ABS64.*value ' "$tmp/many.reloc")" = 1050
+grep "'.rela.data.ptr1049'" "$tmp/many.reloc"
+echo 'extern int last(void); int main(void) { return last() != 126; }' >"$tmp/last.c"
+aarch64-linux-gnu-gcc -static -Wl,--gc-sections "$tmp/last.c" "$tmp/many.o" -o "$tmp/last"
+qemu-aarch64-static "$tmp/last"
+"${target[@]}" -O3 -fPIC -c tests/aarch64/pairs.c -o "$tmp/pairs.o"
+aarch64-linux-gnu-gcc -static tests/aarch64/pairs-check.c "$tmp/pairs.o" -o "$tmp/pairs"
+timeout 10 qemu-aarch64-static "$tmp/pairs"
+for bad in 's/v1/v3/' 's/b.pl again/b.pl other/' 's/ldnp q0/ldnp q2/'; do
+    sed "$bad" tests/aarch64/pairs.c >"$tmp/invalid.c"
+    if "${target[@]}" -c "$tmp/invalid.c" -o "$tmp/invalid.o"; then exit 1; fi
+    test ! -e "$tmp/invalid.o"
+done

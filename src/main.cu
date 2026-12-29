@@ -157,8 +157,8 @@ static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<
     CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, files.size()*sizeof(VfsFileEntry), cudaMemcpyDeviceToHost));
     CUDA_CHECK(cudaMemcpy(names.data(), vfs.d_paths, names.size(), cudaMemcpyDeviceToHost));
     auto system_dirs = opt.system_dirs;
-    system_dirs.push_back(opt.builtin_inc);
     if (!opt.nostdinc) {
+        system_dirs.push_back(opt.builtin_inc);
         if (opt.compile_flags & CF_AARCH64) system_dirs.push_back("/usr/aarch64-linux-gnu/include");
         else system_dirs.push_back("/usr/include");
     }
@@ -436,6 +436,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO);
     }
     opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());
+    if (opt.force_includes.size() > 8) {
+        fprintf(stderr, "gpucc: at most eight forced includes are supported\n");
+        return false;
+    }
     if (opt.deps && (opt.dep_file == "-" || (!opt.dep_file.empty() && opt.inputs.size() > 1))) {
         fprintf(stderr,"gpucc: dependency output requires a separate file for each input\n");
         return false;

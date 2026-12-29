@@ -157,7 +157,9 @@ struct X64IrRec {
     __device__ void a64_fp_unary(bool sqrt, bool single) {
         emit_ir(IR_A64_FP_UNARY, sqrt, single);
     }
-    __device__ void a64_system(uint32_t word) { emit_ir(IR_A64_SYSTEM, 0, 0, word); }
+    __device__ void a64_system(uint32_t word, unsigned site = 0) {
+        emit_ir(IR_A64_SYSTEM, 0, 0, word, site);
+    }
     __device__ void a64_atomic(bool store, unsigned width) {
         emit_ir(store ? IR_A64_STLR : IR_A64_LDAR, RAX, store ? RCX : RAX, width);
     }

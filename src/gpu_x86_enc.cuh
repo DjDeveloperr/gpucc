@@ -58,9 +58,11 @@ struct RelocRec {
     int32_t  addend;
     uint8_t  type;        // ElfRelocType
     uint8_t  target_kind; // RelocTargetKind
-    uint8_t  src_sec;     // 0/.data=default, >=5 = custom section index (section - 5)
-    uint8_t  type_hi;     // high byte of the ELF relocation number for AArch64
+    uint16_t src_sec : 12;     // 0/.data=default, >=5 = custom section index (section - 5)
+    uint16_t type_hi : 4; // high bits of the ELF relocation number for AArch64
 };
+
+static_assert(sizeof(RelocRec) == 16, "relocation arena stride");
 
 struct X64Asm {
     uint8_t*  buf;

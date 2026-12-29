@@ -106,18 +106,23 @@ enum SymLinkage : uint8_t {
     LINK_LOCAL  = 3  // function-local variable
 };
 
-enum SymSection : uint8_t {
+enum SymSection : uint16_t {
     SEC_UNDEF  = 0,
     SEC_TEXT   = 1,
     SEC_RODATA = 2,
     SEC_DATA   = 3,
     SEC_BSS    = 4,
-    SEC_FIRST_CUSTOM = 5, // 5..254 map to env.custom_secs[sec - 5]
-    SEC_REGVAR = 255      // global register variable (`register T x asm("rsp")`), no storage!
+    SEC_FIRST_CUSTOM = 5, // indices >= 5 map to env.custom_secs[sec - 5]
+    SEC_REGVAR = 65535      // global register variable (`register T x asm("rsp")`), no storage!
 };
 
-static constexpr uint32_t MAX_CUSTOM_SECS_TU = SEC_REGVAR - SEC_FIRST_CUSTOM;
-static constexpr uint32_t MAX_CDATA_ITEMS_TU = 512;
+// Bound the shared scratch space of k_elf_emit_tus. Preserve the smaller
+// x86 allocation for large batches and precompiled headers.
+static constexpr uint32_t X86_CUSTOM_SECS_TU = 250;
+static constexpr uint32_t X86_CDATA_ITEMS_TU = 512;
+static constexpr uint32_t MAX_CUSTOM_SECS_TU = 1536;
+static_assert(MAX_CUSTOM_SECS_TU + SEC_FIRST_CUSTOM <= 4096, "RelocRec source section overflow");
+static constexpr uint32_t MAX_CDATA_ITEMS_TU = 1536;
 
 struct CustomSecRec {
     uint64_t name_hash;
@@ -138,8 +143,8 @@ struct CustomDataItem {
     uint32_t size;
     uint32_t align;
     uint32_t sec_off;    // packed offset inside custom section (computed in k_elf_layout_tus)
-    uint8_t  sec_idx;    // custom section index (0..MAX_CUSTOM_SECS_TU-1)
-    uint8_t  pad[3];
+    uint16_t sec_idx;    // custom section index (0..MAX_CUSTOM_SECS_TU-1)
+    uint8_t  pad[2];
 };
 
 struct SymRec {
@@ -149,13 +154,13 @@ struct SymRec {
     uint32_t type_id;
     uint8_t  kind;          // SymKind
     uint8_t  linkage;       // SymLinkage
-    uint8_t  section;       // SymSection (0..4 standard, >=5 custom)
-    uint8_t  is_defined;
+    uint16_t section;       // SymSection (0..4 standard, >=5 custom)
     uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
-    uint8_t  elf_visibility; // zero inherits -fvisibility, nonzero is ELF st_other + 1
+    uint8_t  is_defined;
+    uint8_t  elf_visibility : 3; // zero inherits -fvisibility, nonzero is ELF st_other + 1
     uint8_t  read_only : 1;
     uint8_t  no_stack_protector : 1;
     uint16_t object_align;
@@ -169,6 +174,7 @@ struct SymRec {
     uint32_t body_end;
     uint32_t elf_size;
 };
+static_assert(offsetof(SymRec, is_referenced) % 4 == 0, "atomic reference flags must be aligned");
 
 // ============================================================
 // Per-TU Environment (Types, Fields, Params, Top-Level Symbols, Data/Rodata/BSS)
@@ -775,7 +781,7 @@ __device__ inline uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {
 }
 
 // Register or find custom ELF section (__attribute__((section("...")))) -> returns SymSection (1..4 or >=5)
-__device__ inline uint8_t tu_get_or_add_custom_sec(
+__device__ inline uint16_t tu_get_or_add_custom_sec(
     TuEnv& env, const char* src, uint32_t name_off, uint32_t name_len,
     bool is_exec, bool is_const, bool is_nobits, uint32_t align)
 {
@@ -806,7 +812,7 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
             if (want_write) cs.is_write = 1;
             if (!force_nobits) cs.is_nobits = 0;
             if (align > cs.align) cs.align = align;
-            return (uint8_t)(SEC_FIRST_CUSTOM + i);
+            return (uint16_t)(SEC_FIRST_CUSTOM + i);
         }
     }
     uint32_t idx = env.single_threaded ? (env.num_custom_secs++) : atomicAdd(&env.num_custom_secs, 1u);
@@ -822,7 +828,7 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;
-    return (uint8_t)(SEC_FIRST_CUSTOM + idx);
+    return (uint16_t)(SEC_FIRST_CUSTOM + idx);
 }
 
 // Structural type compatibility check (for C11 _Generic and __builtin_types_compatible_p)

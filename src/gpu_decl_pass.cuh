@@ -43,8 +43,8 @@ struct DeferredGlobalInit {
     uint32_t al;
     uint32_t lbrace;
     uint32_t rbrace;
-    uint8_t  vsec;
-    uint8_t  pad[3]; // pad[0]: 0=normal, 1=positional braced-array slice [lbrace,rbrace), 255=expanded/skip
+    uint16_t  vsec;
+    uint8_t  pad[2]; // pad[0]: 0=normal, 1=positional braced-array slice [lbrace,rbrace), 255=expanded/skip
 };
 
 // Multi-Warp Giant-TU Phase 3A Pre-Scan Records (read-only parallel token classification across GIANT_W warps!)
@@ -345,23 +345,23 @@ static __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& 
 static __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
 static __device__ __noinline__ void emit_global_init(
     TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
-    uint8_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
+    uint16_t target_sec = SEC_DATA, const LocalTypedefTable* ltabs = nullptr);
 __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env);
 
 __device__ __forceinline__ void tu_upsert_cdata_item(
-    TuEnv& env, uint32_t sid, uint32_t doff, uint32_t sz, uint32_t al, uint8_t vsec, bool is_new = false)
+    TuEnv& env, uint32_t sid, uint32_t doff, uint32_t sz, uint32_t al, uint16_t vsec, bool is_new = false)
 {
     if (vsec < SEC_FIRST_CUSTOM || !env.cdata_items) return;
     if (!is_new) {
         for (uint32_t ck = 0; ck < env.num_cdata_items; ck++) {
             if (env.cdata_items[ck].sym_id == sid) {
-                env.cdata_items[ck] = {sid, doff, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                env.cdata_items[ck] = {sid, doff, sz, al, 0, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
                 return;
             }
         }
     }
     if (env.num_cdata_items < env.max_cdata_items) {
-        env.cdata_items[env.num_cdata_items++] = {sid, doff, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+        env.cdata_items[env.num_cdata_items++] = {sid, doff, sz, al, 0, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
     }
 }
 
@@ -4100,7 +4100,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
     return res;
 }
 
-__device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid, const GlobalInitVal& v, uint8_t target_sec = SEC_DATA) {
+__device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid, const GlobalInitVal& v, uint16_t target_sec = SEC_DATA) {
     const TypeRec& t = env.types[tid];
     uint8_t* dst = env.data + data_off;
     if (data_off + t.size > env.data_cap) return;
@@ -4129,7 +4129,7 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     }
 }
 
-static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
+static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint16_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) return;
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
     // Strip C99 compound literal prefix `(raw_spinlock_t){...}` AND parenthesized `((kernel_cap_t){...})`!
@@ -4685,7 +4685,7 @@ static __device__ __noinline__ bool try_emit_export_symbol_dev(
     const char* s_es = ".export_symbol";
     for (uint32_t i = 0; i < 14; i++) env.synth_names[sec_nm_off + i] = s_es[i];
     env.synth_names[sec_nm_off + 14] = '\0';
-    uint8_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, 14, false, true, false, 8);
+    uint16_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, 14, false, true, false, 8);
     if (vsec < SEC_FIRST_CUSTOM) return false;
 
     uint32_t str_bytes = (lic_l + 1u) + (ns_l + 1u);
@@ -4722,7 +4722,7 @@ static __device__ __noinline__ bool try_emit_export_symbol_dev(
     if (esid < 0) return false;
 
     uint32_t cd_i = env.num_cdata_items++;
-    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)esid, doff, total_sz, 8u, 0u, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0, 0, 0}};
+    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)esid, doff, total_sz, 8u, 0u, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
     return true;
 }
 
@@ -4809,7 +4809,7 @@ static __device__ __noinline__ bool try_emit_initcall_dev(
     if (sec_nm_off == UINT32_MAX) return false;
     for (uint32_t i = 0; i < sec_l; i++) env.synth_names[sec_nm_off + i] = txt[sec_s + i];
     env.synth_names[sec_nm_off + sec_l] = '\0';
-    uint8_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, sec_l, false, true, false, 4);
+    uint16_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, sec_l, false, true, false, 4);
     if (vsec < SEC_FIRST_CUSTOM) return false;
 
     uint32_t doff = tu_alloc_data(env, 4, 4);
@@ -4839,7 +4839,7 @@ static __device__ __noinline__ bool try_emit_initcall_dev(
     if (esid < 0) return false;
 
     uint32_t cd_i = env.num_cdata_items++;
-    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)esid, doff, 4u, 4u, 0u, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0, 0, 0}};
+    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)esid, doff, 4u, 4u, 0u, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
     return true;
 }
 
@@ -5005,7 +5005,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     // FUNCTION DEFINITION!! (GNU `extern inline` has local inline-only linkage like `static inline`!)
                     bool is_gnu_ext_inl = ((dflags & SF_EXTERN) != 0) && ((dflags & SF_INLINE) != 0);
                     uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
-                    uint8_t fsec = (dattr.sec_len > 0)
+                    uint16_t fsec = (dattr.sec_len > 0)
                         ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false, dalign ? dalign : 16)
                         : SEC_TEXT;
                     int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
@@ -5149,7 +5149,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         if (vt.kind == TY_STRUCT) env.syms[sid].elf_size = sz;
                         env.syms[sid].object_align = al;
                         env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
-                        uint8_t vsec = (dattr.sec_len > 0)
+                        uint16_t vsec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                             : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
                         uint32_t doff = tu_alloc_data(env, sz, al);
@@ -5181,7 +5181,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         uint32_t sz = vt.size ? vt.size : 8;
                         env.syms[sid].object_align = al;
                         env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
-                        uint8_t vsec = (dattr.sec_len > 0)
+                        uint16_t vsec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
                             : SEC_BSS;
                         env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
@@ -5189,7 +5189,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         env.syms[sid].is_defined = 1;
                         if (vsec >= SEC_FIRST_CUSTOM && env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
                             env.syms[sid].val = 0;
-                            env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                            env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
                         } else if (vsec == SEC_DATA) {
                             env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
                         } else if (vsec == SEC_RODATA) {
@@ -5248,7 +5248,8 @@ struct WarpDeclSmem {
     uint32_t gs_fidx, gs_nfields, gs_fstart, gs_end_rb;
     uint32_t gs_cur_lb, gs_cur_rb, gs_cur_foff, gs_cur_ftid;
     uint16_t st_flags, st_align_ov, st_dflags;
-    uint8_t  state, st_vsec, st_in_decl_list, st_is_incomp, st_tried_expr, st_skip_defer, gs_pure_lit, pad0;
+    uint16_t st_vsec;
+    uint8_t  state, st_in_decl_list, st_is_incomp, st_tried_expr, st_skip_defer, gs_pure_lit, pad0;
     DeclAttrInfo st_base_attr;
 };
 
@@ -5699,7 +5700,7 @@ static __device__ __noinline__ void warp_exec_general_braced_array(
     uint32_t alen   = ws.p3; // UINT32_MAX if incomplete array
     uint32_t esz    = ws.p4;
     uint32_t etid   = ws.p5;
-    uint8_t  vsec   = ws.st_vsec;
+    uint16_t  vsec   = ws.st_vsec;
     uint32_t al     = ws.st_al;
     const uint8_t* kinds = ts.d_kind;
 
@@ -5887,7 +5888,7 @@ static __device__ __noinline__ void warp_exec_str_ptr_array(
     uint32_t rbrace = ws.p1;
     uint32_t doff   = ws.p2;
     uint32_t alen   = ws.p3;
-    uint8_t  vsec   = ws.st_vsec;
+    uint16_t  vsec   = ws.st_vsec;
     const uint8_t*  kinds = ts.d_kind;
     const uint64_t* tvals = ts.d_val;
     const uint16_t* flags = ts.d_flags;
@@ -6092,7 +6093,7 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
     uint32_t alen   = ws.p3;
     uint32_t esz    = ws.p4;
     uint8_t  ekind  = (uint8_t)ws.p5;
-    uint8_t  vsec   = ws.st_vsec;
+    uint16_t  vsec   = ws.st_vsec;
     const uint8_t* kinds = ts.d_kind;
     uint8_t* dbase = env.data;
     uint32_t dcap  = env.data_cap;
@@ -6475,7 +6476,7 @@ static __device__ __noinline__ void warp_exec_sym_ptr_array(
     uint32_t rbrace = ws.p1;
     uint32_t doff   = ws.p2;
     uint32_t alen   = ws.p3;
-    uint8_t  vsec   = ws.st_vsec;
+    uint16_t  vsec   = ws.st_vsec;
     const uint8_t*  kinds = ts.d_kind;
     const uint64_t* tvals = ts.d_val;
     const char*     src   = ts.d_src;
@@ -7363,7 +7364,7 @@ __device__ inline bool try_match_addressable_ro(
 __device__ inline bool try_exec_addressable_dev(
     const TokenStreamSoA& ts, TuEnv& env,
     uint32_t name_tok, uint32_t target_tok, uint32_t sec_str_tok,
-    uint8_t& cached_vsec)
+    uint16_t& cached_vsec)
 {
     uint64_t th = __ldg(ts.d_val + target_tok);
     uint32_t to = __ldg(ts.d_off + target_tok);
@@ -7962,7 +7963,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
     const uint8_t*  kinds = ts.d_kind;
     const uint64_t* tvals = ts.d_val;
     uint32_t n_decls_done = 0u;
-    uint8_t  cached_addr_vsec = 0u;
+    uint16_t  cached_addr_vsec = 0u;
     if (lane == 0) ws.fb_n = 0u;
     __syncwarp();
 
@@ -9632,7 +9633,7 @@ static __device__ __noinline__ void warp_exec_pre_stream(
     uint32_t& io_chunk_rem,
     uint32_t& io_dstr_base,
     uint32_t& io_dstr_rem,
-    uint8_t&  io_cached_addr_vsec,
+    uint16_t&  io_cached_addr_vsec,
     uint32_t& io_n_decls,
     uint32_t lane)
 {
@@ -9954,7 +9955,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
     uint32_t pre_chunk = 0u;
     uint32_t pre_idx   = 0u;
     uint32_t pre_cn    = use_pre ? pre_cnts[0] : 0u;
-    uint8_t  cached_addr_vsec = 0u;
+    uint16_t  cached_addr_vsec = 0u;
 
     if (lane == 0) {
         if (env.num_types < TID_FIRST_CUSTOM) tu_init_builtin_types(env);
@@ -10009,7 +10010,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                 ws.st_doff = tu_alloc_data(env, ws.st_sz, ws.st_al);
                 uint32_t di = (deferred_inits && deferred_init_cnt) ? atomicAdd(deferred_init_cnt, 1u) : max_deferred_inits;
                 if (di < max_deferred_inits) {
-                    deferred_inits[di] = { td.tu_id, (uint32_t)ws.st_sid, ws.st_decl_tid, ws.st_doff, ws.st_sz, ws.st_al, ws.st_lbrace, ws.st_rbrace, ws.st_vsec, {0,0,0} };
+                    deferred_inits[di] = { td.tu_id, (uint32_t)ws.st_sid, ws.st_decl_tid, ws.st_doff, ws.st_sz, ws.st_al, ws.st_lbrace, ws.st_rbrace, ws.st_vsec, {0,0} };
                     cur.pos = ws.st_rbrace + 1u;
                 } else {
                     cur.pos = ws.st_lbrace;
@@ -10374,7 +10375,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         } else if (first_decl && env.types[decl_tid].kind == TY_FUNC && cur.kind() == TK_LBRACE) {
                             bool is_gnu_ext_inl = ((dflags & SF_EXTERN) != 0) && ((dflags & SF_INLINE) != 0);
                             uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
-                            uint8_t fsec = (dattr.sec_len > 0)
+                            uint16_t fsec = (dattr.sec_len > 0)
                                 ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false, dalign ? dalign : 16)
                                 : SEC_TEXT;
                             int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
@@ -10516,7 +10517,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                                 env.syms[sid].object_align = al;
                                 env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
-                                uint8_t vsec = (dattr.sec_len > 0)
+                                uint16_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                                     : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
 
@@ -10532,7 +10533,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                             if (di < max_deferred_inits) {
                                                 uint32_t sz = vt.size ? vt.size : 8u;
                                                 uint32_t doff = tu_alloc_data(env, sz, al);
-                                                deferred_inits[di] = { td.tu_id, (uint32_t)sid, decl_tid, doff, sz, al, lb, rb, vsec, {0,0,0} };
+                                                deferred_inits[di] = { td.tu_id, (uint32_t)sid, decl_tid, doff, sz, al, lb, rb, vsec, {0,0} };
                                                 env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
                                                 env.syms[sid].section = vsec;
                                                 env.syms[sid].val = (int64_t)doff;
@@ -10603,7 +10604,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                             const TypeRec& vt_c = env.types[decl_tid];
                                             uint32_t sz = vt_c.size ? vt_c.size : 8u;
                                             uint32_t doff = tu_alloc_data(env, sz, al);
-                                            deferred_inits[di] = { td.tu_id, (uint32_t)sid, decl_tid, doff, sz, al, lb, rb, vsec, {0,0,0} };
+                                            deferred_inits[di] = { td.tu_id, (uint32_t)sid, decl_tid, doff, sz, al, lb, rb, vsec, {0,0} };
                                             env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
                                             env.syms[sid].section = vsec;
                                             env.syms[sid].val = (int64_t)doff;
@@ -10842,7 +10843,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 uint32_t sz = vt.size ? vt.size : 8;
                                 env.syms[sid].object_align = al;
                                 env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
-                                uint8_t vsec = (dattr.sec_len > 0)
+                                uint16_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
                                     : SEC_BSS;
                                 env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
@@ -10850,7 +10851,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.syms[sid].is_defined = 1;
                                 if (vsec >= SEC_FIRST_CUSTOM && env.cdata_items && env.num_cdata_items < env.max_cdata_items) {
                                     env.syms[sid].val = 0;
-                                    env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint8_t)(vsec - SEC_FIRST_CUSTOM), {0,0,0}};
+                                    env.cdata_items[env.num_cdata_items++] = {(uint32_t)sid, UINT32_MAX, sz, al, 0, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
                                 } else if (vsec == SEC_DATA) {
                                     env.syms[sid].val = (int64_t)tu_alloc_data(env, sz, al);
                                 } else if (vsec == SEC_RODATA) {
