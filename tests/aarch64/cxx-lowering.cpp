@@ -152,6 +152,32 @@ int main() {
         "int f(); extern inline __attribute__((__gnu_inline__)) int f() { throw 1; }",
         "int f(); extern inline __attribute__((__always_inline__,__gnu_inline__)) int f() {return 1;}"
     }) assert(!lower(std::string("extern \"C\" { ") + bad + "}"));
+    const std::string stream =
+        "struct S; typedef struct S S; struct S { int flags; char *cur; char *end; };"
+        "extern \"C\" int slow(S *);";
+    assert(lower(stream +
+                 "extern \"C\" int get(S *p) { return __builtin_expect((p)->cur >= p->end, 0)"
+                 " ? slow(p) : *(unsigned char *)(p)->cur++; }"
+                 "extern \"C\" int put(S *p, int c){ return (unsigned char)(*p->cur++ = (c)); }"
+                 "extern \"C\" int line() { return '\\n'; }",
+                 "slow get slow put line"));
+    assert(lower(stream + "extern \"C\" { int test(S *__restrict) noexcept;"
+                 "extern inline __attribute__((__gnu_inline__)) int __attribute__((__leaf__))"
+                 "test(S *p) noexcept { return ((p)->flags & 16) != 0; } }",
+                 "slow test _Z_gnu_inline_test"));
+    for (const char* bad : {
+        "int f(S *s) {return s->missing;}", "int f(S *s) {return s->flags++;}",
+        "int f(S *s) {return s->flags = 2;}", "int f(const S *s) {return *s->cur++;}",
+        "int f(int *s) {return s->flags;}", "int f(S **s) {return s->flags;}",
+        "int f(int x) {return x ? 3;}", "int f(int x) {return x : 3;}",
+        "int f(int x) {return (x ? 2) : 3;}", "int f(int x) {return x? : 3;}",
+        "int f(int x) {return __builtin_expect(x);}",
+        "int f(int x) {return __builtin_expect(x,2);}",
+        "int f(int x) {return __builtin_expect(x,x);}",
+        "int f() {return 'ab';}", "int f() {return L'a';}",
+        "int f(S *) noexcept; extern inline __attribute__((__gnu_inline__)) int f(S *p) noexcept {return slow(p);}",
+        "int f(S *); extern inline __attribute__((__gnu_inline__)) int __attribute__((__leaf__)) f(S *p) {return slow(p);}"
+    }) assert(!lower(stream + "extern \"C\" {" + bad + "}"));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";

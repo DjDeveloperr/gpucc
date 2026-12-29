@@ -279,6 +279,56 @@ if grep -Eq ' (dispatch|_Z_gnu_inline_.*)$' "$tmp/list.nm"; then exit 1; fi
 aarch64-linux-gnu-gcc -O2 -static "$tmp/list-check.c" "$tmp/list.o" -o "$tmp/list"
 timeout 15 qemu-aarch64-static "$tmp/list"
 
+cat >"$tmp/stream.cc" <<'SRC'
+extern "C" {
+    struct Stream;
+    typedef struct Stream Stream;
+    struct Stream { int status; char *cursor; char *end; };
+    extern int empty(Stream *);
+    extern int full(Stream *, int);
+    extern int read_byte(Stream *__restrict);
+    extern int write_byte(int, Stream *);
+    extern int done(Stream *) noexcept(true);
+    extern __inline __attribute__((__gnu_inline__)) int read_byte(Stream *s) {
+        return (__builtin_expect(((s)->cursor >= (s)->end), 0)
+                ? empty(s) : *(unsigned char *)(s)->cursor++);
+    }
+    extern __inline __attribute__((__gnu_inline__)) int write_byte(int c, Stream *s) {
+        return (__builtin_expect(s->cursor >= s->end, 0)
+                ? full(s, (unsigned char)c) : (unsigned char)(*(s)->cursor++ = (c)));
+    }
+    extern __inline __attribute__((__gnu_inline__)) int
+    __attribute__((__leaf__)) done(Stream *s) noexcept(true) {
+        return ((s)->status & 16) != 0;
+    }
+    int receive(Stream *s) { return read_byte(s); }
+    int send(int c, Stream *s) { return write_byte(c,s); }
+    int closed(Stream *s) { return done(s); }
+    int newline() { return '\n'; }
+}
+SRC
+cat >"$tmp/stream-check.c" <<'SRC'
+typedef struct Stream { int status; char *cursor; char *end; } Stream;
+int empty(Stream *s) { s->status |= 16; return -1; }
+int full(Stream *s, int c) { return (s->cursor == s->end && c == 42) ? -2 : -3; }
+extern int receive(Stream *);
+extern int send(int, Stream *);
+extern int closed(Stream *);
+extern int newline(void);
+int main(void) {
+    char bytes[] = {1, 2};
+    Stream s = {0, bytes, bytes+2};
+    if (send(511,&s) != 255 || send(5,&s) != 5 || send(298,&s) != -2) return 1;
+    if (closed(&s) || s.cursor != bytes+2 || newline() != 10) return 2;
+    s.cursor = bytes;
+    if (receive(&s) != 255 || receive(&s) != 5 || receive(&s) != -1) return 3;
+    return !closed(&s) || s.cursor != bytes+2;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/stream.cc" -o "$tmp/stream.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/stream-check.c" "$tmp/stream.o" -o "$tmp/stream"
+timeout 15 qemu-aarch64-static "$tmp/stream"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64

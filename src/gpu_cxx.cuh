@@ -56,6 +56,7 @@ struct Symbol {
     bool records, prototype_only, variadic;
     uint32_t inline_callee[2]; // body call token, indexed by pointee const
     uint32_t c_inline; // private C linkage body, separate from its external prototype
+    uint8_t tag_id; // one-based record tag for explicit struct typedefs
     bool called;
     bool takes_pointer; // first parameter, for deallocator attributes
 };
@@ -83,7 +84,7 @@ struct Parser {
     // Retain explicit tag spellings for the C declaration pass. A tag may
     // appear in several forward declarations but have only one definition.
     uint32_t tag_names[64] = {};
-    unsigned tag_count = 0;
+    unsigned tag_count = 0, last_tag = 0;
     uint16_t va_list_id = 0;
 
     __device__ TokKind kind() const {
@@ -439,23 +440,85 @@ struct Parser {
         return take(TK_RPAREN) && take(TK_SEMI);
     }
 
-    __device__ bool expression(Use use = NeedValue, Scalar target = {}) {
+    // Resolve a simple tagged record member from its checked declaration.
+    // Only direct int and char-pointer fields are admitted. Nested records,
+    // arrays and bit-fields cannot masquerade as an outer field.
+    __device__ bool member(bool parens, bool& writable) {
+        if (parens) ++pos;
+        Symbol* obj = lookup();
+        if (!obj || (obj->role != Value && obj->role != ThreadValue) ||
+            obj->type.pointers != 1 || !obj->type.record || ts.d_kind[obj->name+1] == TK_LBRACK)
+            return false;
+        unsigned owner = symbols[obj->type.record-1].tag_id;
+        if (!owner) return false;
+        ++pos;
+        if ((parens && !take(TK_RPAREN)) || !take(TK_ARROW) || kind() != TK_IDENT) return false;
+        uint32_t begin = tag_names[owner-1] + 1;
+        if (ts.d_kind[begin] != TK_LBRACE) return false;
+        unsigned braces = 1;
+        for (uint32_t i = ++begin; i < pos; ++i) {
+            TokKind k = TokKind(ts.d_kind[i]);
+            if (k == TK_LBRACE) ++braces;
+            else if (k == TK_RBRACE && !--braces) break;
+            else if (braces == 1 && k == TK_SEMI) {
+                if (i > begin && same(i-1, pos)) {
+                    bool pointer = i == begin+3 && ts.d_kind[begin] == TK_CHAR_KW &&
+                                   ts.d_kind[begin+1] == TK_STAR;
+                    if (!pointer && !(i == begin+2 && ts.d_kind[begin] == TK_INT_KW)) return false;
+                    ++pos;
+                    writable = pointer && !obj->type.const_mask;
+                    return !take(TK_INC) || writable;
+                }
+                begin = i + 1;
+            }
+        }
+        return false;
+    }
+
+    __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false) {
         const uint32_t start = pos;
         bool void_call = false;
-        int remaining[32];
+        int remaining[32]; // -1 grouping, -2 builtin_expect, positive call arity
         unsigned depth = 0;
-        bool operand = true;
+        uint64_t question = 0;
+        bool operand = true, dereference = false;
         for (;;) {
             TokKind k = kind();
             if (operand) {
                 if (k == TK_PLUS || k == TK_MINUS || k == TK_STAR || k == TK_AMP ||
-                    k == TK_BANG || k == TK_TILDE) { ++pos; continue; }
-                if (take(TK_LPAREN)) {
+                    k == TK_BANG || k == TK_TILDE) { dereference = k == TK_STAR; ++pos; continue; }
+                bool parens = k == TK_LPAREN && pos+3 < ts.total_tokens &&
+                    ts.d_kind[pos+1] == TK_IDENT && ts.d_kind[pos+2] == TK_RPAREN &&
+                    ts.d_kind[pos+3] == TK_ARROW;
+                if (parens || (k == TK_IDENT && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_ARROW)) {
+                    uint32_t base = pos;
+                    bool writable = false;
+                    if (!member(parens, writable)) return false;
+                    if (take(TK_ASSIGN)) {
+                        // A parenthesized store through a dereferenced byte pointer.
+                        if (!writable || !dereference || !depth || remaining[depth-1] != -1 ||
+                            base < 2 || ts.d_kind[base-2] != TK_LPAREN) return false;
+                        dereference = false;
+                        continue;
+                    }
+                } else if (take(TK_BUILTIN_EXPECT)) {
+                    if (depth == 32 || !take(TK_LPAREN)) return false;
+                    remaining[depth++] = -2;
+                    dereference = false;
+                    continue;
+                } else if (take(TK_LPAREN)) {
+                    dereference = false;
+                    if (kind() == TK_UNSIGNED) {
+                        Scalar cast;
+                        if (!type(cast) || !take(TK_RPAREN) ||
+                            (cast.kind != Kind::UChar && !(cast.pointers == 1 && cast.base == Kind::UChar)))
+                            return false;
+                        continue;
+                    }
                     if (depth == 32) return false;
                     remaining[depth++] = -1;
                     continue;
-                }
-                if (take(TK_SIZEOF)) {
+                } else if (take(TK_SIZEOF)) {
                     if (!take(TK_LPAREN)) return false;
                     Symbol* s = lookup();
                     if (s && (s->role == Value || s->role == ThreadValue || s->role == Record)) ++pos;
@@ -476,6 +539,7 @@ struct Parser {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
                     } else {
                         const uint32_t callee = pos - 1;
+                        if (no_calls) return false;
                         if (dev_streq_cstr(ts.d_src + s->off, s->len, "main")) return false;
                         if (s->type.kind == Kind::Void) {
                             if (use == NeedValue || callee != start) return false;
@@ -496,20 +560,46 @@ struct Parser {
                         }
                         if (!take(TK_RPAREN)) return false;
                     }
+                } else if (k == TK_CHAR) {
+                    const char* p = ts.d_src + ts.d_off[pos];
+                    unsigned n = ts.d_len[pos];
+                    if (n < 3 || p[0] != '\'' || p[n-1] != '\'') return false;
+                    if (n == 3) {
+                        if (p[1] == '\\' || p[1] < 32 || p[1] > 126) return false;
+                    } else if (n != 4 || p[1] != '\\' ||
+                               !(p[2] == 'n' || p[2] == 't' || p[2] == 'r' || p[2] == '0')) return false;
+                    ++pos;
                 } else if (!integer() && !floating()) return false;
                 operand = false;
+                dereference = false;
             } else if (!depth && (void_call || use == ReturnVoid)) {
                 return void_call && take(TK_SEMI);
-            } else if (depth && take(TK_RPAREN)) {
-                if (remaining[--depth] > 1) return false;
-            } else if (depth && take(TK_COMMA)) {
-                if (--remaining[depth-1] < 1) return false;
+            } else if (take(TK_QUEST)) {
+                if (question & (1ull << depth)) return false;
+                question |= 1ull << depth;
                 operand = true;
+            } else if (take(TK_COLON)) {
+                if (!(question & (1ull << depth))) return false;
+                question &= ~(1ull << depth);
+                operand = true;
+            } else if (depth && take(TK_RPAREN)) {
+                if (question & (1ull << depth)) return false;
+                int pending = remaining[--depth];
+                if (pending > 1 || pending == -2) return false;
+            } else if (depth && take(TK_COMMA)) {
+                if (question & (1ull << depth)) return false;
+                if (remaining[depth-1] == -2) {
+                    if (!integer() || ts.d_val[pos-1] > 1 || !take(TK_RPAREN)) return false;
+                    --depth;
+                } else {
+                    if (--remaining[depth-1] < 1) return false;
+                    operand = true;
+                }
             } else if (k == TK_AMP || k == TK_STAR || k == TK_PLUS || k == TK_MINUS ||
                        (k >= TK_SLASH && k <= TK_LOR)) {
                 ++pos;
                 operand = true;
-            } else return depth == 0 && take(TK_SEMI);
+            } else return depth == 0 && !question && take(TK_SEMI);
         }
     }
 
@@ -543,6 +633,7 @@ struct Parser {
             uint32_t prev = tag_names[i];
             if (!same(prev, pos)) continue;
             if (ts.d_kind[prev-1] != ts.d_kind[pos-1]) return false;
+            last_tag = i + 1;
             if (ts.d_kind[pos+1] == TK_LBRACE) {
                 if (ts.d_kind[prev+1] == TK_LBRACE) return false;
                 tag_names[i] = pos;
@@ -552,6 +643,7 @@ struct Parser {
         }
         if (tag_count == 64) return false;
         tag_names[tag_count++] = pos++;
+        last_tag = tag_count;
         return true;
     }
 
@@ -589,11 +681,17 @@ struct Parser {
     // nested unions in libc typedefs. Leave the fields and layout to the
     // declaration pass. Do not admit constructors or by-value record ABI.
     __device__ bool record(bool alias) {
+        unsigned owner = 0;
         if (kind() == TK_IDENT) {
             if (!tag()) return false;
+            owner = last_tag;
             if (kind() != TK_LBRACE) {
                 if (!alias) return kind() == TK_SEMI;
-                if (!take(TK_STAR)) return add(Opaque);
+                if (!take(TK_STAR)) {
+                    if (!add(Opaque)) return false;
+                    symbols[count-1].tag_id = owner;
+                    return true;
+                }
                 Scalar pointer{};
                 pointer.pointers = 1;
                 pointer.is_const = take(TK_CONST);
@@ -610,7 +708,12 @@ struct Parser {
             if (take(TK_RBRACE)) {
                 if (count == bases[depth-1]) return false;
                 count = bases[--depth];
-                if (!depth) return !alias || add(Record);
+                if (!depth) {
+                    if (!alias) return true;
+                    if (!add(Record)) return false;
+                    symbols[count-1].tag_id = owner;
+                    return true;
+                }
             } else if (take(TK_STRUCT) || take(TK_UNION)) {
                 if (kind() == TK_IDENT) {
                     if (!tag() || !take(TK_STAR)) return false;
@@ -883,7 +986,12 @@ struct Parser {
         if (inlined && !inline_attributes(always)) return false;
         uint32_t start = pos;
         Scalar result;
-        if (!type(result, linkage == C) || kind() != TK_IDENT) return false;
+        if (!type(result, linkage == C)) return false;
+        uint32_t type_end = pos;
+        bool leaf = inlined && !always && take(TK_ATTRIBUTE);
+        if (leaf && (!take(TK_LPAREN) || !take(TK_LPAREN) || !spelling("__leaf__") ||
+                     !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_RPAREN))) return false;
+        if (kind() != TK_IDENT) return false;
         if (pos + 1 < ts.total_tokens && ts.d_kind[pos+1] != TK_LPAREN) {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
@@ -921,9 +1029,9 @@ struct Parser {
         // those signatures, including C linkage inherited by a definition.
         uint32_t prev = fn.start;
         if (prior && !fn.cxx) {
-            for (uint32_t i = start; i < pos; ++i)
+            for (uint32_t i = start; i < type_end; ++i)
                 if (!same(prev++, i)) return false;
-            if (ts.d_kind[prev++] != TK_LPAREN) return false;
+            if (!same(prev++, name) || ts.d_kind[prev++] != TK_LPAREN) return false;
         }
         if (!take(TK_LPAREN)) return false;
         a64_mangle::Type params[max_params];
@@ -954,8 +1062,12 @@ struct Parser {
                     if (!t.signature(params[arity])) return false;
                 } else if (prior) {
                     if (arity >= fn.arity) return false;
-                    for (uint32_t i = arg; i < pos; ++i)
+                    // GNU restrict on the parameter itself is not part of
+                    // the function type. Keep inner pointer layers exact.
+                    uint32_t end = pos - (ts.d_kind[pos-1] == TK_RESTRICT);
+                    for (uint32_t i = arg; i < end; ++i)
                         if (!same(prev++, i)) return false;
+                    if (ts.d_kind[prev] == TK_RESTRICT) ++prev;
                     if (ts.d_kind[prev] == TK_IDENT) ++prev;
                     if (ts.d_kind[prev++] != (arity+1 < fn.arity || fn.variadic ? TK_COMMA : TK_RPAREN))
                         return false;
@@ -981,14 +1093,16 @@ struct Parser {
             if (!inline_forwarder(fn, name, result, params, globals)) return false;
         } else if (!take(TK_SEMI)) {
             if (fn.prototype_only || array_parameter || fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
-            if (inlined && (fn.nothrow || !c_inline_body(fn, name))) return false;
+            if (inlined && !c_inline_body(fn, name)) return false;
+            bool no_calls = inlined && (leaf || fn.nothrow);
+            if (no_calls && kind() != TK_RETURN) return false;
             fn.role = Definition;
             bool returned = false;
             while (kind() != TK_RBRACE) {
                 if (take(TK_RETURN)) {
                     if (returns_void) {
-                        if (!take(TK_SEMI) && !expression(ReturnVoid)) return false;
-                    } else if (!expression(NeedValue, result)) return false;
+                        if (!take(TK_SEMI) && !expression(ReturnVoid, {}, no_calls)) return false;
+                    } else if (!expression(NeedValue, result, no_calls)) return false;
                     returned = true;
                     break;
                 }
