@@ -23,3 +23,11 @@ int infinity_next(double *a) {
     int value = __builtin_isinf_sign(a[i++]);
     return value + 10 * i;
 }
+int category32(float f) { return __builtin_fpclassify(-31, 19, 0, 11, 42, f); }
+int category64(double d) { return __builtin_fpclassify(0, 1, 4, 3, 2, d); }
+int category_next(double *a, int *counts) {
+    int i = 0;
+    int value = __builtin_fpclassify(++counts[0], ++counts[1], ++counts[2],
+                                     ++counts[3], ++counts[4], a[i++]);
+    return value + 10 * i;
+}

@@ -2406,6 +2406,54 @@ struct FuncCompilerT {
         return false;
     }
 
+#ifdef GPUCC_ARCH_D_ONLY
+    // GNU fpclassify takes five integer result expressions followed by
+    // the floating operand. Evaluate the operand once, then execute just
+    // the selected expression. Comparing magnitudes as unsigned integers
+    // preserves subnormal and signaling-NaN classification.
+    __device__ __noinline__ ExprVal gen_fpclassify(int depth) {
+        cur.pos += 2;
+        uint32_t start[5], branch[4], done[4];
+        for (int i=0; i<5; ++i) {
+            start[i] = cur.pos;
+            skip_dead_expr(TK_COMMA, TK_RPAREN);
+            if (!cur.match(TK_COMMA)) { err_code=-102; return {TID_I32,false,0,0}; }
+        }
+        ExprVal value = gen_assign(depth+1);
+        unsigned kind = env->types[value.type_id].kind;
+        if (!cur.match(TK_RPAREN) || (kind!=TY_F32 && kind!=TY_F64)) {
+            err_code=-102;
+            return {TID_I32,false,0,0};
+        }
+        uint32_t end = cur.pos;
+        bool single = kind==TY_F32;
+        if (single) a.movd_rx(RAX,XMM0);
+        else a.movq_rx(RAX,XMM0);
+        a.shl_i64(RAX,single ? 33 : 1);
+        a.mov_ri64(R11,single ? 0xff00000000000000ULL : 0xffe0000000000000ULL);
+        a.cmp_rr64(RAX,R11);
+        branch[0]=a.jcc_rel32(CC_A); // NaN
+        a.cmp_rr64(RAX,R11);
+        branch[1]=a.jcc_rel32(CC_E); // infinity
+        a.mov_ri64(R11,1ULL << (single ? 56 : 53));
+        a.cmp_rr64(RAX,R11);
+        branch[2]=a.jcc_rel32(CC_AE); // normal
+        a.cmp_ri64(RAX,0);
+        branch[3]=a.jcc_rel32(CC_NE); // subnormal
+        for (int i=4; i>=0; --i) {
+            if (i<4) a.patch_branch(branch[i],a.pos);
+            cur.pos=start[i];
+            ExprVal result=gen_assign(depth+1);
+            if (!cur.match(TK_COMMA) || !ty_is_int(env->types[result.type_id])) err_code=-102;
+            emit_cast(result.type_id,TID_I32);
+            if (i) done[i-1]=a.jmp_rel32();
+        }
+        for (unsigned i=0; i<4; ++i) a.patch_branch(done[i],a.pos);
+        cur.pos=end;
+        return {TID_I32,false,0,0};
+    }
+#endif
+
     // ---- Expression Parser & Codegen (Precedence Climbing!) ----
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
@@ -3340,6 +3388,7 @@ struct FuncCompilerT {
                 // glibc's sizeof dispatch also parses signbitl for a
                 // float or double. Widening preserves the sign bit. Actual
                 // long double expressions still require binary128 support.
+                if (h==decl_fnv1a_cstr("__builtin_fpclassify")) return gen_fpclassify(depth);
                 bool inf_sign=h==decl_fnv1a_cstr("__builtin_isinf_sign");
                 bool inf=inf_sign || h==decl_fnv1a_cstr("__builtin_isinf");
                 if (inf || h==decl_fnv1a_cstr("__builtin_signbitl") ||
