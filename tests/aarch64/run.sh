@@ -439,3 +439,26 @@ for bad in 's/v1/v3/' 's/b.pl again/b.pl other/' 's/ldnp q0/ldnp q2/'; do
     if "${target[@]}" -c "$tmp/invalid.c" -o "$tmp/invalid.o"; then exit 1; fi
     test ! -e "$tmp/invalid.o"
 done
+for expr in '1 << 16' '1 |' '(1 << 2' '1 << 2) | 1' '1 + 1'; do
+    sed "s/RECORD(\"400\", \"0\")/RECORD(\"400\", \"$expr\")/" tests/aarch64/bug.c >"$tmp/invalid-bug.c"
+    if "${target[@]}" -c "$tmp/invalid-bug.c" -o "$tmp/invalid-bug.o"; then exit 1; fi
+    test ! -e "$tmp/invalid-bug.o"
+done
+# Kernel macro bodies follow Clang's end-of-call convention. Userspace uses
+# GCC's opening line. Tokens spelled in arguments retain their source lines.
+for mode in kernel user; do
+    opts=()
+    if [[ $mode == kernel ]]; then
+        opts=(-D__KERNEL__)
+        reference=(clang --target=aarch64-linux-gnu)
+    else
+        reference=(aarch64-linux-gnu-gcc)
+    fi
+    "${reference[@]}" "${opts[@]}" -c tests/aarch64/macro-lines.c -o "$tmp/ref.o"
+    "${target[@]}" "${opts[@]}" -c tests/aarch64/macro-lines.c -o "$tmp/gpu.o"
+    for obj in ref gpu; do
+        aarch64-linux-gnu-objcopy -O binary -j .data "$tmp/$obj.o" "$tmp/$obj.bin"
+    done
+    test -s "$tmp/ref.bin"
+    cmp "$tmp/ref.bin" "$tmp/gpu.bin"
+done

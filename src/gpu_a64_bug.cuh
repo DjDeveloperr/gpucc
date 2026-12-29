@@ -39,12 +39,55 @@ static __device__ __noinline__ unsigned a64_parse_bug(TuEnv& env, const char* te
         if (line > 65535) return 0;
     }
     if (!accept("; .short ")) return 0;
-    unsigned flags;
-    if (accept("0")) flags = 0;
-    else if (accept("(1 << 0)|(((9) << 8))")) flags = 0x901;
-    else if (accept("(1 << 0)|((1 << 1) | ((9) << 8))")) flags = 0x903;
-    else if (accept("(1 << 0)|((1 << 3) | ((9) << 8))")) flags = 0x909;
-    else return 0;
+    // The preprocessor can insert whitespace around substituted tokens.
+    // Evaluate the unsigned .short expression with << binding before |.
+    // Reject unknown syntax and truncation, including overflowing shifts.
+    unsigned values[12] = {}, nv = 0, no = 0;
+    char ops[12] = {};
+    auto reduce = [&]() {
+        if (nv < 2 || !no || !ops[no-1]) return false;
+        unsigned right = values[--nv];
+        if (ops[--no] == 1) values[nv-1] |= right;
+        else {
+            if (right >= 16 || values[nv-1] > (65535u >> right)) return false;
+            values[nv-1] <<= right;
+        }
+        return true;
+    };
+    bool operand = true;
+    while (i < len && text[i] != ';') {
+        if (accept(" ")) continue;
+        if (operand) {
+            if (accept("(")) {
+                if (no == 12) return 0;
+                ops[no++] = 0;
+                continue;
+            }
+            if (nv == 12 || text[i] < '0' || text[i] > '9') return 0;
+            unsigned val = text[i++] - '0';
+            if (val) while (i < len && text[i] >= '0' && text[i] <= '9') {
+                val = val*10 + text[i++] - '0';
+                if (val > 65535) return 0;
+            }
+            values[nv++] = val;
+            operand = false;
+        } else if (accept(")")) {
+            while (no && ops[no-1]) if (!reduce()) return 0;
+            if (!no) return 0;
+            --no;
+        } else {
+            char op = accept("|") ? 1 : accept("<<") ? 2 : 0;
+            if (!op) return 0;
+            while (no && ops[no-1] >= op) if (!reduce()) return 0;
+            if (no == 12) return 0;
+            ops[no++] = op;
+            operand = true;
+        }
+    }
+    if (operand) return 0;
+    while (no) if (!reduce()) return 0;
+    if (nv != 1) return 0;
+    unsigned flags = values[0];
     if (!accept("; .align 2; .popsection; 14471: brk 0x800") || i != len) return 0;
 
     unsigned base = tu_alloc_asm_text(env, sizeof(A64BugSite) + 3);

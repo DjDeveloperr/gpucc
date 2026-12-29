@@ -352,6 +352,7 @@ struct DaemonVfsSnapshot {
 };
 
 struct HostVfsBuilder {
+    bool macro_end_line = false;
     std::vector<std::string> inc_dirs;
     std::vector<int>         inc_dir_fds;
     std::string predefs;
@@ -1724,6 +1725,7 @@ struct HostVfsBuilder {
             if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
         }
 
+        macro_end_line = is_kernel && (compile_flags & CF_AARCH64);
         std::string pd;
         pd.reserve(4096);
         pd += "#define __STDC__ 1\n";
@@ -2011,6 +2013,7 @@ struct HostVfsBuilder {
         out_vfs.num_files    = (uint32_t)files.size();
         out_vfs.hash_cap     = built_hash_cap;
         out_vfs.num_inc_dirs = (uint32_t)inc_dirs.size();
+        out_vfs.macro_end_line = macro_end_line;
         out_vfs.predefs_len  = (uint32_t)predefs.size();
 
         char* d_slab = nullptr;

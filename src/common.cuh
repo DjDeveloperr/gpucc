@@ -395,6 +395,7 @@ struct VfsLookupSlot {
 struct GpuVfs {
     char*          d_data;          // all unique file contents concatenated
     uint32_t       data_size;
+    bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     char*          d_paths;         // all file paths
     uint32_t       paths_size;
     VfsFileEntry*  d_files;

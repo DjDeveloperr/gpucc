@@ -354,6 +354,7 @@ struct PpVfsShared {
     uint32_t             tmpl_pp_len;
     const IfBcInst*      if_bc;
     const VfsNrSeg*      nr_segs;
+    bool                 macro_end_line;
 };
 
 // Enriched VFS Directive Entry (built ONCE in Pass 0!)
@@ -1081,13 +1082,32 @@ __device__ __forceinline__ int pp_find_param_idx(
     return -1;
 }
 
+// Argument tokens keep their spelling lines. Replacement-list tokens use
+// the invocation location, which Clang takes from the closing parenthesis.
+// Do not count newlines from forwarded arguments again on rescan.
+__device__ inline uint32_t pp_line_count(const char* begin, const char* end) {
+    uint32_t count = 0;
+    for (; begin < end; ++begin) count += *begin == '\n';
+    return count;
+}
+
+__device__ inline uint32_t pp_arg_line(uint32_t line, uint32_t lines,
+    const char* buf, const uint32_t* offsets, const char* token) {
+    return lines ? line + pp_line_count(buf + offsets[0], token) : line;
+}
+
+__device__ inline void pp_flatten_arg_lines(char* buf, uint32_t len) {
+    for (uint32_t i = 0; i < len; ++i)
+        if (buf[i] == '\n') buf[i] = ' ';
+}
+
 // Lean standalone template expander for VMD_FUNC_NO_RESCAN with pre-compiled VfsNrSeg segments
 // (extracted out of pp_substitute_and_expand to eliminate 140B of stack arrays from every recursive frame!)
 template <bool TRACK_MUT = false>
 __device__ __noinline__ void pp_expand_nr_segs(
     PpExpCtx& ctx, uint32_t line_no, const VfsMacroDef& m,
     const char* arg_buf, const uint32_t* arg_off, const uint32_t* arg_len, int nargs,
-    PpOutBuf& out, const int32_t* hideset, int hs_len, int depth)
+    PpOutBuf& out, const int32_t* hideset, int hs_len, int depth, uint32_t lines)
 {
     const PpVfsShared& sh = *ctx.sh;
     const char* body = sh.text + m.body_off;
@@ -1118,7 +1138,7 @@ __device__ __noinline__ void pp_expand_nr_segs(
                     if (pidx < 8) { p_ptr[pidx] = a; p_len[pidx] = al; p_st[pidx] = 1; }
                 } else {
                     uint32_t s0 = out.len;
-                    pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
+                    pp_expand_buffer<TRACK_MUT>(ctx, pp_arg_line(line_no, lines, arg_buf, arg_off, a), a, al, out, hideset, hs_len, depth + 1);
                     if (pidx < 8 && !out.overflow && out.len <= out.cap) {
                         p_off[pidx] = s0;
                         p_len[pidx] = out.len - s0;
@@ -1136,7 +1156,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
     PpExpCtx& ctx, uint32_t line_no, int32_t mid,
     const char* arg_buf, const uint32_t* arg_off, const uint32_t* arg_len, int nargs,
     PpOutBuf& out, const int32_t* hideset, int hs_len, int depth,
-    uint32_t pre_exp_mask = 0u)
+    uint32_t pre_exp_mask = 0u, uint32_t lines = 0u)
 {
     const PpVfsShared& sh = *ctx.sh;
     PpScratch& scr = *ctx.scr;
@@ -1168,7 +1188,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
     // Ultra-fast path 2: VMD_FUNC_NO_RESCAN -> emit directly into `out`!
     if ((m.flags & VMD_FUNC_NO_RESCAN) && !ctx.for_if_expr) {
         if (sh.nr_segs && m.nr_seg_cnt > 0) {
-            pp_expand_nr_segs<TRACK_MUT>(ctx, line_no, m, arg_buf, arg_off, arg_len, nargs, out, hideset, hs_len, depth);
+            pp_expand_nr_segs<TRACK_MUT>(ctx, line_no, m, arg_buf, arg_off, arg_len, nargs, out, hideset, hs_len, depth, lines);
             return;
         }
         uint64_t p_fchar_mask = 0;
@@ -1235,7 +1255,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                                 if (!pp_slice_needs_expand<TRACK_MUT>(a, al, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
                                     out.puts(a, al);
                                 } else {
-                                    pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, out, hideset, hs_len, depth + 1);
+                                    pp_expand_buffer<TRACK_MUT>(ctx, pp_arg_line(line_no, lines, arg_buf, arg_off, a), a, al, out, hideset, hs_len, depth + 1);
                                 }
                             }
                             if (pidx < 4 && !out.overflow && out.len <= out.cap) {
@@ -1434,7 +1454,7 @@ __device__ __noinline__ void pp_substitute_and_expand(
                             if (was_pre || !pp_slice_needs_expand<TRACK_MUT>(a, al, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
                                 sub.puts(a, al);
                             } else {
-                                pp_expand_buffer<TRACK_MUT>(ctx, line_no, a, al, sub, hideset, hs_len, depth + 1);
+                                pp_expand_buffer<TRACK_MUT>(ctx, pp_arg_line(line_no, lines, arg_buf, arg_off, a), a, al, sub, hideset, hs_len, depth + 1);
                             }
                         }
                         if (pidx < 4 && !sub.overflow && sub.len <= sub.cap) {
@@ -1479,6 +1499,10 @@ __device__ __noinline__ void pp_substitute_and_expand(
     }
 
     uint32_t sub_actual = (sub.len < sub_cap) ? sub.len : (sub_cap - 1);
+    if (lines) {
+        pp_flatten_arg_lines(sub_buf, sub_actual);
+        if (sh.macro_end_line) line_no += lines;
+    }
     if (!skips) scr.pos = smark + ((sub_actual + 7u) & ~7u);
 
     if (sub_actual <= 64u && !pp_slice_needs_expand<TRACK_MUT>(sub_buf, sub_actual, ctx.bloom, ctx.gbloom, ctx.for_if_expr, ctx.mut_bloom, ctx.hit_mut, ctx.deps)) {
@@ -1666,7 +1690,7 @@ __device__ __noinline__ void pp_expand_trailing_chain(
         int cma = (cac >= (PP_MAX_PARAMS + 2) * 2 * sizeof(uint32_t)) ? (int)(PP_MAX_PARAMS + 1) : 8;
         uint32_t calines = 0;
         int cna = pp_collect_func_args(in, in_len, ck, tm, cao, cal, cma, calines);
-        pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line, tmid, in, cao, cal, cna, out, eff_hs, eff_hs_len, depth + 1);
+        pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line + extra_lines, tmid, in, cao, cal, cna, out, eff_hs, eff_hs_len, depth + 1, 0u, calines);
         scr.restore(cam);
         extra_lines += calines;
         i = ck;
@@ -2205,7 +2229,7 @@ __device__ __noinline__ void pp_expand_buffer(
                         ctx.min_hs_hit = 9999;
                         if (m.body_len > 0) {
                             if ((m.flags & VMD_FUNC_NO_RESCAN) && !ctx.for_if_expr && sh.nr_segs && m.nr_seg_cnt > 0) {
-                                pp_expand_nr_segs<TRACK_MUT>(ctx, cur_line, m, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth);
+                                pp_expand_nr_segs<TRACK_MUT>(ctx, cur_line, m, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, arg_lines);
                             } else {
                                 uint32_t c_pre_mask = 0u;
                                 if (!TRACK_MUT && !ctx.for_if_expr && skips && sk_idx < num_skips) {
@@ -2223,7 +2247,7 @@ __device__ __noinline__ void pp_expand_buffer(
                                         }
                                     }
                                 }
-                                pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line, mid, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, c_pre_mask);
+                                pp_substitute_and_expand<TRACK_MUT>(ctx, cur_line, mid, in, arg_off, arg_len, nargs, out, eff_hs, eff_hs_len, depth, c_pre_mask, arg_lines);
                             }
                         }
                         bool call_dyn = ctx.used_dynamic_builtin;
@@ -3215,6 +3239,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         f.u.scan.call_alias_mark = alias_hs_mark;
         f.i = k; f.out = out; f.cur_line = cur_line; f.u.scan.next_sk_s = next_sk_s;
         PpIterFrame& nf = stk[sp + 1];
+        f.u.scan.call_arg_lines = 0;
         nf.kind = ITF_NRSEG; nf.pop_act = POP_NRSEG_DONE; nf.depth = f.depth; nf.sub_flags = 0;
         nf.cur_line = cur_line; nf.scr_mark = 0; nf.i = 0; nf.in_len = m.nr_seg_cnt;
         nf.in = sh.text + m.body_off; nf.out = out; nf.hs = eff_hs; nf.hs_len = (int16_t)eff_hs_len;
@@ -3747,7 +3772,9 @@ __device__ __forceinline__ void pp_expand_iter(
                             f.u.nrseg.arg_s0   = out.len;
                             PpIterFrame& cf = stk[sp + 1];
                             cf.kind = ITF_SCAN; cf.pop_act = POP_NRSEG_ARG; cf.depth = f.depth + 1u; cf.sub_flags = 0;
-                            cf.cur_line = f.cur_line; cf.scr_mark = 0; cf.i = 0; cf.in_len = al;
+                            cf.cur_line = pp_arg_line(f.cur_line, stk[sp-1].u.scan.call_arg_lines,
+                                f.u.nrseg.arg_buf, f.u.nrseg.arg_off, a);
+                            cf.scr_mark = 0; cf.i = 0; cf.in_len = al;
                             cf.in = a; cf.out = out; cf.hs = f.hs; cf.hs_len = f.hs_len;
                             cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
                             cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
@@ -3965,7 +3992,9 @@ __device__ __forceinline__ void pp_expand_iter(
                                     f.i = j; f.out = out;
                                     PpIterFrame& cf = stk[sp + 1];
                                     cf.kind = ITF_SCAN; cf.pop_act = POP_SUBST_ARG; cf.depth = f.depth + 1u; cf.sub_flags = 0;
-                                    cf.cur_line = f.cur_line; cf.scr_mark = 0; cf.i = 0; cf.in_len = al;
+                                    cf.cur_line = pp_arg_line(f.cur_line, stk[sp-1].u.scan.call_arg_lines,
+                                        f.u.subst.arg_buf, f.u.subst.arg_off, a);
+                                    cf.scr_mark = 0; cf.i = 0; cf.in_len = al;
                                     cf.in = a; cf.out = out; cf.hs = f.hs; cf.hs_len = f.hs_len;
                                     cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
                                     cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
@@ -4001,6 +4030,11 @@ __device__ __forceinline__ void pp_expand_iter(
 
             char* sub_buf = out.buf;
             uint32_t sub_actual = (out.len <= out.cap) ? out.len : out.cap;
+            uint32_t lines = stk[sp-1].u.scan.call_arg_lines;
+            if (lines) {
+                pp_flatten_arg_lines(sub_buf, sub_actual);
+                if (sh.macro_end_line) f.cur_line += lines;
+            }
             PpSpanSkip* skips = f.u.subst.skips;
             int n_skips = (int)f.u.subst.n_skips;
             int32_t smid = f.u.subst.mid;
@@ -11927,7 +11961,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     CUDA_CHECK(cudaMemset(d_tmpl_fids,  0, once_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_reinc_tmpl, 0, once_words * sizeof(uint32_t)));
 
-    PpVfsShared sh{d_defs, d_params, d_text, nullptr, 0, nullptr, (const VfsNrSeg*)C.vmd_nr_segs.ptr};
+    PpVfsShared sh{d_defs, d_params, d_text, nullptr, 0, nullptr, (const VfsNrSeg*)C.vmd_nr_segs.ptr, vfs.macro_end_line};
     char* d_tscr = C.skel_scr.ensure<char>(65536);
     PpChunk* d_tchunks = C.raw_chunks.ensure<PpChunk>(4096);
     k_pp_build_template<<<1, 1>>>(
@@ -12154,7 +12188,8 @@ inline void run_gpu_preprocessor(
         (const char*)C.tmpl_pp_buf.ptr,
         C.tmpl_pp_len,
         (const IfBcInst*)C.if_bc.ptr,
-        (const VfsNrSeg*)C.vmd_nr_segs.ptr
+        (const VfsNrSeg*)C.vmd_nr_segs.ptr,
+        vfs.macro_end_line
     };
 
     PpP1HdrCache p1h{
@@ -12623,7 +12658,8 @@ inline void run_gpu_pp_refresh_pch_states(
         (const char*)C.tmpl_pp_buf.ptr,
         C.tmpl_pp_len,
         (const IfBcInst*)C.if_bc.ptr,
-        (const VfsNrSeg*)C.vmd_nr_segs.ptr
+        (const VfsNrSeg*)C.vmd_nr_segs.ptr,
+        vfs.macro_end_line
     };
 
     PpP1HdrCache p1h{
