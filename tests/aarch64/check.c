@@ -10,6 +10,8 @@ static __attribute__((noinline)) int frames(void) {
     return caller_frame() == fp && caller_return() == lr;
 }
 extern int checked_signed(int), dynamic_sum(int, int *);
+extern const unsigned char *checked_pointer(const unsigned char *, unsigned);
+extern int pointer_side_effect(int *, int *);
 extern int cast_operand(unsigned int);
 extern unsigned long checked_min(unsigned long, unsigned long);
 extern U ten(U, U, U, U, U, U, U, U, U, U), caller(U), indirect(U (*)(U), U);
@@ -34,6 +36,12 @@ static U incr(U x) { return x + 1; }
 int main(void) {
     CHECK(right_target == 17);
     CHECK(frames());
+    unsigned char buffer[16] = {0};
+    CHECK(checked_pointer(buffer, 3) == buffer + 3);
+    CHECK(checked_pointer(buffer, 11) == buffer + 7);
+    int counter = 1;
+    CHECK(!pointer_side_effect(&counter,&counter) && counter == 2);
+    CHECK(pointer_side_effect(&counter,&counter) && counter == 3);
     CHECK(checked_min(7, 5) == 5 && checked_min(2, 3) == 2);
     CHECK(checked_signed(-7) == -7 && checked_signed(5) == 1);
     int calls = 0;

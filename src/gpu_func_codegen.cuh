@@ -817,6 +817,22 @@ struct FuncCompilerT {
         return 1;
     }
 
+    // Compare integer addresses cast to typeof(pointer) without reading
+    // the pointer. Restrict the operands to literals so pointer arithmetic
+    // (which depends on the pointee size) stays in normal code generation.
+    __device__ bool typeof_address_literal(uint32_t s, uint32_t e) {
+        peel_outer_parens(s, e);
+        if (s+6 >= e || cur.kinds[s]!=TK_LPAREN || cur.kinds[s+1]!=TK_TYPEOF ||
+            cur.kinds[s+2]!=TK_LPAREN || cur.kinds[s+3]!=TK_IDENT ||
+            cur.kinds[s+4]!=TK_RPAREN || cur.kinds[s+5]!=TK_RPAREN) return false;
+        int li=find_local(cur.vals[s+3],cur.src+cur.offs[s+3],cur.lens[s+3]);
+        if (li<0 || env->types[sc->locals[li].type_id].kind!=TY_PTR) return false;
+        s+=6;
+        peel_outer_parens(s,e);
+        if (s<e && (cur.kinds[s]==TK_MINUS || cur.kinds[s]==TK_PLUS)) ++s;
+        return s+1==e && cur.kinds[s]==TK_INT;
+    }
+
     __device__ __noinline__ bool is_range_pure_const(uint32_t s, uint32_t e, int64_t& out_val, int pdep = 0) {
         ConstProfGuard _pg(prof);
         if (pdep > 48 || s >= e || e - s > 16384) return false;
@@ -911,6 +927,7 @@ struct FuncCompilerT {
             }
         }
         // Single O(top-level tokens) scan for `?:`, `||`, `&&` using O(1) d_match jumps!
+        uint32_t compare = UINT32_MAX;
         uint32_t qpos = UINT32_MAX, cpos = UINT32_MAX;
         uint32_t first_lor = UINT32_MAX, first_land = UINT32_MAX;
         {
@@ -927,6 +944,7 @@ struct FuncCompilerT {
                 else if (k == TK_RBRACE) bd--;
                 else if (k == TK_RBRACK) sd--;
                 else if (pd == 0 && bd == 0 && sd == 0) {
+                    if (k >= TK_LT && k <= TK_NE) compare = p;
                     if (k == TK_COMMA) return memo_store(false, 0, 0);
                     if (k == TK_QUEST) { if (qd == 0 && qpos == UINT32_MAX) qpos = p; qd++; }
                     else if (k == TK_COLON && qd > 0) { qd--; if (qd == 0 && cpos == UINT32_MAX) cpos = p; }
@@ -1043,6 +1061,14 @@ struct FuncCompilerT {
             int fr = try_eval_fast_const(s, e, out_val);
             if (fr == 1) return memo_store(true, out_val, 0);
             if (fr == 0) return memo_store(false, 0, 0);
+        }
+        if ((env->compile_flags & CF_AARCH64) && compare != UINT32_MAX &&
+            typeof_address_literal(s,compare) && typeof_address_literal(compare+1,e)) {
+            TokCursor ec{cur.ts,s,e,cur.dscr};
+            LocalTypedefTable lt=get_ltabs();
+            ConstEval ev{ec,*env,0,&lt};
+            out_val=ev.eval_cond();
+            return memo_store(ec.pos==e && !ev.failed,out_val,1);
         }
         // Quick purity scan across [s, e) (fallback for sizeof / casts / __builtin_* / const-return helpers)
         uint32_t after_type_cast = UINT32_MAX;
@@ -8927,6 +8953,7 @@ struct FuncCompilerT {
                 if (k == TK_IDENT && bloom != 0ULL) {
                     if (bloom & (1ULL << (__ldg(cur.vals + p) & 63u))) return true;
                 }
+                if (k == TK_TYPEOF && (env->compile_flags & CF_AARCH64)) return true;
                 if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_CONSTANT_P ||
                     k == TK_BUILTIN_CHOOSE_EXPR || k == TK_GENERIC || k == TK_BUILTIN_OFFSETOF) {
                     return true;

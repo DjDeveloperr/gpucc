@@ -82,6 +82,17 @@ int checked_signed(int value) {
     if (!(MASK(b) & 1)) unexpected_type();
     return a < b ? a : b;
 }
+const unsigned char *checked_pointer(const unsigned char *start, unsigned n) {
+    __auto_type a = start + n;
+    __auto_type b = start + 7;
+    if (!(!(!(MASK(a) & MASK(b))))) unexpected_type();
+    if ((typeof(a))(-1) <= (typeof(b))1) unexpected_type();
+    return a < b ? a : b;
+}
+int pointer_side_effect(int *p, int *calls) {
+    if ((typeof(p))(unsigned long)++*calls == (typeof(p))3) return 1;
+    return 0;
+}
 int dynamic_sum(int enabled, int *calls) {
     return 2 + (enabled && ++*calls);
 }
