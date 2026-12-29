@@ -2,6 +2,9 @@
 // Emit equivalent source so the shell test can compare the entire ELF to Clang.
 #include "gpu_a64_exports_elf.cuh"
 #include <algorithm>
+#include <atomic>
+#include <pthread.h>
+#include <thread>
 #include <cassert>
 #include <fstream>
 #include <string>
@@ -9,6 +12,23 @@
 
 using namespace a64_exports;
 static Scratch scratch;
+
+// CPU implementation of the two block collectives in k_export_write.
+// Failure is terminal. The second barrier prevents a later vote from
+// changing the previous vote while other workers are still reading it.
+struct TestBlock {
+    unsigned lane, workers;
+    pthread_barrier_t* barrier;
+    std::atomic<bool>* error;
+    void sync() const { pthread_barrier_wait(barrier); }
+    bool failed(bool bad) const {
+        if (bad) *error=true;
+        sync();
+        bool result=*error;
+        sync();
+        return result;
+    }
+};
 
 int main(int argc, char** argv) {
     assert(argc==4);
@@ -47,18 +67,36 @@ int main(int argc, char** argv) {
     assert(c);
     Table table{pool.data(),entries.data(),info.data(),n,m};
     std::vector<uint8_t> bytes(4u<<20,0xa5);
-    auto emit=[&](unsigned cap) {
-        return a64_exports::write(table,"path/sample.c",argv[3],bytes.data(),cap,scratch);
+    auto emit=[&](unsigned cap, unsigned workers=7) {
+        pthread_barrier_t barrier;
+        assert(!pthread_barrier_init(&barrier,nullptr,workers));
+        std::atomic<bool> error{false};
+        std::vector<std::thread> threads;
+        std::vector<unsigned> results(workers);
+        for (unsigned i=0; i<workers; ++i)
+            threads.emplace_back([&,i] {
+                results[i]=a64_exports::write(table,"path/sample.c",argv[3],bytes.data(),cap,
+                                              scratch,TestBlock{i,workers,&barrier,&error});
+            });
+        for (auto& t:threads) t.join();
+        assert(!pthread_barrier_destroy(&barrier));
+        for (auto result:results) assert(result==results[0]);
+        return results[0];
     };
     unsigned size=emit(bytes.size());
     assert(size && size<bytes.size());
     auto expected=bytes;
     std::fill(bytes.begin(),bytes.end(),0x5a);
     assert(!emit(size-1) && bytes[size-1]==0x5a);
-    assert(emit(size)==size && bytes[size]==0x5a);
+    assert(emit(size,1)==size && bytes[size]==0x5a);
     assert(!memcmp(bytes.data(),expected.data(),size));
     assert(fwrite(bytes.data(),1,size,stdout)==size);
 
+    if (m) {
+        pool[info.back().name.off]='\0';
+        assert(!emit(bytes.size()));
+        pool[info.back().name.off]='m';
+    }
     if (n>1) {
         entries[1].flags=256;
         assert(!emit(bytes.size()));

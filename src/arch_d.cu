@@ -5368,13 +5368,23 @@ static __global__ void k_export_parse(TokenStreamSoA ts, a64_export::Regions reg
     a64_exports::parse_block(ts,regions.first,*table,*scratch);
 }
 
+struct ExportWriters {
+    unsigned lane, workers;
+    __device__ void sync() const { __syncthreads(); }
+    __device__ bool failed(bool bad) const { return __syncthreads_or(bad); }
+};
+
 static __global__ void k_export_write(const TuDesc* tu, A64LayoutOptions layout,
                                       const a64_exports::Table* table, a64_exports::Scratch* scratch,
                                       uint8_t* dst, unsigned cap, unsigned* size) {
-    *size=0;
-    if (!table->nentry || tu->vfs_file_id<0) return;
+    if (!table->nentry || tu->vfs_file_id<0) {
+        if (!threadIdx.x) *size=0;
+        return;
+    }
     const auto& file=layout.files[tu->vfs_file_id];
-    *size=a64_exports::write(*table,layout.paths+file.path_off,layout.ident,dst,cap,*scratch);
+    ExportWriters block{threadIdx.x,blockDim.x};
+    unsigned n=a64_exports::write(*table,layout.paths+file.path_off,layout.ident,dst,cap,*scratch,block);
+    if (!threadIdx.x) *size=n;
 }
 
 static bool try_large_exports(const TokenStreamSoA& ts, const TuDesc* tus, CompileProfile& prof,
@@ -5420,7 +5430,7 @@ static bool try_large_exports(const TokenStreamSoA& ts, const TuDesc* tus, Compi
     }
     if (getenv("GPUCC_TRACE"))
         fprintf(stderr,"[TRACE] AArch64 exports=%u metadata=%u\n",summary.nentry,summary.ninfo);
-    k_export_write<<<1,1>>>(tus,layout,table,writer,bytes,capacity,size);
+    k_export_write<<<1,128>>>(tus,layout,table,writer,bytes,capacity,size);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaEventRecord(pool.ev1));
     unsigned n;

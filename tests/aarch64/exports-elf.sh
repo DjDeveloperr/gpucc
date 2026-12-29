@@ -18,7 +18,7 @@ int cudaGetDeviceProperties(cudaDeviceProp*,int);
 constexpr int cudaFuncAttributePreferredSharedMemoryCarveout=0,cudaSharedmemCarveoutMaxL1=0;
 int cudaFuncSetAttribute(const void*,int,int);
 CPP
-"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -Wno-unknown-pragmas \
+"${CXX:-c++}" -std=c++17 -pthread -Wall -Wextra -Werror -Wno-unknown-pragmas \
     -I. -I"$root/src" "$root/tests/aarch64/exports-elf.cpp" -o emit
 ident=$(clang --version | sed -n '1p')
 compare() {
@@ -32,3 +32,5 @@ compare 4 5
 # Cross the one- and two-byte ULEB128 boundaries inside .llvm_addrsig.
 compare 20 6
 compare 2729 8
+# Cross worker boundaries with hundreds of metadata records and suffixes.
+compare 1027 1013
