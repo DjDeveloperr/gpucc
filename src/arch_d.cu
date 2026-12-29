@@ -11,6 +11,7 @@
 #include "gpu_elf.cuh"
 #include "gpu_a64_layout.cuh"
 #include "gpu_a64_coff.cuh"
+#include "gpu_a64_export_regions.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
@@ -5263,6 +5264,88 @@ void gpu_release_multi_pch(GpuPchContext& p) {
     p.num_pchs = 0;
 }
 
+struct ExportHeaderCheck {
+    unsigned bodies;
+    bool passed;
+};
+
+static void run_arch_d_pipeline(const TokenStreamSoA&, TuDesc*, uint32_t, CompileProfile&,
+    CompiledObjResult&, uint64_t, const GpuPchContext*, const int8_t*, A64LayoutOptions,
+    A64Warnings, const std::vector<uint64_t>&, ExportHeaderCheck*);
+
+static __global__ void k_export_regions(TokenStreamSoA ts, const TuDesc* tu,
+                                       a64_export::Regions* result) {
+    a64_export::Regions r{};
+    if (!a64_export::headers::locate(ts,*tu,r)) r={};
+    *result=r;
+}
+
+static __global__ void k_export_headers(TokenStreamSoA src, const TuDesc* tu,
+                                      TokenStreamSoA dst, TuDesc* copy,
+                                      a64_export::Regions r, unsigned* bad) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (!i) {
+        *copy=*tu;
+        copy->tok_count=r.tokens;
+        copy->func_start=copy->func_count=0;
+    }
+    if (i<r.tokens && !a64_export::headers::copy_token(src,dst,r,i)) atomicExch(bad,1u);
+}
+
+static __global__ void k_export_empty(const TuEnv* env, const FuncJob* jobs,
+                                    unsigned count, unsigned* passed) {
+    *passed=a64_export::headers::empty(*env,jobs,count);
+}
+
+// Called only for a single candidate without PCH. Keep the metadata parser's
+// input intact, including d_match (the normal backend can edit that array).
+[[maybe_unused]] static bool gpu_validate_a64_export_regions(const TokenStreamSoA& ts,
+    const TuDesc* d_tus, CompileProfile& prof, uint64_t flags, A64Warnings warnings,
+    a64_export::Regions& regions) {
+    regions={};
+    if (!(flags&CF_AARCH64) || (flags&CF_A64_COFF)) return false;
+    DevBuf status;
+    struct State { a64_export::Regions regions; TuDesc tu; unsigned bad; };
+    auto* state=status.ensure<State>(1);
+    auto* result=&state->regions;
+    k_export_regions<<<1,1>>>(ts,d_tus,result);
+    a64_export::Regions r{};
+    CUDA_CHECK(cudaMemcpy(&r,result,sizeof(r),cudaMemcpyDeviceToHost));
+    if (!r.tokens) { status.release(); return false; }
+    if (r.tokens==1) { status.release(); regions=r; return true; }
+
+    // Separate temporary storage: none of the pool's growable buffers may
+    // alias a token array while the ordinary backend is running.
+    DevBuf tokens;
+    // Pad array starts to 16-byte alignment for vectorized accesses.
+    size_t n=(size_t(r.tokens)+15)&~size_t(15);
+    TokenStreamSoA dst=ts;
+    dst.total_tokens=dst.cap_tokens=r.tokens;
+    dst.d_line=nullptr;
+    dst.d_val=tokens.ensure<uint64_t>(4*n);
+    dst.d_off=reinterpret_cast<uint32_t*>(dst.d_val+n);
+    dst.d_len=dst.d_off+n;
+    dst.d_match=dst.d_len+n;
+    dst.d_depth=reinterpret_cast<int32_t*>(dst.d_match+n);
+    dst.d_flags=reinterpret_cast<uint16_t*>(dst.d_depth+n);
+    dst.d_kind=reinterpret_cast<uint8_t*>(dst.d_flags+n);
+    TuDesc* copy=&state->tu;
+    auto* bad=&state->bad;
+    CUDA_CHECK(cudaMemsetAsync(bad,0,sizeof(unsigned)));
+    k_export_headers<<<(n+255)/256,256>>>(ts,d_tus,dst,copy,r,bad);
+    unsigned invalid;
+    CUDA_CHECK(cudaMemcpy(&invalid,bad,sizeof(invalid),cudaMemcpyDeviceToHost));
+    ExportHeaderCheck check{r.bodies,false};
+    if (!invalid) {
+        CompiledObjResult discarded;
+        run_arch_d_pipeline(dst,copy,1,prof,discarded,flags,nullptr,nullptr,{},warnings,{},&check);
+    }
+    tokens.release();
+    status.release();
+    if (check.passed) regions=r;
+    return check.passed;
+}
+
 void gpu_run_backend_arch_d(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -5272,6 +5355,20 @@ void gpu_run_backend_arch_d(
     const GpuPchContext* pch,
     const int8_t* d_tu_pch_id, A64LayoutOptions layout, A64Warnings warnings,
     const std::vector<uint64_t>& suppressed)
+{
+    run_arch_d_pipeline(ts,d_tus,num_tus,prof,out,compile_flags,pch,d_tu_pch_id,
+                        layout,warnings,suppressed,nullptr);
+}
+
+static void run_arch_d_pipeline(
+    const TokenStreamSoA& ts,
+    TuDesc* d_tus, uint32_t num_tus,
+    CompileProfile& prof,
+    CompiledObjResult& out,
+    uint64_t compile_flags,
+    const GpuPchContext* pch,
+    const int8_t* d_tu_pch_id, A64LayoutOptions layout, A64Warnings warnings,
+    const std::vector<uint64_t>& suppressed, ExportHeaderCheck* headers)
 {
     ArchDPool& P = g_arch_d_pool;
     P.init_events();
@@ -5630,6 +5727,16 @@ void gpu_run_backend_arch_d(
         fflush(stderr);
         cudaEventDestroy(de_cl); cudaEventDestroy(de_pre); cudaEventDestroy(de_3a); cudaEventDestroy(de_3sf); cudaEventDestroy(de_3ss);
         cudaEventDestroy(de_3s); cudaEventDestroy(de_3f); cudaEventDestroy(de_3i);
+    }
+
+    // An omitted function (capacity or declaration recovery) must never
+    // count as proof that its body is dead.
+    if (headers && (total_funcs!=headers->bodies || total_funcs>MAX_JOBS_TU ||
+                    h_3a_cnts[0]>max_deferred || h_3a_cnts[1]>max_def_structs ||
+                    h_3a_cnts[8]>max_def_inits)) {
+        if (tr) fprintf(stderr,"[TRACE] export declarations incomplete (%u/%u functions)\n",
+                        total_funcs,headers->bodies);
+        return;
     }
 
     uint32_t raw_total = total_funcs;
@@ -6737,6 +6844,13 @@ void gpu_run_backend_arch_d(
             out.failed = true;
             return;
         }
+    }
+    if (headers) {
+        k_export_empty<<<1,1>>>(d_envs,d_jobs,total_funcs,d_bumps+40);
+        unsigned passed;
+        CUDA_CHECK(cudaMemcpy(&passed,d_bumps+40,sizeof(passed),cudaMemcpyDeviceToHost));
+        headers->passed=passed!=0;
+        return;
     }
     if (coff) {
         auto* bytes=P.elf_buf.ensure<uint8_t>(a64_coff::capacity);
