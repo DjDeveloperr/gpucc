@@ -2,6 +2,21 @@
 #include "gpu_preprocess.cuh"
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
+#include "gpu_cxx.cuh"
+
+static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu) {
+    __shared__ gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
+    gpu_cxx::Parser parser{ts, symbols};
+    if (parser.lower()) return;
+    tu->error_code = -1;
+    if (parser.pos < ts.total_tokens && ts.d_kind[parser.pos] != TK_EOF) {
+        uint32_t len = ts.d_len[parser.pos];
+        if (len >= sizeof(tu->error_msg)) len = sizeof(tu->error_msg) - 1;
+        for (uint32_t i = 0; i < len; ++i)
+            tu->error_msg[i] = ts.d_src[ts.d_off[parser.pos] + i];
+        tu->error_msg[len] = 0;
+    } else tu->error_msg[0] = 0;
+}
 
 bool gpu_run_frontend(
     const GpuVfs& vfs,
@@ -9,7 +24,7 @@ bool gpu_run_frontend(
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id,
-    std::vector<uint32_t>* dependencies, bool preprocess_only)
+    std::vector<uint32_t>* dependencies, bool preprocess_only, bool cxx)
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
@@ -19,6 +34,17 @@ bool gpu_run_frontend(
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
     run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
+    if (cxx) {
+        if (num_tus != 1) return false;
+        k_cxx_lower<<<1,1>>>(ts, d_tus);
+        TuDesc result;
+        CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
+        if (result.error_code) {
+            fprintf(stderr, "gpucc: AArch64: unsupported C++17 syntax near '%s'\n",
+                    result.error_msg[0] ? result.error_msg : "end of input");
+            return false;
+        }
+    }
     run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
     prof.total_tokens = ts.total_tokens;
     if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }

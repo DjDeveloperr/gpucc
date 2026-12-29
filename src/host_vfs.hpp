@@ -1705,7 +1705,8 @@ struct HostVfsBuilder {
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr,
-        const std::vector<std::string>& macro_maps = {})
+        const std::vector<std::string>& macro_maps = {},
+        bool cxx = false)
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1745,7 +1746,8 @@ struct HostVfsBuilder {
         if (!(compile_flags & CF_AARCH64))
             pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         if (compile_flags & CF_STRICT_ANSI) pd += "#define __STRICT_ANSI__ 1\n";
-        if (compile_flags & CF_C17) pd += "#define __STDC_VERSION__ 201710L\n";
+        if (cxx) pd += "#define __cplusplus 201703L\n";
+        else if (compile_flags & CF_C17) pd += "#define __STDC_VERSION__ 201710L\n";
         else pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
         pd +=
             "#define __GPUCC__ 1\n";

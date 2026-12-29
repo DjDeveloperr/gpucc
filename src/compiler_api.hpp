@@ -160,7 +160,8 @@ bool gpu_run_frontend(
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id = nullptr,
-    std::vector<uint32_t>* dependencies = nullptr, bool preprocess_only = false);
+    std::vector<uint32_t>* dependencies = nullptr, bool preprocess_only = false,
+    bool cxx = false);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,

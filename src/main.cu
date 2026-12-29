@@ -72,6 +72,7 @@ struct CliOpts {
     A64Warnings warnings{};
     bool nostdinc = false;
     bool is_c11 = false;
+    bool cxx = false;
     bool show_help = false;
     uint64_t compile_flags = CF_NONE;
 };
@@ -134,6 +135,7 @@ static void print_usage(FILE* fp) {
         "\n"
         "Advanced & daemon options:\n"
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
+        "  -x c|c++|none           Input language (ARM64 C++17 subset, one input)\n"
         "  --elf-layout=llvm|gnu  Experimental AArch64 ELF layout for small objects\n"
         "  --elf-ident=<text>     Set .comment in an explicit ELF layout (default gpucc)\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
@@ -459,7 +461,18 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                        ignored_option=1ull<<61, ignored_optimization=1ull<<60;
     constexpr uint64_t driver_errors=unknown_warning | unused_argument | ignored_option | ignored_optimization;
     std::string unknown_warn, unused_arg, ignored_opt, ignored_optimize;
-    bool tune_x3 = false, dwarf = false, force_c = false;
+    bool tune_x3 = false, dwarf = false;
+    std::string language = "none";
+    bool cxx_std = false, lifetime_dse = false;
+    auto add_input = [&](const std::string& path) {
+        opt.inputs.push_back(path);
+        if (language == "c++" || (language == "none" &&
+            (has_suffix(path, ".cc") || has_suffix(path, ".cpp") ||
+             has_suffix(path, ".cxx") || has_suffix(path, ".C"))))
+            opt.cxx = true;
+        else if (language == "none" && has_suffix(path, ".S")) opt.data_asm = true;
+        else if (language == "none" && has_suffix(path, ".s")) unsupported_arm = path;
+    };
     bool stack_strong = false, sysreg = false, sp_el0 = false;
     long guard_offset = -1;
     for (int i = 1; i < argc; i++) {
@@ -575,6 +588,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("--warning-suppression-mappings=",0)==0) {
             if (!load_warning_rules(a.substr(a.find('=')+1),opt.warning_rules)) return false;
         }
+        // Virtual methods cannot occur in the supported C++ subset.
+        else if (a == "-Wno-non-virtual-dtor") {}
         else if (parse_a64_warning(a,opt.warnings,named_warnings,warning_subgroups)) {}
         else if (a.rfind("-Wframe-larger-than",0)==0) unsupported_arm = a;
         else if (a == "-Wno-error") {
@@ -697,6 +712,14 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             unsupported_arm = a;
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
+        // This subset has no constructors or destructors and never eliminates
+        // stores based on object lifetime.
+        else if (a == "-flifetime-dse=1") lifetime_dse = true;
+        else if (a == "-std=c++17" || a == "-std=gnu++17") {
+            cxx_std = true;
+            opt.compile_flags &= ~CF_STRICT_ANSI;
+            if (a == "-std=c++17") opt.compile_flags |= CF_STRICT_ANSI;
+        }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") {
             opt.is_c11 = true;
             opt.compile_flags &= ~(CF_C17 | CF_STRICT_ANSI);
@@ -709,10 +732,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             if (a == "-pthread") opt.defines.emplace_back("_REENTRANT=1");
             opt.link_flags.push_back(a);
         }
-        else if (a == "-x" && i + 1 < argc) {
-            std::string lang = argv[++i];
-            force_c = lang == "c";
-            if (lang != "c" && lang != "none") unsupported_arm = "-x " + lang;
+        else if (a.rfind("-x", 0) == 0) {
+            language = a.size() > 2 ? a.substr(2) : (i + 1 < argc ? argv[++i] : "");
+            if (language != "c" && language != "c++" && language != "none")
+                unsupported_arm = "-x " + language;
         }
         else if (a == "-MD" || a == "-MMD") { opt.deps = true; opt.dep_system = a == "-MD"; }
         else if (a == "-MP") opt.dep_phony = true;
@@ -733,7 +756,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             std::string line;
             while (std::getline(ifs, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
-                if (!line.empty()) opt.inputs.push_back(line);
+                if (!line.empty()) add_input(line);
             }
         } else if (a[0] == '-') {
             if (a.rfind("-W",0)==0) unknown_warn = a;
@@ -749,9 +772,18 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
             opt.link_inputs.push_back(a);
         } else {
-            opt.inputs.push_back(a);
+            add_input(a);
         }
     }
+    if (opt.cxx && (!(opt.compile_flags & CF_AARCH64) || opt.inputs.size() != 1 || opt.is_c11)) {
+        fprintf(stderr, "gpucc: C++ requires one AArch64 input and a C++17 dialect\n");
+        return false;
+    }
+    if (!opt.cxx && (cxx_std || lifetime_dse)) {
+        fprintf(stderr, "gpucc: C++ option requires a C++ input\n");
+        return false;
+    }
+    if (!(opt.compile_flags & CF_AARCH64)) opt.data_asm = false;
     if (opt.compile_flags & CF_AARCH64) {
         if (opt.preprocess_only || opt.compile_only) {
             if (!opt.link_inputs.empty()) unused_arg=opt.link_inputs.front();
@@ -803,11 +835,6 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         if (unsupported_blanket_error) unsupported_arm = "-Werror";
         if (lto || fat_lto) unsupported_arm = lto ? "-flto" : "-ffat-lto-objects";
-        for (const auto& path : opt.inputs)
-            if (has_suffix(path, ".cc") || has_suffix(path, ".cpp") || has_suffix(path, ".cxx") ||
-                has_suffix(path, ".C") || has_suffix(path, ".s"))
-                unsupported_arm = path;
-            else if (!force_c && has_suffix(path, ".S")) opt.data_asm = true;
         if (opt.data_asm) {
             if (opt.inputs.size()!=1 || (!opt.compile_only && !opt.preprocess_only) ||
                 opt.layout.kind==2 || dwarf || explicit_addrsig)
@@ -1138,6 +1165,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.append(cwd); env_key.push_back('\0');
         env_key.append(std::to_string(opt.compile_flags)); env_key.push_back('\0');
         env_key.push_back(opt.is_c11 ? '1' : '0');
+        env_key.push_back(opt.cxx ? '1' : '0');
         env_key.push_back(opt.nostdinc ? '1' : '0');
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
@@ -1183,7 +1211,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps);
+            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps, opt.cxx);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -1496,7 +1524,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             ? ((opt.warnings.errors & AW_UNKNOWN_PRAGMA) ? 2 : 1) : 0;
         bool check_pch = vfs.strict_pp && (opt.warnings.enabled & AW_INVALID_PCH);
         bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id,
-                                            (opt.deps || check_pch) ? &dependencies : nullptr, opt.preprocess_only || opt.data_asm);
+                                            (opt.deps || check_pch) ? &dependencies : nullptr,
+                                            opt.preprocess_only || opt.data_asm, opt.cxx);
         if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }
