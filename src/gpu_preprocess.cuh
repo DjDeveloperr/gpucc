@@ -12318,7 +12318,8 @@ inline bool run_gpu_preprocessor(
     double& out_ms,
     bool save_as_pchs = false,
     const int8_t* d_tu_pch_id = nullptr,
-    std::vector<uint32_t>* dependencies = nullptr)
+    std::vector<uint32_t>* dependencies = nullptr,
+    uint32_t source_tail = 0)
 {
     GpuPpCache& C = g_pp_cache;
     C.init_events();
@@ -12839,9 +12840,11 @@ inline bool run_gpu_preprocessor(
     uint32_t total_pp_bytes = 0;
     CUDA_CHECK(cudaMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
 
-    if (total_pp_bytes + 64u > ts.src_cap) {
+    if (uint64_t(total_pp_bytes) + source_tail + 64u > ts.src_cap) {
+        uint64_t capacity = uint64_t(total_pp_bytes) + (total_pp_bytes >> 3) + 65536u + source_tail;
+        if (capacity > UINT32_MAX) return false;
         if (ts.d_src) cudaFree(ts.d_src);
-        ts.src_cap = total_pp_bytes + (total_pp_bytes >> 3) + 65536u;
+        ts.src_cap = uint32_t(capacity);
         CUDA_CHECK(cudaMalloc(&ts.d_src, ts.src_cap));
     }
     ts.src_size = total_pp_bytes;

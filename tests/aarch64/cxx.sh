@@ -1,5 +1,5 @@
 #!/bin/bash
-# Compile both sides of the C ABI boundary with gpucc.
+# Check device-generated C wrappers and C++ linkage across translation units.
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -63,6 +63,31 @@ timeout 15 qemu-aarch64-static "$tmp/check"
 "${cc[@]}" -std=c++17 -E -P "$tmp/wrapper.cpp" -o "$tmp/preprocessed"
 grep -Eq 'extern[[:space:]]*"C"' "$tmp/preprocessed"
 
+cat >"$tmp/callee.cc" <<'SRC'
+typedef unsigned long long Word;
+int combine(const Word, signed char, char);
+int combine(Word a, signed char b, char c) { return a + b + c; }
+int seed() { return 8; }
+SRC
+cat >"$tmp/calls.cpp" <<'SRC'
+int combine(unsigned long long, signed char, char);
+int seed(void);
+extern "C" int dispatch(int x) { return combine(seed(), x, 3); }
+int main() { return dispatch(4) != 15; }
+SRC
+for unit in callee.cc calls.cpp; do
+    "${cc[@]}" -std=c++17 -c "$tmp/$unit" -o "$tmp/$unit.o"
+    aarch64-linux-gnu-nm "$tmp/$unit.o" >"$tmp/$unit.nm"
+done
+for name in _Z7combineyac _Z4seedv; do
+    grep -Eq " T $name$" "$tmp/callee.cc.nm"
+    grep -Eq " U $name$" "$tmp/calls.cpp.nm"
+done
+grep -Eq ' T main$' "$tmp/calls.cpp.nm"
+grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
+aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
+timeout 15 qemu-aarch64-static "$tmp/calls"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64
@@ -90,7 +115,14 @@ reject() {
     grep -q 'unsupported C++17 syntax' "$tmp/err"
     test ! -e "$tmp/bad.o"
 }
-reject 'int needs_mangling() { return 1; }'
+reject 'int f(long); int f(long long);'
+reject 'int f(char); int f(unsigned char);'
+reject 'int f(int); long f(int);'
+reject 'int f(); extern "C" int f();'
+reject 'int f(int *);'
+reject 'int f(int, ...);'
+reject 'int f(int); int g() { return f(); }'
+reject 'int f(int); int g() { return f(1, 2); }'
 reject 'extern "C++" int other();'
 reject 'extern "C" { int f();'
 reject 'extern "C" int f(int); int f(double x) { return 1; }'

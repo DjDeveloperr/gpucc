@@ -28,7 +28,8 @@ bool gpu_run_frontend(
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
-    if (!run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id, dependencies)) return false;
+    if (!run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id,
+                              dependencies, cxx && !preprocess_only ? gpu_cxx::source_tail : 0)) return false;
     prof.total_pp_bytes = ts.src_size;
     if (preprocess_only) return true;
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
