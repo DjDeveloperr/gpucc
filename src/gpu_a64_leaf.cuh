@@ -169,7 +169,7 @@ struct A64Leaf {
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                        const IrOp* ops, unsigned n) {
-        if ((env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_GNU | CF_A64_COFF))) {
+        if ((env.compile_flags & (CF_KERNEL_MODEL | CF_A64_COFF)) && !(env.compile_flags & CF_A64_GNU)) {
             if (unsigned word=a64_zero_return::select(env,ft,ops,n)) {
                 code[count++]=word;
                 return true;

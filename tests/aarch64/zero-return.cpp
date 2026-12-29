@@ -54,4 +54,22 @@ int main() {
     ops[5].imm=0;
     ops[7].r1=CC_E;
     assert(!word());
+    f.base=TID_I32;
+    f.members_count=1;
+    params[0].type_id=TID_I32;
+    ops[3]={IR_MOV_MR32,RBP,RDI};
+    ops[3].imm=-8;
+    ops[4]={IR_NOP};
+    ops[5].imm=7;
+    ops[7].r1=CC_NE;
+    assert(!word()); // conversion cannot be ignored for nonzero values
+    ops[6]=ops[7]={IR_NOP};
+    assert(word()==0x528000e0);
+    ops[5].imm=65535;
+    assert(word()==0x529fffe0);
+    ops[5].imm=65536;
+    assert(!word());
+    ops[5].imm=7;
+    ops[3].imm=-4;
+    assert(!word());
 }
