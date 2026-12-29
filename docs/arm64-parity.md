@@ -300,17 +300,22 @@ This check is separate from the ABI tests because results depend on the
 installed compiler and assembler versions. It intentionally fails on a
 single changed byte.
 
-Use the same runner with a broader Linux capture for CRC and compression
+Use the same runner with a broader Linux capture for FDT, CRC and compression
 checks. Each suite selects its required objects by full kernel output
 path. Other entries in the report can include unsupported languages.
 Missing or duplicate required objects fail the check.
 
 ```sh
+python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite fdt
 python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite crc
 python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite zlib
 python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite lzo
 python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite lz4
 ```
+
+The FDT suite links the eight flattened device tree objects. It compares
+128 trees with different property lengths, including node insertion and
+deletion, in-place replacement, packing and invalid header diagnostics.
 
 The CRC suite covers crc7, crc8, crc16 and crc-itu-t, including all
 256 CRC8 polynomials in both bit orders. The zlib suite links deflate,

@@ -120,12 +120,12 @@ class ParityTest(TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 select([dict(rows[0], **change), *rows[1:]])
 
-        for suite in ('crc', 'zlib', 'lzo', 'lz4'):
+        for suite in ('crc', 'zlib', 'lzo', 'lz4', 'fdt'):
             files = linux_math.SUITES[suite]
-            subset = [dict(r, output=path) for r, path in zip(rows[1:], files)]
-            other = dict(rows[0], status='unsupported-language')
+            subset = [dict(r, output=path) for r, path in zip(rows, files)]
+            other = dict(rows[0], id=len(files), status='unsupported-language')
             self.assertEqual([len(side) for side in select([*subset, other], suite)], [len(files)] * 2)
-            for change in (dict(output=files[1]), dict(mode='preprocessed'), dict(id=0),
+            for change in (dict(output=files[1]), dict(mode='preprocessed'), dict(id=1),
                            dict(status='rejected'), dict(candidate_sha256='stale')):
                 with self.subTest(suite=suite, change=change), self.assertRaises(ValueError):
                     select([other, dict(subset[0], **change), *subset[1:]], suite)

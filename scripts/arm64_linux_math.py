@@ -13,6 +13,8 @@ MEMBERS = ('div64', 'gcd', 'lcm', 'int_log', 'int_pow', 'int_sqrt', 'reciprocal_
 
 SUITES = {
     'math': [f'lib/math/{m}.o' for m in MEMBERS],
+    'fdt': [f'lib/fdt{suffix}.o' for suffix in
+            ('', '_addresses', '_empty_tree', '_ro', '_rw', '_strerror', '_sw', '_wip')],
     'crc': [f'lib/crc/{m}.o' for m in ('crc7', 'crc8', 'crc16', 'crc-itu-t')],
     'lzo': [f'lib/lzo/{m}.o' for m in ('lzo1x_compress', 'lzo1x_compress_safe', 'lzo1x_decompress_safe')],
     'lz4': ['lib/lz4/lz4_compress.o', 'lib/lz4/lz4_decompress.o'],
@@ -28,7 +30,7 @@ def objects(capture, report, candidates, suite='math'):
         raise ValueError('invalid archive member indices')
     required = SUITES[suite]
     if suite != 'math':
-        # The compression capture can include other libraries and assembly.
+        # Captures can include other libraries and assembly.
         rows = [r for r in rows if r['output'] in required]
     if sorted(r['output'] for r in rows) != sorted(required):
         raise ValueError(f'expected one of each required {suite} object')
@@ -78,6 +80,7 @@ def run(refs, candidates, work, suite='math'):
     if result.returncode or output != 'LIB_OK':
         raise SystemExit(f'EL1 {suite} check failed ({result.returncode}): {output}')
     cases = {'math': '65,536 input pairs across eight objects',
+             'fdt': '128 device tree round trips across eight objects',
              'crc': '512 CRC8 tables and 16,384 inputs across four checksum functions',
              'lzo': '168 LZO and LZO-RLE compression and decompression cases',
              'lz4': '168 LZ4 compression and decompression cases',
