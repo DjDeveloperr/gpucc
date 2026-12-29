@@ -803,6 +803,7 @@ if grep -Eq 'ldaxr|stlxr' "$tmp/lse.s"; then exit 1; fi
 aarch64-linux-gnu-readelf -WS "$tmp/lse.o" | grep -E ' \.text +PROGBITS .* 32$'
 aarch64-linux-gnu-gcc -static -O2 -pthread tests/aarch64/rmw-check.c "$tmp/lse.o" -o "$tmp/lse"
 timeout 30 qemu-aarch64-static -cpu max "$tmp/lse"
+tests/aarch64/atomic-order.sh
 "${target[@]}" -O2 -march=armv8.2-a -falign-functions=16 -mtune=cortex-x3 \
     -c tests/aarch64/crc32.c -o "$tmp/crc32.o"
 aarch64-linux-gnu-readelf -WS "$tmp/crc32.o" | grep -E ' \.text +PROGBITS .* 16$'

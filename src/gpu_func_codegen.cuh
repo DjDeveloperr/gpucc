@@ -504,6 +504,7 @@ struct FuncCompilerT {
             lv.type_id      = tid;
             lv.rbp_off      = rbp_off;
             lv.kind         = kind;
+            if (kind==0 && known_kind==1 && env->types[tid].is_atomic) known_kind=0;
             lv.known_kind   = known_kind;
             if (known_kind == 1) register_const_local(idx);
             if (kind == 0 && known_kind == 4 && known_sym_id >= 0) has_any_cleanup = true;
@@ -622,6 +623,7 @@ struct FuncCompilerT {
             if (k1 == TK_ARROW || k1 == TK_DOT || k1 == TK_LBRACK || k1 == TK_COLON ||
                 k1 == TK_INC || k1 == TK_DEC || (k1 >= TK_ASSIGN && k1 <= TK_OR_ASSIGN)) return false;
             if (k1 == TK_LPAREN) {
+                if ((env->compile_flags & CF_AARCH64) && cur.tok_val()==decl_fnv1a_cstr("_Atomic")) return true;
                 uint8_t k2 = cur.kind(2);
                 if (k2 != TK_STAR && k2 != TK_LPAREN && k2 != TK_ATTRIBUTE &&
                     !(k2 == TK_IDENT && cur.kind(3) == TK_RPAREN)) return false;
@@ -1686,7 +1688,31 @@ struct FuncCompilerT {
                 break;
         }
     }
+#ifdef GPUCC_ARCH_D_ONLY
+    __device__ static bool a64_atomic_scalar(const TypeRec& t) {
+        return (ty_is_int(t) || t.kind==TY_PTR) && (t.size==1 || t.size==2 || t.size==4 || t.size==8);
+    }
+
+    // Direct lvalue conversions and assignments to _Atomic objects are seq_cst.
+    __device__ __noinline__ void emit_atomic_access(uint32_t tid, bool store, uint8_t base, int32_t disp) {
+        const TypeRec& t=env->types[tid];
+        if (!a64_atomic_scalar(t)) {
+            err_code=-102;
+            return;
+        }
+        uint8_t addr=store ? RCX : RAX;
+        if (base!=addr || disp) a.lea(addr,base,disp,t.size);
+        a.asm_barrier();
+        a.a64_atomic(store,t.size,false);
+        a.asm_barrier();
+        if (!store && !t.is_unsigned && t.kind!=TY_PTR) emit_cast(TID_U64,tid);
+    }
+#endif
+
     __device__ __forceinline__ void emit_load(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+#ifdef GPUCC_ARCH_D_ONLY
+        if (env->types[tid].is_atomic) return emit_atomic_access(tid,false,base_reg,disp);
+#endif
         uint8_t tk = env->types[tid].kind;
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_rm64(RAX, base_reg, disp); return; }
         if (tk == TY_I32) { if (seg) a.set_next_seg(seg); a.movsxd_rm(RAX, base_reg, disp); return; }
@@ -1729,6 +1755,9 @@ struct FuncCompilerT {
         }
     }
     __device__ __forceinline__ void emit_store(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
+#ifdef GPUCC_ARCH_D_ONLY
+        if (env->types[tid].is_atomic) return emit_atomic_access(tid,true,base_reg,disp);
+#endif
         uint8_t tk = env->types[tid].kind;
         if (tk == TY_I64 || tk == TY_U64 || tk == TY_PTR) { if (seg) a.set_next_seg(seg); a.mov_mr64(base_reg, disp, RAX); return; }
         if (tk == TY_I32 || tk == TY_U32) { if (seg) a.set_next_seg(seg); a.mov_mr32(base_reg, disp, RAX); return; }
@@ -3386,14 +3415,98 @@ struct FuncCompilerT {
         return {result,false,0,0};
     }
 
+    // Preserve the operand in RAX while evaluating dynamic order expressions.
+    // Recognize both the GNU integer macros and C11 memory_order enumerators.
+    __device__ __noinline__ unsigned gen_a64_order(int depth, uint8_t end=TK_RPAREN) {
+        int64_t value;
+        if (cur.kind()==TK_INT && cur.kind(1)==end) {
+            value=cur.tok_val();
+            ++cur.pos;
+        } else {
+            uint32_t start=a.pos;
+            a.push(RAX);
+            ExprVal order=gen_assign(depth+1);
+            if (!ty_is_int(env->types[order.type_id])) err_code=-102;
+            // Only discard the save and a single immediate move. Keep any
+            // side effects, even if the expression ends in a constant.
+            if (!a.try_get_single_imm(start+1,value)) {
+                a.pop(RAX);
+                return A64Rmw::SeqCst;
+            }
+            a.pos=start;
+        }
+        if (value<0 || value>A64Rmw::SeqCst) err_code=-102;
+        return unsigned(value);
+    }
+
+    __device__ __noinline__ ExprVal emit_a64_rmw(unsigned tid, A64Rmw::Op op, unsigned flags) {
+        if (env->compile_flags & CF_A64_V82) flags |= A64Rmw::Lse;
+        a.asm_barrier();
+        a.a64_rmw(op,env->types[tid].size,flags);
+        a.asm_barrier();
+        if (op==A64Rmw::Compare || op==A64Rmw::CasBool)
+            return {TID_BOOL,false,0,0};
+        emit_cast(TID_U64,tid);
+        return {tid,false,0,0};
+    }
+
+    // For ++/-- the address arrives in RAX. For compound assignments
+    // the caller already pushed the address before evaluating the RHS.
+    __device__ __noinline__ ExprVal emit_atomic_update(unsigned tid, uint8_t token, bool post=false) {
+        const TypeRec& t=env->types[tid];
+        A64Rmw::Op op=A64Rmw::None;
+        switch (token) {
+            case TK_INC: case TK_ADD_ASSIGN: op=A64Rmw::Add; break;
+            case TK_DEC: case TK_SUB_ASSIGN: op=A64Rmw::Sub; break;
+            case TK_AND_ASSIGN: op=A64Rmw::And; break;
+            case TK_OR_ASSIGN: op=A64Rmw::Or; break;
+            case TK_XOR_ASSIGN: op=A64Rmw::Xor; break;
+        }
+        if (token==TK_INC || token==TK_DEC) {
+            a.mov_rr64(RCX,RAX);
+            a.mov_ri64(RAX,1);
+        } else a.pop(RCX);
+        if (!op || !a64_atomic_scalar(t) || t.kind==TY_PTR || t.kind==TY_BOOL) {
+            err_code=-102;
+            return {TID_VOID,false,0,0};
+        }
+        unsigned flags=A64Rmw::ordering(A64Rmw::SeqCst);
+        if (!post) flags|=A64Rmw::ReturnNew;
+        return emit_a64_rmw(tid,op,flags);
+    }
+
+    // GNU flag builtins always operate on the first byte, even for void*.
+    __device__ __noinline__ ExprVal gen_a64_flag(bool clear, int depth) {
+        cur.pos+=2;
+        ExprVal ptr=gen_assign(depth+1);
+        if (env->types[ty_decay(*env,ptr.type_id)].kind!=TY_PTR || !cur.match(TK_COMMA)) {
+            err_code=-102;
+            return {TID_VOID,false,0,0};
+        }
+        unsigned order=gen_a64_order(depth);
+        if (!cur.match(TK_RPAREN)) err_code=-102;
+        a.mov_rr64(RCX,RAX);
+        a.mov_ri64(RAX,clear ? 0 : 1);
+        if (!clear) return emit_a64_rmw(TID_BOOL,A64Rmw::Swap,A64Rmw::ordering(order));
+        if (order!=A64Rmw::Relaxed && order!=A64Rmw::Release && order!=A64Rmw::SeqCst)
+            err_code=-102;
+        a.asm_barrier();
+        a.a64_atomic(true,1,order==A64Rmw::Relaxed);
+        a.asm_barrier();
+        return {TID_VOID,false,0,0};
+    }
+
     __device__ __noinline__ ExprVal gen_a64_rmw(A64Rmw rmw, int depth) {
         cur.pos += 2;
         ExprVal ptr = gen_assign(depth+1);
         unsigned pt = ty_decay(*env,ptr.type_id);
         unsigned tid = env->types[pt].kind==TY_PTR ? env->types[pt].base : TID_VOID;
         const TypeRec& t = env->types[tid];
-        if ((!ty_is_int(t) && t.kind!=TY_PTR) || (t.kind==TY_BOOL && rmw.op<A64Rmw::Swap) ||
-            (t.size!=1 && t.size!=2 && t.size!=4 && t.size!=8) || !cur.match(TK_COMMA)) {
+        // The GNU pointer operations use byte offsets. C11 atomic pointer
+        // arithmetic would need element scaling before using those operations.
+        bool arithmetic = rmw.op<A64Rmw::Swap;
+        if (!a64_atomic_scalar(t) || (arithmetic && (t.kind==TY_BOOL || (t.is_atomic && t.kind==TY_PTR))) ||
+            !cur.match(TK_COMMA)) {
             err_code = -102;
             return {TID_VOID,false,0,0};
         }
@@ -3413,35 +3526,27 @@ struct FuncCompilerT {
         // Runtime orders use acquire/release. A strong CAS is also a
         // conforming implementation of a weak request. Evaluate every
         // argument once, including the weak flag and failure order.
-        unsigned order = 5;
+        unsigned order = rmw.op==A64Rmw::Swap ? A64Rmw::Acquire : A64Rmw::SeqCst;
+        unsigned failure = A64Rmw::Relaxed;
         if (!rmw.legacy) {
             if (!cur.match(TK_COMMA)) err_code = -102;
-            if (rmw.op!=A64Rmw::Compare && cur.kind()==TK_INT && cur.kind(1)==TK_RPAREN) {
-                if (cur.tok_val()<=5) order = cur.tok_val();
-                ++cur.pos;
-            } else {
+            if (rmw.op==A64Rmw::Compare) {
                 a.push(RAX);
-                gen_assign(depth+1);
-                if (rmw.op==A64Rmw::Compare) {
-                    if (!cur.match(TK_COMMA)) err_code = -102;
-                    gen_assign(depth+1);
-                    if (!cur.match(TK_COMMA)) err_code = -102;
-                    gen_assign(depth+1);
-                }
+                gen_assign(depth+1); // weak
+                if (!cur.match(TK_COMMA)) err_code = -102;
+                order=gen_a64_order(depth,TK_COMMA);
+                if (!cur.match(TK_COMMA)) err_code = -102;
+                failure=gen_a64_order(depth);
+                if (failure==A64Rmw::Release || failure==A64Rmw::AcqRel) err_code=-102;
                 a.pop(RAX);
-            }
+            } else order=gen_a64_order(depth);
         }
         if (!cur.match(TK_RPAREN)) err_code = -102;
         if (rmw.op>=A64Rmw::CasVal) a.pop(R10);
         a.pop(RCX);
-        unsigned flags = (order && order!=3 ? 1 : 0) | (order>=3 ? 2 : 0) | (rmw.after ? 4 : 0);
-        a.asm_barrier();
-        a.a64_rmw(rmw.op,t.size,flags | ((env->compile_flags & CF_A64_V82) ? 8 : 0));
-        a.asm_barrier();
-        if (rmw.op==A64Rmw::Compare || rmw.op==A64Rmw::CasBool)
-            return {TID_BOOL,false,0,0};
-        emit_cast(TID_U64,tid);
-        return {tid,false,0,0};
+        unsigned flags = A64Rmw::ordering(order,failure);
+        if (rmw.after) flags |= A64Rmw::ReturnNew;
+        return emit_a64_rmw(tid,rmw.op,flags);
     }
 #endif
 
@@ -3502,19 +3607,20 @@ struct FuncCompilerT {
                 if (nl>=13 && nm[0]=='_' && nm[1]=='_' && (nm[2]=='a' || nm[2]=='s')) {
                     auto rmw = A64Rmw::find(h);
                     if (rmw.op) return gen_a64_rmw(rmw,depth);
+                    if (h==decl_fnv1a_cstr("__atomic_test_and_set")) return gen_a64_flag(false,depth);
+                    if (h==decl_fnv1a_cstr("__atomic_clear")) return gen_a64_flag(true,depth);
                     if (h==decl_fnv1a_cstr("__sync_synchronize") ||
                         h==decl_fnv1a_cstr("__atomic_thread_fence") ||
                         h==decl_fnv1a_cstr("__atomic_signal_fence")) {
                         cur.pos+=2;
-                        bool hardware = h!=decl_fnv1a_cstr("__atomic_signal_fence");
-                        if (h!=decl_fnv1a_cstr("__sync_synchronize")) {
-                            if (cur.kind()==TK_INT && !cur.tok_val() && cur.kind(1)==TK_RPAREN)
-                                hardware=false;
-                            gen_assign(depth+1);
-                        }
+                        unsigned order = h==decl_fnv1a_cstr("__sync_synchronize")
+                            ? A64Rmw::SeqCst : gen_a64_order(depth);
                         if (!cur.match(TK_RPAREN)) err_code=-102;
-                        a.asm_barrier();
-                        if (hardware) a.a64_system(0xd5033bbf); // dmb ish
+                        if (order!=A64Rmw::Relaxed) {
+                            a.asm_barrier();
+                            if (h!=decl_fnv1a_cstr("__atomic_signal_fence"))
+                                a.a64_system(order<=A64Rmw::Acquire ? 0xd50339bf : 0xd5033bbf); // dmb ishld / ish
+                        }
                         return {TID_VOID,false,0,0};
                     }
                 }
@@ -3681,7 +3787,7 @@ struct FuncCompilerT {
                 uint32_t pt = ty_decay(*env, ptr.type_id);
                 uint32_t tid = env->types[pt].kind == TY_PTR ? env->types[pt].base : TID_VOID;
                 const TypeRec& t = env->types[tid];
-                if ((!ty_is_int(t) && t.kind != TY_PTR) || !t.size || t.size > 8 || !cur.match(TK_COMMA)) {
+                if (!a64_atomic_scalar(t) || !cur.match(TK_COMMA)) {
                     err_code = -102;
                     return {TID_VOID, false, 0, 0};
                 }
@@ -3691,19 +3797,13 @@ struct FuncCompilerT {
                     emit_cast(ty_decay(*env, v.type_id), tid);
                     if (!cur.match(TK_COMMA)) err_code = -102;
                 }
-                // A nonconstant order is evaluated for side effects and upgraded
-                // to seq_cst. AArch64 RCsc acquire/release also implement seq_cst.
-                bool relaxed = cur.kind() == TK_INT && !cur.tok_val() && cur.kind(1) == TK_RPAREN;
-                if (cur.kind() == TK_INT && cur.kind(1) == TK_RPAREN) cur.pos++;
-                else {
-                    a.push(RAX);
-                    gen_assign(depth + 1);
-                    a.pop(RAX);
-                }
+                unsigned order=gen_a64_order(depth);
+                if (order==A64Rmw::AcqRel || (store ? order==A64Rmw::Consume || order==A64Rmw::Acquire
+                                                    : order==A64Rmw::Release)) err_code=-102;
                 if (!cur.match(TK_RPAREN)) err_code = -102;
                 a.asm_barrier();
                 if (store) a.pop(RCX);
-                a.a64_atomic(store, t.size, relaxed);
+                a.a64_atomic(store, t.size, order==A64Rmw::Relaxed);
                 if (!store && !t.is_unsigned && t.kind != TY_PTR) emit_cast(TID_U64, tid);
                 a.asm_barrier();
                 return {store ? TID_VOID : tid, false, 0, 0};
@@ -4587,7 +4687,7 @@ struct FuncCompilerT {
             if (li >= 0 && sc->locals[li].kind == 0) {
                 uint32_t ltid = sc->locals[li].type_id;
                 const TypeRec& lt = env->types[ltid];
-                if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
+                if (!lt.is_atomic && !ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                     lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
                     if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                     bool is_inc = (cur.kind(1) == TK_INC);
@@ -4733,6 +4833,10 @@ struct FuncCompilerT {
                     lv = gen_addr(depth + 1);
                 }
                 cur.pos++; // consume ++/--
+#ifdef GPUCC_ARCH_D_ONLY
+                if (env->types[lv.type_id].is_atomic)
+                    return emit_atomic_update(lv.type_id,k,true);
+#endif
                 if (a64_wide_int(*env,env->types[lv.type_id])) {
                     emit_wide_step(lv.type_id,is_inc,true);
                     v={lv.type_id,false,0,0};
@@ -4981,7 +5085,7 @@ struct FuncCompilerT {
                     if (li >= 0 && sc->locals[li].kind == 0) {
                         uint32_t ltid = sc->locals[li].type_id;
                         const TypeRec& lt = env->types[ltid];
-                        if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
+                        if (!lt.is_atomic && !ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                             lt.kind != TY_FUNC && lt.kind != TY_VOID && !ty_is_float(lt)) {
                             if (sc->locals[li].known_kind == 1) { sc->locals[li].known_kind = 0; const_memo_epoch++; }
                             int32_t slot = sc->locals[li].rbp_off;
@@ -4999,6 +5103,10 @@ struct FuncCompilerT {
             }
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
+#ifdef GPUCC_ARCH_D_ONLY
+            if (env->types[lv.type_id].is_atomic)
+                return emit_atomic_update(lv.type_id,k);
+#endif
             if (a64_wide_int(*env,env->types[lv.type_id])) {
                 emit_wide_step(lv.type_id,is_inc,false);
                 return {lv.type_id,false,0,0};
@@ -6449,7 +6557,7 @@ struct FuncCompilerT {
                 if (li >= 0 && sc->locals[li].kind == 0) {
                     uint32_t ltid = sc->locals[li].type_id;
                     const TypeRec& lt = env->types[ltid];
-                    if (!ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
+                    if (!lt.is_atomic && !ty_is_agg(lt) && lt.kind != TY_ARRAY && lt.kind != TY_VA_LIST &&
                         lt.kind != TY_FUNC && lt.kind != TY_VOID) {
                         if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                         if (sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) sc->locals[li].known_kind = 0;
@@ -6621,6 +6729,14 @@ struct FuncCompilerT {
             return {lv.type_id, false, 0, 0};
         }
 
+#ifdef GPUCC_ARCH_D_ONLY
+        if (env->types[lv.type_id].is_atomic) {
+            ExprVal rhs=gen_assign(depth+1);
+            if (!ty_is_int(env->types[rhs.type_id])) err_code=-102;
+            emit_cast(rhs.type_id,lv.type_id);
+            return emit_atomic_update(lv.type_id,op);
+        }
+#endif
         // Compound assignment: += -= *= /= %= <<= >>= &= ^= |=
         // Load current LHS value from [rsp] (addr)
         a.mov_rm64(RAX, RSP, 0);
@@ -10163,7 +10279,7 @@ struct FuncCompilerT {
             if (li >= 0 && sc->locals[li].kind == 0 && sc->locals[li].known_kind != 3 && sc->locals[li].known_kind != 4) {
                 uint32_t ltid = sc->locals[li].type_id;
                 uint8_t ltk = env->types[ltid].kind;
-                if (ltk == TY_I32 || ltk == TY_U32 || ltk == TY_I64 || ltk == TY_U64) {
+                if (!env->types[ltid].is_atomic && (ltk == TY_I32 || ltk == TY_U32 || ltk == TY_I64 || ltk == TY_U64)) {
                     if (sc->locals[li].known_kind == 1) const_memo_epoch++;
                     sc->locals[li].known_kind = 0;
                     int32_t slot = sc->locals[li].rbp_off;

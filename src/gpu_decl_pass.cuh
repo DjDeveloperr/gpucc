@@ -607,6 +607,7 @@ __device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, con
         case TK_IDENT: {
             uint64_t ih = cur.tok_val();
             if (ih == decl_fnv1a_cstr("__seg_gs") || ih == decl_fnv1a_cstr("__seg_fs")) return true;
+            if ((env.compile_flags & CF_AARCH64) && ih==decl_fnv1a_cstr("_Atomic")) return true;
             if (ltabs && ltabs->find(cur.ts->d_src, ih, cur.tok_str(), cur.tok_len()) >= 0) return true;
             uint32_t td_tid = 0;
             return tu_lookup_typedef_tid(env, cur.ts->d_src, ih, cur.tok_str(), cur.tok_len(), td_tid);
@@ -3449,6 +3450,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
     const LocalTypedefTable* ltabs, DeclAttrInfo* attr)
 {
     uint16_t fl = 0, al = 0;
+    bool atomic_type = false;
     bool has_void = false, has_bool = false, has_char = false, has_short = false;
     bool has_int = false, has_float = false, has_double = false;
     bool has_signed = false, has_unsigned = false, has_int128 = false;
@@ -3565,6 +3567,16 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             }
             case TK_IDENT: {
                 uint64_t h = __ldg(cur.vals + pos);
+                if ((env.compile_flags & CF_AARCH64) && h==decl_fnv1a_cstr("_Atomic")) {
+                    atomic_type=true;
+                    cur.pos=pos+1;
+                    if (depth<24 && cur.match(TK_LPAREN)) {
+                        custom_tid=parse_type_name(cur,env,depth+1,ltabs);
+                        cur.match(TK_RPAREN);
+                    }
+                    pos=cur.pos;
+                    continue;
+                }
                 if (h == decl_fnv1a_cstr("__seg_gs")) { fl |= SF_SEG_GS; pos++; continue; }
                 if (h == decl_fnv1a_cstr("__seg_fs")) { fl |= SF_SEG_FS; pos++; continue; }
                 // Only treat as typedef name if we haven't already seen a type specifier!
@@ -3621,6 +3633,11 @@ done_specs:
             ensure_type_complete(env, cur.ts, res_tid, cur.dscr, 0);
         }
         res_tid = tu_make_addr_space(env, res_tid, (fl & SF_SEG_GS) ? 1 : 2);
+    }
+    if (atomic_type && !env.types[res_tid].is_atomic) {
+        TypeRec tr=env.types[res_tid];
+        tr.is_atomic=1;
+        res_tid=tu_alloc_type(env,tr);
     }
     return res_tid;
 }
