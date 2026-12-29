@@ -115,6 +115,7 @@ static void print_usage(FILE* fp) {
         "  -h, --help             Show this help message\n"
         "\n"
         "Advanced & daemon options:\n"
+        "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
         "  --batch-size <N>       Max translation units per GPU wave (default: 96)\n"
         "  --daemon               Run persistent GPU compiler daemon\n"
@@ -130,8 +131,23 @@ static bool has_suffix(const std::string& s, const char* suf) {
 }
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
+    bool char_set = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
+        if (a == "-fsigned-char" || a == "-funsigned-char") char_set = true;
+        if (a == "--target" || a == "-target" || a.rfind("--target=", 0) == 0) {
+            std::string target = a.rfind("--target=", 0) == 0 ? a.substr(9) :
+                                 (++i < argc ? argv[i] : "");
+            if (target == "aarch64-linux-gnu" || target == "aarch64" || target == "arm64")
+                opt.compile_flags |= CF_AARCH64;
+            else if (target == "x86_64-linux-gnu" || target == "x86_64")
+                opt.compile_flags &= ~CF_AARCH64;
+            else {
+                fprintf(stderr, "gpucc: unsupported target '%s'\n", target.c_str());
+                return false;
+            }
+            continue;
+        }
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
@@ -153,7 +169,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
-        else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
+        else if (a == "-mno-sse" || a == "-mno-sse2" || a == "-mgeneral-regs-only") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
         else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
@@ -177,6 +193,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else {
             opt.inputs.push_back(a);
         }
+    }
+    if (opt.compile_flags & CF_AARCH64) {
+        if (opt.arch != ARCH_D_IR_PIPELINE) {
+            fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
+            return false;
+        }
+        if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     }
     return !opt.inputs.empty();
 }
@@ -394,7 +417,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+    bool enable_pch = !(opt.compile_flags & CF_AARCH64) && (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = 0u;
     if (enable_pch) {
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
@@ -605,7 +628,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         }
         ~OutdirPrecreator() { join_all(); }
     } precreator;
-    if (!opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32) {
+    if (!opt.out_dir.empty() && opt.emit_archive.empty() && out_dir_fd >= 0 && total_tus >= 32 && !(opt.compile_flags & CF_AARCH64)) {
         precreator.start(out_dir_fd, all_rel_names, opt.batch_size, num_waves);
     }
 
@@ -802,6 +825,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             this_join_ms = std::chrono::duration<double, std::milli>(twj1 - twj0).count();
             async_wait_ms += this_join_ms;
         }
+        if (obj_out.failed) {
+            writer_err = true;
+            break;
+        }
         if (do_trace) {
             double h2d_ms = std::chrono::duration<double, std::milli>(tw_s1 - tw_s0).count();
             double fe_w   = std::chrono::duration<double, std::milli>(tw_s2 - tw_s1).count();
@@ -901,15 +928,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     precreator.join_all();
     if (out_dir_fd >= 0) ::close(out_dir_fd);
     tot.host_write_ms += async_wait_ms;
-    if (writer_err) {
-        join_bg_pin();
-        return 1;
-    }
+    if (writer_err) join_bg_pin();
 
     auto wall_t1 = std::chrono::high_resolution_clock::now();
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
 
-    if (opt.profile) {
+    if (opt.profile && !writer_err) {
         double gpu_total = pch_build_ms + tot.gpu_preprocess_ms + tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms +
                            tot.gpu_struct_idx_ms + tot.gpu_decl_pass_ms + tot.gpu_func_sort_ms +
                            tot.gpu_func_parse_ir_ms + tot.gpu_ir_opt_regalloc_ms +
@@ -949,12 +973,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (daemon) {
         // Release any non-cached local PCH; keep daemon->cached_pch, vfs_snap, VRAM pools, TokenStreamSoA, pinned buffers hot!
         if (local_pch_ctx.num_pchs > 0) gpu_release_multi_pch(local_pch_ctx);
-        return 0;
+        return writer_err ? 1 : 0;
     }
 
     // Fast teardown on cold start (skips ~100-170ms of CUDA context/pool teardown & C++ static destructors!)
     if (!getenv("GPUCC_CLEAN_EXIT")) {
-        _exit(0);
+        _exit(writer_err ? 1 : 0);
     }
 
     join_bg_pin();
@@ -971,7 +995,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     gpu_arch_d_release_pool();
     gpu_frontend_release_cache();
     HostVfsBuilder::free_gpu(vfs);
-    return 0;
+    return writer_err ? 1 : 0;
 }
 
 // ============================================================
@@ -1294,7 +1318,7 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
         }
 
         std::string exe_out = opt.out_file.empty() ? "a.out" : opt.out_file;
-        std::vector<std::string> args = { "cc" };
+        std::vector<std::string> args = { (opt.compile_flags & CF_AARCH64) ? "aarch64-linux-gnu-gcc" : "cc" };
         for (const auto& o : objs) args.push_back(o);
         for (const auto& li : opt.link_inputs) args.push_back(li);
         args.push_back("-o");
@@ -1308,8 +1332,8 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 
         pid_t pid = ::fork();
         if (pid == 0) {
-            ::execvp("cc", argv_c.data());
-            perror("gpucc: failed to invoke linker (cc)");
+            ::execvp(argv_c[0], argv_c.data());
+            perror(argv_c[0]);
             _exit(127);
         } else if (pid > 0) {
             int status = 0;

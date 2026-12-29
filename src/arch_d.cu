@@ -5,6 +5,7 @@
 #define GPUCC_ARCH_D_ONLY 1
 #include "gpu_func_codegen.cuh"
 #include "gpu_ir.cuh"
+#include "gpu_aarch64.cuh"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
 #include "host_asm_emit.hpp"
@@ -4580,6 +4581,17 @@ __global__ void k_post_ir_finalize(
             if (fj.sym_id < nsyms) atomicOr((uint32_t*)&env.syms[fj.sym_id].is_referenced, 8u);
         }
     }
+    // On ARM there is no external assembler that can introduce hidden
+    // references. Omit unused declarations from system headers, so the
+    // linker does not extract unrelated objects from static archives.
+    if (env.compile_flags & CF_AARCH64) {
+        __syncthreads();
+        for (uint32_t i = tid; i < nsyms; i += blockDim.x) {
+            SymRec& s = env.syms[i];
+            if (!s.is_defined && !s.is_alias && !s.is_referenced && s.linkage == LINK_EXTERN)
+                s.linkage = LINK_LOCAL;
+        }
+    }
     if (my_asm) atomicAdd(&s_live_asm, my_asm);
     __syncthreads();
     if (tid == 0) {
@@ -5847,7 +5859,8 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemset(d_par_sched, 0, sizeof(uint32_t) * (32u + PAR_MAX_FUNCS * 2u)));
     uint32_t* d_skel_order = d_par_sched + 32u + PAR_MAX_FUNCS;
 
-    const bool enable_icf = (getenv("GPUCC_NO_ICF") == nullptr) && (num_tus > 1u) && (total_funcs > 0u);
+    const bool arm64 = (compile_flags & CF_AARCH64) != 0;
+    const bool enable_icf = !arm64 && (getenv("GPUCC_NO_ICF") == nullptr) && (num_tus > 1u) && (total_funcs > 0u);
     IcfHtEntry* d_icf_ht      = nullptr;
     uint64_t*   d_icf_keys    = nullptr;
     uint32_t*   d_icf_canon   = nullptr;
@@ -5869,8 +5882,8 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemsetAsync(d_icf_stats,   0, sizeof(uint32_t) * 4u));
     }
 
-    const bool enable_dual_lean = (getenv("GPUCC_DUAL_LEAN") != nullptr) && (total_funcs >= 256u);
-    const bool enable_lean = !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (total_funcs >= 32u);
+    const bool enable_dual_lean = !arm64 && (getenv("GPUCC_DUAL_LEAN") != nullptr) && (total_funcs >= 256u);
+    const bool enable_lean = !arm64 && !enable_dual_lean && (getenv("GPUCC_ENABLE_LEAN") != nullptr) && (total_funcs >= 32u);
     uint32_t lean_lpw = enable_dual_lean ? 4u : 1u;
     if (const char* llpw = getenv("GPUCC_LEAN_LPW")) {
         int v = atoi(llpw);
@@ -6219,6 +6232,7 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (ir_used > IR_ARENA_CAP) {
         fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, IR_ARENA_CAP);
+        if (arm64) { out.failed = true; return; }
         ir_used = IR_ARENA_CAP;
     }
     uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
@@ -6226,7 +6240,39 @@ void gpu_run_backend_arch_d(
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
 
     CUDA_CHECK(cudaEventRecord(P.ev0));
-    if (total_funcs > 0) {
+    if (total_funcs && arm64) {
+        CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
+        k_arch_d_lower_a64<<<(total_funcs+63)/64,64>>>(
+            d_jobs, total_funcs, d_envs, d_ir_arena, d_meta, d_ir_to_byte,
+            d_code_arena, d_bumps, CODE_ARENA_CAP, d_reloc_arena, RELOC_ARENA_CAP);
+        uint32_t bad;
+        CUDA_CHECK(cudaMemcpy(&bad, d_bumps + 40, sizeof(bad), cudaMemcpyDeviceToHost));
+        if (bad < total_funcs) {
+            FuncJob job{};
+            CUDA_CHECK(cudaMemcpy(&job, d_jobs + bad, sizeof(job), cudaMemcpyDeviceToHost));
+            const char* reason = job.error_code == -101 ? "unsupported aggregate, wide or variadic ABI" :
+                                 job.error_code == -102 ? "unsupported assembly or IR operation" :
+                                 job.error_code == -103 ? "unsupported multiply overflow builtin" :
+                                 job.error_code == -104 ? "invalid or out-of-range branch" :
+                                 job.error_code == -105 ? "floating point with -mgeneral-regs-only" :
+                                 "IR or output buffer error";
+            char name[96] = "?";
+            if (job.tu_id < num_tus && job.sym_id < MAX_SYMS_TU) {
+                SymRec sym{};
+                CUDA_CHECK(cudaMemcpy(&sym, h_envs[job.tu_id].syms + job.sym_id,
+                                      sizeof(sym), cudaMemcpyDeviceToHost));
+                if (sym.name_len && !(sym.name_off & 0xc0000000u)) {
+                    unsigned n = sym.name_len < sizeof(name) ? sym.name_len : sizeof(name)-1;
+                    CUDA_CHECK(cudaMemcpy(name, ts.d_src + sym.name_off, n, cudaMemcpyDeviceToHost));
+                    name[n] = 0;
+                }
+            }
+            fprintf(stderr, "gpucc: AArch64: %s in %s (TU %u, code %d)\n",
+                    reason, name, job.tu_id, job.error_code);
+            out.failed = true;
+            return;
+        }
+    } else if (total_funcs > 0) {
         k_arch_d_lower_x86<<<warp_blocks, 128>>>(
             d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
             d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
@@ -6258,6 +6304,11 @@ void gpu_run_backend_arch_d(
     uint32_t h_asm_cnts[2] = {0, 0};
     CUDA_CHECK(cudaMemcpy(h_asm_cnts, d_bumps + 20, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
 
+    if (arm64 && (h_asm_cnts[0] || h_asm_cnts[1])) {
+        fprintf(stderr, "gpucc: AArch64: unsupported assembly\n");
+        out.failed = true;
+        return;
+    }
     std::vector<TuEnv> h_envs_post;
     std::vector<uint32_t> mini_tus;
     std::vector<uint32_t> full_asm_tus;

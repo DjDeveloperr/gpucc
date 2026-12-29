@@ -61,6 +61,7 @@ enum CompileFlags : uint32_t {
     CF_NONE          = 0,
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
+    CF_AARCH64       = 1u << 3, // ELF64 little-endian Linux AAPCS64
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
 };
 

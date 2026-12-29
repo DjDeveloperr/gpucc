@@ -1706,8 +1706,12 @@ struct HostVfsBuilder {
         for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
         inc_dirs.push_back(norm_path(builtin_inc_dir));
         if (!nostdinc) {
-            inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
-            inc_dirs.push_back("/usr/include");
+            if (compile_flags & CF_AARCH64) {
+                inc_dirs.push_back("/usr/aarch64-linux-gnu/include");
+            } else {
+                inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
+                inc_dirs.push_back("/usr/include");
+            }
         }
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
@@ -1725,11 +1729,27 @@ struct HostVfsBuilder {
         pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
         pd +=
-            "#define __GPUCC__ 1\n"
+            "#define __GPUCC__ 1\n";
+        if (compile_flags & CF_AARCH64) {
+            pd += "#define __aarch64__ 1\n#define __AARCH64EL__ 1\n"
+                  "#define __ARM_ARCH 8\n#define __ARM_ARCH_ISA_A64 1\n"
+                  "#define __ARM_64BIT_STATE 1\n#define __ARM_PCS_AAPCS64 1\n"
+                  // glibc math.h declares vector entry points even for scalar C.
+                  // Preserve distinct opaque types, never define BSS objects for typedefs.
+                  "#define __Float32x4_t struct __gpucc_float32x4\n"
+                  "#define __Float64x2_t struct __gpucc_float64x2\n"
+                  "#define __SVFloat32_t struct __gpucc_svfloat32\n"
+                  "#define __SVFloat64_t struct __gpucc_svfloat64\n"
+                  "#define __SVBool_t struct __gpucc_svbool\n"
+                  "#define _Float128 long double\n";
+        } else {
+            pd +=
             "#define __x86_64__ 1\n"
             "#define __x86_64 1\n"
             "#define __amd64__ 1\n"
-            "#define __amd64 1\n"
+            "#define __amd64 1\n";
+        }
+        pd +=
             "#define __LP64__ 1\n"
             "#define _LP64 1\n"
             "#define __linux__ 1\n"
@@ -1763,7 +1783,6 @@ struct HostVfsBuilder {
             "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
             "#define __SIZE_TYPE__ unsigned long\n"
             "#define __PTRDIFF_TYPE__ long\n"
-            "#define __WCHAR_TYPE__ int\n"
             "#define __WINT_TYPE__ unsigned int\n"
             "#define __INTMAX_TYPE__ long\n"
             "#define __UINTMAX_TYPE__ unsigned long\n"
@@ -1781,6 +1800,7 @@ struct HostVfsBuilder {
             "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
+        pd += (compile_flags & CF_AARCH64) ? "#define __WCHAR_TYPE__ unsigned int\n" : "#define __WCHAR_TYPE__ int\n";
         if (compile_flags & CF_UNSIGNED_CHAR) {
             pd += "#define __CHAR_UNSIGNED__ 1\n";
         }

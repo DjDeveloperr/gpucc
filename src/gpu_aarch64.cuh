@@ -1,0 +1,315 @@
+#pragma once
+
+// Arch D's recorder uses AMD64 register names. Translate those virtual
+// registers here. x0..7 carry scalar arguments, x8 is the accumulator,
+// x9 and x12 are scratch. Keep x18 reserved for the platform.
+struct A64Emitter {
+    uint32_t* code;
+    RelocRec* rel;
+    uint32_t pos, nr;
+    bool fp_cmp, add_flags;
+    int error;
+
+    __device__ static unsigned reg(unsigned v) {
+        const uint8_t map[] = {8,3,2,19,15,29,1,0,4,5,10,11,20,21,22,23,6,7};
+        return v < 18 ? map[v] : 31;
+    }
+    __device__ void emit(uint32_t insn) {
+        if (code) code[pos] = insn;
+        ++pos;
+    }
+    __device__ void reloc(const IrOp& o, unsigned type) {
+        if (rel) rel[nr] = {pos * 4, (uint32_t)o.imm, (int32_t)o.aux,
+                            (uint8_t)type, o.r2, 0, (uint8_t)(type >> 8)};
+        ++nr;
+    }
+    __device__ void imm(unsigned d, uint64_t v) {
+        emit(0xd2800000 | ((v & 65535) << 5) | d); // movz
+        for (unsigned i=1; i<4; ++i) {
+            unsigned part = (v >> (i*16)) & 65535;
+            if (part) emit(0xf2800000 | (i<<21) | (part<<5) | d); // movk
+        }
+    }
+    __device__ void addr(unsigned d, unsigned b, int32_t disp) {
+        if (disp >= -4095 && disp <= 4095) {
+            emit((disp < 0 ? 0xd1000000 : 0x91000000) |
+                 ((disp < 0 ? -disp : disp) << 10) | b<<5 | d);
+        } else {
+            imm(12, (uint64_t)(int64_t)disp);
+            emit(0x8b0c0000 | b<<5 | d);
+        }
+    }
+    __device__ void mem(unsigned op, unsigned r, unsigned b, int32_t disp) {
+        if (disp < -256 || disp > 255) {
+            addr(9, b, disp);
+            b = 9;
+            disp = 0;
+        }
+        emit(op | ((disp & 511) << 12) | b<<5 | r);
+    }
+    // Eight-byte expression pushes use x15. Keep SP aligned and never
+    // access memory below it, even between pushes and during nested calls.
+    __device__ void sync_sp() { emit(0x927cedff); } // and sp,x15,#-16
+    __device__ unsigned cond(unsigned cc) {
+        const uint8_t map[] = {6,7,3,2,0,1,9,8,4,5,6,7,11,10,13,12};
+        if (fp_cmp) {
+            if (cc == CC_A) return 12;  // GT excludes unordered
+            if (cc == CC_AE) return 10; // GE
+            if (cc == CC_B) return 11;
+            if (cc == CC_BE) return 13;
+        }
+        if (add_flags && (cc == CC_B || cc == CC_AE)) return map[cc] ^ 1;
+        return map[cc & 15];
+    }
+    __device__ void alu(unsigned op, unsigned d, unsigned s, bool wide) {
+        // ADD SUB AND OR XOR CMP TEST
+        const uint32_t bases[] = {0x2b000000,0x6b000000,0x0a000000,0x2a000000,
+                                  0x4a000000,0x6b000000,0x6a000000};
+        emit(bases[op] | (wide ? 0x80000000u : 0) | s<<16 | d<<5 | (op>=5 ? 31 : d));
+        if (d == 15 && op < 5) sync_sp();
+        fp_cmp = false;
+        add_flags = op == 0;
+    }
+    __device__ void frame(const IrFuncMeta& fm, bool restore) {
+        int off = fm.callee_save_base;
+        for (int i=0; i<5; ++i) if (fm.used_callee_mask & (1u<<i)) {
+            mem(restore ? 0xf8400000 : 0xf8000000, 19+i, 29, off);
+            off -= 8;
+        }
+    }
+    __device__ __noinline__ void lower(const IrOp& o, const IrFuncMeta& fm, const uint32_t* offsets) {
+        unsigned k=o.op, x=o.r1, y=o.r2, d=reg(x), s=reg(y);
+        int32_t v=(int32_t)o.imm;
+        if (o.flags & 0x30) { error=-102; return; }
+        if (k>=IR_ADD_RR64 && k<=IR_TEST_RR32) {
+            alu((k-IR_ADD_RR64)%7,d,s,k<IR_ADD_RR32);
+            return;
+        }
+        if (k>=IR_ADD_RI64 && k<=IR_CMP_RI32) {
+            const uint8_t ops[] = {0,3,2,1,4,5};
+            imm(9,(uint64_t)(int64_t)v);
+            alu(ops[(k-IR_ADD_RI64)%6],d,9,k<IR_ADD_RI32);
+            return;
+        }
+        if (k>=IR_MOV_RM64 && k<=IR_MOVZX_RM16) {
+            const uint32_t ops[] = {0xf8400000,0xb8400000,0xb8800000,0x38800000,
+                                    0x38400000,0x78800000,0x78400000};
+            mem(ops[k-IR_MOV_RM64],d,s,v);
+            if (d==15) sync_sp();
+            return;
+        }
+        if (k>=IR_MOV_MR64 && k<=IR_MOV_MR8) {
+            const uint32_t ops[] = {0xf8000000,0xb8000000,0x78000000,0x38000000};
+            mem(ops[k-IR_MOV_MR64],s,d,v);
+            return;
+        }
+        if (k>=IR_MOVSX_RR8 && k<=IR_MOVSXD_RR) {
+            const uint32_t ops[] = {0x93401c00,0x53001c00,0x93403c00,0x53003c00,0x93407c00};
+            emit(ops[k-IR_MOVSX_RR8] | s<<5 | d);
+            return;
+        }
+        if (k>=IR_SHL_CL64 && k<=IR_SAR_I64) {
+            bool by_imm = k>=IR_SHL_I64;
+            if (by_imm) imm(9,y);
+            emit(((by_imm || k<IR_SHL_CL32) ? 0x9ac02000 : 0x1ac02000) |
+                 ((k-IR_SHL_CL64)%3)<<10 | (by_imm ? 9 : 3)<<16 | d<<5 | d);
+            return;
+        }
+        switch (k) {
+        case IR_NOP: case IR_ASM_BARRIER: case IR_CLABEL: break;
+        case IR_UD2: emit(0xd4200000); break; // brk #0
+        case IR_PUSH:
+            if (x==RBP) {
+                emit(0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
+                emit(0x910003ef); // mov x15,sp
+            } else {
+                addr(15,15,-8);
+                sync_sp();
+                mem(0xf8000000,d,15,0);
+            }
+            break;
+        case IR_POP:
+            emit(0xf84085e0 | d); // ldr xD,[x15],#8
+            sync_sp();
+            break;
+        case IR_PROLOGUE_SUB_RSP:
+            if (v) { addr(15,15,-v); sync_sp(); }
+            frame(fm,false);
+            break;
+        case IR_LEAVE:
+            frame(fm,true);
+            emit(0x910003bf); // mov sp,x29
+            emit(0xa8c17bfd); // ldp x29,x30,[sp],#16
+            break;
+        case IR_RET: emit(0xaa0803e0); emit(0xd65f03c0); break;
+        case IR_MOV_RR64: case IR_MOV_RR32:
+            emit((k==IR_MOV_RR64 ? 0xaa0003e0 : 0x2a0003e0) | s<<16 | d);
+            if (d==15) sync_sp();
+            break;
+        case IR_MOV_RI64: case IR_MOV_RI32:
+            imm(d,k==IR_MOV_RI64 ? o.imm : (uint32_t)o.imm);
+            break;
+        case IR_LEA: addr(d,s,v); if (d==15) sync_sp(); break;
+        case IR_LEA_RIP_RELOC: case IR_MOV_SYM_32S: case IR_MOV_RIP_GOT: {
+            bool got = k==IR_MOV_RIP_GOT;
+            reloc(o,got ? 311 : 275); // ADR_GOT_PAGE / ADR_PREL_PG_HI21
+            emit(0x90000000 | d);
+            reloc(o,got ? 312 : 277); // LD64_GOT_LO12_NC / ADD_ABS_LO12_NC
+            emit((got ? 0xf9400000 : 0x91000000) | d<<5 | d);
+            break;
+        }
+        case IR_IMUL_RR64: case IR_IMUL_RR32: case IR_IMUL_RRI64:
+            if (k==IR_IMUL_RRI64) {
+                imm(9,(uint64_t)(int64_t)v);
+                emit(0x9b097c00 | s<<5 | d);
+            } else emit((k==IR_IMUL_RR64 ? 0x9b007c00 : 0x1b007c00) | s<<16 | d<<5 | d);
+            break;
+        case IR_CQO: emit(0x937ffd02); break; // asr x2,x8,#63 (also used for widening)
+        case IR_CDQ: emit(0x131f7d02); break; // asr w2,w8,#31
+        case IR_DIV64: case IR_IDIV64: case IR_DIV32: case IR_IDIV32: {
+            unsigned sf = k==IR_DIV64 || k==IR_IDIV64 ? 0x80000000u : 0;
+            emit(sf | (k==IR_IDIV64 || k==IR_IDIV32 ? 0x1ac00c00 : 0x1ac00800) | d<<16 | 8<<5 | 9);
+            emit(sf | 0x1b00a122 | d<<16); // msub remainder,quotient,divisor,dividend
+            emit(0xaa0903e8);
+            break;
+        }
+        case IR_MUL64:
+            emit(0x9bc07d09 | d<<16); // umulh x9,x8,xD
+            emit(0x9b007d08 | d<<16);
+            emit(0xaa0903e2);
+            break;
+        case IR_NEG64: case IR_NEG32: case IR_NOT64: case IR_NOT32:
+            emit((k<=IR_NOT64 ? 0x80000000u : 0) |
+                 (k==IR_NEG64 || k==IR_NEG32 ? 0x4b0003e0 : 0x2a2003e0) | d<<16 | d);
+            break;
+        case IR_SETCC: emit(0x1a9f07e0 | (cond(x)^1)<<12 | s); break;
+        case IR_JMP: case IR_JCC: {
+            if (o.imm>=fm.ir_len) { error=-104; break; }
+            int delta = code ? int(offsets[o.imm])-int(pos) : 0;
+            int bound = k==IR_JMP ? 1<<25 : 1<<18;
+            if (delta < -bound || delta >= bound) error=-104;
+            emit(k==IR_JMP ? 0x14000000 | (delta & 0x3ffffff) :
+                             0x54000000 | (delta & 0x7ffff)<<5 | cond(x));
+            break;
+        }
+        case IR_CALL_SYM: case IR_CALL_R64:
+            if (k==IR_CALL_SYM) { reloc(o,283); emit(0x94000000); }
+            else emit(0xd63f0000 | d<<5);
+            emit(0x910003ef); // recover shadow stack from callee-preserved SP
+            emit(0xaa0003e8);
+            break;
+        case IR_REP_MOVSB: case IR_REP_STOSB:
+            emit(k==IR_REP_MOVSB ? 0xb40000a3 : 0xb4000083); // cbz x3,end
+            if (k==IR_REP_MOVSB) emit(0x38401429); // ldrb w9,[x1],#1
+            emit(k==IR_REP_MOVSB ? 0x38001409 : 0x38001408);
+            emit(0xf1000463);
+            emit(k==IR_REP_MOVSB ? 0x54ffffa1 : 0x54ffffc1);
+            break;
+        case IR_BSWAP32: case IR_BSWAP64:
+            emit((k==IR_BSWAP32 ? 0x5ac00800 : 0xdac00c00) | d<<5 | d);
+            break;
+        case IR_BSF32: case IR_BSF64: case IR_BSR32: case IR_BSR64: {
+            bool wide = k==IR_BSF64 || k==IR_BSR64;
+            unsigned base = wide ? 0xdac00000 : 0x5ac00000;
+            if (k>=IR_BSF32) {
+                emit(base | s<<5 | d); // rbit
+                emit(base | 0x1000 | d<<5 | d); // clz
+            } else {
+                emit(base | 0x1000 | s<<5 | d);
+                imm(9,wide ? 63 : 31);
+                emit(0xcb000120 | d<<16 | d);
+            }
+            break;
+        }
+        case IR_POPCNT32: case IR_POPCNT64:
+            // Integer-only loop, also usable in a kernel without SIMD.
+            emit((k==IR_POPCNT64 ? 0xaa0003e9 : 0x2a0003e9) | s<<16);
+            imm(d,0);
+            emit(0xb40000a9); // cbz x9,end
+            emit(0xd100052c); // sub x12,x9,1
+            emit(0x91000400 | d<<5 | d);
+            emit(0xea0c0129); // ands x9,x9,x12
+            emit(0x54ffffa1);
+            break;
+        case IR_MOVSD_RR: case IR_MOVSS_RR:
+            emit((k==IR_MOVSD_RR ? 0x1e604000 : 0x1e204000) | y<<5 | x); break;
+        case IR_MOVSD_XM: case IR_MOVSS_XM:
+            mem(k==IR_MOVSD_XM ? 0xfc400000 : 0xbc400000,x,s,v); break;
+        case IR_MOVSD_MX: case IR_MOVSS_MX:
+            mem(k==IR_MOVSD_MX ? 0xfc000000 : 0xbc000000,y,d,v); break;
+        case IR_MOVQ_XR: case IR_MOVD_XR:
+            emit((k==IR_MOVQ_XR ? 0x9e670000 : 0x1e270000) | s<<5 | x); break;
+        case IR_MOVQ_RX: case IR_MOVD_RX:
+            emit((k==IR_MOVQ_RX ? 0x9e660000 : 0x1e260000) | y<<5 | d); break;
+        case IR_ADDSD: case IR_SUBSD: case IR_MULSD: case IR_DIVSD:
+        case IR_ADDSS: case IR_SUBSS: case IR_MULSS: case IR_DIVSS: {
+            const unsigned op[] = {0x2800,0x3800,0x0800,0x1800};
+            emit((k<IR_ADDSS ? 0x1e600000 : 0x1e200000) | op[(k-IR_ADDSD)%4] | y<<16 | x<<5 | x);
+            break;
+        }
+        case IR_UCOMISD: case IR_UCOMISS:
+            emit((k==IR_UCOMISD ? 0x1e602000 : 0x1e202000) | y<<16 | x<<5);
+            fp_cmp=true; add_flags=false; break;
+        case IR_A64_FCVT_SH: emit(0x1ee24000); break; // fcvt s0,h0
+        case IR_PXOR_XX: emit(0x6e201c00 | y<<16 | x<<5 | x); break;
+        case IR_CVTSS2SD: case IR_CVTSD2SS:
+            emit((k==IR_CVTSS2SD ? 0x1e22c000 : 0x1e624000) | y<<5 | x); break;
+        case IR_CVTSI2SD64: case IR_CVTSI2SS64:
+            emit((k==IR_CVTSI2SD64 ? 0x9e620000 : 0x9e220000) | s<<5 | x); break;
+        case IR_CVTTSD2SI64: case IR_CVTTSS2SI64:
+            emit((k==IR_CVTTSD2SI64 ? 0x9e780000 : 0x9e380000) | y<<5 | d); break;
+        default: error=-102; break; // never copy x86 bytes into ARM code
+        }
+    }
+};
+
+static __global__ void k_arch_d_lower_a64(
+    FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
+    const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
+    uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap)
+{
+    unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j>=count) return;
+    FuncJob& job = jobs[j];
+    job.code_len = job.reloc_count = 0;
+    if ((job.func_flags & (16u|64u)) != 0) return;
+    const TuEnv& env = envs[job.tu_id];
+    const TypeRec& ft = env.types[job.type_id];
+    const IrFuncMeta fm = meta[j];
+    const IrOp* ops = ir + fm.ir_off;
+    uint32_t* off = positions + fm.ir_off;
+    A64Emitter a{};
+    a.error = job.error_code;
+    const TypeRec& ret = env.types[ft.base];
+    if (ft.is_variadic || ty_is_agg(ret) || ret.size>8) a.error=-101;
+    for (unsigned i=0; i<ft.members_count; ++i) {
+        const TypeRec& t = env.types[env.params[ft.members_start+i].type_id];
+        if (ty_is_agg(t) || t.size>8) a.error=-101;
+    }
+    if (!fm.ir_len) a.error=-98;
+    for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
+        if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH)) {
+            a.error=-105;
+            break;
+        }
+        off[i]=a.pos;
+        a.lower(ops[i],fm,off);
+    }
+    if (!a.error) {
+        unsigned bytes=a.pos*4, nr=a.nr;
+        unsigned co=atomicAdd(bumps+2,(bytes+15u)&~15u), ro=atomicAdd(bumps+3,nr);
+        if (bytes>code_cap || co>code_cap-bytes || nr>reloc_cap || ro>reloc_cap-nr) a.error=-99;
+        else {
+            a = {};
+            a.code = (uint32_t*)(code+co);
+            a.rel = relocs+ro;
+            for (unsigned i=0; i<fm.ir_len && !a.error; ++i) a.lower(ops[i],fm,off);
+            job.code_off=co; job.code_len=bytes;
+            job.reloc_off=ro; job.reloc_count=nr;
+        }
+    }
+    if (a.error) {
+        job.error_code=a.error;
+        atomicMin(bumps+40,j);
+    }
+}

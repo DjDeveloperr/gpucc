@@ -59,7 +59,7 @@ struct RelocRec {
     uint8_t  type;        // ElfRelocType
     uint8_t  target_kind; // RelocTargetKind
     uint8_t  src_sec;     // 0/.data=default, >=5 = custom section index (section - 5)
-    uint8_t  pad;
+    uint8_t  type_hi;     // high byte of the ELF relocation number for AArch64
 };
 
 struct X64Asm {

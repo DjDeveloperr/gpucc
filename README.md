@@ -19,7 +19,7 @@
 
 ---
 
-**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
+**`gpucc`** is an end-to-end C compiler written in CUDA where **preprocessing, lexing, structural indexing, type/declaration analysis, parsing, IR optimization, register allocation, x86-64 or experimental AArch64 code generation, and ELF64 `.o` emission** all execute directly on the GPU.
 
 The host CPU does zero C parsing or codegen: it copies deduplicated source bytes to VRAM once, launches the CUDA compiler kernels, and writes the resulting ELF64 objects to disk.
 
@@ -62,6 +62,23 @@ make test
 For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](docs/daemon.md).
 
 ---
+
+## Experimental Linux AArch64 target
+
+On an x86-64 CUDA host, Arch D can emit little-endian AArch64 ELF64 objects directly on the GPU. Use the AArch64 GNU toolchain for linking and QEMU user mode for testing.
+
+```bash
+./build/gpucc --target=aarch64-linux-gnu -c hello.c -o hello.o
+./build/gpucc --target=arm64 -static hello.c -o hello
+qemu-aarch64-static ./hello
+make test-aarch64
+```
+
+The default target remains x86-64. The ARM64 target uses LP64, unsigned plain char by default, and headers under `/usr/aarch64-linux-gnu/include`. Use `-nostdinc` and `-I` to supply a different header tree. The driver invokes `aarch64-linux-gnu-gcc` for the link step. Tests also use `aarch64-linux-gnu-readelf` and a static cross libc.
+
+The [CUDA emitter](src/gpu_aarch64.cuh) supports the scalar part of AAPCS64, including stack arguments, indirect calls, 32/64-bit floating point, and integer code with `-mgeneral-regs-only`. It emits direct, GOT, call and initializer relocations. It disables the x86 assembler, identical-code folding, lean parser and multi-PCH paths.
+
+Aggregate and 128-bit call ABIs, variadic function definitions, vector arithmetic, TLS, and general inline assembly are outside the supported subset. The emitter recognizes empty barriers and a constrained scalar `fcvt %s0, %h1` template. System header vector types are opaque declarations. The driver reports errors for detected unsupported operations and does not automatically recompile with GCC. Some unsupported C can still be accepted by the experimental frontend. Validate generated code against a reference before using it.
 
 ## How It Works
 

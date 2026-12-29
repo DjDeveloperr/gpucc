@@ -1000,6 +1000,7 @@ struct FuncCompilerT {
             if (fr == 0) return memo_store(false, 0, 0);
         }
         // Quick purity scan across [s, e) (fallback for sizeof / casts / __builtin_* / const-return helpers)
+        uint32_t after_type_cast = UINT32_MAX;
         for (uint32_t p = s; p < e; p++) {
             uint8_t k = __ldg(cur.kinds + p);
             if (k == TK_STR || k == TK_FLOAT || k == TK_INC || k == TK_DEC ||
@@ -1007,6 +1008,20 @@ struct FuncCompilerT {
                 k == TK_LBRACE || k == TK_RBRACE || k == TK_ARROW || k == TK_DOT ||
                 k == TK_LBRACK || k == TK_RBRACK || k == TK_GENERIC || k == TK_ASM) {
                 return memo_store(false, 0, 0);
+            }
+            // typeof(local_integer) in a cast examines the type without
+            // reading the variable. Leave variably modified types to runtime.
+            if (k == TK_TYPEOF && p+3 < e && cur.kinds[p+1] == TK_LPAREN &&
+                cur.kinds[p+2] == TK_IDENT && cur.kinds[p+3] == TK_RPAREN) {
+                int32_t li = find_local(cur.vals[p+2], cur.src + cur.offs[p+2], cur.lens[p+2]);
+                if (li >= 0 && ty_is_int(env->types[sc->locals[li].type_id])) {
+                    // In (typeof(x))(-1), the second parenthesis is the
+                    // operand of a cast, not a function call.
+                    if (p > s && cur.kinds[p-1] == TK_LPAREN && p+4 < e && cur.kinds[p+4] == TK_RPAREN)
+                        after_type_cast = p+5;
+                    p += 3;
+                    continue;
+                }
             }
             if (k == TK_SIZEOF || k == TK_ALIGNOF || k == TK_BUILTIN_OFFSETOF ||
                 k == TK_BUILTIN_TYPES_COMPAT || k == TK_BUILTIN_CONSTANT_P) {
@@ -1079,7 +1094,7 @@ struct FuncCompilerT {
             }
             if (k == TK_LPAREN && p + 1 < e) {
                 // Allow casts `(type)` and parenthesized expressions; disallow function calls `)(`
-                if (p > s && (cur.kinds[p - 1] == TK_RPAREN)) return false;
+                if (p > s && cur.kinds[p-1] == TK_RPAREN && p != after_type_cast) return false;
             }
             // Disallow unary deref `*x` or address-of `&x` (heuristic: `*` after unary/open, `&` after unary/open)
             if ((k == TK_STAR || k == TK_AMP) && (p == s || cur.kinds[p - 1] == TK_LPAREN ||
@@ -1399,12 +1414,20 @@ struct FuncCompilerT {
                     uint8_t pk = __ldg(cur.kinds + p - 1);
                     if (pk != TK_IDENT && pk != TK_INT && pk != TK_CHAR && pk != TK_RPAREN &&
                         pk != TK_RBRACK && pk != TK_RBRACE && pk != TK_INC && pk != TK_DEC) continue;
-                    int64_t v = 0;
-                    if (is_range_pure_const(p + 1, e, v) && v == 0) {
+                    // Evaluate the two sides independently. A conditional
+                    // can contain a runtime value on its unselected arm.
+                    int64_t lhs = 0, rhs = 0;
+                    bool rc = is_range_pure_const(p + 1, e, rhs);
+                    bool lc = is_range_pure_const(s, p, lhs);
+                    if (lc && rc && (uint64_t)lhs <= 0x7fffffff && (uint64_t)rhs <= 0x7fffffff) {
+                        out_val = lhs & rhs;
+                        return memo_bstore(true, out_val, false, true);
+                    }
+                    if (rc && rhs == 0) {
                         bool lhs_se = range_may_have_se(s, p);
                         if (!lhs_se || out_has_se) { if (out_has_se && lhs_se) *out_has_se = true; out_val = 0; return memo_bstore(true, 0, lhs_se, false); }
                     }
-                    if (is_range_pure_const(s, p, v) && v == 0) {
+                    if (lc && lhs == 0) {
                         bool rhs_se = range_may_have_se(p + 1, e);
                         if (!rhs_se || out_has_se) { if (out_has_se && rhs_se) *out_has_se = true; out_val = 0; return memo_bstore(true, 0, rhs_se, false); }
                     }
@@ -1544,6 +1567,7 @@ struct FuncCompilerT {
     // Load scalar of type `tid` from address in `base_reg + disp` into RAX (int/ptr) or XMM0 (float/double)
     __device__ __noinline__ void emit_load_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         const TypeRec& t = env->types[tid];
+        if (t.kind == TY_F80 && (env->compile_flags & CF_AARCH64)) err_code = -101;
         switch (t.kind) {
             case TY_BOOL:
             case TY_U8:   if (seg) a.set_next_seg(seg); a.movzx_rm8(RAX, base_reg, disp); break;
@@ -1578,6 +1602,7 @@ struct FuncCompilerT {
     // For aggregates: RAX holds src address -> memcpy `t.size` bytes to [base_reg + disp]!
     __device__ __noinline__ void emit_store_slow(uint32_t tid, uint8_t base_reg, int32_t disp, uint8_t seg = 0) {
         const TypeRec& t = env->types[tid];
+        if (t.kind == TY_F80 && (env->compile_flags & CF_AARCH64)) err_code = -101;
         switch (t.kind) {
             case TY_BOOL:
                 a.test_rr64(RAX, RAX); a.setcc(CC_NE, RAX);
@@ -1677,6 +1702,7 @@ struct FuncCompilerT {
         const TypeRec& f = env->types[from_tid];
         const TypeRec& t = env->types[to_tid];
         if (t.kind == TY_VOID) return;
+        if ((f.kind == TY_F80 || t.kind == TY_F80) && (env->compile_flags & CF_AARCH64)) err_code = -101;
         bool f128 = (f.kind == TY_I128 || f.kind == TY_U128);
         bool t128 = (t.kind == TY_I128 || t.kind == TY_U128);
         if (f128 && t128) return;
@@ -2325,6 +2351,7 @@ struct FuncCompilerT {
                 }
             }
 
+            if (nargs == MAX_CALL_ARGS && (env->compile_flags & CF_AARCH64)) err_code = -101;
             if (nargs < MAX_CALL_ARGS) {
                 ArgSlot& as = args[nargs++];
                 as.tid = atid;
@@ -2360,8 +2387,10 @@ struct FuncCompilerT {
             a.mov_mr64(RBP, fn_ptr_slot, RAX);
         }
 
-        // SysV AMD64 register assignment pass
-        static const uint8_t GP_REGS[6] = {RDI, RSI, RDX, RCX, R8, R9};
+        // Assign scalar arguments to registers before laying out the stack.
+        // Virtual registers 16 and 17 carry AAPCS64 arguments x6 and x7.
+        static const uint8_t GP_REGS[8] = {RDI, RSI, RDX, RCX, R8, R9, 16, 17};
+        const int gp_limit = (env->compile_flags & CF_AARCH64) ? 8 : 6;
         int gp_idx = ret_mem ? 1 : 0;
         int fp_idx = 0;
         int stack_qwords = 0;
@@ -2389,11 +2418,19 @@ struct FuncCompilerT {
                 if (fp_idx < 8) fp_idx++;
                 else { on_stack[i] = true; stack_qwords++; }
             } else {
-                if (gp_idx < 6) gp_idx++;
+                if (gp_idx < gp_limit) gp_idx++;
                 else { on_stack[i] = true; stack_qwords++; }
             }
         }
 
+        if (env->compile_flags & CF_AARCH64) {
+            // SysV aggregate classification is not valid for AAPCS64.
+            if (ty_is_agg(env->types[rtid]) || env->types[rtid].size > 8) err_code = -101;
+            for (int i = 0; i < nargs; i++) {
+                const auto& t = env->types[args[i].tid];
+                if (ty_is_agg(t) || t.kind == TY_F80 || t.size > 8) err_code = -101;
+            }
+        }
         // Dynamic 16-byte stack alignment + stack arg space!
         int32_t stack_bytes = ((stack_qwords * 8 + 15) & ~15);
         a.mov_rr64(R11, RSP);
@@ -2719,6 +2756,17 @@ struct FuncCompilerT {
             uint64_t h = cur.tok_val();
             const char* nm = cur.tok_str();
             uint32_t nl = cur.tok_len();
+            // Compare the operand with itself once. Unordered means NaN.
+            if (h == decl_fnv1a_cstr("__builtin_isnan") && cur.kind(1) == TK_LPAREN &&
+                dev_streq_cstr(nm, nl, "__builtin_isnan")) {
+                cur.pos += 2;
+                ExprVal v = gen_assign(depth + 1);
+                cur.match(TK_RPAREN);
+                if (env->types[v.type_id].kind == TY_F32) a.ucomiss(XMM0, XMM0);
+                else a.ucomisd(XMM0, XMM0);
+                a.setcc(CC_P, RAX);
+                return {TID_I32, false, 0, 0};
+            }
             // C99 __func__ / __FUNCTION__ / __PRETTY_FUNCTION__ (hash-filtered: 0 d_src reads for 99.9% of idents!)
             constexpr uint64_t H_FUNC   = decl_fnv1a_cstr("__func__");
             constexpr uint64_t H_FN     = decl_fnv1a_cstr("__FUNCTION__");
@@ -3307,6 +3355,7 @@ struct FuncCompilerT {
                 if (is64) a.sub_rr64(RAX, R11); else a.sub_rr32(RAX, R11);
                 a.setcc(is_u ? CC_B : CC_O, RCX);
             } else {
+                if (env->compile_flags & CF_AARCH64) err_code = -103;
                 // mul overflow: compute product (for 32/64-bit)
                 if (is64) a.imul_rr64(RAX, R11); else a.imul_rr32(RAX, R11);
                 a.setcc(CC_O, RCX);
@@ -6359,6 +6408,40 @@ struct FuncCompilerT {
             return;
         }
 
+        if (env->compile_flags & CF_AARCH64) {
+#ifdef GPUCC_ARCH_D_ONLY
+            // Recognize the scalar half-to-single conversion with exactly
+            // one float output and one integer input in SIMD registers.
+            char out_c[8], in_c[8];
+            if (tpl_len && tpl[tpl_len-1] == '\n') --tpl_len;
+            if (!is_goto && dev_streq_cstr(tpl, tpl_len, "fcvt %s0, %h1") &&
+                cur.match(TK_COLON) && decode_strs(out_c, sizeof(out_c)) == 2 &&
+                out_c[0] == '=' && out_c[1] == 'w' && cur.match(TK_LPAREN)) {
+                ExprVal dst = gen_addr(depth + 1);
+                a.push(RAX);
+                if (dst.is_lval && env->types[dst.type_id].kind == TY_F32 &&
+                    cur.match(TK_RPAREN) && cur.match(TK_COLON) &&
+                    decode_strs(in_c, sizeof(in_c)) == 1 && in_c[0] == 'w' &&
+                    cur.match(TK_LPAREN)) {
+                    ExprVal src = gen_assign(depth + 1);
+                    const TypeRec& t = env->types[src.type_id];
+                    if (ty_is_int(t) && t.size == 2 && cur.match(TK_RPAREN) && cur.pos == asm_end) {
+                        a.movd_xr(XMM0, RAX);
+                        a.fcvt_sh();
+                        a.pop(RCX);
+                        a.movss_mx(RCX, 0, XMM0);
+                        cur = saved_cur;
+                        return;
+                    }
+                }
+            }
+#endif
+            err_code = -102;
+            cur = saved_cur;
+            cur.pos = after_semi;
+            return;
+        }
+
         // Real inline assembly -> mark TU for hybrid GAS `.s` + `/usr/bin/as`!
         atomicOr(&env->has_real_asm, 1u);
 
@@ -7538,6 +7621,7 @@ struct FuncCompilerT {
                 gen_inline_asm(depth + 1);
                 if (prof) { prof->clk_asm += (clock64() - pt_asm0); prof->cnt_asm++; }
             } else {
+                if (env->compile_flags & CF_AARCH64) err_code = -102;
                 cur.pos++;
                 while (cur.pos < cur.end && (cur.kind() == TK_VOLATILE || cur.kind() == TK_INLINE || cur.kind() == TK_GOTO)) cur.pos++;
                 if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
@@ -7675,6 +7759,7 @@ struct FuncCompilerT {
                         for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
                             sc->cases[num_cases++] = {cv, a.pos, 0};
                             sc->switches[switch_depth - 1].case_count++;
+                            if (cv == val_hi) break; // Avoid signed overflow for case INT64_MAX.
                         }
                     }
                     continue;
@@ -8203,7 +8288,9 @@ struct FuncCompilerT {
             }
         }
 
-        static const uint8_t GP_REGS[6] = {RDI, RSI, RDX, RCX, R8, R9};
+        // Virtual registers 16 and 17 carry AAPCS64 arguments x6 and x7.
+        static const uint8_t GP_REGS[8] = {RDI, RSI, RDX, RCX, R8, R9, 16, 17};
+        const int gp_limit = (env->compile_flags & CF_AARCH64) ? 8 : 6;
         int gp_idx = 0, fp_idx = 0;
         int32_t caller_stk_off = 16; // first stack arg is at [rbp + 16]
 
@@ -8218,7 +8305,10 @@ struct FuncCompilerT {
         for (uint32_t i = 0; i < ft.members_count; i++) {
             const FuncParamRec& pr = env->params[ft.members_start + i];
             const TypeRec& pt = env->types[pr.type_id];
-            int32_t slot = alloc_stack(pt.size ? pt.size : 8, pt.align ? pt.align : 8);
+            // Some incoming parameters are spilled with a full register store.
+            bool wide_spill = (env->compile_flags & CF_AARCH64) && pt.size < 8;
+            int32_t slot = wide_spill ? alloc_stack(8, 8) :
+                           alloc_stack(pt.size ? pt.size : 8, pt.align ? pt.align : 8);
 
             if (ty_is_agg(pt)) {
                 SysvClass pc = classify_sysv_agg(*env, pr.type_id);
@@ -8250,7 +8340,7 @@ struct FuncCompilerT {
                 }
             } else {
                 bool is32 = (pt.kind == TY_I32 || pt.kind == TY_U32 || pt.kind == TY_ENUM);
-                if (gp_idx < 6) {
+                if (gp_idx < gp_limit) {
                     if (is32) a.mov_mr32(RBP, slot, GP_REGS[gp_idx++]);
                     else a.mov_mr64(RBP, slot, GP_REGS[gp_idx++]);
                 } else {

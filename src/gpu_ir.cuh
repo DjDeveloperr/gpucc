@@ -72,6 +72,7 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
+    IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
     IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
 };
 
@@ -147,6 +148,7 @@ struct X64IrRec {
 
     __device__ __forceinline__ void nop()   { emit_ir(IR_NOP); }
     __device__ __forceinline__ void ud2()   { emit_ir(IR_UD2); }
+    __device__ __forceinline__ void fcvt_sh() { emit_ir(IR_A64_FCVT_SH); }
     __device__ __forceinline__ void asm_barrier() { emit_ir(IR_ASM_BARRIER); }
     __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len) {
         emit_ir(IR_INLINE_ASM, 0, 0, ((uint64_t)len << 32) | (uint64_t)off);
