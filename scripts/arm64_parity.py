@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import struct
 import subprocess
 import sys
@@ -379,6 +380,89 @@ def relative_inputs(args, cwd, source, base):
     return result, source, [f'-fmacro-prefix-map={key}={maps[key]}' for key in sorted(maps, key=len)]
 
 
+def incbin_paths(assembly):
+    """Accept only gpucc's literal, one-statement-per-line data directives."""
+    names = []
+    for number, line in enumerate(assembly.split(b'\n'), 1):
+        line = line.strip(b' \t\r')
+        if line.startswith((b'#', b'//')) or b'.incbin' not in line.lower():
+            continue
+        match = re.fullmatch(rb'\.incbin[ \t]+"([^"\\\x00-\x1f\x7f]{1,1023})"', line)
+        if not match:
+            raise ValueError(f'unsupported .incbin at preprocessed line {number}')
+        name = match[1].decode('utf-8')
+        if '..' in Path(name).parts or name.endswith(('/', '/.')):
+            raise ValueError(f'unsafe .incbin path at preprocessed line {number}')
+        names.append(name)
+        if len(names) > 16:
+            raise ValueError('too many .incbin inputs')
+    return names
+
+
+def incbin_dirs(cwd, args):
+    # Match the driver's opt.inc_dirs order, including separated operands.
+    user, system = [], []
+    flags = iter(source_flags(args))
+    for flag in flags:
+        if flag in ('-D', '-include', '-imacros'):
+            next(flags)
+        elif flag.startswith('-I'):
+            user.append(cwd / (flag[2:] or next(flags)))
+        elif flag.startswith('-isystem'):
+            system.append(cwd / (flag[8:] or next(flags)))
+    return [cwd, *user, *system]
+
+
+def locate_incbin(name, dirs):
+    for directory in dirs:
+        try:
+            base = directory.resolve(strict=True)
+            path = base / name
+            if not path.is_relative_to(base):
+                continue
+            info = path.stat()
+        except FileNotFoundError:
+            continue
+        except RuntimeError as error:  # Path.resolve on symlink loops before Python 3.13
+            raise ValueError(f'invalid .incbin search directory {directory}') from error
+        if not stat.S_ISREG(info.st_mode) or path.resolve(strict=True) != path:
+            raise ValueError(f'unsafe .incbin input {name!r}')
+        return path, info
+    raise ValueError(f'missing or out-of-tree .incbin input {name!r}')
+
+
+def incbin_inputs(assembly, cwd, args):
+    """Resolve again on every check so a new, higher-priority file is visible."""
+    names = incbin_paths(assembly)
+    if not names:
+        return []
+    dirs = incbin_dirs(cwd, args)
+    remaining = 64 << 20
+    inputs = []
+    for name in names:
+        path, info = locate_incbin(name, dirs)
+        if info.st_size > remaining:
+            raise ValueError(f'oversized .incbin input {name!r}')
+        # Bound the read even if a file is replaced between stat and open.
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, 'rb') as stream:
+            if not os.path.samestat(info, os.fstat(fd)):
+                raise ValueError(f'replaced .incbin input {name!r}')
+            h = hashlib.sha256()
+            left = info.st_size
+            while left:
+                block = stream.read(min(left, 1 << 20))
+                if not block:
+                    raise ValueError(f'short .incbin input {name!r}')
+                h.update(block)
+                left -= len(block)
+            if stream.read(1):
+                raise ValueError(f'.incbin input grew while reading {name!r}')
+        remaining -= info.st_size
+        inputs.append(dict(name=name, path=str(path), sha256=h.hexdigest()))
+    return inputs
+
+
 def capture_one(item, root, versions, base=None, verify=False, probe_seed=False):
     i, entry = item
     args = command(entry)
@@ -406,6 +490,10 @@ def capture_one(item, root, versions, base=None, verify=False, probe_seed=False)
             args, _, _ = relative_inputs(args, cwd, name, base)
             row['ccache_base_dir'] = str(base)
             row['effective_sha256'] = digest(json.dumps(args).encode())
+        assembly = name.endswith('.S')
+        if assembly:
+            pp = subprocess.run(preprocess_args(args), cwd=cwd, capture_output=True, check=True)
+            row['incbin_inputs'] = incbin_inputs(pp.stdout, cwd, args)
         if verify or probe_seed:
             controls = [('reference_control', args)]
             # A separate experiment only. Never replace the acceptance
@@ -422,7 +510,10 @@ def capture_one(item, root, versions, base=None, verify=False, probe_seed=False)
                 except (OSError, subprocess.CalledProcessError) as error:
                     msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
                     row[key] = dict(status='failed', error=msg[:1024])
-        pp = subprocess.run(preprocess_args(args), cwd=cwd, capture_output=True, check=True)
+            if assembly and incbin_inputs(pp.stdout, cwd, args) != row['incbin_inputs']:
+                raise ValueError('.incbin inputs changed during capture')
+        if not assembly:
+            pp = subprocess.run(preprocess_args(args), cwd=cwd, capture_output=True, check=True)
         if digest((cwd / name).read_bytes()) != row['captured_source_sha256']:
             raise ValueError('source changed during capture')
     except (ValueError, StopIteration, OSError, subprocess.CalledProcessError) as error:
@@ -566,16 +657,33 @@ def elf_profile(row):
     raise ValueError(f'unknown ELF producer format: {version!r}')
 
 
+def assembly_error(row, assembly, cwd, args):
+    # Derive even the empty list from the hash-checked preprocessor output.
+    # Never open paths supplied by the manifest's dependency records.
+    if 'incbin_inputs' not in row or 'captured_source_sha256' not in row:
+        return 'recapture assembly with .incbin evidence'
+    try:
+        if incbin_inputs(assembly, cwd, args) != row['incbin_inputs']:
+            return '.incbin inputs changed'
+    except (ValueError, OSError) as error:
+        return f'cannot verify .incbin inputs: {error}'
+    return None
+
+
 def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
     folder = root / str(row['id'])
     source = folder / Path(row['file']).name
     ref = (folder / 'reference.o').read_bytes()
-    if (digest(ref) != row['reference_sha256'] or not is_arm_object(ref)
-            or digest(source.read_bytes()) != row['input_sha256']):
+    if digest(ref) != row['reference_sha256'] or not is_arm_object(ref):
         return dict(row, status='capture-changed')
+    preprocessed = source.read_bytes()
+    if digest(preprocessed) != row['input_sha256']:
+        return dict(row, status='capture-changed')
+    if not row['file'].endswith('.S'):
+        preprocessed = None
     # .incbin paths are relative to the original build directory. Do
     # not resolve binary inputs against the comparison process's cwd.
-    if entry is None and source.suffix == '.S':
+    if entry is None and preprocessed is not None:
         return dict(row, status='unsupported-command', error='assembly requires --source-db')
     cwd = None
     flags = row['flags']
@@ -600,6 +708,8 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
         source_hash = digest((cwd / source).read_bytes())
         if row.get('captured_source_sha256', source_hash) != source_hash:
             return dict(row, status='capture-changed')
+        if preprocessed is not None and (error := assembly_error(row, preprocessed, cwd, args)):
+            return dict(row, status='capture-changed', error=error)
         row = dict(row, source_sha256=source_hash,
                    diagnostics=[a for a in flags if is_diagnostic(a)],
                    unreplayed_flags=unreplayed_flags(args),
@@ -621,6 +731,8 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
                         exit=result.returncode, error=log[:1024])
         if entry is not None and digest((cwd / source).read_bytes()) != source_hash:
             return dict(row, status='capture-changed')
+        if preprocessed is not None and (error := assembly_error(row, preprocessed, cwd, args)):
+            return dict(row, status='capture-changed', error=error)
         if i == 0 and result.stderr:
             warnings = [line for line in plain_diagnostics(result.stderr).splitlines()
                         if line.startswith('gpucc: AArch64: warning:')]

@@ -1,6 +1,7 @@
 """Exercise the parity gate without requiring CUDA or a cross compiler."""
 from pathlib import Path
 import json
+import os
 import struct
 import subprocess
 import sys
@@ -94,6 +95,151 @@ class ParityTest(TestCase):
         manifest.write_text(json.dumps(dict(row, file='src/test.S')) + '\n')
         self.run_gate('unsupported-command')
         self.assertIn('--source-db', json.loads(self.options.report.read_text())['error'])
+
+    def capture_assembly(self, pp, *flags, verify=False):
+        build = self.root / 'build'
+        build.mkdir(exist_ok=True)
+        (build / 'src').mkdir(exist_ok=True)
+        (build / 'src/test.S').write_bytes(
+            b'#ifdef ACTIVE\n.incbin FILE\n#else\n.incbin "inactive"\n#endif\n')
+        (build / 'test.o').write_bytes(self.ref)
+        args = ['clang', '-DACTIVE', '-D', 'FILE="payload one"', *flags,
+                '-c', 'src/test.S', '-o', 'test.o']
+        self.entry = dict(directory=str(build), file='src/test.S', arguments=args)
+        with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                [], 0, pp, b'')) as run:
+            row = parity.capture_one((1, self.entry), self.root, {'clang': 'clang'}, verify=verify)
+        run.assert_called_once_with(parity.preprocess_args(args), cwd=build,
+                                    capture_output=True, check=True)
+        return row
+
+    def replay_assembly(self, row, change=None):
+        def compile_object(cmd, **kwargs):
+            self.assertEqual(cmd[0], 'gpucc')
+            self.assertEqual(kwargs['cwd'], self.root / 'build')
+            self.assertEqual(cmd[cmd.index('-c') + 1], 'src/test.S')
+            Path(cmd[-1]).write_bytes(self.ref)
+            if change:
+                change()
+            return subprocess.CompletedProcess(cmd, 0, b'', b'')
+        with mock.patch.object(subprocess, 'run', side_effect=compile_object) as run:
+            result = parity.compare_one(row, self.root, ['gpucc'], self.root, 2, self.entry)
+        return result['status'], run.call_count
+
+    def test_assembly_captures_expanded_inputs_in_order(self):
+        build = self.root / 'build'
+        build.mkdir()
+        payload = build / 'payload one'
+        empty = build / 'zero'
+        payload.write_bytes(b'\x00\xff')
+        empty.touch()
+        pp = (b'.section .rodata,"a"\n\t.incbin\t"payload one" \r\n'
+              b'.incbin "zero"\n.incbin "payload one"')
+        row = self.capture_assembly(pp)
+        self.assertEqual(row['status'], 'ready')
+        blob = dict(name=payload.name, path=str(payload), sha256=parity.digest(b'\x00\xff'))
+        zero = dict(name=empty.name, path=str(empty), sha256=parity.digest(b''))
+        self.assertEqual(row['incbin_inputs'], [blob, zero, blob])
+        self.assertEqual(self.replay_assembly(row), ('exact', 2))
+        empty.write_bytes(b'x')
+        self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
+        empty.write_bytes(b'')
+        payload.write_bytes(b'\xff\x00')
+        self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
+        payload.unlink()
+        self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
+
+    def test_assembly_checks_after_each_repeat(self):
+        (self.root / 'build').mkdir()
+        blob = self.root / 'build/payload one'
+        blob.write_bytes(b'x')
+        row = self.capture_assembly(b'.incbin "payload one"')
+        self.assertEqual(self.replay_assembly(row, blob.unlink), ('capture-changed', 1))
+        blob.write_bytes(b'x')
+        changes = iter([b'x', b'y'])
+        self.assertEqual(self.replay_assembly(row, lambda: blob.write_bytes(next(changes))),
+                         ('capture-changed', 2))
+
+    def test_assembly_changed_during_reference_controls(self):
+        (self.root / 'build').mkdir()
+        blob = self.root / 'build/payload one'
+        blob.write_bytes(b'x')
+
+        def control(*args, **kwargs):
+            blob.write_bytes(b'y')
+            return dict(status='same')
+
+        with mock.patch.object(parity, 'reference_control', side_effect=control):
+            row = self.capture_assembly(b'.incbin "payload one"', verify=True)
+        self.assertEqual(row['status'], 'preprocessing-failed')
+
+    def test_assembly_empty_dependency_list_and_old_capture(self):
+        row = self.capture_assembly(b'.text\nret\n')
+        self.assertEqual(row['incbin_inputs'], [])
+        self.assertEqual(self.replay_assembly(row), ('exact', 2))
+        del row['incbin_inputs']
+        self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
+
+    def test_assembly_checks_search_order_and_manifest(self):
+        build = self.root / 'build'
+        for folder in ['user', 'system']:
+            (build / folder).mkdir(parents=True)
+            (build / folder / 'blob').write_bytes(b'x')
+        (build / 'system/extra').touch()
+        row = self.capture_assembly(b'.incbin "blob"\n.incbin "extra"',
+                                    '-isystemsystem', '-I', 'user')
+        inputs = row['incbin_inputs']
+        self.assertEqual([item['path'] for item in inputs],
+                         [str(build / 'user/blob'), str(build / 'system/extra')])
+        for bogus in [None, [], inputs[::-1], inputs[:1], inputs * 2,
+                      [dict(inputs[0], path='unrelated'), inputs[1]]]:
+            with self.subTest(bogus=bogus):
+                self.assertEqual(self.replay_assembly(dict(row, incbin_inputs=bogus)),
+                                 ('capture-changed', 0))
+        (build / 'blob').write_bytes(b'x')
+        self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
+
+    def test_assembly_rejects_unsafe_or_ambiguous_inputs(self):
+        build = self.root / 'build'
+        build.mkdir()
+        (build / 'blob').touch()
+        (build / 'link').symlink_to(build / 'blob')
+        os.mkfifo(build / 'pipe')
+        with (build / 'big').open('wb') as stream:
+            stream.truncate((64 << 20) + 1)
+        for stmt in [b'.incbin', b'.incbin FILE', b'.incbin ""', b'.incbin "blob",1',
+                     b'.incbin "blob" junk', b'.incbin "blob"; .incbin "blob"',
+                     b'label: .incbin "blob"', b'.INCBIN "blob"', b'.incbin "bl\\ob"',
+                     b'.incbin "b\x00lob"', b'.incbin "\xff"', b'.incbin "missing"',
+                     b'.incbin "../gpucc"', b'.incbin "' + bytes(self.options.gpucc) + b'"',
+                     b'.incbin "link"', b'.incbin "pipe"', b'.incbin "src"', b'.incbin "big"',
+                     b'.incbin "blob"\n' * 17]:
+            with self.subTest(stmt=stmt):
+                self.assertEqual(self.capture_assembly(stmt)['status'], 'preprocessing-failed')
+        self.assertFalse((self.root / '1').exists())
+
+    def test_assembly_literal_paths_are_not_commands(self):
+        build = self.root / 'build'
+        build.mkdir()
+        literal = build / '$(touch marker)'
+        literal.write_bytes(b'x')
+        row = self.capture_assembly(b'.incbin "$(touch marker)"')
+        self.assertEqual(row['incbin_inputs'][0]['path'], str(literal))
+        self.assertEqual(self.replay_assembly(row), ('exact', 2))
+        self.assertFalse((build / 'marker').exists())
+
+    def test_incbin_scan_is_assembly_only(self):
+        pp = b'const char *s = ".incbin";'
+        (self.root / 'test.o').write_bytes(self.ref)
+        for index, name in enumerate(['test.c', 'test.cpp'], 1):
+            (self.root / name).write_bytes(pp)
+            entry = dict(directory=str(self.root), file=name,
+                         arguments=['clang', '-c', name, '-o', 'test.o'])
+            with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
+                    [], 0, pp, b'')):
+                row = parity.capture_one((index, entry), self.root, {'clang': 'clang'})
+            self.assertEqual(row['status'], 'ready')
+            self.assertNotIn('incbin_inputs', row)
 
     def test_linux_math_requires_complete_verified_pairs(self):
         rows = []

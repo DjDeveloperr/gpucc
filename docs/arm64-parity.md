@@ -29,8 +29,29 @@ is used to populate a candidate path. Check that the process exited successfully
 before treating the report as complete. A GPU failure aborts the run.
 
 For preprocessed assembly sources with the `.S` suffix, pass
-`--source-db` to `check`. The original working directory supplies binary
-inputs named by `.incbin`. Keep those files fixed across capture and replay.
+`--source-db` to `check`. Re-capture older assembly rows. Every new assembly
+row records `incbin_inputs` in directive order, including repeated files and
+an explicit empty list when there are no directives. Capture reads the
+reference preprocessor output so that includes, conditionals and macros
+select the paths. Each entry records the literal name, resolved path and
+SHA-256 of the entire file, including zero-byte files. No binary is copied.
+
+The checker derives the list again from the hash-checked preprocessed
+assembly and checks the files before compiling and after each successful
+repeat. It searches the build working directory, then `-I` directories, then
+`-isystem` directories. Missing or changed evidence, including a new file
+shadowing an earlier input, yields `capture-changed`. Keep the build tree
+fixed. This check does not rerun the reference preprocessor or detect
+changes to headers that would select a different path on a fresh run.
+
+Use one literal quoted UTF-8 path per directive on its own line. Capture
+rejects ambiguous forms such as escaped paths and byte ranges. Files must
+be regular files under the working directory or an explicit search directory,
+with no parent traversal or symlinks below that directory. Absolute paths
+must also fall under one of those roots. Capture limits binary inputs to
+16 directives and 64 MiB total. A missing or unsupported input yields
+`preprocessing-failed`.
+
 For data, the GPU assembler accepts up to 16 distinct read-only PROGBITS
 sections named `.rodata` or `.init.*` with flag `"a"`. Put each statement
 on its own line. Declare exported labels with `.global` or `.globl` before
@@ -75,7 +96,7 @@ label suffix must match the `.quad` operand.
 The text assembler accepts power-of-two alignment up to 4096 bytes,
 4096 instruction words including padding, 256 symbols including local
 constants, 512 branch fixups, 64 register aliases and 128 macro definitions.
-Expansion supports a single level of zero- or one-argument macros or
+Expansion supports up to eight nested calls, 16 macro parameters and
 `.irp` with up to 64 values and 512 bytes per expanded statement.
 Nested expansion, arbitrary expressions, SIMD, literal pools and other
 section combinations are unsupported. Run `tests/aarch64/text-asm.sh` for
