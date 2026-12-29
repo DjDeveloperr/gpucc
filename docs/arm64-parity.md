@@ -31,14 +31,33 @@ before treating the report as complete. A GPU failure aborts the run.
 For preprocessed assembly sources with the `.S` suffix, pass
 `--source-db` to `check`. The original working directory supplies binary
 inputs named by `.incbin`. Keep those files fixed across capture and replay.
-The GPU assembler accepts a single `.section .rodata,"a"` with
+The GPU assembler accepts one section per file. For data, use
+`.section .rodata,"a"` with
 `.global` or `.globl` declarations before their labels, `.incbin` with
 one quoted path, and `.balign`, `.byte` and `.zero` with one unsigned
 decimal argument each. Put one statement on each line. The current
 limits are 512 operations, 64 labels, 16 nonempty binary inputs, 4096-byte
-alignment and 64 MiB of data. Instruction assembly and additional sections
-are rejected. Run `tests/aarch64/data-asm.sh` to compare complete objects
-with Clang, check dependencies and exercise rejection paths.
+alignment and 64 MiB of data. Run `tests/aarch64/data-asm.sh` to compare
+complete objects with Clang, check dependencies and exercise rejection paths.
+
+For instructions, use the default `.text` section. The device supports selected
+lowercase scalar integer, shift, comparison, branch, load/store, hint and
+barrier forms. Enable scalar CRC32 and CRC32C with `.arch armv8-a+crc`.
+Use decimal or hexadecimal immediates with `#`. Separate statements with
+newlines or semicolons. Declare exported labels with `.global` or `.globl`
+before definition. Function metadata supports `.type` and `.size`.
+Branches to numeric labels (`1f`, `1b`) and `.L` labels resolve locally.
+Global and external `b` and `bl` targets use JUMP26 and CALL26 relocations.
+
+The text assembler accepts power-of-two alignment up to 4096 bytes,
+4096 instruction words including padding, 256 symbols including local
+constants, 512 branch fixups, 64 register aliases and 128 macro definitions.
+Expansion supports a single level of zero- or one-argument macros or
+`.irp` with up to 64 values and 512 bytes per expanded statement.
+Nested expansion, arbitrary expressions, SIMD, literal pools and mixed
+sections are unsupported. Run `tests/aarch64/text-asm.sh` for a CPU unit
+test of the device routines against Clang. Set `GPUCC=./build/gpucc`
+to test the complete GPU compilation path instead.
 
 The C declaration pass also handles file-scope assembly for relative
 symbol tables on AArch64. Each block selects a quoted, identifier-led

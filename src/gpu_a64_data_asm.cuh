@@ -1,10 +1,11 @@
 #pragma once
 #include "compiler_api.hpp"
 #include "gpu_elf_format.cuh"
+#include "gpu_a64_text_asm.cuh"
 #include <filesystem>
 #include <fstream>
 
-// AArch64 preprocessed assembly, restricted to one read-only data section.
+// AArch64 preprocessed assembly, one read-only data or executable section.
 // The host supplies only the bytes requested by .incbin. Both parsing and
 // object construction stay on device. Unsupported statements fail the TU.
 namespace a64_data_asm {
@@ -17,7 +18,7 @@ struct Plan {
     Op ops[max_ops];
     char labels[max_labels][128], paths[max_files][1024];
     bool defined[max_labels];
-    unsigned nops, nlabels, nfiles, line, alignment;
+    unsigned nops, nlabels, nfiles, line, alignment, text_size;
     bool valid;
 };
 
@@ -122,16 +123,33 @@ struct Parser {
     }
 };
 
-__global__ void parse(const char* src, unsigned n, Plan* plan) {
-    Parser parser{src,src+n,*plan};
-    plan->valid=src[n]==0 && parser.parse();
-}
-
+struct Blobs {
+    unsigned size[max_files], input[max_files];
+};
 struct Image {
     Plan plan;
-    unsigned size[max_files], input[max_files], length;
+    Blobs blobs;
+    unsigned length;
     a64_layout::NameTable<max_labels+5> names;
+    a64_text_asm::Plan text;
 };
+
+__global__ void parse(const char* src, unsigned n, Image* image) {
+    auto& plan=image->plan;
+    if (src[n]) return;
+    Parser data{src,src+n,plan};
+    data.spaces();
+    while (data.p<data.end && *data.p=='\n') { ++data.p; data.spaces(); }
+    if (data.word(".section") && data.take(".rodata")) {
+        data.p=src;
+        plan.valid=data.parse();
+    } else {
+        a64_text_asm::Parser text{{},image->text};
+        plan.valid=text.parse({src,src+n});
+        plan.line=image->text.line;
+        plan.text_size=4*image->text.count;
+    }
+}
 
 __device__ unsigned align_up(unsigned v, unsigned a) { return (v+a-1)&~(a-1); }
 
@@ -139,6 +157,10 @@ __device__ unsigned align_up(unsigned v, unsigned a) { return (v+a-1)&~(a-1); }
 // Host zero-initialization of device memory supplies padding and ELF nulls.
 __global__ void layout(Image* image, uint8_t* dst, unsigned cap) {
     auto& plan=image->plan;
+    if (plan.text_size) {
+        image->length=a64_text_asm::layout(image->text,dst,cap);
+        return;
+    }
     unsigned pos=0, base=align_up(64,plan.alignment);
     for (unsigned i=0; i<plan.nops; ++i) {
         auto& op=plan.ops[i];
@@ -147,7 +169,7 @@ __global__ void layout(Image* image, uint8_t* dst, unsigned cap) {
             case Label: break;
             case Align: pos=align_up(pos,op.arg); break;
             case Byte: dst[base+pos++]=op.arg; break;
-            case Blob: pos+=image->size[op.arg]; break;
+            case Blob: pos+=image->blobs.size[op.arg]; break;
             case Zero: pos+=op.arg; break;
         }
         if (pos>max_payload) return;
@@ -182,8 +204,8 @@ __global__ void emit_blobs(const Image* image, const uint8_t* inputs, uint8_t* d
     const auto& op=image->plan.ops[blockIdx.y];
     if (!image->length || op.kind!=Blob) return;
     unsigned base=align_up(64,image->plan.alignment)+op.offset;
-    for (unsigned i=blockIdx.x*blockDim.x+threadIdx.x; i<image->size[op.arg]; i+=gridDim.x*blockDim.x)
-        dst[base+i]=inputs[image->input[op.arg]+i];
+    for (unsigned i=blockIdx.x*blockDim.x+threadIdx.x; i<image->blobs.size[op.arg]; i+=gridDim.x*blockDim.x)
+        dst[base+i]=inputs[image->blobs.input[op.arg]+i];
 }
 
 struct Buffers {
@@ -200,22 +222,24 @@ inline bool assemble(const TokenStreamSoA& ts, CompiledObjResult& out,
                      const std::vector<std::string>& dirs, std::vector<std::string>& deps) {
     if (!ts.src_size) return false;
     Buffers device;
-    Image image{};
+    Plan plan{};
+    Blobs blobs{};
+    unsigned length;
     CUDA_CHECK(cudaMalloc(&device.image,sizeof(Image)));
     CUDA_CHECK(cudaMemset(device.image,0,sizeof(Image)));
-    parse<<<1,1>>>(ts.d_src,ts.src_size-1,&device.image->plan);
+    parse<<<1,1>>>(ts.d_src,ts.src_size-1,device.image);
     CUDA_CHECK(cudaGetLastError());
-    CUDA_CHECK(cudaMemcpy(&image.plan,&device.image->plan,sizeof(Plan),cudaMemcpyDeviceToHost));
-    if (!image.plan.valid) {
-        fprintf(stderr,"gpucc: AArch64: unsupported or invalid data assembly at preprocessed line %u\n",
-                image.plan.line);
+    CUDA_CHECK(cudaMemcpy(&plan,&device.image->plan,sizeof(Plan),cudaMemcpyDeviceToHost));
+    if (!plan.valid) {
+        fprintf(stderr,"gpucc: AArch64: unsupported or invalid data assembly or instruction at preprocessed line %u\n",
+                plan.line);
         return false;
     }
 
     std::vector<uint8_t> bytes;
     namespace fs=std::filesystem;
-    for (unsigned i=0; i<image.plan.nfiles; ++i) {
-        fs::path name=image.plan.paths[i], path=name;
+    for (unsigned i=0; i<plan.nfiles; ++i) {
+        fs::path name=plan.paths[i], path=name;
         std::error_code ec;
         for (const auto& dir: dirs) {
             if (path.is_absolute() && name.is_absolute()) break;
@@ -227,41 +251,41 @@ inline bool assemble(const TokenStreamSoA& ts, CompiledObjResult& out,
             fprintf(stderr,"gpucc: AArch64: missing, empty or oversized .incbin '%s'\n",path.c_str());
             return false;
         }
-        image.size[i]=len;
-        image.input[i]=bytes.size();
+        blobs.size[i]=len;
+        blobs.input[i]=bytes.size();
         bytes.resize(bytes.size()+len);
         std::ifstream file(path,std::ios::binary);
-        if (!file.read((char*)bytes.data()+image.input[i],len) || file.peek()!=EOF) {
+        if (!file.read((char*)bytes.data()+blobs.input[i],len) || file.peek()!=EOF) {
             fprintf(stderr,"gpucc: AArch64: could not read .incbin '%s'\n",path.c_str());
             return false;
         }
         deps.push_back(path.string());
     }
-    CUDA_CHECK(cudaMemcpy(device.image,&image,sizeof(Image),cudaMemcpyHostToDevice));
     if (!bytes.empty()) {
+        CUDA_CHECK(cudaMemcpy(&device.image->blobs,&blobs,sizeof(Blobs),cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMalloc(&device.inputs,bytes.size()));
         CUDA_CHECK(cudaMemcpy(device.inputs,bytes.data(),bytes.size(),cudaMemcpyHostToDevice));
     }
-    constexpr unsigned cap=max_payload+metadata;
+    unsigned cap=plan.text_size ? a64_text_asm::capacity : max_payload+metadata;
     CUDA_CHECK(cudaMalloc(&device.output,cap));
     CUDA_CHECK(cudaMemset(device.output,0,cap));
     layout<<<1,1>>>(device.image,device.output,cap);
     CUDA_CHECK(cudaGetLastError());
     if (!bytes.empty()) {
-        emit_blobs<<<dim3(32,image.plan.nops),256>>>(device.image,device.inputs,device.output);
+        emit_blobs<<<dim3(32,plan.nops),256>>>(device.image,device.inputs,device.output);
         CUDA_CHECK(cudaGetLastError());
     }
-    CUDA_CHECK(cudaMemcpy(&image.length,&device.image->length,sizeof(unsigned),cudaMemcpyDeviceToHost));
-    if (!image.length || image.length>cap) {
-        fprintf(stderr,"gpucc: AArch64: empty or oversized assembly data section\n");
+    CUDA_CHECK(cudaMemcpy(&length,&device.image->length,sizeof(unsigned),cudaMemcpyDeviceToHost));
+    if (!length || length>cap) {
+        fprintf(stderr,"gpucc: AArch64: empty or oversized assembly section\n");
         return false;
     }
-    out.total_bytes=image.length;
+    out.total_bytes=length;
     out.tu_off={0};
-    out.tu_size={image.length};
-    out.tu_text_size={0};
-    out.elf_buf.resize(image.length);
-    CUDA_CHECK(cudaMemcpy(out.elf_buf.data(),device.output,image.length,cudaMemcpyDeviceToHost));
+    out.tu_size={length};
+    out.tu_text_size={plan.text_size};
+    out.elf_buf.resize(length);
+    CUDA_CHECK(cudaMemcpy(out.elf_buf.data(),device.output,length,cudaMemcpyDeviceToHost));
     return true;
 }
 } // namespace a64_data_asm

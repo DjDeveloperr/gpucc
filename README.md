@@ -90,7 +90,7 @@ Integer composites up to 16 bytes can use one or two general registers. The back
 
 File-scope `__thread` and `_Thread_local` variables use TLS symbols and storage. [TLS tests](tests/aarch64/tls.sh) check static and shared library links, imported variables and isolation between two threads.
 
-The [data assembler](src/gpu_a64_data_asm.cuh) handles one preprocessed `.S` input with `-c`. It supports the read-only data directives used to embed binary resources such as device trees. CUDA parses directives, lays out labels and emits AArch64 ELF. The host reads the requested files. See [supported directives and limits](docs/arm64-parity.md).
+The [standalone assembler](src/gpu_a64_data_asm.cuh) handles one preprocessed `.S` input with `-c`. It accepts either read-only data directives for embedding binary resources or a [subset of AArch64 instructions](src/gpu_a64_text_asm.cuh) in `.text`. CUDA parses the source, resolves local branches and emits AArch64 ELF. The host reads requested binary files. See [supported directives and limits](docs/arm64-parity.md).
 
 The [digit loop tests](tests/aarch64/digit-loop.sh) check unsigned
 shift-and-subtract loops, including integer square root. For an eligible
