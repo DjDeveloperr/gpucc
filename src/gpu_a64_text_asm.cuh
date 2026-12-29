@@ -6,8 +6,8 @@
 // Bounded AArch64 text and Linux function export assembler. All scratch storage
 // lives in the zeroed device allocation, including the two-pass fixup table.
 namespace a64_text_asm {
-constexpr unsigned max_words=4096, max_symbols=512, max_fixups=512, max_macros=128;
-constexpr unsigned max_exports=64, max_alternatives=64, max_exceptions=128;
+constexpr unsigned max_words=4096, max_symbols=640, max_fixups=512, max_macros=128;
+constexpr unsigned max_exports=64, max_alternatives=160, max_exceptions=128;
 constexpr unsigned capacity=128*1024;
 constexpr unsigned max_params=16, max_depth=8, max_expanded_statements=16384;
 
@@ -118,7 +118,7 @@ struct Expansion {
     unsigned nesting, inactive, seen_else, invocation;
     Cursor repeat_args;
     const char* repeat_start;
-    unsigned iterations;
+    unsigned iterations, remaining;
     char expanded[1024];
 
     __device__ unsigned find(Token name) const {
@@ -161,6 +161,10 @@ struct Expansion {
                 unsigned divisor;
                 if (!probe.integer(divisor) || !divisor) return false;
                 args=probe;
+            } else if (probe.take('|')) {
+                unsigned rhs;
+                if (!probe.integer(rhs)) return false;
+                args=probe;
             }
         } else if (!depth) {
             // A whitespace-delimited +/- integer belongs to the symbol
@@ -199,7 +203,7 @@ struct Expansion {
         body=macro.body;
         invocation=serial;
         repeat_args={};
-        nesting=inactive=seen_else=0;
+        nesting=inactive=seen_else=remaining=0;
         if (!parameters(macro.params)) return false;
         unsigned next=0, assigned=0;
         bool named=false;
@@ -239,25 +243,32 @@ struct Expansion {
     }
     // The child borrows the parent's expanded .irp header. Keep its body
     // in the original source and reuse the surrounding macro bindings.
-    __device__ bool repeat(Expansion& parent, Cursor header) {
-        Token name=header.token();
-        if (!name.n || name.numeric() || *name.s=='.' || parent.count==max_params ||
-            parent.find(name)!=parent.count) return false;
-        count=parent.count+1;
+    __device__ bool repeat(Expansion& parent, Cursor header, unsigned times=0) {
+        count=parent.count;
+        repeat_args={};
+        remaining=0;
+        if (times) {
+            if (times>64) return false;
+            remaining=times-1;
+        } else {
+            Token name=header.token();
+            if (!name.n || name.numeric() || *name.s=='.' || count==max_params ||
+                parent.find(name)!=count) return false;
+            names[count++]=name;
+            repeat_args=header;
+        }
         for (unsigned i=0; i<parent.count; ++i) {
             names[i]=parent.names[i];
             values[i]=parent.values[i];
         }
-        names[count-1]=name;
-        repeat_args=header;
         invocation=parent.invocation;
         nesting=inactive=seen_else=iterations=0;
-        repeat_start=parent.body.p;
+        body.p=repeat_start=parent.body.p;
         unsigned ignored=0;
         while (parent.body.p<parent.body.end) {
             body.end=parent.body.p;
             Cursor item=parent.body.next(ignored);
-            if (item.word(".endr")) return item.done() && next_iteration();
+            if (item.word(".endr")) return item.done() && (times || next_iteration());
             if (item.word(".irp") || item.word(".rept")) return false;
         }
         return false;
@@ -424,6 +435,10 @@ struct Plan {
             auto& rec=i<nalt ? alternatives[i] : exceptions[i-nalt];
             for (unsigned j=0; j<2; ++j) {
                 auto& start=symbols[rec.start[j]];
+                if (i<nalt && j==1 && start.global) {
+                    if (start.defined) return false;
+                    continue;
+                }
                 if (!start.defined || start.global || start.constant || start.rodata) return false;
                 if (i>=nalt) continue;
                 auto& end=symbols[alt_end[i][j]];
@@ -444,7 +459,7 @@ struct Plan {
                 ++nrel;
             } else {
                 if (!f.width) return false;
-                int delta=int(s.value/4)-int(f.pc);
+                int delta=int(s.value/4)+f.addend/4-int(f.pc);
                 int limit=1<<(f.width-1);
                 if (!s.defined || delta < -limit || delta>=limit) return false;
                 code[f.pc]|=(unsigned(delta)&((1u<<f.width)-1))<<(f.width==26 ? 0 : 5);
@@ -524,7 +539,21 @@ struct Parser : Cursor {
                     auto* s=a.symbol(token(),false);
                     if (!s || !s->constant) return false;
                     v=s->value;
-                } else if (!integer(v)) return false;
+                } else {
+                    // A same-subsection difference is absolute even before
+                    // subsection 1 has its final position in the stream.
+                    Cursor probe=*this;
+                    Token left=probe.token();
+                    if (left.n>=2 && left.s[left.n-1]=='b' && probe.take('-') &&
+                        !(left.n>2 && left.s[0]=='0' && (left.s[1]=='x' || left.s[1]=='X'))) {
+                        auto* last=numeric_reference(left);
+                        auto* first=numeric_reference(probe.token());
+                        if (!last || !first || !last->defined || !first->defined ||
+                            last->secondary!=first->secondary) return false;
+                        v=uint64_t(last->value)-first->value;
+                        p=probe.p;
+                    } else if (!integer(v)) return false;
+                }
                 operand=false;
                 continue;
             }
@@ -581,12 +610,16 @@ struct Parser : Cursor {
     }
     __device__ bool branch(unsigned op, unsigned width) {
         Token target=token();
+        uint64_t offset=0;
+        if (take('+') && (!expression(offset) || offset>0x7fffffff || (offset&3))) return false;
+        if (target.is("."))
+            return (offset/4)<(1u<<(width-1)) && a.emit(op|(unsigned(offset/4)<<(width==26 ? 0 : 5)));
         auto* s=target.numeric() ? numeric_reference(target) : a.symbol(target,true);
         if (!s || a.nfix==max_fixups) return false;
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : 0; // CALL26 or JUMP26
         a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
-                         width,a.line,type,0,a.secondary};
+                         width,a.line,type,int(offset),a.secondary};
         return a.emit(op);
     }
     // ADRP and low-page operands retain relocations even for globals
@@ -1165,18 +1198,22 @@ struct Parser : Cursor {
         unsigned field=a.alt_field++;
         if (field<=2) {
             if (!op.is(".word")) return false;
-            auto* start=numeric_reference(token());
+            Token name=token();
+            auto* start=name.numeric() ? numeric_reference(name) : a.symbol(name,field==2);
             if (!start || !take('-') || !word(".")) return false;
+            if (!name.numeric()) {
+                if (field!=2 || name.local() || start->defined || start->constant) return false;
+                start->global=true;
+            }
             rec.start[field-1]=unsigned(start-a.symbols);
             return true;
         }
         if (field==3) {
-            bool paren=take('(');
-            return op.is(".hword") && integer(rec.data) && rec.data<=65535 &&
-                   (!paren || take(')'));
+            return op.is(".hword") && immediate(rec.data,true) && rec.data<=65535;
         }
         if (field<=5) {
             if (!op.is(".byte")) return false;
+            if (field==5 && a.symbols[rec.start[1]].global) return word("0");
             auto* last=numeric_reference(token());
             if (!last || !take('-') || numeric_reference(token())!=&a.symbols[rec.start[field-4]])
                 return false;
@@ -1322,7 +1359,21 @@ struct Parser : Cursor {
             a.secondary=false;
             return true;
         }
+        // No accepted pseudo-instruction creates a pending literal.
+        if (op.is(".ltorg")) return done();
         if (op.is(".org")) {
+            Cursor probe=*this;
+            if (!probe.word(".")) {
+                auto* start=label_reference();
+                uint64_t extra=0;
+                if (!start || start->secondary!=a.secondary ||
+                    (take('+') && !expression(extra)) || extra>max_words*4 || (extra&3)) return false;
+                unsigned target=start->value/4+unsigned(extra)/4;
+                unsigned current=a.secondary ? a.nsecondary : a.count;
+                if (target<current || target>max_words) return false;
+                while (current++<target) if (!a.emit(0)) return false;
+                return true;
+            }
             // Equal-size checks only. Never ignore a real change of location.
             unsigned left,right;
             if (!word(".") || !take('-') || !difference(left) || !take('+')) return false;
@@ -1601,6 +1652,11 @@ struct Parser : Cursor {
             auto& frame=a.frames[depth-1];
             if (frame.body.p==frame.body.end) {
                 if (frame.nesting) return false;
+                if (frame.remaining) {
+                    --frame.remaining;
+                    frame.body.p=frame.repeat_start;
+                    continue;
+                }
                 if (frame.repeat_args.p && !frame.repeat_args.done()) {
                     if (!frame.next_iteration()) return false;
                     continue;
@@ -1660,6 +1716,13 @@ struct Parser : Cursor {
                 continue;
             }
             if (op.is(".rept")) {
+                if (!done() && is_digit_ch(*p)) {
+                    unsigned times;
+                    if (depth==max_depth || !integer(times) || !times || !done() ||
+                        !a.frames[depth].repeat(frame,*this,times)) return false;
+                    ++depth;
+                    continue;
+                }
                 // A one-instruction NOP body, sized by an earlier label range.
                 unsigned length, divisor;
                 if (a.roalign || a.alt_field || a.except_field || !difference(length) || !take('/') || !integer(divisor) ||
@@ -1874,9 +1937,10 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
             for (unsigned j=0; j<4; ++j) out[8+j]=uint8_t(rec.data>>(8*j));
         }
         for (unsigned j=0; j<2; ++j) {
-            unsigned start=a.symbols[rec.start[j]].value;
-            // R_AARCH64_PREL32 against the code section with a byte addend.
-            pairrel[2*i+j]={offset+4*j,(uint64_t(1)<<32)|261,start};
+            auto& start=a.symbols[rec.start[j]];
+            // PREL32 targets .text plus an offset or an external callback.
+            unsigned index=start.global ? start.index : 1;
+            pairrel[2*i+j]={offset+4*j,(uint64_t(index)<<32)|261,start.value};
         }
     }
     // The first export label precedes the section's single $d mapping symbol.

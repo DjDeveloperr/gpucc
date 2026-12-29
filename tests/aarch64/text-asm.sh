@@ -350,6 +350,46 @@ after:
     mov x3, #.Lmode
     ret
 SRC
+cat >vector-entries.S <<'SRC'
+.macro callback feature, target
+    .pushsection .altinstructions, "a"
+    .word 10f - .
+    .word \target - .
+    .hword (\feature)
+    .byte 11f-10f
+    .byte 0
+    .popsection
+10:
+.endm
+.macro entry reg
+    .align 5
+1:
+    callback (1 << 15) | 5, callback_handler
+    mov \reg, #2
+    b . + 4
+11:
+    .if ((11b-10b) != (2 * 4))
+        .error "bad size"
+    .endif
+    b destination + (1b - 0b + (2 * 4))
+.endm
+.macro table reg
+0:
+    .rept 5
+    entry \reg
+    .endr
+    .org 0b + 160
+.endm
+.global destination
+destination:
+    b .
+    .ltorg
+    .align 5
+    table x0
+    table x1
+1:  .org 1b
+    ret
+SRC
 cat >expressions.S <<'SRC'
 .macro high dst, val
     .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
@@ -750,7 +790,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -775,6 +815,13 @@ for change in 's/\.align 3/.align 2/' 's/fixup before, 99f/fixup missing, 99f/' 
               's/daifclr, #4/daifclr, #16/' 's/daifset, #0xf/daifset, x0/' \
               's/\.set \.Lmode, 1/.set .Ldone, 1/'; do
     sed "$change" kvm.S >bad.S
+    reject
+done
+for change in 's/\.rept 5/.rept 65/' 's/\.endr/.endr extra/' 's/\.byte 0/.byte 4/' \
+              's/1b - 0b/1b - 9b/' 's/\.org 0b + 160/.org 0b + 16/' \
+              's/\.org 0b + 160/.org 0b + 165/' 's/11b-10b/11b-1b+4/' \
+              's/b \. + 4/b . + 6/' 's/\.ltorg/.ltorg 4/' 's/\.rept 5/.rept 0/'; do
+    sed "$change" vector-entries.S >bad.S
     reject
 done
 cp max-exceptions.S bad.S
@@ -1018,6 +1065,6 @@ reject
 printf 'b .Ltarget\n%.0s' {1..513} >bad.S
 echo '.Ltarget: ret' >>bad.S
 reject
-printf '.L%s: nop\n' {1..513} >bad.S
+printf '.L%s: nop\n' {1..641} >bad.S
 reject
 echo 'AArch64 text assembler parity and rejection tests passed'
