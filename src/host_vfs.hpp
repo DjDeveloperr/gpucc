@@ -1687,7 +1687,7 @@ struct HostVfsBuilder {
         const std::vector<std::string>& cli_defines,
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
-        uint32_t compile_flags = 0,
+        uint64_t compile_flags = 0,
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
@@ -2028,7 +2028,7 @@ struct HostVfsBuilder {
         GpuVfs& out_vfs,
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
-        uint32_t compile_flags = 0,
+        uint64_t compile_flags = 0,
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0)

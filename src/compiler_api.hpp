@@ -159,7 +159,8 @@ void gpu_run_frontend(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id = nullptr,
+    std::vector<uint32_t>* dependencies = nullptr);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
@@ -196,7 +197,7 @@ void gpu_run_backend_arch_b(
 void gpu_build_multi_pch(
     const GpuVfs& vfs,
     const std::vector<int32_t>& synth_pch_fids,
-    uint32_t compile_flags,
+    uint64_t compile_flags,
     GpuPchContext& out_pch,
     double& out_ms);
 
@@ -207,6 +208,6 @@ void gpu_run_backend_arch_d(
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,
     CompiledObjResult& out,
-    uint32_t compile_flags = 0,
+    uint64_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
     const int8_t* d_tu_pch_id = nullptr);

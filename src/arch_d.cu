@@ -5023,7 +5023,7 @@ void gpu_arch_d_release_pool() {
 void gpu_build_multi_pch(
     const GpuVfs& vfs,
     const std::vector<int32_t>& synth_pch_fids,
-    uint32_t compile_flags,
+    uint64_t compile_flags,
     GpuPchContext& out_pch,
     double& out_ms)
 {
@@ -5243,7 +5243,7 @@ void gpu_run_backend_arch_d(
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,
     CompiledObjResult& out,
-    uint32_t compile_flags,
+    uint64_t compile_flags,
     const GpuPchContext* pch,
     const int8_t* d_tu_pch_id)
 {
@@ -6272,7 +6272,7 @@ void gpu_run_backend_arch_d(
         if (bad < total_funcs) {
             FuncJob job{};
             CUDA_CHECK(cudaMemcpy(&job, d_jobs + bad, sizeof(job), cudaMemcpyDeviceToHost));
-            const char* reason = job.error_code == -101 ? "unsupported aggregate, wide or variadic ABI" :
+            const char* reason = job.error_code == -101 ? "unsupported aggregate or wide ABI" :
                                  job.error_code == -102 ? "unsupported assembly or IR operation" :
                                  job.error_code == -103 ? "unsupported type in overflow builtin" :
                                  job.error_code == -104 ? "invalid or out-of-range branch" :

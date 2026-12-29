@@ -12,7 +12,7 @@ qemu-aarch64-static "$tmp/check"
 echo 'int main(void) { return (char)255 != -1; }' > "$tmp/link.c"
 "${target[@]}" -fsigned-char -static "$tmp/link.c" -o "$tmp/link"
 qemu-aarch64-static "$tmp/link"
-for code in 'int f(int x, ...) { return x; }' \
+for code in 'long double f(int x, ...) { __builtin_va_list ap; __builtin_va_start(ap, x); return __builtin_va_arg(ap, long double); }' \
             '__asm__("nop");' \
             'void f(void) { __asm__ volatile("nop"); }' \
             'struct S { float i; }; int f(struct S s) { return s.i; }' \
@@ -77,7 +77,7 @@ aarch64-linux-gnu-gcc -Wl,--gc-sections -static tests/aarch64/sections-check.c "
 qemu-aarch64-static "$tmp/sections"
 aarch64-linux-gnu-nm "$tmp/sections" >"$tmp/nm"
 ! grep -E ' [tT] unused$' "$tmp/nm"
-for opt in -flto=6 -ffat-lto-objects -mbranch-protection=invalid -mbig-endian; do
+for opt in -funknown-codegen -mfake-target -O9 -std=c++23 -flto=6 -ffat-lto-objects -mbranch-protection=invalid -mbig-endian; do
     if "${target[@]}" "$opt" -c tests/aarch64/sections.c -o "$tmp/reject.o" 2>"$tmp/err"; then
         exit 1
     fi
@@ -296,3 +296,93 @@ for flags in "-fno-pie" "-fPIC -mstack-protector-guard=global" "-fPIC -mcmodel=t
     aarch64-linux-gnu-gcc -nostdlib -static tests/aarch64/guard-global.S "$tmp/global.o" -o "$tmp/global"
     qemu-aarch64-static "$tmp/global"
 done
+for flags in "-O2 -DINTEGER_ONLY -mgeneral-regs-only" "-O3 -fPIC"; do
+    read -ra mode <<< "$flags"
+    "${target[@]}" "${mode[@]}" -c tests/aarch64/variadic.c -o "$tmp/variadic.o"
+    aarch64-linux-gnu-gcc -static "${mode[@]}" tests/aarch64/variadic-check.c "$tmp/variadic.o" -o "$tmp/variadic"
+    qemu-aarch64-static "$tmp/variadic"
+done
+cat >"$tmp/flex-check.c" <<'SRC'
+extern int fetch(int);
+int main(void) { return fetch(0) != 48 || fetch(1) != 54 || fetch(2) != 60; }
+SRC
+for layout in -fno-data-sections -fdata-sections; do
+    "${target[@]}" -fstrict-flex-arrays=3 "$layout" -c tests/aarch64/flex.c -o "$tmp/flex.o"
+    aarch64-linux-gnu-readelf -Ws "$tmp/flex.o" >"$tmp/flex.sym"
+    grep -E ' 16 OBJECT .* flex$' "$tmp/flex.sym"
+    grep -E ' 4 OBJECT .* zero$' "$tmp/flex.sym"
+    grep -E ' 8 OBJECT .* one$' "$tmp/flex.sym"
+    aarch64-linux-gnu-gcc -static "$tmp/flex-check.c" "$tmp/flex.o" -o "$tmp/flex"
+    qemu-aarch64-static "$tmp/flex"
+done
+"${target[@]}" -O2 -fexperimental-late-parse-attributes -fstrict-flex-arrays=3 \
+    -c tests/aarch64/counted.c -o "$tmp/counted.o"
+aarch64-linux-gnu-gcc -static tests/aarch64/counted-check.c "$tmp/counted.o" -o "$tmp/counted"
+qemu-aarch64-static "$tmp/counted"
+for flags in "-fno-pie" "-fPIC -ffunction-sections -mbranch-protection=pac-ret -fpatchable-function-entry=4,2"; do
+    read -ra mode <<< "$flags"
+    "${target[@]}" "${mode[@]}" -O2 -fasynchronous-unwind-tables -c tests/aarch64/unwind.c -o "$tmp/unwind.o"
+    aarch64-linux-gnu-readelf -wf "$tmp/unwind.o" >"$tmp/unwind.frames"
+    test "$(grep -c ' FDE cie=' "$tmp/unwind.frames")" = 3
+    grep -E 'DW_CFA_def_cfa_register: r?29' "$tmp/unwind.frames"
+    if [[ $flags == *pac-ret* ]]; then
+        test "$(grep -c 'DW_CFA_AARCH64_negate_ra_state' "$tmp/unwind.frames")" = 4
+    fi
+    aarch64-linux-gnu-gcc -fasynchronous-unwind-tables -static tests/aarch64/unwind-check.c \
+        "$tmp/unwind.o" -o "$tmp/unwind"
+    qemu-aarch64-static "$tmp/unwind"
+done
+"${target[@]}" -fasynchronous-unwind-tables -fno-asynchronous-unwind-tables \
+    -c tests/aarch64/unwind.c -o "$tmp/plain.o"
+aarch64-linux-gnu-readelf -WS "$tmp/plain.o" >"$tmp/plain.sections"
+if grep -q '\.eh_frame' "$tmp/plain.sections"; then exit 1; fi
+"${target[@]}" -O2 -mgeneral-regs-only -c tests/aarch64/sysreg.c -o "$tmp/sysreg.o"
+aarch64-linux-gnu-gcc -static tests/aarch64/sysreg-check.c "$tmp/sysreg.o" -o "$tmp/sysreg"
+qemu-aarch64-static "$tmp/sysreg"
+mkdir -p "$tmp/deps/system" "$tmp/deps/user"
+cat >"$tmp/deps/unit.c" <<'SRC'
+#include "outer.h"
+#include <system.h>
+#if 0
+#include "unused.h"
+#endif
+#if _REENTRANT
+int answer(void) { return FORCED + INNER + SYSTEM; }
+#endif
+SRC
+echo '#define FORCED 1' >"$tmp/deps/user/forced.h"
+echo '#include "with space.h"' >"$tmp/deps/user/outer.h"
+echo '#define INNER 2' >"$tmp/deps/user/with space.h"
+echo '#define SYSTEM 3' >"$tmp/deps/system/system.h"
+touch "$tmp/deps/user/unused.h"
+deps=(-pthread -I"$tmp/deps/user" -isystem "$tmp/deps/system" -include "$tmp/deps/user/forced.h"
+      -c "$tmp/deps/unit.c" -o "$tmp/deps/unit.o")
+"${target[@]}" "${deps[@]}" -Wp,-MMD,"$tmp/deps/kernel.d"
+grep -F "$tmp/deps/unit.o: $tmp/deps/unit.c" "$tmp/deps/kernel.d"
+grep -F 'with\ space.h' "$tmp/deps/kernel.d"
+grep -F 'forced.h' "$tmp/deps/kernel.d"
+if grep -E 'unused.h|system.h' "$tmp/deps/kernel.d"; then exit 1; fi
+"${target[@]}" "${deps[@]}" -MD -MQ 'target $file.o' -MF "$tmp/deps/mesa.d" -MP
+grep -F 'target\ $$file.o:' "$tmp/deps/mesa.d"
+grep -F 'system.h:' "$tmp/deps/mesa.d"
+if grep -F 'unused.h' "$tmp/deps/mesa.d"; then exit 1; fi
+aarch64-linux-gnu-nm "$tmp/deps/unit.o" | grep ' T answer$'
+cat >"$tmp/as85.c" <<'SRC'
+void barrier85(void) {
+    asm volatile("sb" : : : "memory");
+    asm volatile("bti c");
+    asm volatile("bti j");
+    asm volatile("bti jc");
+    asm volatile("ssbb");
+    asm volatile("pssbb");
+    asm volatile("csdb");
+    asm volatile("isb");
+}
+SRC
+"${target[@]}" -Wa,-march=armv8.5-a -c "$tmp/as85.c" -o "$tmp/as85.o"
+aarch64-linux-gnu-objdump -d "$tmp/as85.o" >"$tmp/as85.dump"
+for word in d50330ff d503245f d503249f d50324df d503309f d503349f d503229f d5033fdf; do
+    grep "$word" "$tmp/as85.dump"
+done
+if "${target[@]}" -Wa,-march=armv8.5-a -Wa,-march=armv8-a -c "$tmp/as85.c" -o "$tmp/old.o"; then exit 1; fi
+test ! -e "$tmp/old.o"

@@ -57,7 +57,7 @@ enum GpuArchMode : int {
 };
 
 // Codegen / ABI compile flags (passed via CLI -> TuEnv::compile_flags)
-enum CompileFlags : uint32_t {
+enum CompileFlags : uint64_t {
     CF_NONE          = 0,
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
@@ -70,10 +70,10 @@ enum CompileFlags : uint32_t {
     CF_A64_PIC       = 1u << 10,
     CF_AUTO_ZERO     = 1u << 11,
     CF_SHORT_WCHAR   = 1u << 13,
-    // With SYSREG set, bits 19..30 hold the aligned guard offset / 8.
-    // Otherwise zero means disabled and one selects __stack_chk_guard.
-    CF_STACK_SYSREG  = 1u << 12,
-    CF_STACK_GLOBAL  = 1u << 19,
+    CF_STACK_SYSREG  = 1u << 12, // aligned guard offset / 8 in bits 19..30
+    CF_STACK_GLOBAL  = 1ull << 32,
+    CF_A64_UNWIND    = 1ull << 33,
+    CF_A64_AS_V85    = 1ull << 34, // assembler features only, not the C target
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
@@ -455,6 +455,13 @@ struct TokenStreamSoA {
 // ============================================================
 // Function Compilation Job (Phase 3 -> Phase 4/5)
 // ============================================================
+struct A64FrameInfo {
+    int32_t save_base;   // FP-relative offset of first callee save
+    uint32_t leave_pc;   // instruction index after callee restores
+    uint8_t save_pc[5];  // instruction index after saving x19 through x23
+    uint8_t pac;
+};
+
 struct FuncJob {
     uint32_t tu_id;
     uint32_t sym_id;        // symbol index in TU's symbol table
@@ -469,6 +476,7 @@ struct FuncJob {
     uint32_t text_sec_off;  // final offset inside TU's .text section (after prefix sum)
     int32_t  error_code;
     uint32_t func_flags;    // bit 0: static inline candidate for dead-function elimination
+    A64FrameInfo frame;
 };
 
 // ============================================================

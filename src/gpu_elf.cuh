@@ -282,6 +282,80 @@ struct A64Sections {
         } while (*s++);
         return off;
     }
+    // DWARF CFI with a four-byte code alignment factor. Frame pointers
+    // keep CFA stable across dynamic allocation and outgoing calls.
+    __device__ void unwind(const TuEnv& env, const TuDesc& td, const FuncJob* jobs, unsigned symtab) {
+        unsigned n = 0;
+        for (unsigned i=0; i<td.func_count; ++i)
+            if (!(jobs[td.func_start+i].func_flags & (16u|64u))) ++n;
+        if (!n) return;
+        unsigned eh = name(".eh_frame"), rela = name(".rela.eh_frame");
+        pos = (pos+7u) & ~7u;
+        unsigned start = pos;
+        auto byte = [&](unsigned v) { if (out) out[pos] = v; ++pos; };
+        auto word = [&](unsigned v) { for (int i=0; i<4; ++i) byte(v >> (8*i)); };
+        auto uleb = [&](unsigned v) {
+            do { byte((v & 127) | (v >= 128 ? 128 : 0)); v >>= 7; } while (v);
+        };
+        // CIE v1, zR augmentation, data alignment -8, LR=x30,
+        // DW_EH_PE_pcrel | DW_EH_PE_sdata4, initial CFA=SP.
+        word(20); word(0);
+        byte(1); byte('z'); byte('R'); byte(0);
+        byte(4); byte(0x78); byte(30); byte(1); byte(0x1b);
+        byte(0x0c); byte(31); byte(0); word(0);
+        unsigned prefix = env.compile_flags & CF_A64_PATCH_4_2 ? 2 : 0;
+        for (unsigned i=0; i<td.func_count; ++i) {
+            const FuncJob& job = jobs[td.func_start+i];
+            if (job.func_flags & (16u|64u)) continue;
+            unsigned fde = pos;
+            word(0); word(fde+4-start); word(0); word(job.code_len-4*prefix);
+            byte(0); // empty FDE augmentation
+            unsigned pc = prefix;
+            auto advance = [&](unsigned next) {
+                unsigned delta = next - pc;
+                if (delta && delta < 64) byte(0x40 | delta);
+                else if (delta) { byte(4); word(delta); }
+                pc = next;
+            };
+            const A64FrameInfo& frame = job.frame;
+            unsigned first = 2*prefix;
+            if (frame.pac) { advance(++first); byte(0x2d); } // negate_ra_state
+            advance(first+1); // stp x29,x30,[sp,#-16]!
+            byte(0x0e); byte(16);
+            byte(0x9d); byte(2); byte(0x9e); byte(1);
+            advance(first+3); // mov x29,x15
+            byte(0x0d); byte(29);
+            int offset = frame.save_base;
+            for (int k=0; k<5; ++k) if (frame.save_pc[k]) {
+                advance(frame.save_pc[k]);
+                byte(0x80+19+k); uleb((16-offset)/8);
+                offset -= 8;
+            }
+            advance(frame.leave_pc);
+            for (int k=0; k<5; ++k) if (frame.save_pc[k]) byte(0xc0+19+k);
+            advance(frame.leave_pc+2); // ldp x29,x30,[sp],#16
+            byte(0x0c); byte(31); byte(0); byte(0xdd); byte(0xde);
+            if (frame.pac) { advance(frame.leave_pc+4); byte(0x2d); }
+            while (pos & 7) byte(0);
+            if (out) *(uint32_t*)(out+fde) = pos-fde-4;
+        }
+        if (out) {
+            headers[count] = {eh,1,2,0,start,pos-start,0,0,8,0};
+            headers[count+1] = {rela,4,0x40,0,pos,24u*n,symtab,count,8,24};
+            auto dst = (Elf64_Rela_Dev*)(out+pos);
+            unsigned fde = 24, j = 0;
+            for (unsigned i=0; i<td.func_count; ++i) {
+                const FuncJob& job = jobs[td.func_start+i];
+                if (job.func_flags & (16u|64u)) continue;
+                unsigned sec = env.syms[job.sym_id].section;
+                elf_write_rela_64(dst,j++,fde+8,((uint64_t)sec<<32)|261,job.text_sec_off+4*prefix);
+                fde += 4 + *(uint32_t*)(out+start+fde);
+            }
+        }
+        count += 2;
+        pos += 24*n;
+    }
+
     __device__ void add(const TuEnv& env, const TuDesc& td, const FuncJob* jobs,
                         unsigned nc, unsigned symtab) {
         if (env.compile_flags & CF_A64_PAC_RET) {
@@ -305,6 +379,7 @@ struct A64Sections {
             ++count;
             pos += 36;
         }
+        if (env.compile_flags & CF_A64_UNWIND) unwind(env,td,jobs,symtab);
         if (!(env.compile_flags & CF_A64_PATCH_4_2)) return;
         for (unsigned sec=1; sec<5+nc; ++sec) {
             if (sec != ELF_SEC_TEXT && (sec < 5 || !env.custom_secs[sec-5].is_exec)) continue;
@@ -470,7 +545,7 @@ static __global__ void k_elf_layout_tus(
                 fj.error_code   = (int32_t)(trelocs_base + ex_r); // exact .rela.text start slot!
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off + prefix;
-                if (env.compile_flags & CF_AARCH64) fs.elf_function_size = clen - prefix;
+                if (env.compile_flags & CF_AARCH64) fs.elf_size = clen - prefix;
                 fs.section    = SEC_TEXT;
                 fs.is_defined = 1;
             }
@@ -522,7 +597,7 @@ static __global__ void k_elf_layout_tus(
                 fj.error_code   = (int32_t)s_fn_roff[tid];
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off + prefix;
-                if (env.compile_flags & CF_AARCH64) fs.elf_function_size = clen - prefix;
+                if (env.compile_flags & CF_AARCH64) fs.elf_size = clen - prefix;
                 fs.section    = fsec;
                 fs.is_defined = 1;
             }
@@ -700,7 +775,7 @@ static __global__ void k_elf_layout_tus(
                 sz = align16(sz) + s_csec_reloc[c] * (uint32_t)sizeof(Elf64_Rela_Dev);
             }
         }
-        if (env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2)) {
+        if (env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_A64_UNWIND)) {
             A64Sections extra{sz,shstr_sz,num_elf_secs,nullptr,nullptr,nullptr};
             extra.add(env,td,d_jobs,nc,5u+nc);
             sz = extra.pos;
@@ -833,7 +908,7 @@ static __global__ void k_elf_emit_tus(
 
         unsigned extra_start = cur;
         A64Sections extra{cur,0,11u+nc+n_crelas,nullptr,nullptr,nullptr};
-        const bool add_extra = env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2);
+        const bool add_extra = env.compile_flags & (CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_A64_UNWIND);
         if (add_extra) extra.add(env,td,d_jobs,nc,sec_symtab);
         s_shstr_off = align16(extra.pos);
         const char base_shstr[] = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.rela.text\0.rela.data\0.shstrtab\0.note.GNU-stack";
@@ -993,7 +1068,7 @@ static __global__ void k_elf_emit_tus(
                 uint8_t visibility = is_def && !is_local && (env.compile_flags & CF_VIS_HIDDEN) ? 2u : 0u;
                 if (env.compile_flags & CF_AARCH64) {
                     if (!is_local && s.elf_visibility) visibility = s.elf_visibility - 1;
-                    if (is_def && kind == SYM_FUNC) st_sz = s.elf_function_size;
+                    if (is_def && s.elf_size) st_sz = s.elf_size;
                 }
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt),
                                  visibility, shndx, st_val, st_sz);

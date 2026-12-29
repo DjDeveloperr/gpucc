@@ -104,7 +104,7 @@ struct MiniAliasDesc {
 
 struct MiniTuSlice {
     uint32_t tu_id;
-    uint32_t compile_flags;
+    uint64_t compile_flags;
     uint32_t func_off, func_cnt;
     uint32_t alias_off, alias_cnt;
     uint32_t top_asm_off, top_asm_len;
@@ -124,7 +124,7 @@ template <typename SymResolverFn, typename RelocExprFn, typename ClabelFn, typen
 static inline void emit_ir_func_body(
     std::string& out,
     uint32_t sym_id,
-    uint32_t compile_flags,
+    uint64_t compile_flags,
     uint8_t used_callee_mask,
     int32_t callee_save_base,
     const IrOp* ops,
@@ -471,7 +471,7 @@ static inline std::string serialize_mini_tu_to_gas(const MiniGasWavePack& pack, 
 // ============================================================
 struct TuAsmInput {
     uint32_t tu_id;
-    uint32_t compile_flags;
+    uint64_t compile_flags;
     uint32_t pp_off;
     std::vector<char>           src_slice;
     const std::vector<char>*    pch_src = nullptr;

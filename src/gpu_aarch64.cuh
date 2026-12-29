@@ -8,7 +8,8 @@ struct A64Emitter {
     RelocRec* rel;
     uint32_t pos, nr;
     bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic;
-    __device__ void entry(unsigned flags, bool nonleaf) {
+    A64FrameInfo* unwind;
+    __device__ void entry(uint64_t flags, bool nonleaf) {
         optimize = flags & CF_A64_OPT;
         tiny = flags & CF_A64_TINY;
         pic = flags & CF_A64_PIC;
@@ -170,6 +171,7 @@ struct A64Emitter {
         int off = fm.callee_save_base;
         for (int i=0; i<5; ++i) if (fm.used_callee_mask & (1u<<i)) {
             mem(restore ? 0xf8400000 : 0xf8000000, 19+i, 29, off);
+            if (unwind && !restore) unwind->save_pc[i] = pos;
             off -= 8;
         }
     }
@@ -301,6 +303,7 @@ struct A64Emitter {
             break;
         case IR_LEAVE:
             frame(fm,true);
+            if (unwind) unwind->leave_pc = pos;
             emit(0x910003bf); // mov sp,x29
             emit(0xa8c17bfd); // ldp x29,x30,[sp],#16
             break;
@@ -468,7 +471,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             if (symbol.type_id >= env.num_types) { fail(); return; }
             const TypeRec& type = env.types[symbol.type_id];
             align = symbol.object_align ? symbol.object_align : (type.align ? type.align : 1u);
-            size = type.size;
+            size = symbol.elf_size ? symbol.elf_size : type.size;
             bool reloc = false;
             if (!bss) {
                 begin = (unsigned)symbol.val;
@@ -549,7 +552,7 @@ static __global__ void k_arch_d_lower_a64(
     uint32_t* off = positions + fm.ir_off;
     A64Emitter a{};
     a.error = job.error_code;
-    if (ft.is_variadic || !a64_abi_type(env, ft.base)) a.error=-101;
+    if (!a64_abi_type(env, ft.base)) a.error=-101;
     for (unsigned i=0; i<ft.members_count; ++i)
         if (!a64_abi_type(env, env.params[ft.members_start+i].type_id)) a.error=-101;
     if (!fm.ir_len) a.error=-98;
@@ -577,6 +580,12 @@ static __global__ void k_arch_d_lower_a64(
             a.code = (uint32_t*)(code+co);
             a.rel = relocs+ro;
             a.entry(env.compile_flags, nonleaf);
+            if (env.compile_flags & CF_A64_UNWIND) {
+                job.frame = {};
+                job.frame.pac = a.sign_return;
+                job.frame.save_base = fm.callee_save_base;
+                a.unwind = &job.frame;
+            }
             for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
                 if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
                 a.lower(ops[i],fm,off);

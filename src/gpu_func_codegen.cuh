@@ -2767,6 +2767,46 @@ struct FuncCompilerT {
         return v;
     }
 
+#ifdef GPUCC_ARCH_D_ONLY
+    // Resolve direct local member expressions without evaluating an
+    // arbitrary object-size operand or dereferencing the data pointer.
+    __device__ __noinline__ bool counted_member(bool address, uint32_t& result) {
+        bool indirect = cur.kind(1) == TK_ARROW;
+        if (cur.kind() != TK_IDENT || (!indirect && cur.kind(1) != TK_DOT) ||
+            cur.kind(2) != TK_IDENT || cur.kind(3) != (address ? TK_RPAREN : TK_COMMA)) return false;
+        int id = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
+        if (id < 0 || sc->locals[id].kind != 0) return false;
+        const LocalVar& local = sc->locals[id];
+        uint32_t base = local.type_id;
+        if (indirect) {
+            if (env->types[base].kind != TY_PTR) return false;
+            base = env->types[base].base;
+        }
+        FieldRec f{};
+        unsigned extra = 0;
+        if (!find_field_cached(base,cur.tok_val(2),cur.tok_str(2),cur.tok_len(2),f,extra)) return false;
+        const TypeRec& t = env->types[f.type_id];
+        if (t.kind != TY_ARRAY && t.kind != TY_PTR) return false;
+        if (!f.count_field || f.count_field > env->max_fields) return false;
+        const FieldRec& count = env->fields[f.count_field-1];
+        const TypeRec& ct = env->types[count.type_id];
+        if (!ty_is_int(ct) || ct.size > 8 || count.bit_width) return false;
+        if (indirect) a.mov_rm64(RAX, RBP, local.rbp_off);
+        else a.lea(RAX, RBP, local.rbp_off, env->types[base].size);
+        if (address) {
+            a.add_ri64(RAX, extra + count.offset);
+            result = tu_make_ptr(*env, count.type_id);
+        } else {
+            emit_load(count.type_id, RAX, extra + count.offset);
+            unsigned size = env->types[t.base].size;
+            if (size != 1) a.imul_rri64(RAX, RAX, size);
+            result = TID_U64;
+        }
+        cur.pos += 3;
+        return true;
+    }
+#endif
+
     __device__ __noinline__ ExprVal gen_primary(int depth) {
         if (depth > 128) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
@@ -2812,6 +2852,16 @@ struct FuncCompilerT {
             uint32_t nl = cur.tok_len();
 #ifdef GPUCC_ARCH_D_ONLY
             if ((env->compile_flags & CF_AARCH64) && cur.kind(1) == TK_LPAREN) {
+                if (h == decl_fnv1a_cstr("__builtin_counted_by_ref")) {
+                    cur.pos += 2;
+                    uint32_t tid = TID_VOIDPTR;
+                    if (!counted_member(true, tid)) {
+                        err_code = -102;
+                        skip_dead_expr(TK_RPAREN, TK_EOF);
+                    }
+                    cur.match(TK_RPAREN);
+                    return {tid, false, 0, 0};
+                }
                 bool builtin = h == decl_fnv1a_cstr("__builtin_sqrt") || h == decl_fnv1a_cstr("__builtin_sqrtf") ||
                                h == decl_fnv1a_cstr("__builtin_fabs") || h == decl_fnv1a_cstr("__builtin_fabsf");
                 bool library = h == decl_fnv1a_cstr("sqrt") || h == decl_fnv1a_cstr("sqrtf") ||
@@ -3150,6 +3200,23 @@ struct FuncCompilerT {
                 cur.pos++;
             }
             cur.match(TK_RPAREN);
+            if (env->compile_flags & CF_AARCH64) {
+                // __stack, __gr_top, __vr_top, __gr_offs, __vr_offs.
+                a.lea(RCX, RBP, va_overflow_off);
+                a.mov_mr64(RAX, 0, RCX);
+                // Mark the full area address-taken before forming its end
+                // pointers. Otherwise regalloc can promote individual saves.
+                a.lea(RCX, RBP, rsa_rbp_off, (env->compile_flags & CF_NO_SSE) ? 64 : 192);
+                a.add_ri64(RCX, 64);
+                a.mov_mr64(RAX, 8, RCX);
+                if (!(env->compile_flags & CF_NO_SSE)) a.add_ri64(RCX, 128);
+                a.mov_mr64(RAX, 16, RCX);
+                a.mov_ri32(RCX, va_gp_start - 64);
+                a.mov_mr32(RAX, 24, RCX);
+                a.mov_ri32(RCX, (env->compile_flags & CF_NO_SSE) ? 0 : va_fp_start - 128);
+                a.mov_mr32(RAX, 28, RCX);
+                return {TID_VOID, false, 0, 0};
+            }
             // SysV va_list layout: { uint32 gp_offset; uint32 fp_offset; void* overflow_arg_area; void* reg_save_area; }
             a.mov_ri32(RCX, va_gp_start);
             a.mov_mr32(RAX, 0, RCX);
@@ -3172,7 +3239,7 @@ struct FuncCompilerT {
             cur.match(TK_COMMA);
             gen_assign(depth + 1); // src ptr in RAX
             a.pop(RCX);            // dst in RCX
-            for (int off = 0; off < 24; off += 8) {
+            for (int off = 0; off < env->types[TID_VA_LIST].size; off += 8) {
                 a.mov_rm64(RDX, RAX, off);
                 a.mov_mr64(RCX, off, RDX);
             }
@@ -3189,7 +3256,36 @@ struct FuncCompilerT {
             a.pop(R10); // ap pointer in R10
 
             const TypeRec& vt = env->types[vtid];
-            if (ty_is_float(vt)) {
+            if (env->compile_flags & CF_AARCH64) {
+                if (!a64_abi_type(*env, vtid) || vt.kind == TY_VOID) {
+                    err_code = -101;
+                    return {vtid, false, 0, 0};
+                }
+                bool fp = ty_is_float(vt), indirect = a64_indirect_struct(*env, vt);
+                int step = indirect ? 8 : (vt.size + 7u) & ~7u;
+                int slot = fp ? 28 : 24;
+                // A negative signed offset counts back from the register
+                // save area's end. An aggregate must fit in its entirety.
+                a.movsxd_rm(RCX, R10, slot);
+                a.cmp_ri32(RCX, 0);
+                uint32_t exhausted = a.jcc_rel32(CC_GE);
+                a.lea(R11, RCX, fp ? 16 : step);
+                a.mov_mr32(R10, slot, R11);
+                a.cmp_ri32(R11, 0);
+                uint32_t spill = a.jcc_rel32(CC_G);
+                a.mov_rm64(RDX, R10, fp ? 16 : 8);
+                a.add_rr64(RDX, RCX);
+                uint32_t load = a.jmp_rel32();
+                a.patch_branch(exhausted, a.pos);
+                a.patch_branch(spill, a.pos);
+                a.mov_rm64(RDX, R10, 0);
+                a.lea(RCX, RDX, step);
+                a.mov_mr64(R10, 0, RCX);
+                a.patch_branch(load, a.pos);
+                if (indirect) a.mov_rm64(RAX, RDX, 0);
+                else if (ty_is_agg(vt)) a.mov_rr64(RAX, RDX);
+                else emit_load(vtid, RDX, 0);
+            } else if (ty_is_float(vt)) {
                 // Check fp_offset ([R10+4]) <= 160
                 a.mov_rm32(RCX, R10, 4);
                 a.cmp_ri32(RCX, 160);
@@ -3411,7 +3507,19 @@ struct FuncCompilerT {
             return {TID_I32, false, 0, 0};
         }
         if (k == TK_BUILTIN_OBJ_SIZE) {
+#ifdef GPUCC_ARCH_D_ONLY
+            bool dynamic = cur.tok_len() == sizeof("__builtin_dynamic_object_size")-1;
+#endif
             cur.pos++; cur.match(TK_LPAREN);
+#ifdef GPUCC_ARCH_D_ONLY
+            uint32_t result;
+            if ((env->compile_flags & CF_AARCH64) && dynamic && counted_member(false, result)) {
+                cur.match(TK_COMMA);
+                parse_const_expr(cur, *env, 0);
+                cur.match(TK_RPAREN);
+                return {result, false, 0, 0};
+            }
+#endif
             skip_dead_expr(TK_COMMA, TK_RPAREN);
             int64_t os_type = 0;
             if (cur.match(TK_COMMA)) os_type = parse_const_expr(cur, *env, 0);
@@ -6362,7 +6470,14 @@ struct FuncCompilerT {
                         else if (dev_streq_cstr(rn, rl, "r13") || dev_streq_cstr(rn, rl, "r13d")) rr = R13;
                         else if (dev_streq_cstr(rn, rl, "r14") || dev_streq_cstr(rn, rl, "r14d")) rr = R14;
                         else if (dev_streq_cstr(rn, rl, "r15") || dev_streq_cstr(rn, rl, "r15d")) rr = R15;
-                        if (rr >= 0) { l_kk = 3; l_ksym = (int32_t)rr; }
+                        // AArch64 register variables constrain operands at
+                        // the asm boundary. Keep their values in stack slots.
+                        if (env->compile_flags & CF_AARCH64) {
+                            if (rl == 2 && rn[0] == 'x' && rn[1] >= '0' && rn[1] <= '8') {
+                                l_kk = 5;
+                                l_ksym = rn[1] - '0';
+                            }
+                        } else if (rr >= 0) { l_kk = 3; l_ksym = (int32_t)rr; }
                     }
                     // GNU `__attribute__((cleanup(fn)))` (Linux 6.12 `guard()` / `scoped_guard()` / `CLASS()`!)
                     if (l_kk == 0 && dattr.cleanup_len > 0) {
@@ -6399,7 +6514,8 @@ struct FuncCompilerT {
                         if (!ty_is_float(vt) && !(dflags & SF_VOLATILE) && if_cond_maybe_const(is, ie) && is_range_const_bool(is, ie, cval)) {
                             l_kk = 1; l_kval = cval;
                         } else if ((vt.kind == TY_I8 || vt.kind == TY_I16 || vt.kind == TY_I32 || vt.kind == TY_I64) && !(dflags & SF_VOLATILE) &&
-                                   is < ie && cur.kinds[is] == TK_BUILTIN_OBJ_SIZE && is + 1 < ie && cur.kinds[is + 1] == TK_LPAREN) {
+                                   is < ie && cur.kinds[is] == TK_BUILTIN_OBJ_SIZE &&
+                                   (!(env->compile_flags & CF_AARCH64) || cur.lens[is] == sizeof("__builtin_object_size")-1) && is + 1 < ie && cur.kinds[is + 1] == TK_LPAREN) {
                             // `int sz = __builtin_object_size(addr, type)`: fold unknown size to -1 (type 0/1) or 0 (type 2/3)
                             // for signed integer locals (e.g. Linux `check_copy_size` eliminating `__bad_copy_from`/`__bad_copy_to`).
                             TokCursor oc{cur.ts, is + 2, ie, cur.dscr};
@@ -6606,6 +6722,77 @@ struct FuncCompilerT {
             char out_c[8], in_c[8];
             if (tpl_len && tpl[tpl_len-1] == '\n') --tpl_len;
             for (uint32_t j = 0; j < tpl_len; ++j) if (tpl[j] == '\t') tpl[j] = ' ';
+            unsigned first = 0;
+            while (first < tpl_len && tpl[first] == ' ') ++first;
+            if (!is_goto && dev_streq_cstr(tpl+first, tpl_len-first, "svc #0")) {
+                // Linux syscall ABI. Only accept explicitly bound local
+                // operands, one x0 output and the memory clobber.
+                auto local_reg = [&](bool output) -> int {
+                    char constraint[8];
+                    unsigned n = decode_strs(constraint, sizeof(constraint));
+                    if (!dev_streq_cstr(constraint,n,output ? "=r" : "r") ||
+                        !cur.match(TK_LPAREN) || cur.kind() != TK_IDENT) return -1;
+                    int id = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
+                    ++cur.pos;
+                    if (id < 0 || !cur.match(TK_RPAREN)) return -1;
+                    const LocalVar& lv = sc->locals[id];
+                    const TypeRec& t = env->types[lv.type_id];
+                    if (lv.kind || lv.known_kind != 5 || (t.kind != TY_PTR && !ty_is_int(t)) ||
+                        (t.size != 4 && t.size != 8)) return -1;
+                    return id;
+                };
+                int dst = cur.match(TK_COLON) ? local_reg(true) : -1;
+                bool ok = dst >= 0 && sc->locals[dst].known_sym_id == 0 && cur.match(TK_COLON);
+                unsigned mask = 0;
+                const uint8_t regs[] = {RDI, RSI, RDX, RCX, R8, R9, 16, 17, RAX};
+                while (ok) {
+                    int id = local_reg(false);
+                    if (id < 0) { ok = false; break; }
+                    const LocalVar& lv = sc->locals[id];
+                    unsigned reg = lv.known_sym_id;
+                    if (reg > 8 || (mask & (1u << reg))) { ok = false; break; }
+                    mask |= 1u << reg;
+                    if (env->types[lv.type_id].size == 4) a.mov_rm32(regs[reg], RBP, lv.rbp_off);
+                    else a.mov_rm64(regs[reg], RBP, lv.rbp_off);
+                    if (!cur.match(TK_COMMA)) break;
+                }
+                char clobber[16];
+                if (ok && (mask & 256u) && cur.match(TK_COLON) &&
+                    decode_strs(clobber, sizeof(clobber)) == 6 && dev_streq_cstr(clobber,6,"memory") &&
+                    cur.pos == asm_end) {
+                    a.a64_system(0xd4000001); // svc #0
+                    const LocalVar& lv = sc->locals[dst];
+                    if (env->types[lv.type_id].size == 4) a.mov_mr32(RBP,lv.rbp_off,RDI);
+                    else a.mov_mr64(RBP,lv.rbp_off,RDI);
+                    cur = saved_cur;
+                    return;
+                }
+                err_code = -102;
+                cur = saved_cur;
+                return;
+            }
+            bool rbit32 = dev_streq_cstr(tpl,tpl_len,"rbit %w0, %w1");
+            bool rbit64 = dev_streq_cstr(tpl,tpl_len,"rbit %x0, %x1");
+            if (!is_goto && (rbit32 || rbit64) && cur.match(TK_COLON) &&
+                decode_strs(out_c,sizeof(out_c)) == 2 && out_c[0] == '=' && out_c[1] == 'r' &&
+                cur.match(TK_LPAREN)) {
+                ExprVal dst = gen_addr(depth+1);
+                const TypeRec& dt = env->types[dst.type_id];
+                a.push(RAX);
+                if (dst.is_lval && ty_is_int(dt) && dt.size == (rbit32 ? 4 : 8) &&
+                    cur.match(TK_RPAREN) && cur.match(TK_COLON) &&
+                    decode_strs(in_c,sizeof(in_c)) == 1 && in_c[0] == 'r' && cur.match(TK_LPAREN)) {
+                    ExprVal src = gen_assign(depth+1);
+                    const TypeRec& st = env->types[src.type_id];
+                    if (ty_is_int(st) && st.size == dt.size && cur.match(TK_RPAREN) && cur.pos == asm_end) {
+                        a.a64_system(rbit32 ? 0x5ac00108 : 0xdac00108);
+                        a.pop(RCX);
+                        emit_store(dst.type_id,RCX,0);
+                        cur = saved_cur;
+                        return;
+                    }
+                }
+            }
             if (!is_goto && dev_streq_cstr(tpl, tpl_len, "mrs %x0, ctr_el0") &&
                 cur.match(TK_COLON) && decode_strs(out_c, sizeof(out_c)) == 2 &&
                 out_c[0] == '=' && out_c[1] == 'r' && cur.match(TK_LPAREN)) {
@@ -6622,7 +6809,22 @@ struct FuncCompilerT {
             }
             bool invalidate = dev_streq_cstr(tpl, tpl_len, "dc civac, %0");
             bool clean = dev_streq_cstr(tpl, tpl_len, "dc cvac, %0");
-            bool sync = dev_streq_cstr(tpl, tpl_len, "dsb sy");
+            unsigned barrier = dev_streq_cstr(tpl,tpl_len,"dsb sy") ? 0xd5033f9f :
+                               dev_streq_cstr(tpl,tpl_len,"dmb ish") ? 0xd5033bbf :
+                               dev_streq_cstr(tpl,tpl_len,"dmb ishld") ? 0xd50339bf :
+                               dev_streq_cstr(tpl,tpl_len,"dmb ishst") ? 0xd5033abf :
+                               dev_streq_cstr(tpl,tpl_len,"isb") ? 0xd5033fdf :
+                               dev_streq_cstr(tpl,tpl_len,"ssbb") ? 0xd503309f :
+                               dev_streq_cstr(tpl,tpl_len,"pssbb") ? 0xd503349f :
+                               dev_streq_cstr(tpl,tpl_len,"csdb") ? 0xd503229f :
+                               dev_streq_cstr(tpl,tpl_len,"hint #20") ? 0xd503229f : 0;
+            if (env->compile_flags & CF_A64_AS_V85) {
+                if (dev_streq_cstr(tpl,tpl_len,"sb")) barrier = 0xd50330ff;
+                if (dev_streq_cstr(tpl,tpl_len,"bti c")) barrier = 0xd503245f;
+                if (dev_streq_cstr(tpl,tpl_len,"bti j")) barrier = 0xd503249f;
+                if (dev_streq_cstr(tpl,tpl_len,"bti jc")) barrier = 0xd50324df;
+            }
+            bool sync = barrier != 0;
             if (!is_goto && (clean || invalidate || sync)) {
                 bool ok = sync;
                 if (!sync && cur.match(TK_COLON) && cur.match(TK_COLON) &&
@@ -6638,7 +6840,7 @@ struct FuncCompilerT {
                     ok = ok && dev_streq_cstr(clobber, n, "memory");
                 }
                 if (ok && cur.pos == asm_end) {
-                    a.a64_system(sync ? 0xd5033f9f : invalidate ? 0xd50b7e28 : 0xd50b7a28);
+                    a.a64_system(sync ? barrier : invalidate ? 0xd50b7e28 : 0xd50b7a28);
                     cur = saved_cur;
                     return;
                 }
@@ -8514,8 +8716,15 @@ struct FuncCompilerT {
         }
 #endif
 
-        // Save Register Save Area (176 bytes) for variadic functions
-        if (ft.is_variadic) {
+        // For AAPCS64 save x0..x7 in eight-byte slots and scalar FP
+        // arguments in the low halves of sixteen-byte v0..v7 slots.
+        if (ft.is_variadic && (env->compile_flags & CF_AARCH64)) {
+            static const uint8_t regs[] = {RDI, RSI, RDX, RCX, R8, R9, 16, 17};
+            bool fp = !(env->compile_flags & CF_NO_SSE);
+            rsa_rbp_off = alloc_stack(fp ? 192 : 64, 16);
+            for (int i=0; i<8; ++i) a.mov_mr64(RBP, rsa_rbp_off + i*8, regs[i]);
+            if (fp) for (int i=0; i<8; ++i) a.movsd_mx(RBP, rsa_rbp_off + 64 + i*16, i);
+        } else if (ft.is_variadic) {
             rsa_rbp_off = alloc_stack(176, 16);
             a.mov_mr64(RBP, rsa_rbp_off + 0,  RDI);
             a.mov_mr64(RBP, rsa_rbp_off + 8,  RSI);
@@ -8609,7 +8818,7 @@ struct FuncCompilerT {
         }
 
         va_gp_start = (uint32_t)(gp_idx * 8);
-        va_fp_start = (uint32_t)(48 + fp_idx * 16);
+        va_fp_start = (uint32_t)(((env->compile_flags & CF_AARCH64) ? 0 : 48) + fp_idx * 16);
         va_overflow_off = caller_stk_off;
 
         // Parse and compile function body `{ ... }`!

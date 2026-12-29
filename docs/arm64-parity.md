@@ -55,3 +55,30 @@ read-only data, writable data and zero-fill storage (BSS sizes). An absent
 group has no sections in either object. A null result means the section
 tables could not be compared. These diagnostics omit symbols, relocations
 and layout metadata. Only a complete file comparison can yield `exact`.
+
+## Checking the original source
+
+To exercise gpucc preprocessing, run the check inside the same build tree and
+mount namespace used to create the capture. The paths, generated headers,
+sysroot and compiler database must still be available. Use an unchanged tree
+and a fresh output path.
+
+```sh
+python3 scripts/arm64_parity.py check /tmp/arm-inputs /tmp/source-results.jsonl \
+    --gpucc ./build/gpucc --source-db /path/to/compile_commands.json
+```
+
+This mode checks the command hash and target options, enters the recorded
+working directory, and feeds the original C file, include paths, defines,
+forced headers and prefix mappings to gpucc. It records the source hash.
+It uses gpucc's target headers and predefined macros, which may differ from
+the reference compiler's. It leaves build objects and dependency files alone.
+The capture still supplies the reference and the size used by `--max-bytes`.
+A source hash covers the main file only. Re-capture after changing a header
+or the compiler options.
+
+Use `--ids 10 52 97` to select zero-based database indices in either mode.
+Other ready inputs remain in the report with status `not-run`, and an
+incomplete run exits nonzero. The `mode` field distinguishes `source` from
+`preprocessed` inputs. Compare diagnostics from both modes to isolate
+preprocessing failures.

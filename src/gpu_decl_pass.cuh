@@ -2712,6 +2712,36 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     return true;
 }
 
+// Keep the argument token until the complete member list is available.
+// A pointer member can precede its count in the same structure.
+static __device__ __noinline__ uint32_t parse_count_attribute(TokCursor cur) {
+    while (cur.match(TK_ATTRIBUTE) && cur.kind() == TK_LPAREN) {
+        unsigned begin = cur.pos;
+        cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+        for (unsigned i=begin; i+3<cur.pos; ++i) {
+            if (cur.kinds[i] != TK_IDENT || cur.kinds[i+1] != TK_LPAREN ||
+                cur.kinds[i+2] != TK_IDENT || cur.kinds[i+3] != TK_RPAREN) continue;
+            if (cur.vals[i] == decl_fnv1a_cstr("counted_by") ||
+                cur.vals[i] == decl_fnv1a_cstr("__counted_by__")) return i+2;
+        }
+    }
+    return 0;
+}
+
+static __device__ __noinline__ void bind_count_field(
+    const TokenStreamSoA& ts, FieldRec* fields, unsigned n, unsigned start, FieldRec& f) {
+    unsigned token = f.count_field;
+    f.count_field = 0;
+    for (unsigned j=0; j<n; ++j) {
+        const FieldRec& other = fields[j];
+        if (other.name_hash == ts.d_val[token] && other.name_len == ts.d_len[token] &&
+            dev_streq(ts.d_src+other.name_off, other.name_len, ts.d_src+ts.d_off[token], ts.d_len[token])) {
+            f.count_field = start+j+1;
+            return;
+        }
+    }
+}
+
 static __device__ __noinline__ void parse_struct_body_fields_dev(
     const TokenStreamSoA& ts, const DeferredStructDef& def, TuEnv& env, DeclScratchHdr* ds)
 {
@@ -2890,12 +2920,14 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                 bw = (uint8_t)w;
             }
             uint8_t ak = cur.kind();
+            unsigned count = (env.compile_flags & CF_AARCH64) && ak == TK_ATTRIBUTE ? parse_count_attribute(cur) : 0;
             if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
                 skip_gnu_attrs(cur, env, dff, dfa);
             }
             if ((uint32_t)nf < max_lf && lfields) {
                 FieldRec f{};
                 f.type_id = ftid;
+                f.count_field = count;
                 f.bit_width = is_bf ? (bw == 0 ? 255 : bw) : 0;
                 f.offset = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0;
                 if (name_tok != UINT32_MAX) {
@@ -2917,6 +2949,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
     uint32_t fstart = env.single_threaded ? (env.num_fields += (uint32_t)nf, env.num_fields - (uint32_t)nf)
                                           : atomicAdd(&env.num_fields, (uint32_t)nf);
     for (int i = 0; i < nf; i++) {
+        if (lfields[i].count_field) bind_count_field(*cur.ts, lfields, nf, fstart, lfields[i]);
         if (fstart + (uint32_t)i < env.max_fields) env.fields[fstart + (uint32_t)i] = lfields[i];
     }
     uint32_t stored_nf = (fstart < env.max_fields) ? ((fstart + (uint32_t)nf <= env.max_fields) ? (uint32_t)nf : (env.max_fields - fstart)) : 0;
@@ -3278,10 +3311,12 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 if (w > 64) w = 64;
                 bw = (uint8_t)w;
             }
+            unsigned count = (env.compile_flags & CF_AARCH64) && cur.kind() == TK_ATTRIBUTE ? parse_count_attribute(cur) : 0;
             skip_gnu_attrs(cur, env, dff, dfa);
             if ((uint32_t)nf < max_lf && lfields) {
                 FieldRec f{};
                 f.type_id = ftid;
+                f.count_field = count;
                 f.bit_width = is_bf ? (bw == 0 ? 255 : bw) : 0; // 255 marks zero-width bitfield :0!
                 f.offset = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0; // stash per-field align/packed until layout!
                 if (name_tok != UINT32_MAX) {
@@ -3323,6 +3358,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 }
             }
         }
+        if (lfields[i].count_field) bind_count_field(*cur.ts, lfields, nf, fstart, lfields[i]);
         if (fstart + (uint32_t)i < env.max_fields) env.fields[fstart + (uint32_t)i] = lfields[i];
     }
     uint32_t stored_nf = (fstart < env.max_fields) ? ((fstart + (uint32_t)nf <= env.max_fields) ? (uint32_t)nf : (env.max_fields - fstart)) : 0;
@@ -5110,6 +5146,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                         uint32_t sz = vt.size ? vt.size : 8;
                         if (vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, env, decl_tid);
+                        if (vt.kind == TY_STRUCT) env.syms[sid].elf_size = sz;
                         env.syms[sid].object_align = al;
                         env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                         uint8_t vsec = (dattr.sec_len > 0)
@@ -10766,6 +10803,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 const TypeRec& vt2 = env.types[decl_tid];
                                 uint32_t sz = vt2.size ? vt2.size : 8u;
                                 if (vt2.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, env, decl_tid);
+                                if (vt2.kind == TY_STRUCT) env.syms[sid].elf_size = sz;
                                 uint32_t doff = tu_alloc_data(env, sz, al);
                                 uint32_t gi_start = cur.pos;
                                 emit_global_init(cur, env, doff, decl_tid, 0, vsec);

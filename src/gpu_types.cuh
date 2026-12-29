@@ -80,6 +80,7 @@ struct FieldRec {
     uint8_t  bit_width;      // 0 = normal field, >0 = bitfield width in bits
     uint8_t  is_anon;
     uint8_t  pad;
+    uint32_t count_field; // one-based index in env.fields for counted_by
 };
 
 struct FuncParamRec {
@@ -166,7 +167,7 @@ struct SymRec {
     uint32_t alias_len;
     uint32_t body_start;    // token range for small `static inline` asm helpers
     uint32_t body_end;
-    uint32_t elf_function_size;
+    uint32_t elf_size;
 };
 
 // ============================================================
@@ -236,7 +237,7 @@ struct TuEnv {
     // 1 during single-threaded per-TU Decl pass (zero atomics/threadfence/volatile!), 0 during parallel codegen
     uint32_t      single_threaded;
     uint32_t      sym_hash_ro;    // 1 during parallel Phase 3B (sym_hash is immutable -> L1D-cached non-volatile reads!)
-    uint32_t      compile_flags;
+    uint64_t      compile_flags;
 
     // Arbitrary ELF custom sections (__attribute__((section("..."))))
     CustomSecRec*   custom_secs;
@@ -287,7 +288,10 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_F80,     TY_F80,   0, 16, 16);
     set(TID_VOIDPTR, TY_PTR,   1, 8,  8, TID_VOID);
     set(TID_CHARPTR, TY_PTR,   1, 8,  8, TID_I8);
-    set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
+    // AAPCS64 va_list is a struct passed by value via a caller-owned
+    // copy. SysV AMD64 uses an array of one struct, decaying to a pointer.
+    if (env.compile_flags & CF_AARCH64) set(TID_VA_LIST, TY_STRUCT, 0, 32, 8);
+    else set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8);
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
@@ -461,6 +465,7 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
 // Requiring a nonempty integer or pointer member excludes FP aggregates.
 __device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
     if (t.kind != TY_STRUCT || t.size <= 16 || t.align > 8) return false;
+    if (&t == &env.types[TID_VA_LIST]) return true;
     for (unsigned i=0; i<t.members_count && t.members_start+i<env.max_fields; ++i) {
         const FieldRec& f = env.fields[t.members_start+i];
         const TypeRec& m = env.types[f.type_id];

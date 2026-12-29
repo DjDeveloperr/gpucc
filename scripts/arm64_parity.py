@@ -89,11 +89,13 @@ def preprocess_args(args):
 def target_flags(args):
     # Pass LTO through too: producing machine code alone cannot satisfy a
     # request for LTO objects. Unsupported values must be visible in the report.
-    exact = {'-O0', '-O1', '-O2', '-O3', '-Os', '-mcmodel=tiny', '-mcmodel=small',
+    exact = {'-pthread', '-O0', '-O1', '-O2', '-O3', '-Os', '-mcmodel=tiny', '-mcmodel=small',
              '-fno-math-errno', '-fmath-errno', '-fno-trapping-math', '-ftrapping-math',
-             '-fintegrated-as', '-mstrict-align', '-mno-strict-align', '-fms-anonymous-structs',
+             '-fexperimental-late-parse-attributes', '-fstrict-flex-arrays=3',
+             '-Wa,-march=armv8.5-a', '-Wa,-march=armv8-a', '-fintegrated-as', '-mstrict-align', '-mno-strict-align', '-fms-anonymous-structs',
              '-ffixed-x18', '-mlittle-endian', '-fno-common', '-fno-omit-frame-pointer',
-             '-fno-optimize-sibling-calls', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
+             '-fno-optimize-sibling-calls', '-fasynchronous-unwind-tables', '-funwind-tables',
+             '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
              '-fno-strict-aliasing', '-fno-strict-overflow', '-fno-delete-null-pointer-checks',
              '-fno-stack-check', '-fno-stack-clash-protection', '-fno-addrsig',
              '-fno-builtin-wcslen', '-fno-builtin', '-fzero-init-padding-bits=unions',
@@ -128,7 +130,7 @@ def unreplayed_flags(args):
     for a in args:
         if replayed[a]:
             replayed[a] -= 1
-        elif a.startswith(('-O', '-f', '-m', '-std=', '-g')) and not a.startswith(excluded):
+        elif a.startswith(('-O', '-f', '-m', '-std=', '-g', '-Wa,', '-Xassembler')) and not a.startswith(excluded):
             missing.append(a)
     return missing
 
@@ -190,20 +192,59 @@ def capture(options):
     print(counts)
 
 
-def compare_one(row, root, compiler, work, repeat):
+def source_flags(args):
+    """Recover preprocessor inputs without replaying output paths or plugin options."""
+    it = iter(args[1:])
+    result = []
+    for arg in it:
+        if arg in ('-I', '-isystem', '-include', '-imacros', '-D'):
+            value = next(it, None)
+            if value is None or value.startswith(('-', '@')):
+                raise ValueError(f'unsafe or missing argument to {arg}')
+            result.extend((arg, value))
+        elif arg in ('-o', '-MT', '-MQ', '-MF', '-mllvm'):
+            next(it, None)
+        elif arg.startswith(('-I', '-D', '-isystem', '-fmacro-prefix-map=', '-ffile-prefix-map=')) or arg == '-nostdinc':
+            result.append(arg)
+        elif arg.startswith(('-U', '-iquote', '-idirafter', '-isysroot', '--sysroot', '-x', '@')):
+            raise ValueError(f'unsupported source option {arg}')
+        elif arg.startswith('-Wp,') and not arg.startswith(('-Wp,-MMD,', '-Wp,-MD,')):
+            raise ValueError(f'unsupported preprocessor option {arg}')
+    return result
+
+
+def compare_one(row, root, compiler, work, repeat, entry=None):
     folder = root / str(row['id'])
     source = folder / Path(row['file']).name
     ref = (folder / 'reference.o').read_bytes()
     if (digest(ref) != row['reference_sha256'] or not is_arm_object(ref)
             or digest(source.read_bytes()) != row['input_sha256']):
         return dict(row, status='capture-changed')
+    cwd = None
+    flags = row['flags']
+    if entry is not None:
+        args = command(entry)
+        if (digest(json.dumps(args).encode()) != row['command_sha256'] or entry['file'] != row['file']
+                or target_flags(args) != flags):
+            return dict(row, status='capture-changed')
+        cwd = Path(entry['directory']).resolve()
+        source = Path(row['file'])
+        if str(source).startswith(('-', '@')):
+            return dict(row, status='unsupported-command', error='unsafe source path')
+        if not (cwd / source).is_file():
+            return dict(row, status='source-unavailable')
+        try:
+            flags = flags + source_flags(args)
+        except ValueError as error:
+            return dict(row, status='unsupported-command', error=str(error))
+        row = dict(row, source_sha256=digest((cwd / source).read_bytes()))
     first = None
     for i in range(repeat):
         # A new output path per invocation makes stale success impossible.
         output = work / f"{row['id']}-{i}.o"
-        cmd = [*compiler, '--target=aarch64-linux-gnu', *row['flags'],
+        cmd = [*compiler, '--target=aarch64-linux-gnu', *flags,
                '-c', str(source), '-o', str(output)]
-        result = subprocess.run(cmd, capture_output=True, timeout=90)
+        result = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=90)
         if result.returncode or not output.is_file():
             log = (result.stderr + result.stdout).decode(errors='replace')
             if (result.returncode < 0 or 'cuda error' in log.lower()
@@ -243,13 +284,23 @@ def check(options):
                                'other-target-or-format', 'unsupported-language',
                                'preprocessing-failed'} for r in rows):
         raise ValueError('invalid capture status')
+    source_db = getattr(options, 'source_db', None)
+    db = json.loads(source_db.read_text()) if source_db else None
+    if db is not None and len(db) != len(rows):
+        raise ValueError('source database size differs from capture')
+    selected = set(getattr(options, 'ids', None) or [])
+    if not selected.issubset(range(len(rows))):
+        raise ValueError('unknown input id')
     with tempfile.TemporaryDirectory() as tmp, options.report.open('x') as out:
         for row in sorted(rows, key=lambda r: r.get('size', -1)):
             if row['status'] == 'ready':
-                if options.max_bytes is not None and row['size'] > options.max_bytes:
+                row['mode'] = 'source' if db is not None else 'preprocessed'
+                if ((selected and row['id'] not in selected) or
+                        (options.max_bytes is not None and row['size'] > options.max_bytes)):
                     row = dict(row, status='not-run')
                 else:
-                    row = compare_one(row, root, compiler, Path(tmp), options.repeat)
+                    row = compare_one(row, root, compiler, Path(tmp), options.repeat,
+                                      db[row['id']] if db is not None else None)
             print(json.dumps(row), file=out, flush=True)
             counts[row['compiler'], row['status']] += 1
             omitted.update((row['compiler'], flag) for flag in set(row.get('unreplayed_flags', [])))
@@ -275,6 +326,8 @@ if __name__ == '__main__':
     run.add_argument('--socket', type=Path, help='connect to a running gpucc daemon')
     run.add_argument('--repeat', type=int, default=2)
     run.add_argument('--max-bytes', type=int, help='record larger inputs as not-run')
+    run.add_argument('--source-db', type=Path, help='run gpucc on original sources in a trusted build tree')
+    run.add_argument('--ids', nargs='+', type=int, help='test these database indices and mark other inputs not-run')
     run.set_defaults(func=check)
     options = parser.parse_args()
     sys.exit(options.func(options))

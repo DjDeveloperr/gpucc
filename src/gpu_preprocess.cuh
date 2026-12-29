@@ -8757,7 +8757,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     uint32_t once_words,
     uint32_t* __restrict__ d_fb_tus,
     uint32_t* __restrict__ d_num_fb,
-    uint32_t* __restrict__ d_fb_diag = nullptr)
+    uint32_t* __restrict__ d_fb_diag = nullptr,
+    uint32_t* included = nullptr)
 {
     __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
@@ -8937,6 +8938,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
                 if (same_cnt >= 2) return;
                 total_includes++;
+                if (included && fid >= 0)
+                    included[(size_t)tu * once_words + ((unsigned)fid >> 5)] |= 1u << (fid & 31);
                 const VfsFileEntry& f = vfs.d_files[fid];
                 uint32_t ds = d_fdir_start[fid], de = d_fdir_end[fid];
                 if (p1h.state && cont_pbal == 0 && fid >= 0 && fid != root_fid && d_file_pure_guard[fid]) {
@@ -9673,7 +9676,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     PpP1HdrCache p1h = {},
     uint32_t once_words = 0u,
     PpIfFbCache iffb = {},
-    const uint32_t* __restrict__ d_tu_list = nullptr)
+    const uint32_t* __restrict__ d_tu_list = nullptr,
+    uint32_t* included = nullptr)
 {
     __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
@@ -9727,7 +9731,8 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
                                 d_dirs, total_dirs, d_fdir_start, d_fdir_end, d_fbase_nl, d_file_pure_guard,
                                 nullptr, 0,
                                 d_chunks + (size_t)tu * max_chunks_per_tu, max_chunks_per_tu, nc,
-                                inc_stk, if_endif_stk, nullptr, skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb);
+                                inc_stk, if_endif_stk, included ? included + (size_t)tu * once_words : nullptr,
+                                skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb);
             d_tu_chunk_counts[tu]   = nc;
             d_states[tu].num_macros = lst.num_macros;
             d_states[tu].epoch      = lst.epoch;
@@ -11567,6 +11572,7 @@ struct GpuPpCache {
     PpDevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks;
     PpDevBuf gtile_cnt, gtile_off, gtile_desc, gtile_scan, gtile_pbal, ggap_meta, gtile_ccnt, gtile_coff, gtile_cuts, gflat_cuts;
     PpDevBuf vmd_defs, vmd_params, vmd_text, vmd_nr_segs, global_bloom, undef_bloom, mut_bloom, heavy_bloom, heavy_bloom2, sheavy_bloom, predef_ids, if_bc;
+    PpDevBuf tmpl_fids, dep_fids;
     PpDevBuf tmpl_hash, tmpl_macros, tmpl_bloom, tmpl_once, tmpl_state, tmpl_pp_buf;
     // Persistent ftlc-style Pass-1 per-header macro-batch replay cache
     PpDevBuf p1_hdr_state, p1_hdr_meta, p1_hdr_acts, p1_hdr_deps, p1_hdr_bumps;
@@ -11616,6 +11622,7 @@ struct GpuPpCache {
         vmd_defs.release(); vmd_params.release(); vmd_text.release(); vmd_nr_segs.release();
         global_bloom.release(); undef_bloom.release(); mut_bloom.release(); heavy_bloom.release(); heavy_bloom2.release(); sheavy_bloom.release(); predef_ids.release(); if_bc.release();
         tmpl_hash.release(); tmpl_macros.release(); tmpl_bloom.release();
+        tmpl_fids.release(); dep_fids.release();
         tmpl_once.release(); tmpl_state.release(); tmpl_pp_buf.release();
         p1_hdr_state.release(); p1_hdr_meta.release(); p1_hdr_acts.release(); p1_hdr_deps.release(); p1_hdr_bumps.release();
         if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
@@ -11915,7 +11922,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 
     uint32_t* d_tmpl_fids = nullptr;
     uint32_t* d_reinc_tmpl = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_tmpl_fids,  once_words * sizeof(uint32_t)));
+    d_tmpl_fids = C.tmpl_fids.ensure<uint32_t>(once_words);
     CUDA_CHECK(cudaMalloc(&d_reinc_tmpl, once_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_tmpl_fids,  0, once_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_reinc_tmpl, 0, once_words * sizeof(uint32_t)));
@@ -11965,7 +11972,6 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         }
     }
     cudaFree(d_owner_fid);
-    cudaFree(d_tmpl_fids);
     cudaFree(d_reinc_tmpl);
 
     uint32_t tmpl_nc = 0;
@@ -12078,7 +12084,8 @@ inline void run_gpu_preprocessor(
     TokenStreamSoA& ts,
     double& out_ms,
     bool save_as_pchs = false,
-    const int8_t* d_tu_pch_id = nullptr)
+    const int8_t* d_tu_pch_id = nullptr,
+    std::vector<uint32_t>* dependencies = nullptr)
 {
     GpuPpCache& C = g_pp_cache;
     C.init_events();
@@ -12181,13 +12188,22 @@ inline void run_gpu_preprocessor(
         CUDA_CHECK(cudaMemset((uint32_t*)C.p1_hdr_bumps.ptr + 2, 0, 2 * sizeof(uint32_t)));
     }
     // d_cnts[5]=next_tu_fast, d_cnts[16]=num_fb, d_cnts[17]=next_tu_slow
+    // Record only includes entered by the active preprocessor branches.
+    // All translation units inherit the forced includes from Pass 0.
+    uint32_t* included = nullptr;
+    if (dependencies) {
+        included = C.dep_fids.ensure<uint32_t>((size_t)num_tus * once_words);
+        for (uint32_t i = 0; i < num_tus; ++i)
+            CUDA_CHECK(cudaMemcpyAsync(included + (size_t)i * once_words, C.tmpl_fids.ptr,
+                                       once_words * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
+    }
     k_pp_skeleton_fast<<<skel_workers, 32>>>(
         vfs, sh, d_tus, num_tus, d_cnts + 5, d_states, d_skel_scr, skel_scratch_sz,
         (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
         (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
         (const uint8_t*)C.file_pure_guard.ptr,
         d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
-        d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16, d_fb_diag);
+        d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16, d_fb_diag, included);
     uint32_t h_num_fb = 0;
     CUDA_CHECK(cudaMemcpy(&h_num_fb, d_cnts + 16, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (tr && d_fb_diag) {
@@ -12222,7 +12238,12 @@ inline void run_gpu_preprocessor(
             (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
             (const uint8_t*)C.file_pure_guard.ptr,
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
-            d_p1_prof, p1h, once_words, iffb, d_fb_tus);
+            d_p1_prof, p1h, once_words, iffb, d_fb_tus, included);
+    }
+    if (dependencies) {
+        dependencies->resize((size_t)num_tus * once_words);
+        CUDA_CHECK(cudaMemcpy(dependencies->data(), included, dependencies->size() * sizeof(uint32_t),
+                              cudaMemcpyDeviceToHost));
     }
     if (save_as_pchs && num_tus > 0) {
         // Persist post-skeleton PCH macro & pragma_once states in VRAM for all subsequent waves!

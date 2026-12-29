@@ -95,6 +95,12 @@ class ParityTest(TestCase):
         self.assertEqual(parity.target_flags(args), args[1:6])
         self.assertEqual(parity.unreplayed_flags(args), args[-2:])
 
+    def test_assembler_options(self):
+        args = ['clang', '-Wa,-march=armv8.5-a', '-Wa,-march=armv8-a',
+                '-Wa,-unknown', '-Xassembler', 'future']
+        self.assertEqual(parity.target_flags(args), args[1:3])
+        self.assertEqual(parity.unreplayed_flags(args), args[3:5])
+
     def test_paired_options(self):
         args = ['clang', '-mllvm', '-max-store-memset=4294967294',
                 '-mllvm', '-future-llvm-option']
@@ -108,6 +114,52 @@ class ParityTest(TestCase):
         manifest.write_text(json.dumps(row))
         with mock.patch.object(parity, 'compare_one', return_value=dict(row, status='exact')):
             self.assertEqual(parity.check(self.options), 1)
+
+    def test_source_mode(self):
+        args = ['clang', '-nostdinc', '-Iinc', '-include', 'force.h', '-DDEBUG=1',
+                '-std=gnu11', '-fexperimental-late-parse-attributes', '-fstrict-flex-arrays=3',
+                '-fno-asynchronous-unwind-tables', '-fasynchronous-unwind-tables', '-pthread',
+                '-Wp,-MMD,.k.d', '-MF', 'original.d', '-c', 'src/test.c', '-o', 'original.o']
+        self.assertEqual(parity.source_flags(args), args[1:6])
+        self.assertEqual(parity.target_flags(args), args[6:12])
+        self.assertEqual(parity.unreplayed_flags(args), [])
+        db = self.root / 'db.json'
+        db.write_text(json.dumps([dict(arguments=args, file='src/test.c', directory=str(self.root))]))
+        self.options.source_db = db
+        manifest = self.root / 'manifest.jsonl'
+        row = json.loads(manifest.read_text())
+        row.update(command_sha256=parity.digest(json.dumps(args).encode()), flags=args[6:12])
+        manifest.write_text(json.dumps(row) + '\n')
+        (self.root / 'src').mkdir()
+        (self.root / 'src/test.c').write_text('#include "input.h"\n')
+        calls = []
+
+        def compile_source(cmd, **kwargs):
+            self.assertEqual(kwargs['cwd'], self.root)
+            self.assertEqual(cmd[cmd.index('-c') + 1], 'src/test.c')
+            self.assertNotIn('original.d', cmd)
+            self.assertNotIn('original.o', cmd)
+            self.assertNotIn('-Wp,-MMD,.k.d', cmd)
+            self.assertIn('force.h', cmd)
+            calls.append(cmd)
+            Path(cmd[-1]).write_bytes(self.ref)
+            return subprocess.CompletedProcess(cmd, 0, b'', b'')
+
+        with mock.patch.object(subprocess, 'run', side_effect=compile_source):
+            self.assertEqual(parity.check(self.options), 0)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(json.loads(self.options.report.read_text())['mode'], 'source')
+        self.options.report.unlink()
+        args.insert(1, '-DCHANGED')
+        db.write_text(json.dumps([dict(arguments=args, file='src/test.c', directory=str(self.root))]))
+        with mock.patch.object(subprocess, 'run') as run:
+            self.assertEqual(parity.check(self.options), 1)
+            run.assert_not_called()
+
+    def test_source_options(self):
+        for flag in ('-UDEBUG', '-Wp,-DMSG', '--sysroot=/other', '@extra.rsp'):
+            with self.assertRaises(ValueError):
+                parity.source_flags(['cc', flag, 'file.c'])
 
     def test_commands(self):
         entry = dict(command="/usr/bin/ccache clang -Wp,-MMD,.k.d -c -o k.o '-DVALUE=1 2' k.c")

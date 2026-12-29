@@ -46,6 +46,9 @@ struct CliOpts {
     std::vector<std::string> defines;
     std::vector<std::string> force_includes;
     std::vector<std::string> macro_maps;
+    std::vector<std::string> system_dirs, dep_targets;
+    std::string dep_file;
+    bool deps = false, dep_system = false, dep_phony = false;
     std::string out_file;
     std::string out_dir;
     std::string emit_archive;
@@ -57,7 +60,7 @@ struct CliOpts {
     bool nostdinc = false;
     bool is_c11 = false;
     bool show_help = false;
-    uint32_t compile_flags = CF_NONE;
+    uint64_t compile_flags = CF_NONE;
 };
 
 static inline std::string fast_stem(const std::string& p) {
@@ -131,6 +134,69 @@ static bool has_suffix(const std::string& s, const char* suf) {
     return s.size() >= n && s.compare(s.size() - n, n, suf) == 0;
 }
 
+// Make's parser treats whitespace, # and $ specially in file names.
+static std::string make_quote(const std::string& path) {
+    std::string result;
+    size_t backslashes = 0;
+    for (char c : path) {
+        if (c == ' ' || c == '\t') result.append(backslashes + 1, '\\');
+        else if (c == '#') result += '\\';
+        else if (c == '$') result += '$';
+        result += c;
+        backslashes = c == '\\' ? backslashes + 1 : 0;
+    }
+    return result;
+}
+
+static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<uint32_t>& bits,
+                       const std::vector<TuDesc>& tus, const std::vector<uint32_t>& order,
+                       const std::vector<std::string>& outputs, unsigned start) {
+    namespace fs = std::filesystem;
+    std::vector<VfsFileEntry> files(vfs.num_files);
+    std::string names(vfs.paths_size, '\0');
+    CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, files.size()*sizeof(VfsFileEntry), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(names.data(), vfs.d_paths, names.size(), cudaMemcpyDeviceToHost));
+    auto system_dirs = opt.system_dirs;
+    system_dirs.push_back(opt.builtin_inc);
+    if (!opt.nostdinc) {
+        if (opt.compile_flags & CF_AARCH64) system_dirs.push_back("/usr/aarch64-linux-gnu/include");
+        else system_dirs.push_back("/usr/include");
+    }
+    for (auto& dir : system_dirs) {
+        dir = fs::absolute(dir).lexically_normal().string();
+        if (dir.back() != '/') dir += '/';
+    }
+    const size_t stride = bits.size()/tus.size();
+    for (size_t t=0; t<tus.size(); ++t) {
+        const auto& obj = outputs[start+t];
+        std::string path = opt.dep_file.empty() ? fs::path(obj).replace_extension(".d").string() : opt.dep_file;
+        std::string line, phony;
+        for (const auto& target : opt.dep_targets) {
+            if (!line.empty()) line += ' ';
+            line += target;
+        }
+        if (line.empty()) line = make_quote(obj);
+        line += ": " + make_quote(opt.inputs[order[start+t]]);
+        for (unsigned i=0; i<files.size(); ++i) {
+            if (i == tus[t].vfs_file_id || !(bits[t*stride + i/32] & (1u << (i%32)))) continue;
+            std::string name = names.substr(files[i].path_off,files[i].path_len);
+            if (!opt.dep_system && std::any_of(system_dirs.begin(),system_dirs.end(),
+                [&](const auto& dir) { return name.rfind(dir,0) == 0; })) continue;
+            std::string quoted = make_quote(name);
+            line += " " + quoted;
+            if (opt.dep_phony) phony += quoted + ":\n";
+        }
+        std::ofstream file(path);
+        file << line << '\n' << phony;
+        file.close();
+        if (!file) {
+            fprintf(stderr,"gpucc: could not write dependencies to '%s'\n",path.c_str());
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool char_set = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
@@ -172,7 +238,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "--arch=D" || a == "--arch=d") { opt.arch = ARCH_D_IR_PIPELINE; }
         else if (a == "-I" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
-        else if (a == "-isystem" && i + 1 < argc) { opt.inc_dirs.push_back(argv[++i]); }
+        else if (a == "-isystem" && i + 1 < argc) { opt.system_dirs.push_back(argv[++i]); }
+        else if (a.rfind("-isystem",0) == 0 && a.size() > 8) opt.system_dirs.push_back(a.substr(8));
         else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
@@ -199,6 +266,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             if (i + 1 < argc && std::string(argv[i+1]) == "-max-store-memset=4294967294") ++i;
             else unsupported_arm = a;
         }
+        else if (a == "-Wa,-march=armv8.5-a") opt.compile_flags |= CF_A64_AS_V85;
+        else if (a == "-Wa,-march=armv8-a") opt.compile_flags &= ~CF_A64_AS_V85;
+        else if (a.rfind("-Wa,", 0) == 0 || a == "-Xassembler") unsupported_arm = a;
         else if (a == "-mstrict-align") opt.compile_flags |= CF_STRICT_ALIGN;
         else if (a == "-mno-strict-align") opt.compile_flags &= ~CF_STRICT_ALIGN;
         else if (a == "-mcmodel=tiny") opt.compile_flags |= CF_A64_TINY;
@@ -216,7 +286,6 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         // initializers zero the entire storage before writing members.
         else if (a == "-ffixed-x18" || a == "-mlittle-endian" || a == "-fno-common" ||
                  a == "-fno-omit-frame-pointer" || a == "-fno-optimize-sibling-calls" ||
-                 a == "-fno-asynchronous-unwind-tables" || a == "-fno-unwind-tables" ||
                  a == "-fno-strict-aliasing" || a == "-fno-strict-overflow" ||
                  a == "-fno-delete-null-pointer-checks" || a == "-fno-stack-check" ||
                  a == "-fno-stack-clash-protection" || a == "-fno-addrsig" ||
@@ -224,6 +293,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                  a == "-fzero-init-padding-bits=unions") {}
         else if (a.rfind("-fzero-init-padding-bits=", 0) == 0 ||
                  a.rfind("-ffixed-", 0) == 0) unsupported_arm = a;
+        // ARM64 binds counted_by member references after the whole
+        // record has been parsed, including forward count references.
+        else if (a == "-fexperimental-late-parse-attributes") {}
+        // Only incomplete trailing arrays are flexible in the type and
+        // initializer passes. Explicit [0] and [1] have fixed extents.
+        else if (a == "-fstrict-flex-arrays=3") {}
+        else if (a.rfind("-fstrict-flex-arrays", 0) == 0) unsupported_arm = a;
+        else if (a == "-fasynchronous-unwind-tables" || a == "-funwind-tables")
+            opt.compile_flags |= CF_A64_UNWIND;
+        else if (a == "-fno-asynchronous-unwind-tables" || a == "-fno-unwind-tables")
+            opt.compile_flags &= ~CF_A64_UNWIND;
         else if (a == "-fshort-wchar") opt.compile_flags |= CF_SHORT_WCHAR;
         else if (a == "-fno-short-wchar") opt.compile_flags &= ~CF_SHORT_WCHAR;
         else if (a == "-fstack-protector-strong") stack_strong = true;
@@ -271,9 +351,27 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
                  a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {
+            if (a == "-pthread") opt.defines.emplace_back("_REENTRANT=1");
             opt.link_flags.push_back(a);
         }
-        else if ((a == "-MF" || a == "-MT" || a == "-MQ" || a == "-x") && i + 1 < argc) { i++; }
+        else if (a == "-x" && i + 1 < argc) {
+            std::string lang = argv[++i];
+            if (lang != "c" && lang != "none") unsupported_arm = "-x " + lang;
+        }
+        else if (a == "-MD" || a == "-MMD") { opt.deps = true; opt.dep_system = a == "-MD"; }
+        else if (a == "-MP") opt.dep_phony = true;
+        else if (a.rfind("-Wp,-MMD,",0) == 0 || a.rfind("-Wp,-MD,",0) == 0) {
+            opt.deps = true;
+            opt.dep_system = a.rfind("-Wp,-MD,",0) == 0;
+            opt.dep_file = a.substr(opt.dep_system ? 8 : 9);
+            if (opt.dep_file.empty()) return false;
+        }
+        else if (a.rfind("-MF",0) == 0 || a.rfind("-MT",0) == 0 || a.rfind("-MQ",0) == 0) {
+            if (a.size() == 3 && i + 1 == argc) return false;
+            std::string value = a.size() == 3 ? argv[++i] : a.substr(3);
+            if (a[2] == 'F') opt.dep_file = value;
+            else opt.dep_targets.push_back(a[2] == 'Q' ? make_quote(value) : value);
+        }
         else if (a.size() > 1 && a[0] == '@') {
             std::ifstream ifs(a.substr(1));
             std::string line;
@@ -282,7 +380,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 if (!line.empty()) opt.inputs.push_back(line);
             }
         } else if (a[0] == '-') {
-            // Accept standard GCC/Clang flags cleanly
+            // A code-generation option must never silently change the
+            // requested ARM ABI or optimization policy.
+            if (a != "-g0" && a.rfind("-fdiagnostics-", 0) != 0 &&
+                (a.rfind("-f", 0) == 0 || a.rfind("-m", 0) == 0 || a.rfind("-O", 0) == 0 ||
+                 a.rfind("-std=", 0) == 0 || a.rfind("-g", 0) == 0 || a.rfind("-x", 0) == 0))
+                unsupported_arm = a;
         } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so")) {
             opt.link_inputs.push_back(a);
         } else {
@@ -329,8 +432,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
+        opt.compile_flags &= ~(CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO);
+    }
+    opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());
+    if (opt.deps && (opt.dep_file == "-" || (!opt.dep_file.empty() && opt.inputs.size() > 1))) {
+        fprintf(stderr,"gpucc: dependency output requires a separate file for each input\n");
+        return false;
     }
     return !opt.inputs.empty();
 }
@@ -548,7 +656,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
-    bool enable_pch = !(opt.compile_flags & CF_AARCH64) && (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
+    bool enable_pch = !opt.deps && !(opt.compile_flags & CF_AARCH64) && (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
     uint32_t max_pchs = 0u;
     if (enable_pch) {
         bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
@@ -918,7 +1026,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         auto tw_s1 = std::chrono::high_resolution_clock::now();
 
         CompileProfile wp{};
-        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
+        std::vector<uint32_t> dependencies;
+        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.deps ? &dependencies : nullptr);
         auto tw_s2 = std::chrono::high_resolution_clock::now();
 
         CompiledObjResult obj_out;
@@ -957,7 +1066,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             this_join_ms = std::chrono::duration<double, std::milli>(twj1 - twj0).count();
             async_wait_ms += this_join_ms;
         }
-        if (obj_out.failed) {
+        if (obj_out.failed || (opt.deps &&
+            !write_deps(opt, vfs, dependencies, h_tus, wave_order, all_out_paths, w_start))) {
             writer_err = true;
             break;
         }
