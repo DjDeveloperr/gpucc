@@ -29,13 +29,16 @@ static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wch
     } else tu->error_msg[0] = 0;
 }
 
+static LexDevBuf rust_cfg_buffer;
+
 bool gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id,
-    std::vector<uint32_t>* dependencies, bool preprocess_only, FrontendLanguage language, bool short_wchar)
+    std::vector<uint32_t>* dependencies, bool preprocess_only, FrontendLanguage language,
+    bool short_wchar, const std::vector<uint32_t>& rust_cfg)
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     bool rust = language == FrontendLanguage::Rust;
@@ -66,7 +69,13 @@ bool gpu_run_frontend(
     run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, !rust);
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
     if (rust) {
-        gpu_rust::k_lower<<<1,1>>>(ts, d_tus);
+        // Configurations belong to the request, independent of VFS cache hits.
+        uint32_t* cfg = nullptr;
+        if (!rust_cfg.empty()) {
+            cfg = rust_cfg_buffer.ensure<uint32_t>(rust_cfg.size());
+            CUDA_CHECK(cudaMemcpy(cfg, rust_cfg.data(), rust_cfg.size()*sizeof(uint32_t), cudaMemcpyHostToDevice));
+        }
+        gpu_rust::k_lower<<<1,1>>>(ts, d_tus, cfg);
         TuDesc result;
         CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
         if (result.error_code) {
@@ -146,5 +155,6 @@ void gpu_frontend_invalidate_pp_cache() {
 void gpu_frontend_release_cache() {
     pp_release_cache();
     lex_release_cache();
+    rust_cfg_buffer.release();
     idx_release_cache();
 }

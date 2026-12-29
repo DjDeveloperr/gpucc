@@ -1,6 +1,7 @@
 #include "arm64_cxx_dirs.hpp"
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
+#include "rust_cfg.hpp"
 #include "gpu_a64_data_asm.cuh"
 #include <chrono>
 #include <filesystem>
@@ -77,6 +78,7 @@ struct CliOpts {
     bool is_c11 = false;
     bool cxx = false;
     bool rust = false;
+    std::vector<uint32_t> rust_cfg;
     bool show_help = false;
     uint64_t compile_flags = CF_NONE;
 };
@@ -140,6 +142,7 @@ static void print_usage(FILE* fp) {
         "\n"
         "Advanced & daemon options:\n"
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
+        "  --cfg KEY[=\"VALUE\"]   Rust configuration (also @file of --cfg=... lines)\n"
         "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
         "  --target=aarch64-w64-mingw32  Experimental ARM64 COFF (-c, one small C input)\n"
         "  --elf-layout=llvm|gnu  Experimental AArch64 ELF layout for small objects\n"
@@ -454,6 +457,7 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     PendingInputDefines pending_defines;
+    gpu_rust::CfgOptions rust_cfg;
     bool char_set = false, unsupported_blanket_error = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
     bool optimize_size = false, no_markers = false, explicit_addrsig = false;
@@ -528,7 +532,15 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
-        if (unsupported_rust.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
+        if (a == "--cfg" || a.rfind("--cfg=", 0) == 0) {
+            std::string value = a == "--cfg" ? (i+1 < argc ? argv[++i] : "") : a.substr(6);
+            if (!rust_cfg.add(value)) {
+                fprintf(stderr, "gpucc: invalid or unsupported Rust --cfg argument\n");
+                return false;
+            }
+            continue;
+        }
+        if (unsupported_rust.empty() && !a.empty() && a[0]=='-' &&
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" &&
             a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" &&
             a!="-x" && a!="-xrust" && a!="-xnone")
@@ -802,10 +814,20 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.size() > 1 && a[0] == '@') {
             std::ifstream ifs(a.substr(1));
             std::string line;
-            while (std::getline(ifs, line)) {
+            // Distinguish Kbuild's literal cfg arguments from C file lists.
+            // Keep ordinary @input lists unsupported for Rust.
+            if (std::getline(ifs, line) && line.rfind("--cfg=", 0) == 0) {
+                if (!rust_cfg.response(ifs, line)) {
+                    fprintf(stderr, "gpucc: invalid or unsupported Rust cfg file %s\n", a.c_str());
+                    return false;
+                }
+                continue;
+            }
+            if (unsupported_rust.empty()) unsupported_rust = a;
+            do {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
                 if (!line.empty()) add_input(line);
-            }
+            } while (std::getline(ifs, line));
         } else if (a[0] == '-') {
             if (a.rfind("-W",0)==0) unknown_warn = a;
             else if (a.rfind("-O",0)==0 || a.rfind("-fopt",0)==0) ignored_optimize = a;
@@ -823,6 +845,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             add_input(a);
         }
     }
+    if (!opt.rust && !rust_cfg.entries.empty()) {
+        fprintf(stderr, "gpucc: --cfg requires a Rust input\n");
+        return false;
+    }
     if (opt.rust) {
         if (!(opt.compile_flags & CF_AARCH64) || windows || targets != 1 || !opt.compile_only ||
             opt.inputs.size() != 1 || !opt.link_inputs.empty() || !unsupported_rust.empty()) {
@@ -830,6 +856,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                     unsupported_rust.empty() ? "" : ", unsupported argument ", unsupported_rust.c_str());
             return false;
         }
+        opt.rust_cfg = rust_cfg.pack();
         opt.nostdinc = true;
         freestanding = true;
     }
@@ -1617,7 +1644,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                                             opt.preprocess_only || opt.data_asm,
                                             opt.rust ? FrontendLanguage::Rust :
                                             opt.cxx ? FrontendLanguage::Cxx : FrontendLanguage::C,
-                                            bool(opt.compile_flags & CF_SHORT_WCHAR));
+                                            bool(opt.compile_flags & CF_SHORT_WCHAR), opt.rust_cfg);
         if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }

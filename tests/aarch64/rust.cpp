@@ -2,6 +2,8 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 #include "cuda_runtime.h"
@@ -70,11 +72,11 @@ struct Input {
     }
 };
 
-static void check(const std::string& rust, const std::string& c = "") {
+static void check(const std::string& rust, const std::string& c = "", const uint32_t* cfg = nullptr) {
     Input input(rust);
     auto& ts = input.ts;
     TuDesc tu{};
-    gpu_rust::k_lower(ts, &tu);
+    gpu_rust::k_lower(ts, &tu, cfg);
     bool ok = !tu.error_code;
     if (ok != !c.empty()) {
         fprintf(stderr, "unexpected %s at line %u in %s\n", ok ? "acceptance" : "rejection",
@@ -101,7 +103,87 @@ static void check(const std::string& rust, const std::string& c = "") {
     }
 }
 
+static void cfg_tests() {
+    gpu_rust::CfgOptions options;
+    assert(options.pack().empty());
+    std::istringstream input("--cfg=CONFIG_NET\r\n--cfg=CONFIG_NET=\"y\"\n"
+                             "--cfg=CONFIG_ID=\"a b=c\"\n--cfg=CONFIG_NET_DEV=\"m\"");
+    std::string first;
+    std::getline(input, first);
+    assert(options.response(input, first));
+    assert(options.add("MODULE"));
+    assert(options.add("CONFIG_NET")); // a repeat does not replace the valued entry
+    assert(options.add("CONFIG_NET=\"m\""));
+    const auto data = options.pack();
+    assert(data[0] == 6);
+    for (const auto& key : options.entries)
+        assert(gpu_rust::configured(data.data(), key.data(), key.size()));
+    for (const auto& key : {"CONFIG", "CONFIG_NET_D", "CONFIG_NET_DEV", "MODULES",
+                            "CONFIG_NET=\"n\"", "CONFIG_ID=\"a b\""})
+        assert(!gpu_rust::configured(data.data(), key, strlen(key)));
+    for (auto arg : {"", "A=B", "A=1", "A=\"x\" ", "A=\"x\"junk", "A=\"a\\n\"", "A=\"x\n\"",
+                     "A=\x01", "CFG-X", "Self", "target_arch=\"aarch64\"", "unix", "A$B"})
+        assert(!options.add(arg));
+    assert(!options.add(std::string("X\0Y",3)));
+    assert(!options.add(std::string(gpu_rust::max_cfg_bytes+1,'X')));
+    for (auto line : {"--cfg=BAD=unquoted", "--cfg=UNTERMINATED=\"a", "", "-Coverflow-checks=y",
+                      "--cfg=A --cfg=B", "@more", "other.rs"}) {
+        std::istringstream bad(line + std::string("\n"));
+        assert(!options.response(bad, "--cfg=OK"));
+    }
+
+    const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
+    const std::string one = api + "pick()->u32{1}", two = api + "pick()->u32{2}";
+    const std::string c1 = "unsigned int pick(void){return 1U;}";
+    const std::string c2 = "unsigned int pick(void){return 2U;}";
+    const std::string variants = pre + "#[cfg(MODULE)]" + one + "#[cfg(not(MODULE))]" + two;
+    check(variants, c1, data.data());
+    check(variants, c2);
+    check(pre + "#[cfg(all(CONFIG_NET, CONFIG_NET = \"y\", CONFIG_NET=\"m\","
+          "any(CONFIG_NET_DEV, CONFIG_NET_DEV=\"m\",), not(CONFIG_NET_DEV),))]"
+          "#[cfg(CONFIG_ID = \"a b=c\")]" + one, c1, data.data());
+    check(pre + "#[cfg(any())]" + one + "#[unsafe(no_mangle)] #[cfg(all())]"
+          "pub extern \"C\" fn pick()->u32{2}", c2);
+    check(pre + "#[cfg(CONFIG_NET)] #[cfg(MISSING)]" + one + two, c2, data.data());
+    check(pre + one + "#[cfg(MISSING)]" + two, c1, data.data());
+    check(pre + "#[cfg(MODULE)]" + one + two, "", data.data()); // duplicate active symbol
+    check(pre + "#[cfg(MISSING)]" + one, "", data.data()); // no active symbol
+    check(pre + "#[cfg(MISSING)]" + api + "bad()->u32{unknown()}" + two, "", data.data());
+    check(pre + "#[cfg(MISSING)] #[allow(dead_code)]" + one + two, "", data.data());
+    check(pre + "#[cfg(MISSING)]" + api + "bad(x:i32)->u32{x}" + two, "", data.data());
+    check(pre + "#[no_mangle]" + one);
+    for (auto pred : {"", "not()", "not(A,B)", "A,B", "any(,)", "all(A,,B)", "A==\"y\"",
+                      "A=1", "A=L\"y\"", "A=\"a\\n\"", "unknown(A)", "target_os=\"linux\"",
+                      "any(MODULE, unsupported())", "all(MISSING, X=bad)", "unix", "CONFIG$A",
+                      "not(not(not(not(not(not(not(not(not(A)))))))))"})
+        check(pre + "#[cfg(" + pred + ")]" + one + api + "ok()->u32{2}", "", data.data());
+    check(pre + "#[cfg(not(not(not(not(not(not(not(not(MODULE)))))))))]" + one, c1, data.data());
+
+    const std::string body = pre + api + "choose(x:i32)->i32{";
+    const std::string select = body + "if cfg!(all(MODULE,CONFIG_NET=\"m\")) {x+2} else {!x}}";
+    check(select, "unsigned int choose(unsigned int x){return x+2U;}", data.data());
+    check(select, "unsigned int choose(unsigned int x){return ~x;}");
+    check(body + "return if cfg!(not(MODULE)) {0} else {x};}",
+          "unsigned int choose(unsigned int x){return x;}", data.data());
+    for (auto expr : {"if cfg!(MODULE) {x} else {bad()}", "if cfg!(MISSING) {1u32} else {x}",
+                      "if cfg!(MODULE) {x}", "if cfg!(MODULE) {x;} else {x}", "cfg!(MODULE)",
+                      "if cfg!(MODULE,FOO) {x} else {1}", "if cfg!(MODULE) {x} else {1} + 1"})
+        check(body + expr + "}", "", data.data());
+
+    // Optional read-only check with a generated Kbuild response file.
+    if (auto path = getenv("GPUCC_TEST_RUST_CFG")) {
+        std::ifstream file(path);
+        gpu_rust::CfgOptions generated;
+        assert(std::getline(file, first) && generated.response(file, first));
+        const auto table = generated.pack();
+        for (const auto& key : generated.entries)
+            assert(gpu_rust::configured(table.data(), key.data(), key.size()));
+        printf("Verified %u generated Rust cfg entries\n", table[0]);
+    }
+}
+
 int main() {
+    cfg_tests();
     const std::string pre = "#![no_std]\n", api = "#[no_mangle]\npub extern \"C\" fn ";
     const std::string f = api + "f(x:i32)->i32{x}", body = pre + api + "f(x:i32)->i32{";
     check(pre + f, "# 1 \"file\"\nunsigned int f(unsigned int x){return x;}");

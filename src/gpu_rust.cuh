@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "rust_cfg.hpp"
 
 // A whole-unit recognizer between the parallel lexer and structural indexer.
 // No macro expansion, implicit declarations, or pass-through Rust tokens.
@@ -9,6 +10,7 @@ enum Scalar { Invalid, I32, U32, I64, U64 };
 
 struct Parser {
     TokenStreamSoA& ts;
+    const uint32_t* cfg;
     unsigned pos = 0, out = 0;
     unsigned functions[max_functions]{}, params[max_params]{};
     unsigned nfunc = 0, nargs = 0;
@@ -165,14 +167,99 @@ struct Parser {
         return !operand && !depth;
     }
 
+    __device__ bool cfg_atom(bool& value) {
+        if (kind() != TK_IDENT || ts.d_len[pos] > max_cfg_bytes) return false;
+        char key[max_cfg_bytes];
+        unsigned n = ts.d_len[pos];
+        for (unsigned i = 0; i < n; ++i) key[i] = ts.d_src[ts.d_off[pos] + i];
+        ++pos;
+        if (take(TK_ASSIGN)) {
+            if (kind() != TK_STR || n + 1 + ts.d_len[pos] > max_cfg_bytes) return false;
+            key[n++] = '=';
+            for (unsigned i = 0; i < ts.d_len[pos]; ++i) key[n++] = ts.d_src[ts.d_off[pos] + i];
+            ++pos;
+        }
+        if (!valid_cfg(key, n)) return false;
+        value = configured(cfg, key, n);
+        return true;
+    }
+
+    // Evaluate every predicate, even under a false all() or true any().
+    // Use an explicit stack to bound device storage and avoid recursion.
+    __device__ bool predicate(bool& value) {
+        enum Op { All, Any, Not };
+        struct Frame { Op op; bool acc; };
+        Frame stack[max_depth];
+        unsigned depth = 0;
+        for (;;) {
+            if (spelling("all") || spelling("any") || spelling("not")) {
+                Op op = spelling("all") ? All : spelling("any") ? Any : Not;
+                ++pos;
+                if (depth == max_depth || !take(TK_LPAREN)) return false;
+                if (!take(TK_RPAREN)) {
+                    stack[depth++] = {op, op == All};
+                    continue;
+                }
+                if (op == Not) return false;
+                value = op == All;
+            } else if (!cfg_atom(value)) return false;
+
+            while (depth) {
+                Frame& frame = stack[depth-1];
+                if (frame.op == All) frame.acc &= value;
+                else if (frame.op == Any) frame.acc |= value;
+                else frame.acc = !value;
+                if (take(TK_COMMA) && kind() != TK_RPAREN) {
+                    if (frame.op == Not) return false;
+                    break;
+                }
+                if (!take(TK_RPAREN)) return false;
+                value = frame.acc;
+                --depth;
+            }
+            if (!depth) return true;
+        }
+    }
+
+    __device__ bool result_expression() {
+        if (!word("if")) return expression();
+        bool condition;
+        if (!word("cfg") || !take(TK_BANG) || !take(TK_LPAREN) || !predicate(condition))
+            return false;
+        take(TK_COMMA);
+        if (!take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+        // cfg! is constant, but both arms must type-check as scalar expressions.
+        unsigned mark = out;
+        if (!expression() || !take(TK_RBRACE) || !word("else") || !take(TK_LBRACE)) return false;
+        if (!condition) out = mark;
+        mark = out;
+        if (!expression() || !take(TK_RBRACE)) return false;
+        if (condition) out = mark;
+        return true;
+    }
+
     __device__ bool function() {
-        unsigned start = pos;
-        if (nfunc == max_functions || !take(TK_HASH) || !take(TK_LBRACK)) return false;
-        bool wrapped = word("unsafe");
-        if ((wrapped && !take(TK_LPAREN)) || !word("no_mangle") ||
-            (wrapped && !take(TK_RPAREN)) || !take(TK_RBRACK) ||
-            !word("pub") || !word("extern") || !separated() || !word("\"C\"") ||
-            !separated() || !word("fn") || !name() || contains(functions, nfunc)) return false;
+        unsigned start = pos, previous_out = out;
+        bool enabled = true, exported = false;
+        while (take(TK_HASH)) {
+            if (!take(TK_LBRACK)) return false;
+            if (word("cfg")) {
+                bool value;
+                if (!take(TK_LPAREN) || !predicate(value)) return false;
+                take(TK_COMMA);
+                if (!take(TK_RPAREN)) return false;
+                enabled &= value;
+            } else {
+                bool wrapped = word("unsafe");
+                if (exported || (wrapped && !take(TK_LPAREN)) || !word("no_mangle") ||
+                    (wrapped && !take(TK_RPAREN))) return false;
+                exported = true;
+            }
+            if (!take(TK_RBRACK)) return false;
+        }
+        if (!exported || !word("pub") || !word("extern") || !separated() || !word("\"C\"") ||
+            !separated() || !word("fn") || !name() ||
+            (enabled && (nfunc == max_functions || contains(functions, nfunc)))) return false;
         unsigned fn = pos++;
         if (!take(TK_LPAREN)) return false;
         nargs = 0;
@@ -193,7 +280,7 @@ struct Parser {
         type = result;
 
         emit_type(start);
-        functions[nfunc++] = out;
+        if (enabled) functions[nfunc++] = out;
         emit(TK_IDENT, fn);
         emit(TK_LPAREN, fn+1);
         if (!nargs) emit(TK_VOID, close);
@@ -208,9 +295,11 @@ struct Parser {
         emit(TK_LBRACE, pos-1);
         emit(TK_RETURN, pos);
         bool explicit_return = word("return");
-        if (!expression() || (explicit_return && !take(TK_SEMI)) || !take(TK_RBRACE)) return false;
+        if (!result_expression() || (explicit_return && !take(TK_SEMI)) || !take(TK_RBRACE)) return false;
         emit(TK_SEMI, pos-1);
         emit(TK_RBRACE, pos-1);
+        // Disabled items must still pass the complete grammar and type checks.
+        if (!enabled) out = previous_out;
         return true;
     }
 
@@ -226,8 +315,8 @@ struct Parser {
     }
 };
 
-static __global__ void k_lower(TokenStreamSoA ts, TuDesc* tu) {
-    Parser parser{ts};
+static __global__ void k_lower(TokenStreamSoA ts, TuDesc* tu, const uint32_t* cfg) {
+    Parser parser{ts, cfg};
     tu->pp_off = 0;
     tu->pp_len = ts.src_size;
     if (parser.lower()) {

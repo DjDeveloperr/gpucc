@@ -13,7 +13,7 @@ build:
 build/gpucc-client: src/gpucc_client.c | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
-build/frontend.o: src/frontend.cu src/common.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh src/gpu_cxx.cuh src/gpu_a64_mangle.cuh src/gpu_rust.cuh | build
+build/frontend.o: src/frontend.cu src/common.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh src/gpu_cxx.cuh src/gpu_a64_mangle.cuh src/gpu_rust.cuh src/rust_cfg.hpp | build
 	$(NVCC) -O3 --ptxas-options=-O3 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/arch_abc.o: src/arch_abc.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_elf.cuh src/gpu_elf_format.cuh src/gpu_a64_dwarf.cuh src/gpu_a64_module_asm.cuh | build
@@ -22,7 +22,7 @@ build/arch_abc.o: src/arch_abc.cu src/common.cuh src/compiler_api.hpp src/gpu_x8
 build/arch_d.o: src/arch_d.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_ir.cuh src/gpu_aarch64.cuh $(wildcard src/gpu_a64_*.cuh) src/gpu_parse_lean.cuh src/gpu_elf.cuh src/gpu_elf_format.cuh src/host_asm_emit.hpp src/host_mini_x86_asm.hpp src/host_elf_merge.hpp | build
 	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O2 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
-build/main.o: src/main.cu src/arm64_cxx_dirs.hpp src/common.cuh src/compiler_api.hpp src/host_vfs.hpp src/gpu_elf_format.cuh src/gpu_a64_data_asm.cuh src/gpu_a64_text_asm.cuh | build
+build/main.o: src/main.cu src/arm64_cxx_dirs.hpp src/rust_cfg.hpp src/common.cuh src/compiler_api.hpp src/host_vfs.hpp src/gpu_elf_format.cuh src/gpu_a64_data_asm.cuh src/gpu_a64_text_asm.cuh | build
 	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O1 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/gpucc: $(OBJS)
