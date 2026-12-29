@@ -6,6 +6,7 @@
 #include "gpu_func_codegen.cuh"
 #include "gpu_ir.cuh"
 #include "gpu_aarch64.cuh"
+#include "gpu_a64_count.cuh"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
 #include "gpu_a64_layout.cuh"
@@ -6145,6 +6146,8 @@ void gpu_run_backend_arch_d(
         if (tr) CUDA_CHECK(cudaEventRecord(pe_st));
 
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning across ALL 82 SMs!
+        if (arm64 && (compile_flags & CF_A64_OPT))
+            a64_count::simplify<<<num_tus,32>>>(d_tus,d_envs,d_jobs,d_ir_arena,d_meta,ts);
         k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
         for (int iter = 0; iter < 64; iter++) {

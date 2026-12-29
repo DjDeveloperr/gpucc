@@ -102,6 +102,20 @@ struct A64Leaf {
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                        const IrOp* ops, unsigned n) {
+        if (n==1 && ops[0].op==IR_A64_COUNT) {
+            unsigned base=ops[0].r1==64 ? 0xdac00000 : 0x5ac00000;
+            unsigned src=0;
+            if (ops[0].aux<ops[0].r1) {
+                code[count++]=0x2a0003e8; // clear unspecified upper argument bits
+                src=8;
+            }
+            if (ops[0].r2) {
+                code[count++]=base | src<<5 | 8; // rbit
+                src=8;
+            }
+            code[count++]=base | 0x1000 | src<<5; // clz
+            return true;
+        }
         if (n>64 || ft.is_variadic || ft.members_count>1) return false;
         unsigned ret = env.types[ft.base].kind;
         if (ret<TY_I8 || ret>TY_U32) return false;

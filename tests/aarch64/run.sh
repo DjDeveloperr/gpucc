@@ -803,3 +803,11 @@ done
 test -z "$(aarch64-linux-gnu-nm -u "$tmp/classify.o")"
 aarch64-linux-gnu-gcc -O2 -static tests/aarch64/classify-check.c "$tmp/classify.o" -o "$tmp/classify"
 qemu-aarch64-static "$tmp/classify"
+
+for source in count count-control; do
+    "${target[@]}" -O2 -mgeneral-regs-only -Werror=return-type \
+        -c "tests/aarch64/$source.c" -o "$tmp/$source.o"
+done
+aarch64-linux-gnu-gcc -O2 -static tests/aarch64/count-check.c \
+    "$tmp/count.o" "$tmp/count-control.o" -o "$tmp/count"
+qemu-aarch64-static "$tmp/count"

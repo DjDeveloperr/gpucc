@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"/../..
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+cp tests/aarch64/count.c "$tmp/"
 cat >"$tmp/field.c" <<'SRC'
 unsigned extract_byte(unsigned char x) {
     return (x & 7) + (x >> 3) * 19;
@@ -23,6 +24,8 @@ db = []
 for stem, command in [
     ('field', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mbranch-protection=pac-ret', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
+               '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden'])
 ]:
     source = stem + '.c'

@@ -77,6 +77,7 @@ enum IrOpcode : uint8_t {
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
     IR_A64_PMULL, IR_A64_EOR_Q, IR_A64_LDR_Q, IR_A64_STR_Q,
     IR_A64_FALLTHROUGH,
+    IR_A64_COUNT, // whole-function bit count: r1 width, r2 trailing, aux input width
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
     IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
 };
