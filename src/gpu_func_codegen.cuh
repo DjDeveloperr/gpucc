@@ -7755,8 +7755,12 @@ struct FuncCompilerT {
 
         if (env->compile_flags & CF_AARCH64) {
 #ifdef GPUCC_ARCH_D_ONLY
-            // Recognize the scalar half-to-single conversion with exactly
-            // one float output and one integer input in SIMD registers.
+            // A truncated template may hide additional instructions.
+            if (tpl_len==4094) {
+                err_code=-102;
+                cur=saved_cur;
+                return;
+            }
             char out_c[8], in_c[8];
             if (tpl_len && tpl[tpl_len-1] == '\n') --tpl_len;
             for (uint32_t j = 0; j < tpl_len; ++j) if (tpl[j] == '\t') tpl[j] = ' ';
@@ -7986,45 +7990,45 @@ struct FuncCompilerT {
                 cur = saved_cur;
                 return;
             }
-            unsigned read_sysreg = a64_mrs(tpl+first,tpl_len-first);
-            if (!is_goto && read_sysreg &&
-                cur.match(TK_COLON) && decode_strs(out_c, sizeof(out_c)) == 2 &&
-                out_c[0] == '=' && out_c[1] == 'r' && cur.match(TK_LPAREN)) {
-                ExprVal dst = gen_addr(depth + 1);
-                const TypeRec& t = env->types[dst.type_id];
-                if (dst.is_lval && ty_is_int(t) && (t.size == 4 || t.size == 8) &&
-                    cur.match(TK_RPAREN) && cur.pos == asm_end) {
-                    a.mov_rr64(RCX, RAX);
-                    a.a64_system(read_sysreg);
-                    emit_store(dst.type_id, RCX, 0);
-                    cur = saved_cur;
-                    return;
+            // Resolve the complete template before evaluating operands, which
+            // can themselves contain inline asm and reuse the template buffer.
+            A64SysInsn sys{};
+            if (!is_goto && first<tpl_len && (tpl[first]=='m' || tpl[first]=='.'))
+                sys=A64SysReg{tpl+first,tpl_len-first,0}.parse();
+            if (sys.word && sys.operand!=A64SysInsn::None) {
+                bool read=sys.operand==A64SysInsn::Output;
+                bool ok=cur.match(TK_COLON) && (read || cur.match(TK_COLON));
+                unsigned n=ok ? decode_strs(in_c,sizeof(in_c)) : 0;
+                ok=ok && (read ? dev_streq_cstr(in_c,n,"=r") :
+                           dev_streq_cstr(in_c,n,"r") || dev_streq_cstr(in_c,n,"rZ")) &&
+                   cur.match(TK_LPAREN);
+                if (ok) {
+                    ExprVal value=read ? gen_addr(depth+1) : gen_assign(depth+1);
+                    const TypeRec& t=env->types[value.type_id];
+                    ok=ty_is_int(t) && (t.size==8 || (read && t.size==4)) &&
+                       (!read || (value.is_lval && !value.bit_width)) && cur.match(TK_RPAREN);
+                    if (ok && cur.match(TK_COLON)) {
+                        char clobber[16];
+                        ok=(!read || cur.match(TK_COLON)) &&
+                           decode_strs(clobber,sizeof(clobber))==6 && dev_streq_cstr(clobber,6,"memory");
+                    }
+                    ok=ok && cur.pos==asm_end;
+                    if (ok) {
+                        if (read) a.mov_rr64(RCX,RAX);
+                        a.a64_system(sys.word);
+                        if (read) emit_store(value.type_id,RCX,0,value.addr_space);
+                    }
                 }
+                if (!ok) err_code=-102;
+                cur=saved_cur;
+                return;
             }
             unsigned prefetch = dev_streq_cstr(tpl, tpl_len, "prfm pldl1keep, %a0") ? 0xf9800100u :
                                 dev_streq_cstr(tpl, tpl_len, "prfm pstl1keep, %a0") ? 0xf9800110u : 0;
             bool invalidate = dev_streq_cstr(tpl, tpl_len, "dc civac, %0");
             bool clean = dev_streq_cstr(tpl, tpl_len, "dc cvac, %0");
-            unsigned barrier = dev_streq_cstr(tpl,tpl_len,"dsb sy") ? 0xd5033f9f :
-                               dev_streq_cstr(tpl,tpl_len,"dmb ish") ? 0xd5033bbf :
-                               dev_streq_cstr(tpl,tpl_len,"dmb ishld") ? 0xd50339bf :
-                               dev_streq_cstr(tpl,tpl_len,"dmb ishst") ? 0xd5033abf :
-                               matches("yield") ? 0xd503203f :
-                               matches("wfe") ? 0xd503205f :
-                               matches("sev") ? 0xd503209f :
-                               matches("sevl") ? 0xd50320bf :
-                               matches("nop") ? 0xd503201f :
-                               dev_streq_cstr(tpl,tpl_len,"isb") ? 0xd5033fdf :
-                               dev_streq_cstr(tpl,tpl_len,"ssbb") ? 0xd503309f :
-                               dev_streq_cstr(tpl,tpl_len,"pssbb") ? 0xd503349f :
-                               dev_streq_cstr(tpl,tpl_len,"csdb") ? 0xd503229f :
-                               dev_streq_cstr(tpl,tpl_len,"hint #20") ? 0xd503229f : 0;
-            if (env->compile_flags & CF_A64_AS_V85) {
-                if (dev_streq_cstr(tpl,tpl_len,"sb")) barrier = 0xd50330ff;
-                if (dev_streq_cstr(tpl,tpl_len,"bti c")) barrier = 0xd503245f;
-                if (dev_streq_cstr(tpl,tpl_len,"bti j")) barrier = 0xd503249f;
-                if (dev_streq_cstr(tpl,tpl_len,"bti jc")) barrier = 0xd50324df;
-            }
+            unsigned barrier = sys.word ? sys.word :
+                a64_barrier(tpl+first,tpl_len-first,env->compile_flags & CF_A64_AS_V85);
             bool sync = barrier != 0;
             if (!is_goto && (clean || invalidate || prefetch || sync)) {
                 bool ok = sync;
