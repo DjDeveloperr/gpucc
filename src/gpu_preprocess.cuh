@@ -7175,6 +7175,110 @@ __device__ __noinline__ bool pp_verify_dep_list_serial(
     return true;
 }
 
+// Keep the exact directive evaluators out of the warp's main dispatch loop.
+// Lane zero uses the same scratch stack and macro epoch as the serial skeleton.
+__device__ __noinline__ int32_t pp_resolve_computed_include(
+    const PpTuState& st, const PpVfsShared& sh, const GpuVfs& vfs,
+    const PpIncFrame& fr, const VfsDirEntry& dir, uint32_t rel_end,
+    uint32_t line_start_no, PpScratch& scr)
+{
+    int32_t target = -2;
+    const char* s = vfs.d_data + fr.data_off;
+    uint32_t dp = (dir.global_hash - fr.data_off) + 1;
+    while (dp < rel_end && (s[dp] == ' ' || s[dp] == '\t')) dp++;
+    while (dp < rel_end && is_ident_cont_ch((unsigned char)s[dp])) dp++;
+    uint32_t rest_e = rel_end;
+    if (rest_e > dp && s[rest_e - 1] == '\n') rest_e--;
+    uint32_t rlen = rest_e - dp;
+    uint32_t sm = scr.mark(), cap = 0, cap2 = 0;
+    char* cl = scr.alloc(rlen + 32, cap);
+    char* exp_inc = scr.alloc(512, cap2);
+    uint32_t cln = 0;
+    pp_strip_comments_and_splice(s + dp, rlen, cl, cap, cln);
+    uint32_t k = 0; while (k < cln && is_space_ch((unsigned char)cl[k])) k++;
+    PpOutBuf ob{exp_inc, cap2 > 0 ? (cap2 - 1) : 0, 0, false};
+    PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, fr.file_id, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
+    pp_expand_buffer<false>(ectx, line_start_no, cl + k, cln - k, ob, nullptr, 0, 0);
+    uint32_t inc_l = (ob.len < cap2) ? ob.len : (cap2 > 0 ? cap2 - 1 : 0);
+    uint32_t z = 0; while (z < inc_l && is_space_ch((unsigned char)exp_inc[z])) z++;
+    const char* inc_s = exp_inc + z; inc_l -= z;
+    if (inc_l >= 2 && (inc_s[0] == '"' || inc_s[0] == '<')) {
+        bool quoted = (inc_s[0] == '"');
+        char close = quoted ? '"' : '>';
+        uint32_t e = 1; while (e < inc_l && inc_s[e] != close) e++;
+        if (e > 1) target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dir.kind == DIR_INCLUDE_NEXT);
+    }
+    scr.restore(sm);
+    return target;
+}
+
+struct PpIfProfile {
+    uint64_t clocks;
+    uint32_t direct, expanded;
+    uint32_t max_kclk, off, len, fid;
+
+    __device__ __forceinline__ void write(uint32_t* prof) const {
+        prof[9] = direct;
+        prof[10] = expanded;
+        prof[11] = (uint32_t)(clocks >> 10);
+        prof[12] = max_kclk;
+        prof[13] = off;
+        prof[14] = len;
+        prof[15] = fid;
+    }
+};
+
+__device__ __noinline__ bool pp_eval_if_fallback(
+    PpTuState& st, const PpVfsShared& sh, const GpuVfs& vfs,
+    const PpIncFrame& fr, const VfsDirEntry& bd, uint32_t b_idx,
+    PpScratch& scr, const PpIfFbCache* cache, PpIfProfile* prof)
+{
+    // Pass 0 records the raw argument span for both #if and #elif.
+    uint32_t mark = scr.mark();
+    const char* expr = vfs.d_data + bd.arg_off;
+    uint32_t len = bd.arg_len;
+    if (!bd._pad[0]) {
+        uint32_t cap = 0;
+        char* clean = scr.alloc(len + 32u, cap);
+        len = 0;
+        pp_strip_comments_and_splice(expr, bd.arg_len, clean, cap, len);
+        expr = clean;
+    }
+    uint32_t line = (bd.global_nl - fr.base_nl) + 1;
+    uint64_t elapsed = 0;
+    int64_t ev = pp_eval_if_expr(st, b_idx + 1, sh, vfs, fr.file_id, line, expr, len, scr,
+                                 prof ? &prof->direct : nullptr, prof ? &prof->expanded : nullptr,
+                                 prof ? &elapsed : nullptr);
+    if (prof) {
+        prof->clocks += elapsed;
+        uint32_t kclk = (uint32_t)(elapsed >> 10);
+        if (kclk > prof->max_kclk) {
+            prof->max_kclk = kclk;
+            prof->off = bd.arg_off;
+            prof->len = bd.arg_len;
+            prof->fid = (uint32_t)fr.file_id;
+        }
+    }
+    if (cache) {
+        const PpIfFbCache& iffb = *cache;
+        bool already = false;
+        for (uint32_t w = 0; w < 2u; w++) {
+            uint32_t sl = b_idx * 2u + w;
+            if (ld_acquire_u32(iffb.state + sl) == 2u) {
+                PpIfFbMeta fm = iffb.meta[sl];
+                if (pp_verify_dep_list_serial(st, sh, iffb.deps, fm.dep_off, fm.dep_cnt)) {
+                    already = true;
+                    break;
+                }
+            }
+        }
+        if (!already)
+            pp_eval_and_record_if_fb(st, sh, vfs, fr.file_id, line, expr, len, scr, iffb, b_idx, ev);
+    }
+    scr.restore(mark);
+    return ev != 0;
+}
+
 // Private files contain only command-line definitions. Install the
 // predecoded directives in order, without entering a file or changing the
 // dependency bitmap, then let the normal include stack process -include.
@@ -7228,9 +7332,9 @@ __device__ __noinline__ void run_pp_skeleton_one(
 {
     uint32_t nchunks = 0;
     uint64_t t_tu0 = d_p1_prof ? clock64() : 0ULL;
-    uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0, t_if_fb = 0;
-    uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0, n_if_dir = 0, n_if_fb = 0;
-    uint32_t max_fb_kclk = 0, max_fb_off = 0, max_fb_len = 0, max_fb_fid = 0;
+    uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0;
+    uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0;
+    PpIfProfile if_prof{};
 
     // ftlc-style Per-Header Pass-1 recording state (records 1 pure-guarded header at a time!)
     int32_t      rec_fid         = -1;
@@ -7666,33 +7770,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             int32_t target = dir.resolved_fid;
             if (target == -2) {
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
-                // Rare computed `#include MACRO`
-                const char* s = vfs.d_data + fr.data_off;
-                uint32_t dp = (dir.global_hash - fr.data_off) + 1;
-                while (dp < rel_end && (s[dp] == ' ' || s[dp] == '\t')) dp++;
-                while (dp < rel_end && is_ident_cont_ch((unsigned char)s[dp])) dp++;
-                uint32_t rest_e = rel_end;
-                if (rest_e > dp && s[rest_e - 1] == '\n') rest_e--;
-                uint32_t rlen = rest_e - dp;
-                uint32_t sm = scr.mark(), cap = 0, cap2 = 0;
-                char* cl = scr.alloc(rlen + 32, cap);
-                char* exp_inc = scr.alloc(512, cap2);
-                uint32_t cln = 0;
-                pp_strip_comments_and_splice(s + dp, rlen, cl, cap, cln);
-                uint32_t k = 0; while (k < cln && is_space_ch((unsigned char)cl[k])) k++;
-                PpOutBuf ob{exp_inc, cap2 > 0 ? (cap2 - 1) : 0, 0, false};
-                PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, fr.file_id, st.epoch, false, false, nullptr, nullptr, nullptr, 9999, {}};
-                pp_expand_buffer<false>(ectx, line_start_no, cl + k, cln - k, ob, nullptr, 0, 0);
-                uint32_t inc_l = (ob.len < cap2) ? ob.len : (cap2 > 0 ? cap2 - 1 : 0);
-                uint32_t z = 0; while (z < inc_l && is_space_ch((unsigned char)exp_inc[z])) z++;
-                const char* inc_s = exp_inc + z; inc_l -= z;
-                if (inc_l >= 2 && (inc_s[0] == '"' || inc_s[0] == '<')) {
-                    bool quoted = (inc_s[0] == '"');
-                    char close = quoted ? '"' : '>';
-                    uint32_t e = 1; while (e < inc_l && inc_s[e] != close) e++;
-                    if (e > 1) target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
-                }
-                scr.restore(sm);
+                target = pp_resolve_computed_include(st, sh, vfs, fr, dir, rel_end, line_start_no, scr);
             }
             if (target < 0) {
                 rec_ok = false;
@@ -7793,15 +7871,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     }
                 } else if (bk == DIR_IF || bk == DIR_ELIF) {
                     bool rec_this_if = (rec_ok && inc_sp - 1 == rec_sp);
-                    uint32_t* p_dc = d_p1_prof ? &n_if_dir : nullptr;
-                    uint32_t* p_fc = d_p1_prof ? &n_if_fb  : nullptr;
-                    uint64_t* p_fk = d_p1_prof ? &t_if_fb  : nullptr;
-                    uint64_t prev_fk = t_if_fb;
                     int64_t bc_val = 0;
                     if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
                         pp_eval_if_bc(st, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals, b_idx+1)) {
                         cond = (bc_val != 0);
-                        if (p_dc) (*p_dc)++;
+                        if (d_p1_prof) if_prof.direct++;
                         if (rec_this_if) {
                             if (rec_child_inc || rec_had_undef) {
                                 rec_ok = false;
@@ -7846,66 +7920,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
                                 }
                             }
                         }
-                    } else if (bd._pad[0] != 0) {
-                        if (rec_this_if) rec_ok = false;
-                        // Clean single-line #if/#elif (no comments, no \\\n): ZERO scr.alloc, ZERO pp_strip_comments_and_splice!
-                        int64_t ev = pp_eval_if_expr(st, b_idx+1, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,
-                                                     vfs.d_data + bd.arg_off, bd.arg_len, scr, p_dc, p_fc, p_fk);
-                        cond = (ev != 0);
-                        if (!is_template_build && iffb.state) {
-                            bool already = false;
-                            for (uint32_t w = 0; w < 2u; w++) {
-                                uint32_t sl = b_idx * 2u + w;
-                                if (ld_acquire_u32(iffb.state + sl) == 2u) {
-                                    PpIfFbMeta fm = iffb.meta[sl];
-                                    if (pp_verify_dep_list_serial(st, sh, iffb.deps, fm.dep_off, fm.dep_cnt)) { already = true; break; }
-                                }
-                            }
-                            if (!already) {
-                                pp_eval_and_record_if_fb(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,
-                                                         vfs.d_data + bd.arg_off, bd.arg_len, scr, iffb, b_idx, ev);
-                            }
-                        }
                     } else {
                         if (rec_this_if) rec_ok = false;
-                        const char* s = vfs.d_data + fr.data_off;
-                        uint32_t b_re = bd.global_end - fr.data_off;
-                        if (b_re > fr.len) b_re = fr.len;
-                        uint32_t dp = (bd.global_hash - fr.data_off) + 1;
-                        while (dp < b_re && (s[dp] == ' ' || s[dp] == '\t')) dp++;
-                        while (dp < b_re && is_ident_cont_ch((unsigned char)s[dp])) dp++;
-                        uint32_t rest_e = b_re;
-                        if (rest_e > dp && s[rest_e - 1] == '\n') rest_e--;
-                        uint32_t rlen = rest_e - dp;
-                        uint32_t sm = scr.mark(), cap = 0;
-                        char* cl = scr.alloc(rlen + 32, cap);
-                        uint32_t cln = 0;
-                        pp_strip_comments_and_splice(s + dp, rlen, cl, cap, cln);
-                        int64_t ev = pp_eval_if_expr(st, b_idx+1, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, p_dc, p_fc, p_fk);
-                        cond = (ev != 0);
-                        if (!is_template_build && iffb.state) {
-                            bool already = false;
-                            for (uint32_t w = 0; w < 2u; w++) {
-                                uint32_t sl = b_idx * 2u + w;
-                                if (ld_acquire_u32(iffb.state + sl) == 2u) {
-                                    PpIfFbMeta fm = iffb.meta[sl];
-                                    if (pp_verify_dep_list_serial(st, sh, iffb.deps, fm.dep_off, fm.dep_cnt)) { already = true; break; }
-                                }
-                            }
-                            if (!already) {
-                                pp_eval_and_record_if_fb(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, iffb, b_idx, ev);
-                            }
-                        }
-                        scr.restore(sm);
-                    }
-                    if (d_p1_prof && t_if_fb > prev_fk) {
-                        uint32_t dfk = (uint32_t)((t_if_fb - prev_fk) >> 10);
-                        if (dfk > max_fb_kclk) {
-                            max_fb_kclk = dfk;
-                            max_fb_off  = bd.arg_off;
-                            max_fb_len  = bd.arg_len;
-                            max_fb_fid  = (uint32_t)fr.file_id;
-                        }
+                        cond = pp_eval_if_fallback(st, sh, vfs, fr, bd, b_idx, scr,
+                                                   !is_template_build && iffb.state ? &iffb : nullptr,
+                                                   d_p1_prof ? &if_prof : nullptr);
                     }
                 }
                 if (cond) {
@@ -7957,13 +7976,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             d_p1_prof[6] = n_dirs_vis;
             d_p1_prof[7] = n_gap_bytes;
             d_p1_prof[8] = nchunks;
-            d_p1_prof[9] = n_if_dir;
-            d_p1_prof[10] = n_if_fb;
-            d_p1_prof[11] = (uint32_t)(t_if_fb >> 10);
-            d_p1_prof[12] = max_fb_kclk;
-            d_p1_prof[13] = max_fb_off;
-            d_p1_prof[14] = max_fb_len;
-            d_p1_prof[15] = max_fb_fid;
+            if_prof.write(d_p1_prof);
         }
     }
 }
@@ -8950,9 +8963,9 @@ __device__ __noinline__ void pp_commit_p1hdr_ni(
 }
 
 // ============================================================
-// ULTRA-LEAN Pass 1 Fast Kernel (~30KB SASS vs 608KB! ZERO macro-expander bloat!
-// 32-lane Warp-Parallel p1hdr DEF+CHUNK Batch Replay + Dep-Verified IfFbCache!)
-// Any TU hitting computed #include MACRO or uncached #if fallback cleanly aborts to k_pp_skeleton!
+// Warp-parallel Pass 1. When both caches are disabled, handle complex
+// directives in place so the TU can keep batching definitions. Cache misses
+// with recording enabled still retry in k_pp_skeleton to populate the caches.
 // ============================================================
 __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     GpuVfs vfs, PpVfsShared sh,
@@ -9036,7 +9049,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
         // Per-TU scalar state (lane 0 owns during scalar mode; synced across warp via s_ctrl)
         uint64_t t_tu0 = (lane == 0 && d_p1_prof) ? clock64() : 0ULL;
         uint64_t t_gap = 0, t_def = 0, t_inc = 0, t_if = 0;
-        uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0, n_if_dir = 0;
+        uint32_t n_dirs_vis = 0, n_inc_vis = 0, n_gap_bytes = 0;
+        PpIfProfile if_prof{};
+        const bool uncached = !iffb.state && !p1h.state;
         int      inc_sp = 0, if_sp = 0;
         uint32_t nchunks = 0, total_includes = 0;
         PpIfFastCache if_fc;
@@ -9621,7 +9636,9 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         int32_t target = dir.resolved_fid;
                         if (target == -2) {
                             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
-                            if (!pp_try_resolve_computed_inc_fast(vfs, sh, lst, fr.file_id, dir, fr.data_off, fr.len, dk == DIR_INCLUDE_NEXT, target)) {
+                            if (uncached) {
+                                target = pp_resolve_computed_include(lst, sh, vfs, fr, dir, rel_end, line_start_no, scr);
+                            } else if (!pp_try_resolve_computed_inc_fast(vfs, sh, lst, fr.file_id, dir, fr.data_off, fr.len, dk == DIR_INCLUDE_NEXT, target)) {
                                 // Rare complex computed `#include MACRO` -> cleanly abort TU to k_pp_skeleton slow path!
                                 abort_fb = true; fb_reason = 1u; fb_dir = cur_did; fb_st = 0u;
                                 break;
@@ -9773,18 +9790,21 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
                                     pp_eval_if_bc(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals, b_idx+1)) {
                                     cond = (bc_val != 0);
-                                    if (d_p1_prof) n_if_dir++;
+                                    if (d_p1_prof) if_prof.direct++;
                                     if (rec_this_if) {
                                         if (rec_child_inc || rec_had_undef) rec_ok = false;
                                         else pp_rec_if_bc_deps_ni(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, rec_entry_epoch,
                                                                   rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok);
                                     }
+                                } else if (uncached) {
+                                    cond = pp_eval_if_fallback(lst, sh, vfs, fr, bd, b_idx, scr, nullptr,
+                                                               d_p1_prof ? &if_prof : nullptr);
                                 } else {
                                     bool hit_fb_cache = pp_check_if_fb_cache_ni(
                                         lst, sh, iffb, b_idx, rec_this_if, rec_child_inc, rec_had_undef,
                                         rec_entry_epoch, rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok, cond);
                                     if (hit_fb_cache) {
-                                        if (d_p1_prof) n_if_dir++;
+                                        if (d_p1_prof) if_prof.direct++;
                                     } else {
                                         abort_fb = true;
                                         fb_reason = 2u;
@@ -9869,13 +9889,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     d_p1_prof[6]  = n_dirs_vis;
                     d_p1_prof[7]  = n_gap_bytes;
                     d_p1_prof[8]  = nchunks;
-                    d_p1_prof[9]  = n_if_dir;
-                    d_p1_prof[10] = 0u;
-                    d_p1_prof[11] = 0u;
-                    d_p1_prof[12] = 0u;
-                    d_p1_prof[13] = 0u;
-                    d_p1_prof[14] = 0u;
-                    d_p1_prof[15] = 0u;
+                    if_prof.write(d_p1_prof);
                 }
             }
         }
@@ -12518,7 +12532,7 @@ inline bool run_gpu_preprocessor(
     }
     uint32_t* d_fb_tus = C.fb_tus.ensure<uint32_t>(num_tus + 1);
 
-    // Pass 1: Lean ~30KB SASS k_pp_skeleton_fast (32-lane warp-parallel p1hdr replay) + exact fallback for rare TUs!
+    // Pass 1: Warp-parallel processing with a retry list for the serial skeleton.
     uint32_t* d_p1_prof = nullptr;
     uint32_t* d_fb_diag = nullptr;
     if (tr) {
