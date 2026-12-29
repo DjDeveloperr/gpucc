@@ -4608,7 +4608,15 @@ static __device__ __noinline__ bool try_emit_export_symbol_dev(
     uint32_t lic_s = 0, lic_l = 0, ns_s = 0, ns_l = 0;
     if (!match_lit(".asciz") || !parse_qstr(lic_s, lic_l)) return false;
     skip_sep();
-    if (!match_lit(".asciz") || !parse_qstr(ns_s, ns_l)) return false;
+    // Newer kernels terminate the namespace explicitly in a second
+    // .ascii operand. Require the NUL and keep the legacy .asciz form.
+    if (match_lit(".asciz")) {
+        if (!parse_qstr(ns_s, ns_l)) return false;
+    } else {
+        if (!match_lit(".ascii") || !parse_qstr(ns_s, ns_l)) return false;
+        skip_ws();
+        if (!match_lit("\"\\0\"")) return false;
+    }
     skip_sep();
     if (!match_lit(".balign")) return false;
     skip_ws();
