@@ -29,6 +29,7 @@ build/gpucc: $(OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(OBJS) -o $@
 
 test: all
+	./tests/preprocess-stringify.sh
 	./tests/expression-depth.sh
 	@echo "==> Running C99 torture suite (Arch D)..."
 	./build/gpucc tests/c99_torture.c -lm -o build/test_c99_torture && ./build/test_c99_torture
