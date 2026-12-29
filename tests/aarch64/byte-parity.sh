@@ -11,6 +11,11 @@ unsigned extract_byte(unsigned char x) {
     return (x & 7) + (x >> 3) * 19;
 }
 SRC
+cat >"$tmp/tables.c" <<'SRC'
+const unsigned char steps[64] = { 0, 1, 3, 6, 10 };
+const unsigned scale[16] = { 0x100, 0x1000, 0x10000 };
+const unsigned char larger[256] __attribute__((aligned(32))) = { 127, 255 };
+SRC
 cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
 float normal(double d) { return convert(d, 0); }
@@ -26,6 +31,7 @@ for stem, command in [
                '-mbranch-protection=pac-ret', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden'])
 ]:
     source = stem + '.c'

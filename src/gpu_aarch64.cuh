@@ -635,6 +635,11 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             const TypeRec& type = env.types[symbol.type_id];
             align = symbol.object_align ? symbol.object_align : (type.align ? type.align : 1u);
             size = symbol.elf_size ? symbol.elf_size : type.size;
+            // GCC increases alignment for large standalone arrays on
+            // AArch64. Preserve any stronger user-specified alignment.
+            if (split && (env.compile_flags & CF_A64_GNU) && (env.compile_flags & CF_A64_OPT) &&
+                type.kind == TY_ARRAY && size >= 16 && align == type.align && align < 16)
+                align = 16;
             bool reloc = false;
             if (!bss) {
                 begin = (unsigned)symbol.val;

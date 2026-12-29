@@ -214,12 +214,28 @@ struct Writer {
         // Module-level assembly precedes compiler-generated definitions.
         for (unsigned i = 5; i < h.e_shnum; ++i)
             if (named(i, ".export_symbol")) append(i);
+        // GCC emits optimized constant definitions in reverse declaration
+        // order after code. Restrict reordering to separate object sections,
+        // leaving pools, custom sections and their relocations intact.
+        bool reverse_constants = !llvm && (env.compile_flags & CF_A64_OPT) &&
+                                 (env.compile_flags & CF_DATA_SECTIONS);
+        auto constant_object = [&](unsigned i) {
+            if (!reverse_constants || i<5 || in[i].sh_type!=1 || !first_global[i]) return false;
+            const Symbol& s = syms[first_global[i]];
+            if ((s.st_info & 15)!=1 || s.st_value || s.st_size!=in[i].sh_size) return false;
+            const char* name = strings + in[i].sh_name;
+            return dev_strlen(name)>8 && dev_streq_cstr(name,8,".rodata.") &&
+                   dev_streq_cstr(name+8,dev_strlen(name+8),str+s.st_name);
+        };
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
-            if (in[i].sh_type == 1 || in[i].sh_type == 8) append(i);
+            if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !constant_object(i)) append(i);
         }
+        if (reverse_constants)
+            for (unsigned i=h.e_shnum; i-- > 5;)
+                if (!new_sec[i] && constant_object(i)) append(i);
         unsigned comment = section(".comment", {0, 1, 0x30, 0, 0, dev_strlen(opts.ident) + 2u, 0, 0, 1, 1});
         unsigned stack = section(".note.GNU-stack", {0, 1, 0, 0, 0, 0, 0, 0, 1, 0});
         if (unwind) append(unwind);
@@ -301,7 +317,7 @@ struct Writer {
         // encountered in the defining function, before later definitions.
         if (!llvm) {
             for (unsigned i = 1; i < comment; ++i) {
-                if (!(sec[i].sh_flags & 4)) continue;
+                if (!(sec[i].sh_flags & 4) && !constant_object(old_sec[i])) continue;
                 for (unsigned j = first_global[old_sec[i]]; j; j = next_sym[j]) {
                     Symbol s = syms[j];
                     s.st_shndx = i;
