@@ -2445,9 +2445,17 @@ struct FuncCompilerT {
         int fmt_idx=-1;
         const char* literal_fmt=nullptr;
         bool nonliteral_fmt=false;
-        if ((env->warnings.enabled & (AW_FORMAT | AW_FORMAT_SECURITY)) && direct_sym>=0 &&
+        uint64_t format_cap = 0;
+        unsigned bounds_warning = 0;
+        if ((env->warnings.enabled & (AW_FORMAT | AW_FORMAT_SECURITY | AW_TRUNCATION | AW_OVERFLOW)) &&
+            direct_sym>=0 &&
             (unsigned)direct_sym<env->num_syms && env->syms[direct_sym].linkage!=LINK_STATIC)
-            fmt_idx=a64_format_index(env->syms[direct_sym].name_hash);
+        {
+            uint64_t name=env->syms[direct_sym].name_hash;
+            fmt_idx=a64_format_index(name);
+            if (name==decl_fnv1a_cstr("sprintf")) bounds_warning=env->warnings.enabled & AW_OVERFLOW;
+            if (name==decl_fnv1a_cstr("snprintf")) bounds_warning=env->warnings.enabled & AW_TRUNCATION;
+        }
 #endif
         int nargs = 0;
         int32_t f_before_args = frame_used;
@@ -2461,6 +2469,15 @@ struct FuncCompilerT {
             uint8_t ak0 = cur.kind();
             uint8_t ak1 = cur.kind(1);
 #ifdef GPUCC_ARCH_D_ONLY
+            if (nargs==0 && bounds_warning==AW_OVERFLOW && ak0==TK_IDENT && ak1==TK_COMMA) {
+                int li=find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
+                if (li>=0) {
+                    const TypeRec& dst=env->types[sc->locals[li].type_id];
+                    if (dst.kind==TY_ARRAY && env->types[dst.base].size==1) format_cap=dst.size;
+                }
+            }
+            if (nargs==1 && bounds_warning==AW_TRUNCATION && ak0==TK_INT && ak1==TK_COMMA)
+                format_cap=cur.tok_val();
             if (nargs==fmt_idx && ak0==TK_IDENT && ak1==TK_RPAREN)
                 nonliteral_fmt=true;
 #endif
@@ -2565,6 +2582,8 @@ struct FuncCompilerT {
 
 #ifdef GPUCC_ARCH_D_ONLY
         if (nonliteral_fmt) warnings |= env->warnings.enabled & AW_FORMAT_SECURITY;
+        if (literal_fmt && format_cap && a64_min_format_size(literal_fmt)>format_cap)
+            warnings |= bounds_warning;
         if (literal_fmt && (env->warnings.enabled & AW_FORMAT) && !err_code &&
             !a64_printf_matches(*env,literal_fmt,fmt_idx+1,nargs,args))
             warnings |= AW_FORMAT;
@@ -4322,6 +4341,8 @@ struct FuncCompilerT {
                         }
                         ExprVal v = gen_unary(depth + 1);
                         uint32_t from = ty_decay(*env, v.type_id);
+                        if (env->types[from].kind == TY_PTR && env->types[tid].kind == TY_ENUM)
+                            warnings |= env->warnings.enabled & AW_PTR_ENUM;
                         if ((env->warnings.enabled & AW_CAST_FUNCTION) && incompatible_callback(from,tid))
                             warnings |= AW_CAST_FUNCTION;
                         emit_cast(from, tid);
@@ -4506,6 +4527,14 @@ struct FuncCompilerT {
         return gen_postfix(depth + 1);
     }
 
+    __device__ void check_sign_compare(uint8_t op, uint32_t left, uint32_t right, uint32_t common) {
+        if (!(env->warnings.enabled & AW_SIGN_COMPARE) || op<TK_LT || op>TK_NE ||
+            !env->types[common].is_unsigned || !ty_is_int(env->types[left]) ||
+            !ty_is_int(env->types[right])) return;
+        if (env->types[ty_int_promote(*env,left)].is_unsigned !=
+            env->types[ty_int_promote(*env,right)].is_unsigned) warnings |= AW_SIGN_COMPARE;
+    }
+
     // Binary operator helper (LHS in RCX/XMM1, RHS in RAX/XMM0 -> result in RAX/XMM0)
     __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
         const TypeRec& lt = env->types[ltid];
@@ -4688,6 +4717,7 @@ struct FuncCompilerT {
 
         // Integer / Pointer binary ops: usual arithmetic conversions (or 64-bit unsigned if ptrs)
         uint32_t ctid = (lt.kind == TY_PTR || rt.kind == TY_PTR) ? TID_U64 : ty_usual_arith(*env, ltid, rtid);
+        check_sign_compare(op,ltid,rtid,ctid);
         bool is64 = (env->types[ctid].size == 8);
         bool is_u = env->types[ctid].is_unsigned != 0;
 
@@ -5007,6 +5037,23 @@ struct FuncCompilerT {
         uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
         bool is64 = (env->types[ctid].size == 8);
         bool is_u = (env->types[ctid].is_unsigned != 0);
+        if (rt.is_unsigned || rval < 0) check_sign_compare(op,ltid,rtid,ctid);
+        if ((env->warnings.enabled & (AW_LIMITS | AW_RANGE)) && op>=TK_LT && op<=TK_NE) {
+            // Restrict range checks to comparisons preserving the input
+            // value. Unsigned conversions can otherwise wrap either side.
+            bool outside=false, boundary=false;
+            if (lt.is_unsigned && rval==0 && (op==TK_LT || op==TK_GE)) boundary=true;
+            if (lt.size && lt.size<8 && !rt.is_unsigned && !is_u) {
+                int64_t top = 1ll << (lt.size*8 - !lt.is_unsigned);
+                int64_t low = lt.is_unsigned ? 0 : -top;
+                if (lt.kind==TY_BOOL) top=2;
+                outside = rval<low || rval>=top;
+                boundary |= (rval==low && (op==TK_LT || op==TK_GE)) ||
+                            (rval==top-1 && (op==TK_GT || op==TK_LE));
+            }
+            if (outside) warnings |= env->warnings.enabled & AW_RANGE;
+            if (outside || boundary) warnings |= env->warnings.enabled & AW_LIMITS;
+        }
         int64_t imm64 = (rt.size < 8) ? (rt.is_unsigned ? (int64_t)(uint64_t)(uint32_t)rval : (int64_t)(int32_t)rval) : rval;
         if (is64 && (imm64 < -2147483648LL || imm64 > 2147483647LL)) return false;
         if (is64 && !lt.is_unsigned && lt.size < 8) a.movsxd_rr(RAX, RAX);
@@ -5073,6 +5120,7 @@ struct FuncCompilerT {
             if (op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_AMP || op == TK_CARET || op == TK_PIPE ||
                 (op >= TK_LT && op <= TK_NE)) {
                 uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
+                check_sign_compare(op,ltid,rtid,ctid);
                 bool is64 = (env->types[ctid].size == 8);
                 bool is_u = env->types[ctid].is_unsigned != 0;
                 if (is64) {
@@ -5691,6 +5739,8 @@ struct FuncCompilerT {
             // Binary operator with prec >= 3
             cur.pos++;
             uint32_t ltid = ty_decay(*env, lhs.type_id);
+            if (op==TK_SHL && cur_is_imm && cur_imm<0 && !env->types[ltid].is_unsigned)
+                warnings |= env->warnings.enabled & AW_NEG_SHIFT;
 
             // Fast-Path 1: Direct Immediate-RHS leaf with next_prec <= prec (ZERO PUSH/POP!)
             {
@@ -6145,6 +6195,8 @@ struct FuncCompilerT {
             if (!zero_done) emit_zero_stack(base_rbp_off, t.size);
             uint32_t slen = 0;
             uint32_t roff = emit_string_to_rodata(cur, *env, slen);
+            if (t.size && slen == t.size + env->types[t.base].size)
+                warnings |= env->warnings.enabled & AW_UNTERM;
             uint32_t copy_n = (slen < t.size) ? slen : t.size;
             a.push(RDI); a.push(RSI); a.push(RCX);
             a.lea_rip_reloc(RSI, roff, 0, REL_RODATA);
@@ -6158,6 +6210,15 @@ struct FuncCompilerT {
         if (cur.kind() == TK_LBRACE) {
             if (!zero_done && t.size > 0) emit_zero_stack(base_rbp_off, t.size);
             cur.pos++;
+            if (cur.kind()==TK_RBRACE) warnings |= env->warnings.enabled & AW_C2X;
+            uint64_t seen_elements = 0;
+            auto mark_init = [&](unsigned index) {
+                if ((env->warnings.enabled & AW_OVERRIDE) && index<64) {
+                    uint64_t bit = 1ull << index;
+                    if (seen_elements & bit) warnings |= AW_OVERRIDE;
+                    seen_elements |= bit;
+                }
+            };
             if (t.kind == TY_ARRAY) {
                 uint32_t esz = env->types[t.base].size;
                 uint32_t idx = 0;
@@ -6196,6 +6257,7 @@ struct FuncCompilerT {
                         cur.match(TK_ASSIGN);
                     }
                     if (range_hi != UINT32_MAX && range_hi >= idx) {
+                        for (unsigned j=idx; j<=range_hi && j<64; ++j) mark_init(j);
                         uint32_t save_v = cur.pos, after_v = save_v;
                         uint32_t lim = (range_hi < t.array_len) ? range_hi : (t.array_len ? t.array_len - 1 : 0);
                         for (uint32_t ri = idx; ri <= lim && ri < idx + 256u; ri++) {
@@ -6212,6 +6274,7 @@ struct FuncCompilerT {
                         continue;
                     }
                     if (idx < t.array_len) {
+                        mark_init(idx);
                         gen_local_init(t.base, base_rbp_off + (int32_t)(idx * esz), true, depth + 1);
                     } else {
                         if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
@@ -6222,8 +6285,12 @@ struct FuncCompilerT {
                 }
             } else if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
                 uint32_t fidx = 0;
+                bool positional = t.kind == TY_STRUCT && (env->warnings.enabled & AW_MISSING_FIELDS) &&
+                    !(cur.kind()==TK_INT && !cur.tok_val() &&
+                      (cur.kind(1)==TK_RBRACE || (cur.kind(1)==TK_COMMA && cur.kind(2)==TK_RBRACE)));
                 while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
                     if (cur.kind() == TK_DOT) {
+                        positional = false;
                         cur.pos++;
                         FieldRec df{}; uint32_t dex = 0;
                         bool found_f = false, direct_f = false;
@@ -6282,6 +6349,7 @@ struct FuncCompilerT {
                         cur.match(TK_ASSIGN);
                     }
                     if (fidx < t.members_count) {
+                        mark_init(t.kind==TY_UNION ? 0 : fidx);
                         const FieldRec& f = env->fields[t.members_start + fidx];
                         if (f.bit_width > 0) {
                             ExprVal ev = gen_assign(depth + 1);
@@ -6297,6 +6365,15 @@ struct FuncCompilerT {
                         else gen_assign(depth + 1);
                     }
                     if (!cur.match(TK_COMMA)) break;
+                }
+                if (positional && fidx) {
+                    for (; fidx<t.members_count; ++fidx) {
+                        const FieldRec& f = env->fields[t.members_start + fidx];
+                        if (f.name_len && env->types[f.type_id].size) {
+                            warnings |= AW_MISSING_FIELDS;
+                            break;
+                        }
+                    }
                 }
             } else {
                 if (cur.kind() != TK_RBRACE) {
@@ -6589,6 +6666,51 @@ struct FuncCompilerT {
         }
     }
 
+    // A single unbraced assignment guarded by if can leave a scalar
+    // uninitialized. Only diagnose an immediately following direct read.
+    __device__ void check_conditional_init(uint64_t hash, unsigned pos) {
+        if (!cur.ts->d_match || pos+2>=cur.end || cur.kinds[pos]!=TK_IF ||
+            cur.kinds[pos+1]!=TK_LPAREN) return;
+        unsigned rp=cur.ts->d_match[pos+1];
+        if (rp<=pos+1 || rp>=cur.end || cur.end-rp<7 || cur.kinds[rp+1]!=TK_IDENT ||
+            cur.vals[rp+1]!=hash || cur.kinds[rp+2]!=TK_ASSIGN) return;
+        if (rp==pos+3 && cur.kinds[pos+2]==TK_INT && cur.vals[pos+2]) return;
+        unsigned i=rp+3;
+        while (i<cur.end && i-rp<128 && cur.kinds[i]!=TK_SEMI) ++i;
+        if (i+3<cur.end && cur.kinds[i]==TK_SEMI && cur.kinds[i+1]==TK_RETURN &&
+            cur.kinds[i+2]==TK_IDENT && cur.vals[i+2]==hash && cur.kinds[i+3]==TK_SEMI)
+            warnings |= AW_MAYBE_UNINIT;
+    }
+
+    // Match nonnull attributes on this definition and direct null tests
+    // of the named pointer. Attribute argument numbering starts at one.
+    __device__ __noinline__ void check_nonnull(uint64_t hash, unsigned index) {
+        unsigned start=cur.pos;
+        while (start && cur.pos-start<256 && cur.kinds[start-1]!=TK_SEMI &&
+               cur.kinds[start-1]!=TK_RBRACE) --start;
+        bool marked=false;
+        for (unsigned i=start; i+3<cur.pos; ++i) {
+            if (cur.kinds[i]!=TK_ATTRIBUTE || cur.kinds[i+1]!=TK_LPAREN ||
+                cur.kinds[i+2]!=TK_LPAREN || cur.kinds[i+3]!=TK_IDENT) continue;
+            if (cur.vals[i+3]!=decl_fnv1a_cstr("nonnull") &&
+                cur.vals[i+3]!=decl_fnv1a_cstr("__nonnull__")) continue;
+            unsigned j=i+4;
+            if (j<cur.pos && cur.kinds[j]==TK_RPAREN) marked=true;
+            if (j<cur.pos && cur.kinds[j]==TK_LPAREN) {
+                for (++j; j<cur.pos && cur.kinds[j]!=TK_RPAREN; ++j)
+                    if (cur.kinds[j]==TK_INT && cur.vals[j]==index) marked=true;
+            }
+        }
+        if (!marked) return;
+        for (unsigned i=cur.pos+1; i<cur.end && i-cur.pos<1024; ++i) {
+            if (cur.kinds[i]!=TK_IDENT || cur.vals[i]!=hash || cur.kinds[i-1]==TK_DOT ||
+                cur.kinds[i-1]==TK_ARROW) continue;
+            if (cur.kinds[i-1]==TK_BANG || (i+2<cur.end &&
+                (cur.kinds[i+1]==TK_EQ || cur.kinds[i+1]==TK_NE) &&
+                cur.kinds[i+2]==TK_INT && !cur.vals[i+2])) warnings |= AW_NONNULL;
+        }
+    }
+
     __device__ __noinline__ void gen_local_decl(int depth) {
 #ifdef GPUCC_ARCH_D_ONLY
         if (par_in_chunk && scope_depth <= par_root_scope_depth) {
@@ -6644,6 +6766,8 @@ struct FuncCompilerT {
                     (fk_after==TK_SEMI || fk_after==TK_ASSIGN))
                     check_local_use(cur.vals[fp], fp+1, false);
                 if (fk_after == TK_SEMI) {
+                    if (env->warnings.enabled & AW_MAYBE_UNINIT)
+                        check_conditional_init(cur.vals[fp],fp+2);
                     const TypeRec& vt = env->types[ftid];
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
                     if (env->compile_flags & CF_AUTO_ZERO) emit_zero_stack(slot, vt.size);
@@ -9479,6 +9603,8 @@ struct FuncCompilerT {
             }
 
             if (pr.name_len > 0) {
+                if ((env->warnings.enabled & AW_NONNULL) && pt.kind==TY_PTR && cur.kind()==TK_LBRACE)
+                    check_nonnull(pr.name_hash,i+1);
                 if ((env->warnings.enabled & AW_UNUSED_PARAM) && cur.kind()==TK_LBRACE) {
                     bool annotated=false;
                     for (unsigned j=cur.pos; j && cur.kinds[j-1]!=TK_SEMI && cur.kinds[j-1]!=TK_RBRACE; --j) {

@@ -59,7 +59,8 @@ enum DirKind : uint8_t {
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
     DIR_PRAGMA_PACK  = 16,
-    DIR_ERROR        = 17
+    DIR_ERROR        = 17,
+    DIR_UNKNOWN_PRAGMA = 18
 };
 
 enum GapFlags : uint8_t {
@@ -286,6 +287,7 @@ struct PpTuState {
     uint32_t*   pragma_once;
     uint32_t    epoch;
     int32_t     err_code;
+    uint32_t    pragma_dir; // first active unknown pragma, one-based
     uint32_t    undef_dir; // first active directive using an undefined name, one-based
 };
 
@@ -6236,9 +6238,15 @@ __global__ void k_vfs_predecode_dirs(
         char cl[128]; uint32_t cln = 0;
         pp_strip_comments_and_splice(data + rest_s, rlen, cl, sizeof(cl), cln);
         uint32_t k = 0; while (k < cln && (cl[k] == ' ' || cl[k] == '\t')) k++;
-        if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "once")) d.kind = DIR_PRAGMA_ONCE;
-        else if (cln - k >= 4 && dev_streq_cstr(cl + k, 4, "pack") &&
-                 (cln - k == 4 || !is_ident_cont_ch((unsigned char)cl[k + 4]))) d.kind = DIR_PRAGMA_PACK;
+        uint32_t end = k;
+        while (end < cln && is_ident_cont_ch((unsigned char)cl[end])) ++end;
+        uint32_t len = end-k;
+        if (dev_streq_cstr(cl+k,len,"once")) d.kind = DIR_PRAGMA_ONCE;
+        else if (dev_streq_cstr(cl+k,len,"pack")) d.kind = DIR_PRAGMA_PACK;
+        else if (len && !dev_streq_cstr(cl+k,len,"GCC") && !dev_streq_cstr(cl+k,len,"clang") &&
+                 !dev_streq_cstr(cl+k,len,"STDC") && !dev_streq_cstr(cl+k,len,"message") &&
+                 !dev_streq_cstr(cl+k,len,"push_macro") && !dev_streq_cstr(cl+k,len,"pop_macro") &&
+                 !dev_streq_cstr(cl+k,len,"weak")) d.kind = DIR_UNKNOWN_PRAGMA;
     }
 }
 
@@ -6950,7 +6958,7 @@ __global__ void k_vfs_link_if_and_guards(
 
     for (uint32_t i = ds; i < de; i++) {
         uint8_t k = d_dirs[i].kind;
-        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
+        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK || k == DIR_UNKNOWN_PRAGMA) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
         d_dirs[i].alt_dir_idx   = de;
         d_dirs[i].endif_dir_idx = de;
         if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
@@ -7531,6 +7539,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
         fr.line = end_line_no;
         if (d_p1_prof) n_dirs_vis++;
 
+        if (dk == DIR_UNKNOWN_PRAGMA) {
+            rec_ok = false;
+            if (!st.pragma_dir) st.pragma_dir = cur_did + 1;
+            continue;
+        }
         if (dk == DIR_ERROR) {
             rec_ok = false;
             if (!st.err_code) st.err_code = cur_did + 1;
@@ -8447,6 +8460,7 @@ __global__ void k_pp_clone_template(
         dst.epoch      = src.epoch;
         dst.err_code   = src.err_code;
         dst.undef_dir  = src.undef_dir;
+        dst.pragma_dir  = src.pragma_dir;
     }
 }
 
@@ -8484,6 +8498,7 @@ __global__ void k_pp_save_pch_states(
         dst.epoch      = src.epoch;
         dst.err_code   = src.err_code;
         dst.undef_dir  = src.undef_dir;
+        dst.pragma_dir  = src.pragma_dir;
     }
 }
 
@@ -9462,6 +9477,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     fr.line = end_line_no;
                     if (d_p1_prof) n_dirs_vis++;
 
+                    if (dk == DIR_UNKNOWN_PRAGMA) {
+                        rec_ok = false;
+                        if (!lst.pragma_dir) lst.pragma_dir = cur_did + 1;
+                        continue;
+                    }
                     if (dk == DIR_ERROR) {
                         rec_ok = false;
                         if (!lst.err_code) lst.err_code = cur_did + 1;
@@ -9745,6 +9765,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             d_states[tu].epoch      = lst.epoch;
             d_states[tu].err_code   = lst.err_code;
             d_states[tu].undef_dir  = lst.undef_dir;
+            d_states[tu].pragma_dir  = lst.pragma_dir;
             if (d_p1_prof) {
                 uint32_t dt_kclk = (uint32_t)((clock64() - t_tu0) >> 10);
                 uint32_t old_mx = atomicMax(d_p1_prof + 0, dt_kclk);
@@ -9872,6 +9893,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
             d_states[tu].epoch      = lst.epoch;
             d_states[tu].err_code   = lst.err_code;
             d_states[tu].undef_dir  = lst.undef_dir;
+            d_states[tu].pragma_dir  = lst.pragma_dir;
         }
         __syncwarp();
 
@@ -12437,52 +12459,58 @@ inline bool run_gpu_preprocessor(
         CUDA_CHECK(cudaMemcpy(h_states.data(), d_states, num_tus * sizeof(PpTuState), cudaMemcpyDeviceToHost));
         for (uint32_t tu = 0; tu < num_tus; ++tu) {
             int code = (C.tmpl_failed & 2) ? -15 : C.tmpl_failed ? -12 : h_states[tu].err_code;
-            bool undefined=!code && vfs.undef_severity && h_states[tu].undef_dir;
-            if (undefined) code=h_states[tu].undef_dir;
-            if (!code) continue;
-            if (code > 0 && (uint32_t)code <= C.total_dirs) {
-                VfsDirEntry dir{};
-                CUDA_CHECK(cudaMemcpy(&dir, (const VfsDirEntry*)C.dirs.ptr + code - 1, sizeof(dir), cudaMemcpyDeviceToHost));
-                char msg[192] = {};
-                uint32_t n = dir.global_end - dir.global_hash;
-                if (n >= sizeof(msg)) n = sizeof(msg) - 1;
-                CUDA_CHECK(cudaMemcpy(msg, vfs.d_data + dir.global_hash, n, cudaMemcpyDeviceToHost));
-                while (n && (msg[n-1] == '\n' || msg[n-1] == '\r')) msg[--n] = 0;
-                // Ownership indices are temporary in pass 0. Recover the
-                // source file only on the diagnostic path.
-                std::vector<VfsFileEntry> files(vfs.num_files);
-                CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, files.size() * sizeof(VfsFileEntry), cudaMemcpyDeviceToHost));
-                if (undefined)
-                    fprintf(stderr, "gpucc: AArch64: %s: TU %u: ", a64_severity(vfs.undef_severity==2,vfs.diagnostic_color), tu);
-                else fprintf(stderr, "gpucc: TU %u: ", tu);
-                for (uint32_t fid = 0; fid < files.size(); ++fid) {
-                    const auto& file = files[fid];
-                    if (dir.global_hash - file.data_off >= file.data_len) continue;
-                    std::vector<char> name(file.path_len + 1);
-                    uint32_t base;
-                    CUDA_CHECK(cudaMemcpy(name.data(), vfs.d_paths + file.path_off, file.path_len, cudaMemcpyDeviceToHost));
-                    CUDA_CHECK(cudaMemcpy(&base, (const uint32_t*)C.fbase_nl.ptr + fid, sizeof(base), cudaMemcpyDeviceToHost));
-                    fprintf(stderr, "%s:%u: ", name.data(), dir.global_nl - base + 1);
-                    break;
+            for (unsigned pass=0; pass<3; ++pass) {
+                unsigned severity = pass==1 ? vfs.undef_severity : pass==2 ? vfs.pragma_severity : 0;
+                if (pass) {
+                    if (!severity) continue;
+                    code = pass==1 ? h_states[tu].undef_dir : h_states[tu].pragma_dir;
                 }
-                if (undefined) {
-                    fprintf(stderr, "undefined identifier evaluates to zero in %s [-W%sundef]\n",
-                            msg, vfs.undef_severity==2 ? "error=" : "");
-                    if (vfs.undef_severity==1) continue;
-                } else fprintf(stderr, "%s: %s\n", dir.kind == DIR_ERROR ? "active #error" : "unresolved include", msg);
-            } else {
-                const char* reason = code == -11 ? "macro table full" :
-                                     code == -12 ? "forced header expansion overflow" :
-                                     code == -15 ? "date or time macro in forced input [-Werror=date-time]" :
-                                     code == -13 ? "source chunk limit exceeded" :
-                                     code == -14 ? "include depth or count exceeded" : "preprocessor error";
-                fprintf(stderr, "gpucc: TU %u: %s (%d)\n", tu, reason, code);
+                if (!code) continue;
+                if (code > 0 && (uint32_t)code <= C.total_dirs) {
+                    VfsDirEntry dir{};
+                    CUDA_CHECK(cudaMemcpy(&dir, (const VfsDirEntry*)C.dirs.ptr + code - 1, sizeof(dir), cudaMemcpyDeviceToHost));
+                    char msg[192] = {};
+                    uint32_t n = dir.global_end - dir.global_hash;
+                    if (n >= sizeof(msg)) n = sizeof(msg) - 1;
+                    CUDA_CHECK(cudaMemcpy(msg, vfs.d_data + dir.global_hash, n, cudaMemcpyDeviceToHost));
+                    while (n && (msg[n-1] == '\n' || msg[n-1] == '\r')) msg[--n] = 0;
+                    // Ownership indices are temporary in pass 0. Recover the
+                    // source file only on the diagnostic path.
+                    std::vector<VfsFileEntry> files(vfs.num_files);
+                    CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, files.size() * sizeof(VfsFileEntry), cudaMemcpyDeviceToHost));
+                    if (severity)
+                        fprintf(stderr, "gpucc: AArch64: %s: TU %u: ", a64_severity(severity==2,vfs.diagnostic_color), tu);
+                    else fprintf(stderr, "gpucc: TU %u: ", tu);
+                    for (uint32_t fid = 0; fid < files.size(); ++fid) {
+                        const auto& file = files[fid];
+                        if (dir.global_hash - file.data_off >= file.data_len) continue;
+                        std::vector<char> name(file.path_len + 1);
+                        uint32_t base;
+                        CUDA_CHECK(cudaMemcpy(name.data(), vfs.d_paths + file.path_off, file.path_len, cudaMemcpyDeviceToHost));
+                        CUDA_CHECK(cudaMemcpy(&base, (const uint32_t*)C.fbase_nl.ptr + fid, sizeof(base), cudaMemcpyDeviceToHost));
+                        fprintf(stderr, "%s:%u: ", name.data(), dir.global_nl - base + 1);
+                        break;
+                    }
+                    if (severity) {
+                        const char* reason = pass==1 ? "undefined identifier evaluates to zero in" : "ignoring unknown pragma";
+                        const char* name = pass==1 ? "undef" : "unknown-pragmas";
+                        fprintf(stderr, "%s %s [-W%s%s]\n", reason,msg,severity==2 ? "error=" : "",name);
+                        if (severity==1) continue;
+                    } else fprintf(stderr, "%s: %s\n", dir.kind == DIR_ERROR ? "active #error" : "unresolved include", msg);
+                } else {
+                    const char* reason = code == -11 ? "macro table full" :
+                                         code == -12 ? "forced header expansion overflow" :
+                                         code == -15 ? "date or time macro in forced input [-Werror=date-time]" :
+                                         code == -13 ? "source chunk limit exceeded" :
+                                         code == -14 ? "include depth or count exceeded" : "preprocessor error";
+                    fprintf(stderr, "gpucc: TU %u: %s (%d)\n", tu, reason, code);
+                }
+                if (tr) {
+                    if (d_p1_prof) cudaFree(d_p1_prof);
+                    cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
+                }
+                return false;
             }
-            if (tr) {
-                if (d_p1_prof) cudaFree(d_p1_prof);
-                cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
-            }
-            return false;
         }
     }
     if (dependencies) {

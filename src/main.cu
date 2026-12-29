@@ -154,6 +154,31 @@ static std::string make_quote(const std::string& path) {
     return result;
 }
 
+// GCC looks beside included headers for a compiled .gch file. gpucc
+// cannot consume a foreign PCH. Check only files the preprocessor entered.
+static bool check_a64_pch(const CliOpts& opt, const GpuVfs& vfs, const std::vector<uint32_t>& bits,
+                          const std::vector<TuDesc>& tus) {
+    std::vector<VfsFileEntry> files(vfs.num_files);
+    std::string names(vfs.paths_size, '\0');
+    CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, files.size()*sizeof(VfsFileEntry), cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(names.data(), vfs.d_paths, names.size(), cudaMemcpyDeviceToHost));
+    const size_t stride = bits.size()/tus.size();
+    bool error = opt.warnings.errors & AW_INVALID_PCH;
+    for (unsigned i=0; i<files.size(); ++i) {
+        for (size_t t=0; t<tus.size(); ++t) {
+            if (i==tus[t].vfs_file_id || !(bits[t*stride+i/32] & (1u<<(i%32)))) continue;
+            std::string pch = names.substr(files[i].path_off,files[i].path_len) + ".gch";
+            if (access(pch.c_str(),R_OK)==0) {
+                fprintf(stderr,"gpucc: AArch64: %s: cannot use precompiled header '%s' [-W%sinvalid-pch]\n",
+                        a64_severity(error,opt.warnings.color),pch.c_str(),error ? "error=" : "");
+                if (error) return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
 static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<uint32_t>& bits,
                        const std::vector<TuDesc>& tus, const std::vector<uint32_t>& order,
                        const std::vector<std::string>& outputs, unsigned start) {
@@ -205,7 +230,12 @@ static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<
 
 // A positive option enables a warning without cancelling explicit
 // promotion. -Wno-error= only changes severity and never enables a check.
-static bool parse_a64_warning(const std::string& arg, A64Warnings& opts) {
+struct WarningSelection {
+    unsigned enabled = 0, errors = 0;
+};
+
+static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
+                              WarningSelection& named, WarningSelection& subgroup) {
     if (arg.rfind("-W",0)!=0) return false;
     bool promote = arg.rfind("-Werror=",0)==0;
     bool demote = arg.rfind("-Wno-error=",0)==0;
@@ -219,7 +249,20 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts) {
         {"old-style-definition", AW_OLD_STYLE}, {"unused-function", AW_UNUSED_FUNCTION},
         {"cast-function-type", AW_CAST_FUNCTION}, {"enum-conversion", AW_ENUM_CONVERSION},
         {"pointer-sign", AW_POINTER_SIGN}, {"unused-variable", AW_UNUSED_VARIABLE},
-        {"unused-but-set-variable", AW_UNUSED_SET}, {"unused-parameter", AW_UNUSED_PARAM}
+        {"unused-but-set-variable", AW_UNUSED_SET}, {"unused-parameter", AW_UNUSED_PARAM},
+        {"missing-field-initializers", AW_MISSING_FIELDS}, {"sign-compare", AW_SIGN_COMPARE},
+        {"pointer-to-enum-cast", AW_PTR_ENUM}, {"unknown-pragmas", AW_UNKNOWN_PRAGMA},
+        {"invalid-pch", AW_INVALID_PCH},
+        {"format-truncation", AW_TRUNCATION},
+        {"format-overflow", AW_OVERFLOW},
+        {"nonnull-compare", AW_NONNULL},
+        {"maybe-uninitialized", AW_MAYBE_UNINIT},
+        {"override-init", AW_OVERRIDE},
+        {"c2x-extensions", AW_C2X},
+        {"type-limits", AW_LIMITS},
+        {"tautological-constant-out-of-range-compare", AW_RANGE},
+        {"shift-negative-value", AW_NEG_SHIFT},
+        {"unterminated-string-initialization", AW_UNTERM}
     };
     unsigned bit=0;
     for (const auto& check : checks)
@@ -237,22 +280,46 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts) {
         opts.frame_limit=limit;
         bit=AW_FRAME;
     } else if (name=="frame-larger-than" && (disable || demote)) bit=AW_FRAME;
-    if (!bit) return false;
-    if (disable) opts.enabled &= ~bit;
-    else if (!demote) opts.enabled |= bit;
-    if (promote) opts.errors |= bit;
-    else if (demote || disable) opts.errors &= ~bit;
+    // Explicit checks outrank subgroups, which outrank broad groups.
+    // Keep severity separate so a demotion never enables a check.
+    constexpr unsigned unused = AW_UNUSED_FUNCTION | AW_UNUSED_VARIABLE | AW_UNUSED_SET;
+    WarningSelection blocked{};
+    if (name=="all" || name=="extra" || name=="unused") {
+        blocked = named;
+        if (name=="unused") {
+            bit = unused;
+            if (!demote) subgroup.enabled |= bit;
+            if (promote || demote || disable) subgroup.errors |= bit;
+        } else {
+            blocked.enabled |= subgroup.enabled;
+            blocked.errors |= subgroup.errors;
+            bit = name=="all" ? unused | AW_INDENT | AW_FORMAT | AW_POINTER_SIGN | AW_UNKNOWN_PRAGMA |
+                                AW_TRUNCATION | AW_OVERFLOW | AW_NONNULL | AW_MAYBE_UNINIT
+                              : AW_SIGN_COMPARE | AW_MISSING_FIELDS | AW_UNUSED_PARAM |
+                                AW_ENUM_CONVERSION | AW_CAST_FUNCTION | AW_FALLTHROUGH | AW_OVERRIDE |
+                                AW_LIMITS | AW_NEG_SHIFT;
+        }
+    } else {
+        if (!bit) return false;
+        if (!demote) named.enabled |= bit;
+        if (promote || demote || disable) named.errors |= bit;
+    }
+    if (disable) opts.enabled &= ~(bit & ~blocked.enabled);
+    else if (!demote) opts.enabled |= bit & ~blocked.enabled;
+    if (promote) opts.errors |= bit & ~blocked.errors;
+    else if (demote || disable) opts.errors &= ~(bit & ~blocked.errors);
     return true;
 }
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
-    bool char_set = false;
+    bool char_set = false, unsupported_blanket_error = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
     bool optimize_size = false, no_markers = false, explicit_addrsig = false;
     std::string pic_mode;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false, unwind_explicit = false;
     uint64_t error_flags = 0;
+    WarningSelection named_warnings, warning_subgroups;
     // These diagnostics apply to the final invocation, including options
     // that precede the target or a later -Wno-error override.
     constexpr uint64_t unknown_warning=1ull<<63, unused_argument=1ull<<62,
@@ -364,8 +431,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.warnings.color = isatty(STDERR_FILENO) && getenv("TERM") && strcmp(getenv("TERM"),"dumb");
         else if (a=="-fdiagnostics-show-inlining-chain" || a=="-fno-diagnostics-show-inlining-chain")
             opt.warnings.show_inlining = a=="-fdiagnostics-show-inlining-chain";
-        else if (parse_a64_warning(a,opt.warnings)) {}
+        else if (parse_a64_warning(a,opt.warnings,named_warnings,warning_subgroups)) {}
         else if (a.rfind("-Wframe-larger-than",0)==0) unsupported_arm = a;
+        else if (a == "-Wno-error") {
+            // General demotion preserves more specific -Werror= options.
+            unsupported_blanket_error = false;
+        }
         else if (a.rfind("-Werror=",0)==0 || a.rfind("-Wno-",0)==0) {
             static constexpr struct { const char* name; uint64_t bit; } checks[] = {
                 {"unknown-warning-option", unknown_warning},
@@ -400,7 +471,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 if (enable) unsupported_arm = a;
             }
         }
-        else if (a == "-Werror") unsupported_arm = a;
+        else if (a == "-Werror") unsupported_blanket_error = true;
         else if (a == "-fcf-protection=none") {} // ARM64 emits no CET instructions
         else if (a == "-fuse-ld=lld") opt.link_flags.push_back(a);
         else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-O") {
@@ -588,6 +659,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 opt.compile_flags |= CF_STACK_SYSREG | (uint32_t(guard_offset) << 16);
             else unsupported_arm = "incomplete or incompatible stack protector guard options";
         }
+        if (unsupported_blanket_error) unsupported_arm = "-Werror";
         if (lto || fat_lto) unsupported_arm = lto ? "-flto" : "-ffat-lto-objects";
         for (const auto& path : opt.inputs)
             if (has_suffix(path, ".cc") || has_suffix(path, ".cpp") || has_suffix(path, ".cxx") ||
@@ -1265,7 +1337,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         vfs.diagnostic_color = opt.warnings.color;
         vfs.undef_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNDEF)
             ? ((opt.warnings.errors & AW_UNDEF) ? 2 : 1) : 0;
-        bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.deps ? &dependencies : nullptr, opt.preprocess_only);
+        vfs.pragma_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNKNOWN_PRAGMA)
+            ? ((opt.warnings.errors & AW_UNKNOWN_PRAGMA) ? 2 : 1) : 0;
+        bool check_pch = vfs.strict_pp && (opt.warnings.enabled & AW_INVALID_PCH);
+        bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id,
+                                            (opt.deps || check_pch) ? &dependencies : nullptr, opt.preprocess_only);
+        if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }
             // Gather appends one internal NUL sentinel per translation unit.

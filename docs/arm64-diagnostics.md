@@ -3,12 +3,45 @@
 Enable an individual error check with `-Werror=NAME`. The driver rejects
 blanket `-Werror` and unimplemented `-Werror=NAME` options.
 
+## Warning groups
+
+Group coverage follows the checks implemented in gpucc. It does not cover
+every warning issued by GCC or Clang.
+
+- `-Wunused` enables the unused function, variable and set-variable checks.
+- `-Wall` adds misleading indentation, printf format, pointer sign,
+  unknown pragmas, format truncation and overflow, nonnull comparisons
+  and possibly uninitialized locals to the unused checks.
+- `-Wextra` enables sign comparisons, missing field initializers, unused
+  parameters, enum conversions, callback casts, switch fallthrough and
+  overriding initializers, type limits and shifting negative values.
+
+A named check takes priority over a group regardless of order. The unused
+subgroup takes priority over `-Wall`. Group promotion and demotion use
+`-Werror=GROUP` and `-Wno-error=GROUP`. General `-Wno-error` cancels a
+preceding blanket promotion and preserves named promotions.
+
 ## Nonfatal warnings
 
 The following options can also report warnings and continue compilation.
 
 | Option | Check |
 | --- | --- |
+| `-Wtype-limits` | Integer comparisons against immediate bounds that are constant due to the left operand's type. |
+| `-Wtautological-constant-out-of-range-compare` | A signed constant exceeds the left operand's range after value-preserving promotion. |
+| `-Wshift-negative-value` | A known negative signed integer is shifted left. |
+| `-Wunterminated-string-initialization` | A local array has room for a string literal except for its terminator. |
+| `-Wformat-truncation` | Minimum bytes for a literal snprintf format exceed a positive literal bound. |
+| `-Wformat-overflow` | Minimum bytes for a literal sprintf format exceed a local character array. |
+| `-Wunknown-pragmas` | First active pragma with an unrecognized leading name. Known namespaces such as GCC and clang are exempt. |
+| `-Winvalid-pch` | A header actually included has a readable adjacent .gch file. gpucc cannot import GCC precompiled headers. |
+| `-Wnonnull-compare` | A pointer marked nonnull on its definition is negated or directly compared with literal zero. |
+| `-Wmaybe-uninitialized` | A simple local scalar has a conditional assignment followed immediately by a direct return. |
+| `-Wsign-compare` | Integer comparisons where promotions leave opposing signs and the common type is unsigned. |
+| `-Wpointer-to-enum-cast` | Direct casts of pointers to enums. |
+| `-Wmissing-field-initializers` | Positional local structure initializers omit named fields. Excludes designated and zero initializers. |
+| `-Woverride-init` | Repeated direct initialization of a local array element or field among the first 64 positions. |
+| `-Wc2x-extensions` | Empty braced local initializers in C11 or C17. |
 | `-Wcast-function-type` | Explicit casts between function pointers with incompatible results, arities or parameters. Allows the generic void callback, equal-width integer substitutions and pointer substitutions. |
 | `-Wenum-conversion` | Implicit scalar conversions between distinct enum types when both types survive expression parsing. |
 | `-Wpointer-sign` | Pointers to integers of the same width with different signedness in assignments, arguments and returns. |
@@ -81,6 +114,8 @@ Coverage is partial. The compiler can miss errors or reject valid programs
 involving redeclarations, unused inline bodies, global initializers,
 constant expressions for null pointers, function pointer signatures,
 precompiled headers and macros used in preprocessor directives. The format
+size checks count literal bytes, constant widths, some conversion minima
+and the terminating byte. They skip dynamic widths and precisions. The format
 checker skips positional operands, concatenated literals, va_list variants
 and user-defined wrappers. The switch check does not see source comments.
 For hosted C, reaching the end of main returns zero. With `-ffreestanding`,

@@ -371,7 +371,11 @@ DIAGNOSTIC_FORMAT = {'-fdiagnostics-color', '-fno-diagnostics-color',
                      '-fdiagnostics-color=auto', '-fdiagnostics-color=always',
                      '-fdiagnostics-color=never', '-fdiagnostics-show-inlining-chain',
                      '-fno-diagnostics-show-inlining-chain'}
-WARNING_OPTIONS = {'missing-prototypes', 'missing-declarations', 'implicit-fallthrough',
+WARNING_OPTIONS = {'all', 'extra', 'unused', 'missing-field-initializers', 'sign-compare',
+                   'type-limits', 'tautological-constant-out-of-range-compare',
+                   'shift-negative-value', 'unterminated-string-initialization',
+                   'format-truncation', 'format-overflow', 'nonnull-compare', 'maybe-uninitialized',
+                   'override-init', 'c2x-extensions', 'pointer-to-enum-cast', 'unknown-pragmas', 'invalid-pch', 'missing-prototypes', 'missing-declarations', 'implicit-fallthrough',
                    'format', 'format-security', 'missing-include-dirs', 'undef',
                    'misleading-indentation', 'old-style-definition', 'unused-function',
                    'enum-conversion', 'cast-function-type', 'pointer-sign',
@@ -384,7 +388,7 @@ ERROR_OPTIONS = WARNING_OPTIONS | {'implicit-function-declaration', 'return-type
 DIAGNOSTICS = {prefix + name for name in ERROR_OPTIONS
                for prefix in ('-Werror=', '-Wno-error=', '-Wno-')}
 DIAGNOSTICS.update('-W' + name for name in WARNING_OPTIONS)
-DIAGNOSTICS.update({'-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
+DIAGNOSTICS.update({'-Wno-error', '-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
 
 
 def is_diagnostic(arg):

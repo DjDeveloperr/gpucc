@@ -336,6 +336,82 @@ grep -F 'inlined into wrapper' "$tmp/show.log"
 grep -F 'inlined into caller' "$tmp/show.log"
 grep -F 'in caller (TU' "$tmp/hide.log"
 if grep -F 'inlined into' "$tmp/hide.log"; then exit 1; fi
+reject type-limits 'int f(unsigned x) { return x<0; }'
+reject tautological-constant-out-of-range-compare 'int f(unsigned char c) { return c==256; }'
+reject shift-negative-value 'int f(int n) { return -1 << n; }'
+reject unterminated-string-initialization 'int f(void) { char b[3]="abc"; return b[0]; }'
+echo 'int f(unsigned char c, int x) { char b[4]="abc"; return (1 << x) + (c==255) + (c<1) + b[0]; }' >"$tmp/range.c"
+"${target[@]}" -Werror=type-limits -Werror=tautological-constant-out-of-range-compare \
+    -Werror=shift-negative-value -Werror=unterminated-string-initialization \
+    -c "$tmp/range.c" -o "$tmp/range.o"
+reject format-overflow 'int sprintf(char*,const char*,...); int f(void) { char b[4]; return sprintf(b, "ABCD"); }'
+reject format-truncation 'int snprintf(char*,unsigned long,const char*,...); int f(char *b) { return snprintf(b,4,"%04u",1); }'
+reject nonnull-compare '__attribute__((nonnull(1))) int f(int *p, int *q) { return p==0; }'
+reject maybe-uninitialized 'int f(int x) { int v; if (x) v=1; return v; }'
+reject override-init 'int f(void) { int v[4]={[2]=1,[2]=2}; return v[2]; }'
+reject override-init 'struct S { int x, y; }; int f(void) { struct S s={.x=1,.x=2}; return s.x; }'
+reject c2x-extensions 'struct S { int x; }; int f(void) { struct S s={}; return s.x; }'
+cat >"$tmp/bounds.c" <<'SRC'
+int snprintf(char*,unsigned long,const char*,...);
+int sprintf(char*,const char*,...);
+__attribute__((nonnull(1))) int f(int *p, int *q) {
+    char b[4];
+    int v[4]={[0]=1,[2]=2};
+    int x;
+    if (*p) x=1;
+    else x=2;
+    return sprintf(b,"A%%B") + snprintf(b,4,"%03u",1) + snprintf(b,0,"long") + (q==0) + v[2] + x;
+}
+SRC
+"${target[@]}" -Werror=format-overflow -Werror=format-truncation -Werror=nonnull-compare \
+    -Werror=maybe-uninitialized -Werror=override-init -Werror=c2x-extensions -Werror=unknown-warning-option \
+    -c "$tmp/bounds.c" -o "$tmp/bounds.o"
+reject missing-field-initializers 'struct S { int x, y; }; int f(void) { struct S s={1}; return s.y; }'
+reject pointer-to-enum-cast 'enum E { A }; enum E f(void *p) { return (enum E)p; }'
+reject sign-compare 'int f(int x, unsigned y) { return x<y; }'
+reject unknown-pragmas $'#pragma vendor_test\nint f(void) { return 0; }'
+cat >"$tmp/groups.c" <<'SRC'
+#pragma vendor_test
+struct S { int x, y; };
+int f(int x, unsigned y) {
+    int unused=1;
+    struct S s={x};
+    return s.x < y;
+}
+SRC
+"${target[@]}" -O2 -c "$tmp/groups.c" -o "$tmp/plain.o"
+"${target[@]}" -O2 -Werror=unknown-warning-option -Werror -Wno-error -Wall -Wextra -Wunused -c "$tmp/groups.c" \
+    -o "$tmp/groups.o" 2>"$tmp/warn"
+for name in unused-variable unknown-pragmas missing-field-initializers sign-compare; do
+    grep -F -- "[-W$name]" "$tmp/warn"
+done
+cmp "$tmp/plain.o" "$tmp/groups.o"
+"${target[@]}" -O2 -Wno-unused -Wno-unknown-pragmas -Werror=all -Wno-sign-compare \
+    -Wno-missing-field-initializers -Werror=extra -c "$tmp/groups.c" -o "$tmp/groups.o"
+cmp "$tmp/plain.o" "$tmp/groups.o"
+cat >"$tmp/allowed.c" <<'SRC'
+#if 0
+#pragma vendor_test
+#endif
+#pragma GCC diagnostic push
+struct S { int x, y; };
+int f(long x, unsigned y) {
+    struct S a={0}, b={.x=1};
+    return x < y || y < 1 || a.x || b.y;
+}
+#pragma GCC diagnostic pop
+SRC
+"${target[@]}" -Werror=unknown-pragmas -Werror=sign-compare -Werror=missing-field-initializers \
+    -c "$tmp/allowed.c" -o "$tmp/allowed.o"
+echo 'int from_header(void);' >"$tmp/foreign.h"
+echo 'foreign PCH' >"$tmp/foreign.h.gch"
+echo '#include "foreign.h"' >"$tmp/pch.c"
+if "${target[@]}" -Werror=invalid-pch -c "$tmp/pch.c" -o "$tmp/bad.o" 2>"$tmp/err"; then exit 1; fi
+grep -F '[-Werror=invalid-pch]' "$tmp/err"
+test ! -e "$tmp/bad.o"
+"${target[@]}" -Wall -Werror=invalid-pch -Wno-error=invalid-pch -c "$tmp/pch.c" \
+    -o "$tmp/pch.o" 2>"$tmp/warn"
+grep -F '[-Winvalid-pch]' "$tmp/warn"
 reject enum-conversion 'enum A { A0 }; enum B { B0 }; enum A f(enum B b) { return b; }'
 reject pointer-sign 'unsigned int *f(int *p) { return p; }'
 reject cast-function-type 'typedef int (*callback)(double); callback f(int (*p)(int)) { return (callback)p; }'

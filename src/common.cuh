@@ -424,6 +424,7 @@ struct GpuVfs {
     bool           strict_pp;
     bool           error_date_time;
     bool           diagnostic_color;
+    uint8_t        pragma_severity;
     uint8_t        undef_severity; // 0 disabled, 1 warning, 2 error
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     char*          d_paths;         // all file paths
@@ -529,6 +530,21 @@ enum A64Warning : uint32_t {
     AW_UNUSED_VARIABLE = 1u << 14,
     AW_UNUSED_SET = 1u << 15,
     AW_UNUSED_PARAM = 1u << 16,
+    AW_MISSING_FIELDS = 1u << 17,
+    AW_SIGN_COMPARE = 1u << 18,
+    AW_PTR_ENUM = 1u << 19,
+    AW_UNKNOWN_PRAGMA = 1u << 20,
+    AW_INVALID_PCH = 1u << 21,
+    AW_TRUNCATION = 1u << 22,
+    AW_OVERFLOW = 1u << 23,
+    AW_NONNULL = 1u << 24,
+    AW_MAYBE_UNINIT = 1u << 25,
+    AW_OVERRIDE = 1u << 26,
+    AW_C2X = 1u << 27,
+    AW_LIMITS = 1u << 28,
+    AW_RANGE = 1u << 29,
+    AW_NEG_SHIFT = 1u << 30,
+    AW_UNTERM = 1u << 31,
 };
 
 struct A64Warnings {

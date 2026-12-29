@@ -279,12 +279,18 @@ class ParityTest(TestCase):
                    '-Werror=sizeof-array-div', '-Werror=implicit-fallthrough',
                    '-Werror=unknown-warning-option', '-Werror=unused-command-line-argument',
                    '-Werror=option-ignored', '-Werror=ignored-optimization-argument']
-        args = ['gcc', '-Wall', *options, '-Werror=other', '-Werror']
+        args = ['gcc', *options, '-Werror=other', '-Werror']
         self.assertEqual(parity.source_flags(args), options)
         self.assertEqual(parity.unreplayed_errors(args), args[-2:])
 
     def test_warning_replay(self):
-        options = ['-Wunused-variable', '-Wno-unused-but-set-variable', '-Wno-unused-parameter',
+        options = ['-Wall', '-Wextra', '-Wunused', '-Wno-error', '-Wno-missing-field-initializers',
+                   '-Wno-type-limits', '-Wno-tautological-constant-out-of-range-compare',
+                   '-Wno-shift-negative-value', '-Wno-unterminated-string-initialization',
+                   '-Wno-format-truncation', '-Wformat-overflow', '-Wno-error=maybe-uninitialized',
+                   '-Wno-nonnull-compare', '-Wno-override-init', '-Wno-c2x-extensions',
+                   '-Wno-sign-compare', '-Wno-pointer-to-enum-cast', '-Wno-unknown-pragmas',
+                   '-Winvalid-pch', '-Wno-error=unused', '-Wunused-variable', '-Wno-unused-but-set-variable', '-Wno-unused-parameter',
                    '-Wenum-conversion', '-Wcast-function-type', '-Wno-pointer-sign',
                    '-Wmisleading-indentation', '-Wno-misleading-indentation',
                    '-Wno-unused-function', '-Wold-style-definition', '-Wundef', '-Werror=undef', '-Wno-undef', '-Wimplicit-fallthrough', '-Wformat', '-Wformat-security',
@@ -320,10 +326,10 @@ class ParityTest(TestCase):
         self.assertEqual(row['warnings'], [line.decode()] * 16)
 
     def test_warning_audit(self):
-        args = ['gcc', '-Wall', '-Wextra', '-Wno-unknown-pragmas', '-Werror=other',
+        args = ['gcc', '-Wunhandled', '-Wthread-safety', '-Wno-future', '-Werror=other',
                 '-Werror=vla', '-Wa,-march=armv8-a', '-Wp,-MD,file.d', '-Wl,-z,now']
         self.assertEqual(parity.unreplayed_warnings(args), args[1:4])
-        row = dict(id=0, compiler='gcc', status='exact', unreplayed_warnings=['-Wall'])
+        row = dict(id=0, compiler='gcc', status='exact', unreplayed_warnings=['-Wunhandled'])
         with mock.patch.object(parity, 'compare_one', return_value=row):
             self.assertEqual(parity.check(self.options), 1)
 
