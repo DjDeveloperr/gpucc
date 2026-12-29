@@ -100,6 +100,41 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    assert(lower(R"cpp(int shift(int x) { return x + 1; }
+namespace alpha {
+    typedef unsigned long Size;
+    Size jump(Size n) { return shift(n); }
+    void sink(Size) {}
+}
+namespace beta {
+    typedef unsigned int Size;
+    Size jump(Size n) { return n + 2; }
+}
+namespace alpha {
+    typedef unsigned long Size;
+    Size twice(Size n) { return jump(jump(n)); }
+}
+extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
+    alpha::sink(x);
+    return alpha::twice(x) + beta::jump(y);
+}
+)cpp",
+                 "_Z5shifti _ZN5alpha4jumpEm _Z5shifti _ZN5alpha4sinkEm _ZN4beta4jumpEj "
+                 "_ZN5alpha5twiceEm _ZN5alpha4jumpEm _ZN5alpha4jumpEm combine "
+                 "_ZN5alpha4sinkEm _ZN5alpha5twiceEm _ZN4beta4jumpEj"));
+    assert(lower("namespace std { typedef decltype(nullptr) nullptr_t; void helper(nullptr_t) {}"
+                 "static int local(int x) { return x+1; } int test(int x) { return local(x); } }"
+                 "void use() { std::helper(nullptr); }",
+                 "_ZSt6helperDn _ZStL5locali _ZSt4testi _ZStL5locali _Z3usev _ZSt6helperDn"));
+    for (const char* bad : {
+        "namespace { int f(); }", "namespace A { namespace B {} }", "int A(); namespace A {}",
+        "namespace A { int f(); } int g() { return f(); }", "namespace A {} A::T f();",
+        "namespace A { typedef long T; } T f();", "namespace A { typedef int T; typedef long T; }",
+        "namespace A { int f(int x) { return A::x; } }", "namespace A { extern \"C\" int f(); }",
+        "namespace A { thread_local int n; }", "namespace A { struct S; }",
+        "namespace A { int f(); } int g() { return A: :f(); }",
+        "namespace A { int f(); } int g() { return A::missing(); }"
+    }) assert(!lower(bad));
     assert(lower(R"cpp(extern "C" {
     struct Slice;
     struct Slice {
@@ -410,7 +445,7 @@ extern "C" const void *search(const void *s, int c, unsigned long n) { return sc
         "int f() noexcept; int f();", "int f() { return missing(); }", "int f(int); int g(){return f();}",
         "int f(int); int g(){return f(1,2);}", "int f(); int g() { return f; }",
         "int main(int);", "void main();", "int main() { return main(); }",
-        "int operator+(int);", "int class();", "namespace ns { int f(); }",
+        "int operator+(int);", "int class();", "namespace ns { int f();",
         "void f(){return 1;}", "void f(); int g(){return f();}", "void f(); void g(){f()+2;}",
         "int f(){return 1_hello;}", "double f(){return 2.0_suffix;}", "int f(){return 1uu;}",
         "template<class T> T f(T);", "int f(){ return 1_suffix; }"

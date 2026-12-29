@@ -23,6 +23,10 @@ void qualifiers(const int, const int*, const int* const*, const int* const&,
 void log_text(const char*, ...) {}
 void any(...) {}
 void inspect(Format, const Layout*, Layout&, const Layout&, const Layout*, Table*) {}
+namespace std {
+void __check_name(decltype(nullptr)) {}
+[[gnu::used]] static void __check_local(int) {}
+}
 namespace codec {
 struct Mode {};
 struct Range {};
@@ -111,7 +115,7 @@ static void negative_tests() {
     reject({});
     reject({{text("bad:name")}});
     reject({{text("1abc")}});
-    reject({{text("func"), text("std")}});
+    reject({{text("func"), text("std")}, nullptr, 0, Linkage::C});
     reject({{{nullptr, 4}}});
     reject({{{"x", 256}}}, Status::Limit);
     reject({name, nullptr, 1});
@@ -169,6 +173,8 @@ int main(int argc, char** argv) {
     check({{text("sort_data")}, nullptr, 0, Linkage::C});
     test({text("compare")}, {cptr, cptr}, local);
     test({text("shift")}, {ref, ref}, local);
+    test({text("__check_name"), text("std")}, {{K::NullPtr}});
+    test({text("__check_local"), text("std")}, {{K::Int}}, local);
     test({text("overload")}, {{K::NullPtr}});
     test({text("overload")}, {u});
     test({text("overload")}, {{K::Int}});

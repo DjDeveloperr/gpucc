@@ -88,6 +88,38 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/scopes.cc" <<'SRC'
+int shift(int x) { return x + 1; }
+namespace alpha {
+    typedef unsigned long Size;
+    Size jump(Size n) { return shift(n); }
+    void sink(Size) {}
+}
+namespace beta {
+    typedef unsigned int Size;
+    Size jump(Size n) { return n + 2; }
+}
+namespace alpha {
+    typedef unsigned long Size;
+    Size twice(Size n) { return jump(jump(n)); }
+}
+extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
+    alpha::sink(x);
+    return alpha::twice(x) + beta::jump(y);
+}
+SRC
+cat >"$tmp/scopes-main.c" <<'SRC'
+unsigned long combine(unsigned long, unsigned int);
+int main(void) { return combine(5, 7) != 16; }
+SRC
+"${cc[@]}" -std=c++17 -c "$tmp/scopes.cc" -o "$tmp/scopes.o"
+aarch64-linux-gnu-nm "$tmp/scopes.o" >"$tmp/scopes.nm"
+for name in _Z5shifti _ZN5alpha4jumpEm _ZN5alpha4sinkEm _ZN4beta4jumpEj _ZN5alpha5twiceEm combine; do
+    grep -Eq " T $name$" "$tmp/scopes.nm"
+done
+aarch64-linux-gnu-gcc -static "$tmp/scopes-main.c" "$tmp/scopes.o" -o "$tmp/scopes"
+timeout 15 qemu-aarch64-static "$tmp/scopes"
+
 cat >"$tmp/ptr.cc" <<'SRC'
 extern "C" {
     extern "C++" {

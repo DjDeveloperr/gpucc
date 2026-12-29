@@ -14,7 +14,7 @@ struct Text {
 
 struct Name {
     Text id;
-    Text scope = {}; // optional single, non-std namespace
+    Text scope = {}; // optional single namespace (std only for ordinary functions)
 };
 
 enum class Kind : uint8_t {
@@ -270,7 +270,11 @@ struct Encoder {
     }
 
     __device__ bool run(Dialect dialect) {
-        if (!valid(fn.name) || fn.linkage > Linkage::C || dialect > Dialect::Clang) return false;
+        if (fn.linkage > Linkage::C || dialect > Dialect::Clang) return false;
+        bool standard = fn.name.scope.data && equal(fn.name.scope, {"std", 3});
+        if (standard) {
+            if (!identifier(fn.name.id) || fn.arg_count || fn.linkage == Linkage::C) return false;
+        } else if (!valid(fn.name)) return false;
         if (fn.linkage == Linkage::C) {
             if (fn.arg_count) return false;
             write(fn.name.id, false);
@@ -282,7 +286,8 @@ struct Encoder {
         }
         if ((fn.count && !fn.params) || (fn.arg_count && !fn.args)) return false;
         put('_'); put('Z');
-        bool nested = fn.name.scope.size != 0;
+        bool nested = !standard && fn.name.scope.size != 0;
+        if (standard) { put('S'); put('t'); }
         if (nested) { put('N'); scope(FunctionScope, fn.name.scope); }
         // GCC omits L on global static function template specializations.
         if (fn.linkage == Linkage::Internal &&

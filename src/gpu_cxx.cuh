@@ -10,7 +10,7 @@
 // An unrecognized declaration or expression fails the entire translation unit.
 namespace gpu_cxx {
 using a64_mangle::Kind;
-enum Role : uint8_t { Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback };
+enum Role : uint8_t { Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback, Namespace };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
     bool is_const;
@@ -51,6 +51,7 @@ struct Symbol {
     // slots for forwarding targets, indexed by pointee const.
     uint32_t inline_callee[2];
     Scalar type, first, trailing[2];
+    uint16_t scope_id; // one-based index of the namespace, zero for global
     uint8_t arity, tag_id;
     Role role;
     bool cxx, nothrow, internal;
@@ -60,14 +61,15 @@ struct Symbol {
 constexpr unsigned max_symbols = 512;
 static_assert(sizeof(Symbol) * max_symbols <= 48 * 1024, "C++ symbol table exceeds static shared memory");
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
-// _Z[L] + decimal length + identifier + parameter encodings + NUL.
+// _Z[N<scope>][L] + decimal length + identifier + [E] + parameter encodings + NUL.
 // A parameter has at most MaxLayers qualifiers and a builtin or Sxx_ substitution.
 // One extra slot allows checking a redeclaration even when the table is full.
-constexpr unsigned name_bytes = 3 + 3 + a64_mangle::detail::MaxId +
+constexpr unsigned scope_bytes = 5 + a64_mangle::detail::MaxId;
+constexpr unsigned name_bytes = scope_bytes + 3 + 3 + a64_mangle::detail::MaxId +
                                 (a64_mangle::MaxLayers + 4) * max_params + 1;
 // A paired overload can also have two private inline bodies. These
 // signatures are limited to three arguments each.
-constexpr unsigned paired_bytes = 4 * (3 + 3 + a64_mangle::detail::MaxId +
+constexpr unsigned paired_bytes = 4 * (scope_bytes + 3 + 3 + a64_mangle::detail::MaxId +
                                        3 * (a64_mangle::MaxLayers + 4) + 1);
 constexpr unsigned source_tail = (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes);
 
@@ -82,7 +84,7 @@ struct Parser {
     // appear in several forward declarations but have only one definition.
     uint32_t tag_names[64] = {};
     unsigned tag_count = 0, last_tag = 0;
-    uint16_t va_list_id = 0;
+    uint16_t va_list_id = 0, scope_id = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -102,15 +104,57 @@ struct Parser {
                 dev_streq(ts.d_src + ts.d_off[a], ts.d_len[a],
                           ts.d_src + ts.d_off[b], ts.d_len[b]));
     }
-    __device__ Symbol* lookup() {
+    __device__ Symbol* lookup_in(uint16_t scope) {
         if (kind() == TK_IDENT) {
             for (uint32_t i = count; i; --i) {
                 Symbol& s = symbols[i-1];
-                if (dev_streq(ts.d_src + s.off, s.len, ts.d_src + ts.d_off[pos], ts.d_len[pos]))
+                if (s.scope_id == scope && s.len == ts.d_len[pos] &&
+                    dev_streq(ts.d_src + s.off, s.len, ts.d_src + ts.d_off[pos], ts.d_len[pos]))
                     return &s;
             }
         }
         return nullptr;
+    }
+
+    __device__ Symbol* lookup() {
+        Symbol* s = lookup_in(scope_id);
+        return s || !scope_id ? s : lookup_in(0);
+    }
+
+    __device__ Symbol* resolve() {
+        Symbol* s = lookup();
+        if (!s || s->role != Namespace) return s;
+        if (pos+3 >= ts.total_tokens || ts.d_kind[pos+1] != TK_COLON ||
+            ts.d_kind[pos+2] != TK_COLON || ts.d_off[pos+1]+1 != ts.d_off[pos+2])
+            return nullptr;
+        // Qualifiers are resolved before the C indexer sees the tokens.
+        for (unsigned i = 0; i < 3; ++i) ts.d_kind[pos++] = TK_EXTENSION;
+        Symbol* member = lookup_in(uint16_t(s - symbols + 1));
+        // Parameters and automatic locals are never namespace members.
+        if (!member || (member->role != Alias && member->role != Function &&
+                        member->role != Definition)) return nullptr;
+        return member;
+    }
+
+    // C has one typedef namespace, so each scoped alias needs an
+    // unambiguous private spelling even across reopened namespaces.
+    __device__ bool alias_name(const Symbol& sym) {
+        static_assert(max_symbols <= 1000, "alias index must fit three digits");
+        if (next_name >= ts.src_cap || ts.src_cap - next_name < 9) return false;
+        char* dst = ts.d_src + next_name;
+        const char prefix[] = "_Z_t_";
+        unsigned n = sizeof(prefix)-1;
+        for (unsigned i = 0; i < n; ++i) dst[i] = prefix[i];
+        uint32_t index = uint32_t(&sym - symbols);
+        dst[n++] = char('0' + index / 100);
+        dst[n++] = char('0' + index / 10 % 10);
+        dst[n++] = char('0' + index % 10);
+        dst[n] = 0;
+        ts.d_off[sym.name] = next_name;
+        ts.d_len[sym.name] = n;
+        ts.d_val[sym.name] = fnv1a_hash(dst, n);
+        next_name += n + 1;
+        return true;
     }
     __device__ bool reserved() const {
         // The C lexer leaves these C++17 keywords as identifiers. Reserve
@@ -132,14 +176,16 @@ struct Parser {
         return false;
     }
     __device__ bool add(Role role, Scalar type = {}) {
-        if (kind() != TK_IDENT || count == max_symbols || lookup() || reserved()) return false;
+        if (kind() != TK_IDENT || count == max_symbols || lookup_in(scope_id) || reserved()) return false;
         Symbol& sym = symbols[count++];
         sym = {};
         sym.name = pos;
         sym.off = ts.d_off[pos];
         sym.len = ts.d_len[pos];
         sym.role = role;
+        sym.scope_id = scope_id;
         sym.type = type;
+        if (scope_id && role == Alias && !alias_name(sym)) return false;
         if ((role == Record || role == Opaque) && !type.record) sym.type.record = uint16_t(count);
         ++pos;
         return true;
@@ -187,11 +233,12 @@ struct Parser {
             if (!tag()) return false;
             opaque = true;
         } else if (kind() == TK_IDENT) {
-            Symbol* sym = lookup();
+            Symbol* sym = resolve();
             if (!sym || (sym->role != Alias && sym->role != Opaque &&
                          sym->role != Record && sym->role != VaList)) return false;
             opaque = sym->role == Opaque || ((sym->role == Record || sym->role == VaList) && !allow_record);
             out = sym->type;
+            if (sym->scope_id) use_name(pos, sym->name);
             ++pos;
         } else if (take(TK_VOID)) out.kind = Kind::Void;
         else if (take(TK_BOOL)) out.kind = Kind::Bool;
@@ -289,6 +336,10 @@ struct Parser {
                            const a64_mangle::Type* params) {
         a64_mangle::Function signature{};
         signature.name.id = {ts.d_src + fn.off, fn.len};
+        if (fn.scope_id) {
+            const Symbol& space = symbols[fn.scope_id-1];
+            signature.name.scope = {ts.d_src + space.off, space.len};
+        }
         if (fn.internal) signature.linkage = a64_mangle::Linkage::Internal;
         signature.params = params;
         signature.count = fn.arity;
@@ -560,8 +611,9 @@ struct Parser {
                     ts.d_val[pos] = spelling("true");
                     ts.d_kind[pos++] = TK_INT;
                 } else if (k == TK_IDENT) {
-                    Symbol* s = lookup();
-                    if (!s || s->role == Alias || s->role == Opaque || s->role == Record ||
+                    const uint32_t qualified_start = pos;
+                    Symbol* s = resolve();
+                    if (!s || s->role == Namespace || s->role == Alias || s->role == Opaque || s->role == Record ||
                         s->role == VaList || s->type.by_value() || s->type.kind == Kind::NullPtr ||
                         s->prototype_only) return false;
                     ++pos;
@@ -570,18 +622,18 @@ struct Parser {
                     } else {
                         const uint32_t callee = pos - 1;
                         if (no_calls) return false;
-                        if (dev_streq_cstr(ts.d_src + s->off, s->len, "main")) return false;
+                        if (!s->scope_id && dev_streq_cstr(ts.d_src + s->off, s->len, "main")) return false;
                         if (s->type.kind == Kind::Void) {
-                            if (use == NeedValue || callee != start) return false;
+                            if (use == NeedValue || qualified_start != start) return false;
                             void_call = true;
                         }
                         if (!take(TK_LPAREN)) return false;
                         s->called = true;
                         if (!s->cxx && s->inline_callee[0]) use_name(callee, s->inline_callee[0]);
                         if (s->records)
-                            return callee == start && record_call(*s, use, target);
+                            return qualified_start == start && record_call(*s, use, target);
                         if (s->alternate)
-                            return callee == start && overload_call(*s, callee, use, target);
+                            return qualified_start == start && overload_call(*s, callee, use, target);
                         if (s->cxx) use_name(callee, s->name);
                         if (s->first.kind == Kind::NullPtr) {
                             if (!null_literal()) return false;
@@ -1029,7 +1081,7 @@ struct Parser {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if (inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
+            if (scope_id || inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
                 result.kind == Kind::Void || result.kind == Kind::NullPtr ||
                 result.is_const || !add(Value, result)) return false;
             if (take(TK_ASSIGN)) {
@@ -1038,9 +1090,9 @@ struct Parser {
             return take(TK_SEMI);
         }
         const bool returns_void = result.kind == Kind::Void;
-        const bool entry = spelling("main");
+        const bool entry = !scope_id && spelling("main");
         const uint32_t name = pos;
-        Symbol* prior = lookup();
+        Symbol* prior = lookup_in(scope_id);
         if (prior) {
             if (prior->role != Function && prior->role != Definition) return false;
             if (linkage != Inherit && (linkage == Cxx) != prior->cxx) return false;
@@ -1154,7 +1206,9 @@ struct Parser {
                     continue;
                 }
                 Symbol* s = lookup();
-                if (s && (s->role == Function || s->role == Definition || s->role == Callback)) {
+                bool scoped_call = s && s->role == Namespace && pos+4 < ts.total_tokens &&
+                                   ts.d_kind[pos+4] == TK_LPAREN;
+                if (s && (scoped_call || s->role == Function || s->role == Definition || s->role == Callback)) {
                     if (!expression(Discard)) return false;
                 } else if (s && s->role == ThreadValue) {
                     ++pos;
@@ -1179,13 +1233,36 @@ struct Parser {
                 ts.d_kind[pos++] = TK_SEMI;
                 continue;
             }
+            if (scope_id && take(TK_RBRACE)) {
+                scope_id = 0;
+                ts.d_kind[pos-1] = TK_SEMI;
+                continue;
+            }
+            if (kind() == TK_IDENT && spelling("namespace")) {
+                if (scope_id || blocks) return false;
+                uint32_t start = pos++;
+                Symbol* space = lookup_in(0);
+                if (space) {
+                    if (space->role != Namespace) return false;
+                    ++pos;
+                } else {
+                    if (!add(Namespace)) return false;
+                    space = symbols + count - 1;
+                }
+                if (!take(TK_LBRACE)) return false;
+                scope_id = uint16_t(space - symbols + 1);
+                for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+                continue;
+            }
             if (take(TK_EXTENSION) && kind() != TK_EXTERN && kind() != TK_TYPEDEF &&
                 kind() != TK_STATIC) return false;
             if (take(TK_STRUCT) || take(TK_UNION)) {
-                if (!record(false) || !take(TK_SEMI)) return false;
+                if (scope_id || !record(false) || !take(TK_SEMI)) return false;
                 continue;
             }
             if (take(TK_TYPEDEF)) {
+                if (scope_id && (kind() == TK_STRUCT || kind() == TK_UNION ||
+                                 kind() == TK_BUILTIN_VA_LIST)) return false;
                 if (take(TK_STRUCT) || take(TK_UNION)) {
                     if (!record(true)) return false;
                 } else if (take(TK_BUILTIN_VA_LIST)) {
@@ -1195,19 +1272,21 @@ struct Parser {
                     if (source && (source->role == Record || source->role == Opaque || source->role == VaList) &&
                         pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_IDENT) {
                         ++pos;
+                        if (scope_id) return false;
                         if (source->role == VaList) {
                             if (!va_list_alias()) return false;
                         } else if (!add(source->role, source->type)) return false;
                     } else {
                         Scalar t;
                         if (!type(t)) return false;
-                        Symbol* prior = lookup();
+                        Symbol* prior = lookup_in(scope_id);
                         if (prior) {
                             if (prior->role != Alias || t.kind == Kind::Invalid ||
                                 !prior->type.same_as(t)) return false;
+                            if (scope_id) use_name(pos, prior->name);
                             ++pos;
                         } else if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN) {
-                            if (!function_typedef()) return false;
+                            if (scope_id || !function_typedef()) return false;
                         } else if (!add(Alias, t)) return false;
                     }
                 }
@@ -1215,14 +1294,14 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("thread_local")) {
-                if (!thread_definition()) return false;
+                if (scope_id || !thread_definition()) return false;
                 continue;
             }
             bool external = take(TK_EXTERN);
             bool single = external && kind() == TK_STR;
             Linkage linkage = blocks ? scopes[blocks-1] : Inherit;
             if (single) {
-                if (spelling("\"C\"")) linkage = C;
+                if (spelling("\"C\"") && !scope_id) linkage = C;
                 else if (spelling("\"C++\"")) linkage = Cxx;
                 else return false;
                 ts.d_kind[pos-1] = TK_SEMI;
@@ -1238,7 +1317,7 @@ struct Parser {
             if (internal) take(TK_INLINE);
             if (!declaration(single, linkage, external && !single, internal)) return false;
         }
-        return !blocks && pos + 1 == ts.total_tokens && lower_wide_types();
+        return !blocks && !scope_id && pos + 1 == ts.total_tokens && lower_wide_types();
     }
 };
 } // namespace gpu_cxx
