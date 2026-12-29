@@ -82,6 +82,19 @@ class MesaInputsTest(TestCase):
                 mesa.build_archives(opt, self.root, self.root, self.db, [self.row])
             run.assert_not_called()
 
+    def test_nir_requires_unique_complete_replay(self):
+        row = dict(self.row, file='src/compiler/nir/nir_constant_expressions.c',
+                   unreplayed_flags=[], unreplayed_errors=[], unreplayed_warnings=[])
+        with mock.patch.object(mesa, 'validated') as validate:
+            mesa.nir_input(self.db, [self.row, row], self.root)
+            validate.assert_called_once_with(self.db, [row], self.root)
+            for records in ([], [row, row], [dict(row, status='unstable')],
+                            [dict(row, unreplayed_flags=['-flto'])],
+                            [dict(row, unreplayed_warnings=['-Wformat'])]):
+                with self.assertRaises(ValueError):
+                    mesa.nir_input(self.db, records, self.root)
+            self.assertEqual(validate.call_count, 1)
+
     def test_missing_definition(self):
         with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=['foo'], extra=[], changed=[])):
             with self.assertRaisesRegex(ValueError, 'external definitions'):

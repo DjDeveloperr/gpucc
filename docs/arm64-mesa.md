@@ -54,3 +54,25 @@ Some Mesa branches lack the utility tests listed here. The build fails
 when a requested test source is absent. This covers selected C utilities.
 The C++ harness, remaining library members, graphics drivers and rendering
 still require separate verification.
+
+## NIR constant folding
+
+For a source report that includes the generated NIR constant evaluator,
+use the matching Mesa build directory with its original generated headers,
+`libnir.a` and `libmesa_util.a`. The following command checks 14 integer
+operations at 8, 16, 32 and 64 bits with one to four components.
+
+```sh
+python3 scripts/arm64_mesa.py nir /results/nir-db.json \
+    /results/nir.jsonl /results/nir-objects /results/nir-test
+```
+
+The runner validates both objects and requires complete flag replay for
+the evaluator. It gives the reference entry point a unique name in a
+temporary copy, then explicitly links both versions into one executable.
+The test compares each lane and its poison mask for boundary values and
+deterministic pseudorandom inputs. Both sides share the reference support
+libraries. This check covers the evaluator's integer operations. It leaves
+the byte comparison and the other NIR passes untested by this executable.
+Use `--link-only` to run `qemu-aarch64-static /results/nir-test/compare`
+on a separate execution host.

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Link and run selected Mesa utility tests against both sides of a source parity report."""
+"""Link and run selected Mesa tests against both sides of a source parity report."""
 import argparse
 import json
 from pathlib import Path
 import subprocess
 
-from arm64_parity import archive_database, command, digest, is_arm_object, symbol_diff
+from arm64_parity import archive_database, command, digest, external_symbols, is_arm_object, symbol_diff
 
 SUITES = {
     'util': (['u_queue', 'u_thread', 'u_cpu_detect', 'u_math', 'ralloc', 'u_idalloc'],
@@ -116,24 +116,69 @@ def build_archives(opt, cwd, out, db, records):
     return archives
 
 
+def nir_input(db, records, objects):
+    selected = [r for r in records if Path(r['file']).parts[-3:] ==
+                ('compiler', 'nir', 'nir_constant_expressions.c')]
+    if len(selected) != 1 or selected[0]['status'] not in ('exact', 'different'):
+        raise ValueError('expected a single tested NIR constant evaluator')
+    if any(selected[0].get(key) != [] for key in
+           ('unreplayed_errors', 'unreplayed_flags', 'unreplayed_warnings')):
+        raise ValueError('incomplete flag replay for the NIR evaluator')
+    return validated(db, selected, objects)
+
+
+def run_nir(opt, db, records):
+    if opt.c_archive:
+        raise ValueError('--c-archive selects the utility archive only')
+    cwd, flags, pairs = nir_input(db, records, opt.objects.resolve())
+    out = opt.output.resolve()
+    out.mkdir()
+    ref = out / 'renamed.o'
+    # Only the temporary reference copy gets a new entry point. Verify
+    # both entry points before linking with libnir.a to prevent fallback.
+    symbol = 'nir_eval_const_opcode'
+    for kind, paths in pairs.items():
+        symbols = external_symbols(paths[0].read_bytes())
+        entry = symbols.get(symbol) if symbols else None
+        if not entry or not entry[0] or entry[1] & 15 != 2:
+            raise ValueError(f'missing {kind} evaluator function')
+    subprocess.run([opt.objcopy, '--redefine-sym', symbol + '=reference_eval',
+                    pairs['reference'][0], ref], check=True)
+    harness = Path(__file__).resolve().parents[1] / 'tests/aarch64/mesa-nir.c'
+    exe = out / 'compare'
+    subprocess.run([opt.cc, *flags, '-std=gnu11', '-O2', '-static', '-pthread',
+                    harness, ref, pairs['gpu'][0], '-Wl,--gc-sections,--start-group',
+                    'src/compiler/nir/libnir.a', 'src/util/libmesa_util.a', '-lm',
+                    '-Wl,--end-group', '-Xlinker', '-Map', '-Xlinker', out / 'compare.map',
+                    '-o', exe], cwd=cwd, check=True)
+    if not opt.link_only:
+        subprocess.run([opt.runner, exe], check=True, timeout=60)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('suite', choices=SUITES)
+    p.add_argument('suite', choices=[*SUITES, 'nir'])
     p.add_argument('database', type=Path)
     p.add_argument('report', type=Path)
     p.add_argument('objects', type=Path)
     p.add_argument('output', type=Path, help='new directory for both executables and test objects')
-    p.add_argument('--mesa', type=Path, required=True, help='Mesa source root')
+    p.add_argument('--mesa', type=Path, help='Mesa source root for the utility suites')
     p.add_argument('--gtest', type=Path, help='directory with prebuilt ARM64 gtest-all.o and gtest_main.o')
     p.add_argument('--c-archive', action='store_true', help='rebuild separate C-only support archives')
     p.add_argument('--ar', default='ar')
+    p.add_argument('--cc', default='aarch64-linux-gnu-gcc')
+    p.add_argument('--objcopy', default='aarch64-linux-gnu-objcopy')
     p.add_argument('--cxx', default='aarch64-linux-gnu-g++')
     p.add_argument('--runner', default='qemu-aarch64-static')
     p.add_argument('--link-only', action='store_true', help='run the executables later on another host')
     opt = p.parse_args()
-    modules, tests = SUITES[opt.suite]
     records = [json.loads(line) for line in opt.report.read_text().splitlines()]
     db = json.loads(opt.database.read_text())
+    if opt.suite == 'nir':
+        return run_nir(opt, db, records)
+    if not opt.mesa:
+        p.error('--mesa is required for the utility suites')
+    modules, tests = SUITES[opt.suite]
     cwd, flags, pairs = inputs(db, records, opt.objects.resolve(), modules)
     src = opt.mesa.resolve() / 'src'
     out = opt.output.resolve()
