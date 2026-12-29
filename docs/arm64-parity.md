@@ -65,6 +65,31 @@ archives and ordinary archives that store member contents. The check
 compares individual objects. Archive metadata and the final link require
 separate verification.
 
+## Linux math at EL1
+
+The Linux math check uses the eight C objects in an arm64
+`lib/math/built-in.a` for the tested kernel configuration. Run
+`archive-db`, `capture --verify-reference` and the source-mode check
+above with the kernel compilation database and archive, preserving any
+`--ccache-base-dir` setting used by the build. Pass the capture directory,
+report and saved candidates to the runtime check.
+
+```sh
+python3 scripts/arm64_linux_math.py /tmp/math-inputs /tmp/math.jsonl /tmp/math-objects
+```
+
+Use trusted objects only. This test enables native QEMU semihosting for
+console output and exit. It requires the GNU arm64 cross toolchain,
+its libgcc and `qemu-system-aarch64`. The test provides a private EL1
+stack and task page for kernel code reading the stack guard via
+`sp_el0`. It expects stable source builds, successful reference controls
+and matching file hashes, and rejects skipped options. A temporary
+reference link renames the definitions so that both implementations can
+run in one image. Each receives the same 65,536 input pairs. Additional
+arithmetic checks cover division and integer square root. A pass does
+not override a difference in the original whole-object comparison or
+test a full kernel boot.
+
 ## Interpreting compiler options
 
 The GPU invocation preserves the order of the recorded options it replays.

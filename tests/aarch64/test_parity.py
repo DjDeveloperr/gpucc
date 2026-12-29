@@ -10,6 +10,7 @@ from unittest import TestCase, main, mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import arm64_parity as parity
+import arm64_linux_math as linux_math
 
 
 class ArchiveDatabaseTest(TestCase):
@@ -84,6 +85,31 @@ class ParityTest(TestCase):
         with mock.patch.object(subprocess, 'run', side_effect=compile_object):
             self.assertEqual(parity.check(self.options), int(expected != 'exact'))
         self.assertEqual(json.loads(self.options.report.read_text())['status'], expected)
+
+    def test_linux_math_requires_complete_verified_pairs(self):
+        rows = []
+        for i, name in enumerate(linux_math.MEMBERS):
+            (self.root/str(i)).mkdir(exist_ok=True)
+            (self.root/str(i)/'reference.o').write_bytes(self.ref)
+            (self.root/f'{i}.o').write_bytes(self.ref + b'x')
+            rows.append(dict(id=i, output=f'lib/math/{name}.o', flags=[], mode='source',
+                             status='different', runs=3, reference_control={'status': 'same'},
+                             reference_sha256=parity.digest(self.ref), candidate_sha256=parity.digest(self.ref+b'x'),
+                             unreplayed_flags=[], unreplayed_errors=[], unreplayed_warnings=[]))
+
+        def select(data):
+            self.options.report.write_text(''.join(json.dumps(r) + '\n' for r in data))
+            return list(linux_math.objects(self.root, self.options.report, self.root))
+
+        self.assertEqual([len(side) for side in select(rows[::-1])], [8, 8])
+        with self.assertRaises(ValueError):
+            select(rows[1:])
+        for change in (dict(output=rows[1]['output']), dict(id=1), dict(mode='preprocessed'),
+                       dict(status='unstable'), dict(runs=1), dict(unreplayed_errors=['-Werror']),
+                       dict(reference_control={'status': 'unstable'}), dict(candidate_sha256='wrong'),
+                       dict(flags=['-mstack-protector-guard-offset=4096'])):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                select([dict(rows[0], **change), *rows[1:]])
 
     def test_section_diagnostics(self):
         names = b'\0.text\0.bss\0'
