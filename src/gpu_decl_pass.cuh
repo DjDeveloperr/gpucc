@@ -10855,7 +10855,22 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             uint32_t lb = cur.pos;
                             uint32_t rb = (has_init && cur.kind() == TK_LBRACE && ts.d_match && ts.d_match[lb] != UINT32_MAX && ts.d_match[lb] < cur.end)
                                           ? ts.d_match[lb] : UINT32_MAX;
-                            bool want_warp_arr = (has_init && env.types[decl_tid].kind == TY_ARRAY && rb != UINT32_MAX && rb > lb + 64u);
+                            // A file-scope compound literal allocates a distinct
+                            // object while parsing its initializer. Keep these
+                            // allocations in source order even when a later
+                            // initializer is too small for the deferred queue.
+                            bool ordered_literals = false;
+                            if ((env.compile_flags & CF_AARCH64) && rb != UINT32_MAX && rb > lb + 8u) {
+                                for (uint32_t j = lb + 2; j < rb; ++j) {
+                                    if (__ldg(ts.d_kind + j) == TK_LBRACE &&
+                                        __ldg(ts.d_kind + j - 1) == TK_RPAREN) {
+                                        ordered_literals = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            bool want_warp_arr = !ordered_literals && has_init && env.types[decl_tid].kind == TY_ARRAY &&
+                                                 rb != UINT32_MAX && rb > lb + 64u;
 
                             if (is_incomp_arr && !want_warp_arr) {
                                 uint32_t cnt = count_init_array_len(cur, env);
@@ -10914,7 +10929,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
 
                                 // Phase 3B-Init Deferral: offload braced struct/array inits (>64 tokens, or >8 tokens in custom sections!) across ALL 82 SMs!
-                                if (deferred_inits && deferred_init_cnt && rb != UINT32_MAX &&
+                                if (!ordered_literals && deferred_inits && deferred_init_cnt && rb != UINT32_MAX &&
                                     (rb > lb + 64u || (vsec >= SEC_FIRST_CUSTOM && vt.kind == TY_STRUCT && vt.is_complete && rb > lb + 8u))) {
                                     if (vt.kind == TY_STRUCT && vt.is_complete) {
                                         bool has_flex = (vt.members_count > 0 &&
@@ -11011,7 +11026,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 }
 
                                 // Giant struct of big numeric arrays (e.g. twinvqdec.c `tab`, 195K tokens!) -> unwrap fields with warp array init!
-                                if (vt.kind == TY_STRUCT && vt.members_count > 0 && rb != UINT32_MAX && rb > lb + 1024u) {
+                                if (!ordered_literals && vt.kind == TY_STRUCT && vt.members_count > 0 && rb != UINT32_MAX && rb > lb + 1024u) {
                                     bool has_flex = false;
                                     const FieldRec& last_f = env.fields[vt.members_start + vt.members_count - 1];
                                     if (env.types[last_f.type_id].kind == TY_ARRAY && !env.types[last_f.type_id].is_complete) has_flex = true;
