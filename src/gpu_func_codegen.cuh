@@ -7653,6 +7653,7 @@ struct FuncCompilerT {
                     sr.is_defined = 1;
                     sr.object_align = al;
                     sr.explicit_align = dalign != 0;
+                    sr.explicit_section = dattr.sec_len != 0;
                     sr.read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
 
                     if (has_init) {

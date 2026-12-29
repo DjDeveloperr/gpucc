@@ -5383,6 +5383,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     if (sid >= 0 && (dflags & SF_THREAD)) env.syms[sid].is_tls = 1;
                     if (sid >= 0 && (dflags & SF_USED)) env.syms[sid].used_object = 1;
                     if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
+                    if (sid >= 0 && dattr.sec_len) env.syms[sid].explicit_section = 1;
                     if (has_init && sid >= 0) {
                         const TypeRec& vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
@@ -10796,6 +10797,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             if (sid >= 0 && (dflags & SF_THREAD)) env.syms[sid].is_tls = 1;
                             if (sid >= 0 && (dflags & SF_USED)) env.syms[sid].used_object = 1;
                             if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
+                            if (sid >= 0 && dattr.sec_len) env.syms[sid].explicit_section = 1;
                             if (has_init && sid >= 0) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];

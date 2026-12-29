@@ -797,6 +797,20 @@ static __global__ void k_a64_decl_capacity(const TuEnv* envs, unsigned count, un
     if (i < count && a64_decl_overflow(envs[i])) atomicMax(bad,i+1);
 }
 
+// Test the emitted representation, including padding and floating sign bits.
+// Staging offsets need not be word aligned. Never read into a neighboring object.
+static __device__ inline bool a64_zero_data(const uint8_t* p, unsigned size) {
+    while (size >= 8) {
+        uint64_t word;
+        memcpy(&word, p, sizeof(word));
+        if (word) return false;
+        p += 8;
+        size -= 8;
+    }
+    for (unsigned i=0; i<size; ++i) if (p[i]) return false;
+    return true;
+}
+
 // Assign final, live symbols to individual sections after the declaration
 // and function parsers have finished allocating their TU-local storage.
 static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed,
@@ -808,6 +822,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         env.num_custom_secs > env.max_custom_secs) { fail(); return; }
     bool keep_data = false, keep_bss = false;
     const bool split = env.compile_flags & CF_DATA_SECTIONS;
+    const bool gnu_split = split && (env.compile_flags & CF_A64_GNU);
     bool prune = (env.compile_flags & CF_A64_OPT) && !env.num_top_asms && !env.has_real_asm;
     auto discardable = [](const SymRec& s) {
         return s.linkage == LINK_STATIC && s.read_only && !s.is_weak &&
@@ -875,7 +890,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         bool bss = symbol.section == SEC_BSS;
         unsigned size = 0, begin = UINT32_MAX;
         bool relro = false, writable_reloc = false;
-        bool local_relocs = split && (env.compile_flags & CF_A64_GNU);
+        bool local_relocs = gnu_split;
         unsigned align = function_alignment(env.compile_flags);
         if (code) {
             if (!(env.compile_flags & CF_FUNC_SECTIONS) || symbol.section != SEC_TEXT) continue;
@@ -890,10 +905,17 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             const TypeRec& type = env.types[symbol.type_id];
             align = symbol.object_align ? symbol.object_align : (type.align ? type.align : 1u);
             size = symbol.elf_size ? symbol.elf_size : type.size;
-            // GNU AArch64 promotes standalone arrays to word alignment.
+            // Promote standalone objects without changing the C type or its
+            // member offsets. GCC skips this extra alignment under -Os.
+            bool promote = gnu_split && !(env.compile_flags & CF_A64_OPT_SIZE) && !symbol.explicit_align;
+            if (promote && (type.kind == TY_STRUCT || type.kind == TY_UNION) && align < 8) {
+                bool nondefault = symbol.elf_visibility ? symbol.elf_visibility != 1 :
+                                  (env.compile_flags & CF_VIS_HIDDEN) != 0;
+                bool local = symbol.linkage == LINK_STATIC || nondefault || !(env.compile_flags & CF_A64_PIC);
+                align = local || size > 4 || align >= 4 ? 8 : 4;
+            }
             // Only named arrays of scalars get the larger vector alignment.
-            if (split && (env.compile_flags & CF_A64_GNU) && (env.compile_flags & CF_A64_OPT) &&
-                type.kind == TY_ARRAY && !symbol.explicit_align && align < 16) {
+            if (promote && (env.compile_flags & CF_A64_OPT) && type.kind == TY_ARRAY && align < 16) {
                 unsigned base = type.base;
                 while (base < env.num_types && env.types[base].kind == TY_ARRAY &&
                        env.types[base].base < base)
@@ -916,6 +938,15 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
                         if (!local_relocs) break;
                     }
                 }
+            }
+            // A relocation can occupy entirely zero placeholder bytes.
+            // Only convert ordinary writable storage after checking every
+            // initializer relocation, including those of nested aggregates.
+            if (gnu_split && !bss && !reloc &&
+                !symbol.read_only && !symbol.explicit_section && size &&
+                a64_zero_data(env.data + begin, size)) {
+                bss = true;
+                begin = UINT32_MAX;
             }
             if (prune && !reloc && discardable(symbol)) {
                 symbol.is_defined = 0;

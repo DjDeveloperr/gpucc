@@ -84,6 +84,7 @@ enum CompileFlags : uint64_t {
     CF_ALIGN_16      = 1ull << 42,
     CF_A64_DWARF4    = 1ull << 43,
     CF_ERR_IMPLICIT  = 1ull << 44,
+    CF_A64_OPT_SIZE  = 1ull << 45,
     CF_ERR_RETURN    = 1ull << 46,
     CF_ERR_VLA       = 1ull << 47,
     CF_ERR_DATE_TIME = 1ull << 48,

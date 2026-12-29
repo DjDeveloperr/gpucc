@@ -863,6 +863,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         if (opt.layout.kind == 2) {
             opt.compile_flags |= CF_A64_GNU;
+            if (optimize_size) opt.compile_flags |= CF_A64_OPT_SIZE;
             if (!unwind_explicit) opt.compile_flags |= CF_A64_UNWIND;
         }
         if (explicit_addrsig && opt.layout.kind != 1) unsupported_arm = "-faddrsig requires --elf-layout=llvm";
