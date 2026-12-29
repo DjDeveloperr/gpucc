@@ -94,14 +94,14 @@ def c_members(db, records):
     return members
 
 
-def build_archives(opt, cwd, out, db, records):
-    # Require the actual ordered membership of the utility thin archive.
+def build_archives(opt, cwd, out, db, records, archive_path='src/util/libmesa_util.a'):
+    # Require the actual ordered membership of the selected thin archive.
     # A filtered compilation database could conceal missing C objects.
     manifest = out / 'archive.json'
     archive_database(argparse.Namespace(database=opt.database, ar=opt.ar, output=manifest,
-                                        archive=cwd / 'src/util/libmesa_util.a'))
+                                        archive=cwd / archive_path))
     if json.loads(manifest.read_text()) != db:
-        raise ValueError('use the complete ordered archive-db output for libmesa_util.a')
+        raise ValueError(f'use the complete ordered archive-db output for {archive_path}')
     _, _, pairs = validated(db, c_members(db, records), opt.objects.resolve())
     archives = {}
     for kind, members in pairs.items():
@@ -157,12 +157,12 @@ def run_nir(opt, db, records):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument('suite', choices=[*SUITES, 'nir'])
+    p.add_argument('suite', choices=[*SUITES, 'nir', 'nir-tests'])
     p.add_argument('database', type=Path)
     p.add_argument('report', type=Path)
     p.add_argument('objects', type=Path)
     p.add_argument('output', type=Path, help='new directory for both executables and test objects')
-    p.add_argument('--mesa', type=Path, help='Mesa source root for the utility suites')
+    p.add_argument('--mesa', type=Path, help='Mesa source root for the GoogleTest suites')
     p.add_argument('--gtest', type=Path, help='directory with prebuilt ARM64 gtest-all.o and gtest_main.o')
     p.add_argument('--c-archive', action='store_true', help='rebuild separate C-only support archives')
     p.add_argument('--ar', default='ar')
@@ -177,14 +177,28 @@ def main():
     if opt.suite == 'nir':
         return run_nir(opt, db, records)
     if not opt.mesa:
-        p.error('--mesa is required for the utility suites')
-    modules, tests = SUITES[opt.suite]
-    cwd, flags, pairs = inputs(db, records, opt.objects.resolve(), modules)
+        p.error('--mesa is required for the GoogleTest suites')
     src = opt.mesa.resolve() / 'src'
     out = opt.output.resolve()
-    out.mkdir()
-    archives = (build_archives(opt, cwd, out, db, records) if opt.c_archive else
-                dict.fromkeys(pairs, cwd / 'src/util/libmesa_util.a'))
+    nir_tests = opt.suite == 'nir-tests'
+    if nir_tests:
+        # Both executables must resolve NIR calls from their own archives.
+        # The generated evaluator supplies the build's compiler include paths.
+        cwd, flags, _ = nir_input(db, records, opt.objects.resolve())
+        out.mkdir()
+        archives = build_archives(opt, cwd, out, db, records, 'src/compiler/nir/libnir.a')
+        pairs = {kind: [] for kind in archives}
+        tests = ['builder_tests', 'core_tests']
+        test_dir = src / 'compiler/nir/tests'
+        support = ['src/compiler/libcompiler.a', 'src/util/libmesa_util.a', 'src/util/blake3/libblake3.a']
+    else:
+        modules, tests = SUITES[opt.suite]
+        cwd, flags, pairs = inputs(db, records, opt.objects.resolve(), modules)
+        out.mkdir()
+        archives = (build_archives(opt, cwd, out, db, records) if opt.c_archive else
+                    dict.fromkeys(pairs, cwd / 'src/util/libmesa_util.a'))
+        test_dir = src / 'util/tests'
+        support = []
     flags += ['-I' + str(src / 'gtest/include'), '-I' + str(src / 'gtest')]
     common = []
     sources = []
@@ -193,7 +207,7 @@ def main():
             common.append(opt.gtest.resolve() / (unit + '.o'))
         else:
             sources.append(src / 'gtest/src' / (unit + '.cc'))
-    sources.extend(src / 'util/tests' / (test + '.cpp') for test in tests)
+    sources.extend(test_dir / (test + '.cpp') for test in tests)
     extra = {'util': 'mesa-queue.cpp', 'unpack': 'mesa-unpack.cpp'}
     if opt.suite in extra:
         sources.append(Path(__file__).resolve().parents[1] / 'tests/aarch64' / extra[opt.suite])
@@ -207,7 +221,8 @@ def main():
         # satisfy a missing definition from one of the selected modules.
         subprocess.run([opt.cxx, '-static', '-pthread', '-Wl,--gc-sections',
                         '-Xlinker', '-Map', '-Xlinker', out / (kind + '.map'), *common, *selected,
-                        archives[kind], '-lm', '-o', exe], cwd=cwd, check=True)
+                        '-Wl,--start-group', archives[kind], *support, '-lm', '-Wl,--end-group',
+                        '-o', exe], cwd=cwd, check=True)
         if not opt.link_only:
             subprocess.run([opt.runner, exe, '--gtest_print_time=0'], check=True, timeout=120)
 

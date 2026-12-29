@@ -76,3 +76,24 @@ libraries. This check covers the evaluator's integer operations. It leaves
 the byte comparison and the other NIR passes untested by this executable.
 Use `--link-only` to run `qemu-aarch64-static /results/nir-test/compare`
 on a separate execution host.
+
+## NIR builder and core tests
+
+Use `archive-db` with the completed thin archive
+`src/compiler/nir/libnir.a`. Capture and compare the entire ordered database
+with `--verify-reference`, `--source-db`, `--objects` and `--repeat 3`.
+Run the following in the same build environment.
+
+```sh
+python3 scripts/arm64_mesa.py nir-tests /results/nir-db.json \
+    /results/nir.jsonl /results/nir-objects /results/nir-tests --mesa /src
+```
+
+This suite always rebuilds separate C-only NIR archives. It requires a
+stable GPU object for every C member and checks the recorded member order
+against the original archive. The two test executables link the same Mesa
+GoogleTest sources, `builder_tests.cpp` and `core_tests.cpp`. They share
+the build's compiler, utility and BLAKE3 support archives. Only the NIR
+archive changes. Review the link maps for the members each executable
+actually pulls in. A successful link and test run covers those calls and
+leaves whole-object byte comparisons unchanged.
