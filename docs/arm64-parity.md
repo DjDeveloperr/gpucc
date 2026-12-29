@@ -40,6 +40,19 @@ alignment and 64 MiB of data. Instruction assembly and additional sections
 are rejected. Run `tests/aarch64/data-asm.sh` to compare complete objects
 with Clang, check dependencies and exercise rejection paths.
 
+The C declaration pass also handles file-scope assembly for relative
+symbol tables on AArch64. Each block selects a quoted, identifier-led
+custom section with `"a"` or `"aMS",%progbits,1`, optionally aligns it
+with `.balign`, defines labeled records and ends with `.previous`. A
+record holds one unescaped `.asciz` string, one unsigned `.byte` or a
+sequence of `.long symbol - .` references. Mergeable string sections
+accept only strings. The compiler emits local labels and PREL32
+relocations on the GPU. Unsupported directives, conflicting section
+attributes and oversized statements fail the compilation.
+Run `tests/aarch64/module-asm.sh` to check full LLVM object equality,
+resolve the relative addresses in a linked ARM64 program and exercise
+rejection paths.
+
 New captures record the original source file hash alongside the preprocessed
 input hash. Source mode checks the original file against this value before
 compilation and after each successful repeat. Older captures lack this

@@ -213,6 +213,11 @@ struct Writer {
             const char* p = strings + in[i].sh_name;
             return dev_streq_cstr(p, dev_strlen(p), name);
         };
+        auto module_asm = [&](unsigned i) {
+            unsigned k=i-SEC_FIRST_CUSTOM;
+            return (k<env.num_custom_secs && k<env.max_custom_secs && env.custom_secs[k].asm_data) ||
+                   named(i,".export_symbol");
+        };
         nsec = nsym = 1;
         Section st{0, 3, 0, 0, 0, 0, 0, 0, 1, 0};
         unsigned strtab = llvm ? section(".strtab", st) : 0;
@@ -261,7 +266,7 @@ struct Writer {
         bool anonymous = !first_local[2] && !first_global[2] && named(2,".rodata");
         bool strings_only = !llvm && anonymous && pool.plan(src,in,h.e_shnum,env,syms,ns);
         unsigned owner = llvm && anonymous ? pool.llvm_owner(src,in,h.e_shnum,env,syms,ns) : 0;
-        if (owner && (named(owner,".export_symbol") || named(owner,".note.GNU-stack"))) owner=0;
+        if (owner && (module_asm(owner) || named(owner,".note.GNU-stack"))) owner=0;
         auto append = [&](unsigned i) {
             Section x = in[i];
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
@@ -272,7 +277,7 @@ struct Writer {
             // relocation. Kernel objects resolve their pointers at link time.
             if (llvm && !(env.compile_flags & CF_KERNEL_MODEL) && i>=SEC_FIRST_CUSTOM &&
                 first_rela[i] && x.sh_type==1 && x.sh_flags==2 &&
-                (first_local[i] || first_global[i]) && !named(i,".export_symbol"))
+                (first_local[i] || first_global[i]) && !module_asm(i))
                 x.sh_flags |= 1;
             const char* name = strings + x.sh_name;
             if ((strings_only || owner) && i==2) {
@@ -294,7 +299,7 @@ struct Writer {
                         // An assembler-only reference need not take the
                         // address in C. A separate addressable initializer
                         // will independently mark the same symbol.
-                        if ((uint32_t)r[k].r_info == 257 && !(owner && target==2) && !named(i,".export_symbol") &&
+                        if ((uint32_t)r[k].r_info == 257 && !(owner && target==2) && !module_asm(i) &&
                             !named(i,"__patchable_function_entries"))
                             significant[target] = true;
                     }
@@ -310,7 +315,7 @@ struct Writer {
             if (in[i].sh_type == 7) append(i);
         // Module-level assembly precedes compiler-generated definitions.
         for (unsigned i = 5; i < h.e_shnum; ++i)
-            if (named(i, ".export_symbol")) append(i);
+            if (module_asm(i)) append(i);
         // LLVM MC emits one link-order section and one relocation per
         // patch site, before ordinary globals. The internal ELF groups
         // sites by target section. Split the primary text group here.
@@ -431,7 +436,7 @@ struct Writer {
                 unsigned k=SEC_FIRST_CUSTOM+item.sec_idx;
                 if (k>=h.e_shnum || !new_sec[k] || !item.size ||
                     item.sym_id>=env.num_syms || item.sym_id>=env.max_syms ||
-                    in[k].sh_type!=1 || (in[k].sh_flags & 4) || named(k,".export_symbol")) continue;
+                    in[k].sh_type!=1 || (in[k].sh_flags & 4) || module_asm(k)) continue;
                 unsigned j=sym_map[item.sym_id];
                 if (!j || j>=ns || syms[j].st_shndx!=k) continue;
                 if (j<first_nonlocal) {
@@ -439,15 +444,18 @@ struct Writer {
                     pending=0;
                 } else if (!first_local[k] && first_global[k]==j && !syms[j].st_value) pending=k;
             }
-            unsigned last=0;
+            // Assembly and C globals are emitted in separate passes even
+            // when their declarations are interleaved in the source.
+            unsigned last[2]={};
             for (unsigned j=1; j<first_nonlocal; ++j) {
                 unsigned k=syms[j].st_shndx;
                 if (!k || k>=h.e_shnum || !new_sec[k] || syms[j].st_info==3 ||
                     (in[k].sh_flags & 4) || in[k].sh_type==7 || named(k,".export_symbol")) continue;
+                unsigned& previous=last[module_asm(k)];
                 if (after[j] && !first_local[after[j]]) first_local[after[j]]=j;
-                else if (first_local[k]!=j && last) next_sym[last]=j;
+                else if (first_local[k]!=j && previous) next_sym[previous]=j;
                 next_sym[j]=0;
-                last=j;
+                previous=j;
             }
         }
         unsigned section_names = names.count;
@@ -459,7 +467,7 @@ struct Writer {
         for (unsigned i = llvm ? 2 : 1; i < comment; ++i) {
             unsigned old = old_sec[i];
             if (llvm) {
-                unsigned phase = (sec[i].sh_type == 7 || named(old,".export_symbol")) ? 0 :
+                unsigned phase = (sec[i].sh_type == 7 || module_asm(old)) ? 0 :
                                  (sec[i].sh_flags & 4) ? 1 : 2;
                 if (pass != phase) continue;
             }
@@ -564,7 +572,7 @@ struct Writer {
             for (unsigned i=2; i<comment; ++i) {
                 unsigned old=old_sec[i];
                 if ((sec[i].sh_flags & 4) && sec[i].sh_size) data_only=false;
-                if (sec[i].sh_type!=4 || !named(in[old].sh_info, ".export_symbol")) continue;
+                if (sec[i].sh_type!=4 || !module_asm(in[old].sh_info)) continue;
                 const auto* rel=(const Rela*)(src+in[old].sh_offset);
                 for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k)
                     if (!intern(rel[k].r_info>>32)) return 0;
@@ -578,7 +586,7 @@ struct Writer {
                     const auto& item=env.cdata_items[i];
                     unsigned k=SEC_FIRST_CUSTOM+item.sec_idx;
                     if (k>=h.e_shnum || !new_sec[k] || item.sym_id>=env.num_syms ||
-                        item.sym_id>=env.max_syms || named(k,".export_symbol")) continue;
+                        item.sym_id>=env.max_syms || module_asm(k)) continue;
                     unsigned j=sym_map[item.sym_id];
                     if (!j || j>=ns || syms[j].st_shndx!=k) continue;
                     if (!intern(j)) return 0;

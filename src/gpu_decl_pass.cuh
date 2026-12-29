@@ -4714,6 +4714,8 @@ static __device__ __noinline__ uint32_t struct_flex_extra_bytes(TokCursor ic, Tu
 
 // ============================================================
 // Phase 3 Kernel: Per-TU Top-Level Declaration Pass (skips function bodies in O(1)!)
+#include "gpu_a64_module_asm.cuh"
+
 // Fast native GPU handler for Linux 6.12 EXPORT_SYMBOL* file-scope asm(...)!
 // Matches: `.section ".export_symbol","a" ; __export_symbol_<sym>: ; .asciz "<lic>" ; .asciz "<ns>" ; .balign 8 ; .quad <sym> ; .previous`
 // Emits the byte-exact `.export_symbol` custom section + R_X86_64_64 relocation directly on GPU with ZERO GAS!
@@ -5011,6 +5013,8 @@ __device__ inline void run_tu_decl_pass_dev(
                         }
                         cur.pos++;
                     }
+                    if ((env.compile_flags & CF_AARCH64) && cur.kind()!=TK_RPAREN)
+                        env.invalid_top_asm = 1;
                     if (dec_len > 0 && env.num_top_asms < 64) {
                         uint32_t aoff = tu_alloc_asm_text(env, dec_len + 2);
                         if (aoff != UINT32_MAX) {
@@ -5030,15 +5034,18 @@ __device__ inline void run_tu_decl_pass_dev(
                             env.asm_text[aoff + w++] = '\n';
                             env.asm_text[aoff + w] = '\0';
                             if (!try_emit_export_symbol_dev(env, ts.d_src, env.asm_text + aoff, w) &&
-                                !try_emit_initcall_dev(env, ts.d_src, env.asm_text + aoff, w)) {
+                                !try_emit_initcall_dev(env, ts.d_src, env.asm_text + aoff, w) &&
+                                !try_emit_a64_module_asm_dev(env, ts.d_src, env.asm_text + aoff, w)) {
                                 uint32_t ti = env.num_top_asms++;
                                 env.top_asm_offs[ti] = aoff;
                                 env.top_asm_lens[ti] = w;
                                 env.has_real_asm = 1;
+                            } else if (env.single_threaded) {
+                                env.asm_text_used = aoff;
                             }
-                        }
-                    }
-                }
+                        } else if (env.compile_flags & CF_AARCH64) env.invalid_top_asm = 1;
+                    } else if (dec_len && (env.compile_flags & CF_AARCH64)) env.invalid_top_asm = 1;
+                } else if (env.compile_flags & CF_AARCH64) env.invalid_top_asm = 1;
                 cur.pos = save_p;
                 cur.skip_balanced(TK_LPAREN, TK_RPAREN);
             }
@@ -7565,10 +7572,15 @@ __device__ inline bool try_exec_addressable_dev(
 __device__ inline void exec_top_asm_fast_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str)
 {
-    if (!env.asm_text || first_str >= after_last_str) return;
+    if (first_str >= after_last_str) return;
+    auto exhausted = [&]() {
+        if (env.compile_flags & CF_AARCH64) env.invalid_top_asm = 1;
+    };
+    if (!env.asm_text) return exhausted();
     // If we already hit the 64 top_asm cap, peek ONLY at the first 48 bytes to see if it's `.export_symbol` or `.initcall`!
     bool at_cap = (env.num_top_asms >= 64u);
     if (at_cap) {
+        if (env.compile_flags & CF_AARCH64) return exhausted();
         bool maybe_special = false;
         uint32_t lim_t = (first_str + 2u < after_last_str) ? (first_str + 2u) : after_last_str;
         for (uint32_t t = first_str; t < lim_t && !maybe_special; t++) {
@@ -7589,7 +7601,7 @@ __device__ inline void exec_top_asm_fast_dev(
     // Single-pass decode directly into scratch tail `env.asm_text + env.asm_text_used`!
     uint32_t aoff = env.asm_text_used;
     uint32_t cap  = env.asm_text_cap;
-    if (aoff + 4u >= cap) return;
+    if (aoff + 4u >= cap) return exhausted();
     uint32_t w = 0u;
     for (uint32_t t = first_str; t < after_last_str; t++) {
         const char* s = ts.d_src + __ldg(ts.d_off + t);
@@ -7598,7 +7610,7 @@ __device__ inline void exec_top_asm_fast_dev(
         uint32_t e = (l > 0u) ? (l - 1u) : 0u;
         while (i < e) {
             int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-            if (aoff + w + 2u >= cap) return;
+            if (aoff + w + 2u >= cap) return exhausted();
             env.asm_text[aoff + w++] = (char)ch;
         }
     }
@@ -7613,6 +7625,7 @@ __device__ inline void exec_top_asm_fast_dev(
     if (p0 + 8u <= w && dev_streq_cstr(buf + p0, 8u, ".section")) {
         if (try_emit_export_symbol_dev(env, ts.d_src, buf, w)) return;
         if (try_emit_initcall_dev(env, ts.d_src, buf, w)) return;
+        if (try_emit_a64_module_asm_dev(env, ts.d_src, buf, w)) return;
     }
     if (!at_cap) {
         env.asm_text_used = aoff + w + 1u;
@@ -10440,11 +10453,13 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         if (cur.kind() == TK_LPAREN) {
                             uint32_t save_p = cur.pos;
                             cur.pos++;
-                            if (cur.kind() == TK_STR && env.asm_text) {
+                            if (cur.kind() == TK_STR) {
                                 uint32_t a_s = cur.pos;
                                 while (cur.kind() == TK_STR) cur.pos++;
-                                exec_top_asm_fast_dev(ts, env, a_s, cur.pos);
-                            }
+                                if ((env.compile_flags & CF_AARCH64) && cur.kind()!=TK_RPAREN)
+                                    env.invalid_top_asm = 1;
+                                else exec_top_asm_fast_dev(ts, env, a_s, cur.pos);
+                            } else if (env.compile_flags & CF_AARCH64) env.invalid_top_asm = 1;
                             cur.pos = save_p;
                             cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                         }

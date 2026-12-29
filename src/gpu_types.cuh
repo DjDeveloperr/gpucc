@@ -136,7 +136,9 @@ struct CustomSecRec {
     uint8_t  is_exec;    // SHF_ALLOC | SHF_EXECINSTR
     uint8_t  is_write;   // SHF_WRITE (0 => read-only SHF_ALLOC)
     uint8_t  is_nobits;  // SHT_NOBITS (.bss*)
-    uint8_t  is_tls;
+    uint8_t  is_tls : 1;
+    uint8_t  asm_data : 1;
+    uint8_t  merge_strings : 1;
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
     uint32_t reloc_cnt;  // computed in k_elf_layout_tus
@@ -246,6 +248,7 @@ struct TuEnv {
     uint32_t      param_scratch_exhausted;
     uint32_t      num_compound_literals;
     uint32_t      storage_exhausted; // sticky failure across parallel initializer allocations
+    uint32_t      invalid_top_asm;   // file-scope errors survive dead-function pruning
 
     RelocRec*     data_relocs;
     uint32_t      num_data_relocs;
@@ -895,7 +898,8 @@ __device__ inline uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {
 // Register or find custom ELF section (__attribute__((section("...")))) -> returns SymSection (1..4 or >=5)
 __device__ inline uint16_t tu_get_or_add_custom_sec(
     TuEnv& env, const char* src, uint32_t name_off, uint32_t name_len,
-    bool is_exec, bool is_const, bool is_nobits, uint32_t align)
+    bool is_exec, bool is_const, bool is_nobits, uint32_t align,
+    bool asm_data = false, bool merge_strings = false)
 {
     if (name_len == 0) return is_exec ? SEC_TEXT : (is_nobits ? SEC_BSS : SEC_DATA);
     const char* nm = tu_str_ptr(env, src, name_off);
@@ -913,13 +917,18 @@ __device__ inline uint16_t tu_get_or_add_custom_sec(
                        (name_len >= 11 && dev_streq_cstr(nm, 11, ".init.setup")) ||
                        (name_len >= 8 && dev_streq_cstr(nm, 8, ".discard"));
     bool force_nobits = is_nobits && (name_len >= 4 && dev_streq_cstr(nm, 4, ".bss"));
-    bool want_write = !is_exec && (force_write || !is_const);
+    bool want_write = !asm_data && !is_exec && (force_write || !is_const);
 
     uint32_t cur_n = env.single_threaded ? env.num_custom_secs : *((volatile uint32_t*)&env.num_custom_secs);
     for (uint32_t i = 0; i < cur_n && i < env.max_custom_secs; i++) {
         CustomSecRec& cs = env.custom_secs[i];
         const char* cnm = tu_str_ptr(env, src, cs.name_off);
         if (cs.name_hash == h && cs.name_len == name_len && dev_streq(cnm, cs.name_len, nm, name_len)) {
+            if (cs.asm_data != asm_data || cs.merge_strings != merge_strings) {
+                if (env.single_threaded) env.invalid_top_asm = 1;
+                else atomicExch(&env.invalid_top_asm,1u);
+                return 0;
+            }
             if (is_exec) cs.is_exec = 1;
             if (want_write) cs.is_write = 1;
             if (!force_nobits) cs.is_nobits = 0;
@@ -937,6 +946,8 @@ __device__ inline uint16_t tu_get_or_add_custom_sec(
     cs.is_write  = want_write ? 1 : 0;
     cs.is_nobits = force_nobits ? 1 : 0;
     cs.is_tls    = 0;
+    cs.asm_data = asm_data;
+    cs.merge_strings = merge_strings;
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;

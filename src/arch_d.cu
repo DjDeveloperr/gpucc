@@ -258,6 +258,7 @@ __global__ void k_clone_pch_envs(
             dst.top_asm_lens[i] = src.top_asm_lens[i];
         }
         dst.has_real_asm    = src.has_real_asm;
+        dst.invalid_top_asm = src.invalid_top_asm;
         dst.pack_align      = src.pack_align;
         dst.pack_sp         = src.pack_sp;
         for (int i = 0; i < 8; i++) dst.pack_stk[i] = src.pack_stk[i];
@@ -4672,7 +4673,7 @@ __global__ void k_check_real_asm(
 {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
     if (tu >= num_tus) return;
-    uint32_t h = d_envs[tu].has_real_asm;
+    uint32_t h = d_envs[tu].invalid_top_asm ? 1u : d_envs[tu].has_real_asm;
     if (h == 1u) atomicAdd(d_flags + 0, 1u);
     else if (h == 2u) atomicAdd(d_flags + 1, 1u);
 }

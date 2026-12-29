@@ -1043,8 +1043,9 @@ static __global__ void k_elf_emit_tus(
             uint32_t shtype  = cs.is_nobits ? 8u : 1u;
             uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
             if (cs.is_tls) shflags |= 0x400; // SHF_TLS
+            if (cs.merge_strings) shflags |= 0x30; // SHF_MERGE | SHF_STRINGS
             uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
-            sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, 0};
+            sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, cs.merge_strings ? 1u : 0u};
         }
         sh[sec_symtab] = {26, 2, 0,    0, s_symtab_off, symtab_sz, sec_strtab, n_local, 8, sizeof(Elf64_Sym_Dev)};
         sh[sec_strtab] = {34, 3, 0,    0, s_strtab_off, strtab_sz, 0, 0, 1, 0};
@@ -1159,6 +1160,10 @@ static __global__ void k_elf_emit_tus(
                     if (!is_local && s.elf_visibility) visibility = s.elf_visibility - 1;
                     if (s.is_tls) stt = 6; // STT_TLS, including imported symbols
                     if (is_def && s.elf_size) st_sz = s.elf_size;
+                    if (shndx >= SEC_FIRST_CUSTOM && env.custom_secs[shndx-SEC_FIRST_CUSTOM].asm_data) {
+                        stt = 0; // A plain assembler label has no C object type or size.
+                        st_sz = 0;
+                    }
                 }
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt),
                                  visibility, shndx, st_val, st_sz);
@@ -1267,6 +1272,18 @@ static __global__ void k_elf_emit_tus(
             if (k < ndr) {
                 uint32_t esym = 0u; int64_t add = 0;
                 elf_resolve_reloc(rr, sym_map, esym, add, min(env.num_syms,max_syms_per_tu), failed, tu);
+                // Local assembler labels in mergeable string sections use
+                // section-relative addends. Packing has fixed their offsets.
+                if (!is_std && (env.compile_flags & CF_AARCH64) &&
+                    env.custom_secs[cidx].asm_data && rr.target_kind == REL_SYM &&
+                    rr.type == R_X86_64_PC32 && rr.target_id < min(env.num_syms,max_syms_per_tu)) {
+                    const SymRec& target = env.syms[rr.target_id];
+                    unsigned idx = target.section - SEC_FIRST_CUSTOM;
+                    if (idx < nc && env.custom_secs[idx].merge_strings && target.linkage == LINK_STATIC) {
+                        esym = target.section;
+                        add += target.val;
+                    }
+                }
                 if (is_std) {
                     elf_write_rela_64(rdata, rdpos + std_ex, (uint64_t)rr.offset,
                                       ((uint64_t)esym << 32) | elf_reloc_type(rr, env.compile_flags), add);
