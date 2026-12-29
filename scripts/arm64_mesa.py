@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from arm64_parity import command, digest, is_arm_object, symbol_diff
+from arm64_parity import archive_database, command, digest, is_arm_object, symbol_diff
 
 SUITES = {
     'util': (['u_queue', 'u_thread', 'u_cpu_detect', 'u_math', 'ralloc', 'u_idalloc'],
@@ -23,16 +23,25 @@ SUITES = {
 
 def inputs(db, records, objects, modules):
     """Require the same command, source and stable objects used in the comparison."""
-    pairs = {'reference': [], 'gpu': []}
-    cwd, flags = None, None
+    selected = []
     for name in modules:
         suffix = ('util', *Path(name + '.c').parts)
         found = [r for r in records if Path(r['file']).parts[-len(suffix):] == suffix
                  and r['status'] in ('exact', 'different')]
         if len(found) != 1:
             raise ValueError(f'expected one tested util/{name}.c, found {len(found)}')
-        row = found[0]
+        selected.append(found[0])
+    return validated(db, selected, objects)
+
+
+def validated(db, selected, objects):
+    pairs = {'reference': [], 'gpu': []}
+    cwd, flags = None, None
+    for row in selected:
+        name = row['file']
         i = row['id']
+        if not isinstance(i, int) or not 0 <= i < len(db):
+            raise ValueError('invalid database index')
         entry = db[i]
         args = command(entry)
         work = Path(entry['directory']).resolve()
@@ -60,8 +69,51 @@ def inputs(db, records, objects, modules):
                 if changes is None or any(changes[k] for k in ('missing', 'extra', 'changed')):
                     raise ValueError(f'different external definitions for {name}')
             pairs[kind].append(path)
-        print(f'{name}.c  {row["status"]}  {row["candidate_sha256"]}', flush=True)
+        print(f'{name}  {row["status"]}  {row["candidate_sha256"]}', flush=True)
     return cwd, flags, pairs
+
+
+def c_members(db, records):
+    if len(records) != len(db) or {r['id'] for r in records} != set(range(len(db))):
+        raise ValueError('expected one report row per archive member')
+    members = []
+    for row in sorted(records, key=lambda r: r['id']):
+        name = db[row['id']]['file']
+        if name != row['file']:
+            raise ValueError('archive member changed')
+        if Path(name).suffix != '.c':
+            print(f'Excluding non-C member {name}', flush=True)
+            continue
+        if row['status'] not in ('exact', 'different'):
+            raise ValueError(f'no stable GPU object for {name}')
+        if any(row.get(key) != [] for key in ('unreplayed_errors', 'unreplayed_flags', 'unreplayed_warnings')):
+            raise ValueError(f'incomplete flag replay for {name}')
+        members.append(row)
+    if not members:
+        raise ValueError('no C members in archive')
+    return members
+
+
+def build_archives(opt, cwd, out, db, records):
+    # Require the actual ordered membership of the utility thin archive.
+    # A filtered compilation database could conceal missing C objects.
+    manifest = out / 'archive.json'
+    archive_database(argparse.Namespace(database=opt.database, ar=opt.ar, output=manifest,
+                                        archive=cwd / 'src/util/libmesa_util.a'))
+    if json.loads(manifest.read_text()) != db:
+        raise ValueError('use the complete ordered archive-db output for libmesa_util.a')
+    _, _, pairs = validated(db, c_members(db, records), opt.objects.resolve())
+    archives = {}
+    for kind, members in pairs.items():
+        names = [path.name for path in members]
+        if len(set(names)) != len(names):
+            raise ValueError('ambiguous archive member names')
+        archive = out / (kind + '.a')
+        subprocess.run([opt.ar, 'rcsD', archive, *members], check=True)
+        if subprocess.check_output([opt.ar, 't', archive], text=True).splitlines() != names:
+            raise ValueError(f'wrong membership in {archive}')
+        archives[kind] = archive
+    return archives
 
 
 def main():
@@ -73,16 +125,21 @@ def main():
     p.add_argument('output', type=Path, help='new directory for both executables and test objects')
     p.add_argument('--mesa', type=Path, required=True, help='Mesa source root')
     p.add_argument('--gtest', type=Path, help='directory with prebuilt ARM64 gtest-all.o and gtest_main.o')
+    p.add_argument('--c-archive', action='store_true', help='rebuild separate C-only support archives')
+    p.add_argument('--ar', default='ar')
     p.add_argument('--cxx', default='aarch64-linux-gnu-g++')
     p.add_argument('--runner', default='qemu-aarch64-static')
     p.add_argument('--link-only', action='store_true', help='run the executables later on another host')
     opt = p.parse_args()
     modules, tests = SUITES[opt.suite]
     records = [json.loads(line) for line in opt.report.read_text().splitlines()]
-    cwd, flags, pairs = inputs(json.loads(opt.database.read_text()), records, opt.objects.resolve(), modules)
+    db = json.loads(opt.database.read_text())
+    cwd, flags, pairs = inputs(db, records, opt.objects.resolve(), modules)
     src = opt.mesa.resolve() / 'src'
     out = opt.output.resolve()
     out.mkdir()
+    archives = (build_archives(opt, cwd, out, db, records) if opt.c_archive else
+                dict.fromkeys(pairs, cwd / 'src/util/libmesa_util.a'))
     flags += ['-I' + str(src / 'gtest/include'), '-I' + str(src / 'gtest')]
     common = []
     sources = []
@@ -105,7 +162,7 @@ def main():
         # satisfy a missing definition from one of the selected modules.
         subprocess.run([opt.cxx, '-static', '-pthread', '-Wl,--gc-sections',
                         '-Xlinker', '-Map', '-Xlinker', out / (kind + '.map'), *common, *selected,
-                        'src/util/libmesa_util.a', '-lm', '-o', exe], cwd=cwd, check=True)
+                        archives[kind], '-lm', '-o', exe], cwd=cwd, check=True)
         if not opt.link_only:
             subprocess.run([opt.runner, exe, '--gtest_print_time=0'], check=True, timeout=120)
 

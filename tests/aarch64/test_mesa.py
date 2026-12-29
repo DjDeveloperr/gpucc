@@ -58,6 +58,30 @@ class MesaInputsTest(TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 self.load(**changes)
 
+    def test_archive_order_and_exclusions(self):
+        entries = [dict(file=name) for name in ('a.c', 'b.cpp', 'c.c')]
+        rows = [dict(id=i, file=e['file'], status='exact', unreplayed_errors=[],
+                     unreplayed_flags=[], unreplayed_warnings=[]) for i, e in enumerate(entries)]
+        rows[1]['status'] = 'unsupported-language'
+        self.assertEqual(mesa.c_members(entries, rows[::-1]), [rows[0], rows[2]])
+        for bad in [rows[:-1], [rows[0], rows[0], rows[2]],
+                    [dict(rows[0], status='rejected'), *rows[1:]],
+                    [dict(rows[0], unreplayed_warnings=['-Wfuture']), *rows[1:]]]:
+            with self.subTest(records=bad), self.assertRaises(ValueError):
+                mesa.c_members(entries, bad)
+
+    def test_archive_requires_complete_manifest(self):
+        opt = mock.Mock()
+        opt.database = self.root / 'db.json'
+        opt.ar = 'ar'
+        def write_manifest(options):
+            options.output.write_text(json.dumps([*self.db, dict(file='other.c')]))
+        with mock.patch.object(mesa, 'archive_database', side_effect=write_manifest), \
+                mock.patch.object(mesa.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'complete ordered'):
+                mesa.build_archives(opt, self.root, self.root, self.db, [self.row])
+            run.assert_not_called()
+
     def test_missing_definition(self):
         with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=['foo'], extra=[], changed=[])):
             with self.assertRaisesRegex(ValueError, 'external definitions'):

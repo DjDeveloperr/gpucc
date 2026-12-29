@@ -38,6 +38,18 @@ limit. Use `--link-only` in a cross container and run both `reference` and
 | unpack | format/u_format_unpack_neon | BGRA to RGBA conversion at widths 0 through 129 and all 16 byte alignments, with destination guard bytes |
 | division | fast_idiv_by_const | Mesa's fast_idiv_by_const and fast_urem_by_const tests |
 
+## Testing without the original support archive
+
+For a stronger check, generate the database from the complete thin archive
+with `archive-db`. Use it for the capture, source comparison and test run.
+Add `--c-archive` to the test command to build separate `reference.a` and
+`gpu.a` libraries. Both contain only the C members in their original order.
+The runner checks the selection against the original archive, verifies all
+C objects and rejects missing flags. Non-C members are listed and excluded.
+A missing dependency fails the link. The link maps show which members each
+executable actually used. The test harness, libc and C++ runtime still come
+from the cross toolchain.
+
 Some Mesa branches lack the utility tests listed here. The build fails
 when a requested test source is absent. This covers selected C utilities.
 The C++ harness, remaining library members, graphics drivers and rendering
