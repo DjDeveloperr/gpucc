@@ -12,6 +12,7 @@
 #include "gpu_a64_layout.cuh"
 #include "gpu_a64_coff.cuh"
 #include "gpu_a64_export_regions.cuh"
+#include "gpu_a64_exports_elf.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
@@ -5300,7 +5301,7 @@ static __global__ void k_export_empty(const TuEnv* env, const FuncJob* jobs,
 
 // Called only for a single candidate without PCH. Keep the metadata parser's
 // input intact, including d_match (the normal backend can edit that array).
-[[maybe_unused]] static bool gpu_validate_a64_export_regions(const TokenStreamSoA& ts,
+static bool gpu_validate_a64_export_regions(const TokenStreamSoA& ts,
     const TuDesc* d_tus, CompileProfile& prof, uint64_t flags, A64Warnings warnings,
     a64_export::Regions& regions) {
     regions={};
@@ -5347,6 +5348,103 @@ static __global__ void k_export_empty(const TuEnv* env, const FuncJob* jobs,
     return check.passed;
 }
 
+// Large export units can exceed the ordinary section and relocation indices.
+// Count only file-scope asm statements. The count selects a parser, never
+// permits omission of arbitrary C code or unrecognized metadata.
+static __global__ void k_export_count(TokenStreamSoA ts, unsigned* count) {
+    unsigned i=blockIdx.x*blockDim.x+threadIdx.x;
+    bool found=i<ts.total_tokens && ts.d_kind[i]==TK_ASM && ts.d_depth[i]==0;
+    unsigned n=__syncthreads_count(found);
+    if (!threadIdx.x && n) atomicAdd(count,n);
+}
+
+static __global__ void k_export_parse(TokenStreamSoA ts, a64_export::Regions regions,
+                                      a64_exports::Table* table, a64_exports::ParseScratch* scratch) {
+    if (!threadIdx.x) {
+        scratch->gap_first=regions.gap_first;
+        scratch->gap_end=regions.gap_end;
+    }
+    __syncthreads();
+    a64_exports::parse_block(ts,regions.first,*table,*scratch);
+}
+
+static __global__ void k_export_write(const TuDesc* tu, A64LayoutOptions layout,
+                                      const a64_exports::Table* table, a64_exports::Scratch* scratch,
+                                      uint8_t* dst, unsigned cap, unsigned* size) {
+    *size=0;
+    if (!table->nentry || tu->vfs_file_id<0) return;
+    const auto& file=layout.files[tu->vfs_file_id];
+    *size=a64_exports::write(*table,layout.paths+file.path_off,layout.ident,dst,cap,*scratch);
+}
+
+static bool try_large_exports(const TokenStreamSoA& ts, const TuDesc* tus, CompileProfile& prof,
+                              CompiledObjResult& out, uint64_t flags, A64LayoutOptions layout,
+                              A64Warnings warnings) {
+    // Reserve this specialization for the ABI it can fully represent.
+    if (ts.total_tokens<5*MAX_CUSTOM_SECS_TU || !(flags&CF_AARCH64) || !(flags&CF_A64_PAC_RET) ||
+        (flags&(CF_A64_COFF|CF_A64_DWARF4|CF_A64_GNU)) || layout.kind>1 ||
+        !layout.addrsig || !layout.files || !layout.paths) return false;
+    DevBuf counter;
+    auto* result=counter.ensure<unsigned>(1);
+    CUDA_CHECK(cudaMemsetAsync(result,0,sizeof(unsigned)));
+    k_export_count<<<(ts.total_tokens+255)/256,256>>>(ts,result);
+    unsigned count;
+    CUDA_CHECK(cudaMemcpy(&count,result,sizeof(count),cudaMemcpyDeviceToHost));
+    counter.release();
+    if (count<MAX_CUSTOM_SECS_TU) return false;
+
+    a64_export::Regions regions{};
+    if (!gpu_validate_a64_export_regions(ts,tus,prof,flags,warnings,regions)) {
+        fprintf(stderr,"gpucc: AArch64: unsupported declarations in large file-scope assembly unit\n");
+        out.failed=true;
+        return true;
+    }
+    auto& pool=g_arch_d_pool;
+    pool.init_events();
+    constexpr unsigned capacity=32u<<20;
+    auto* scratch=pool.cub_tmp.ensure<a64_exports::ParseScratch>(1);
+    auto* table=pool.elf_out.ensure<a64_exports::Table>(1);
+    auto* writer=pool.elf_layout.ensure<a64_exports::Scratch>(1);
+    auto* bytes=pool.elf_buf.ensure<uint8_t>(capacity);
+    auto* size=pool.elf_szs.ensure<unsigned>(1);
+    CUDA_CHECK(cudaEventRecord(pool.ev0));
+    CUDA_CHECK(cudaMemsetAsync(scratch,0,sizeof(*scratch)));
+    k_export_parse<<<1,128>>>(ts,regions,table,scratch);
+    CUDA_CHECK(cudaGetLastError());
+    a64_exports::Table summary{};
+    CUDA_CHECK(cudaMemcpy(&summary,table,sizeof(summary),cudaMemcpyDeviceToHost));
+    if (!summary.nentry || summary.nentry>a64_exports::Scratch::export_limit) {
+        fprintf(stderr,"gpucc: AArch64: malformed or oversized export and module metadata\n");
+        out.failed=true;
+        return true;
+    }
+    if (getenv("GPUCC_TRACE"))
+        fprintf(stderr,"[TRACE] AArch64 exports=%u metadata=%u\n",summary.nentry,summary.ninfo);
+    k_export_write<<<1,1>>>(tus,layout,table,writer,bytes,capacity,size);
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(pool.ev1));
+    unsigned n;
+    CUDA_CHECK(cudaMemcpy(&n,size,sizeof(n),cudaMemcpyDeviceToHost));
+    float elapsed=0;
+    CUDA_CHECK(cudaEventElapsedTime(&elapsed,pool.ev0,pool.ev1));
+    prof.gpu_elf_build_ms=elapsed;
+    if (!n || n>capacity) {
+        fprintf(stderr,"gpucc: AArch64: invalid export symbols or ELF capacity exceeded\n");
+        out.failed=true;
+        return true;
+    }
+    auto start=std::chrono::high_resolution_clock::now();
+    out.elf_buf.resize(n);
+    CUDA_CHECK(cudaMemcpy(out.elf_buf.data(),bytes,n,cudaMemcpyDeviceToHost));
+    prof.d2h_ms=std::chrono::duration<double,std::milli>(std::chrono::high_resolution_clock::now()-start).count();
+    out.total_bytes=n;
+    out.tu_off={0};
+    out.tu_size={n};
+    out.tu_text_size={0};
+    prof.total_code_bytes=0;
+    return true;
+}
+
 void gpu_run_backend_arch_d(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -5357,6 +5455,8 @@ void gpu_run_backend_arch_d(
     const int8_t* d_tu_pch_id, A64LayoutOptions layout, A64Warnings warnings,
     const std::vector<uint64_t>& suppressed)
 {
+    if (num_tus==1 && !pch && !d_tu_pch_id &&
+        try_large_exports(ts,d_tus,prof,out,compile_flags,layout,warnings)) return;
     run_arch_d_pipeline(ts,d_tus,num_tus,prof,out,compile_flags,pch,d_tu_pch_id,
                         layout,warnings,suppressed,nullptr);
 }
