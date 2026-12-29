@@ -99,6 +99,9 @@ struct Writer {
     Symbol sym[max_sym];
     unsigned old_sec[max_sec], new_sec[max_sec], new_sym[max_sym];
     bool needed[max_sym], significant[max_sym];
+    static_assert(max_sec <= 65536 && max_sym <= 65536);
+    uint16_t first_local[max_sec], first_global[max_sec], next_sym[max_sym];
+    uint16_t first_rela[max_sec], next_rela[max_sec];
     unsigned nsec, nsym;
     Names names;
     char file[256];
@@ -162,6 +165,25 @@ struct Writer {
             if (!a && s.type_id < env.num_types) a = env.types[s.type_id].align;
             if (a > align[s.section]) align[s.section] = a;
         }
+        // Build stable per-section chains once. With -ffunction-sections
+        // and -fdata-sections, rescanning all symbols and relocations for
+        // each section made this pass quadratic even for small functions.
+        const unsigned first_nonlocal = in[table].sh_info;
+        if (!first_nonlocal || first_nonlocal > ns) return 0;
+        for (unsigned j=ns; j-- > 1;) {
+            unsigned i = syms[j].st_shndx;
+            if (!i || i>=h.e_shnum || syms[j].st_info==3) continue;
+            auto& head = j < first_nonlocal ? first_local[i] : first_global[i];
+            next_sym[j] = head;
+            head = j;
+        }
+        for (unsigned j=h.e_shnum; j-- > 1;) {
+            if (in[j].sh_type!=4 || !in[j].sh_size) continue;
+            unsigned i = in[j].sh_info;
+            if (!i || i>=h.e_shnum) return 0;
+            next_rela[j] = first_rela[i];
+            first_rela[i] = j;
+        }
         auto append = [&](unsigned i) {
             Section x = in[i];
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
@@ -169,8 +191,7 @@ struct Writer {
                 !(env.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)) && x.sh_addralign < 32)
                 x.sh_addralign = 32;
             unsigned id = section(strings + x.sh_name, x, i);
-            for (unsigned j = 1; j < h.e_shnum; ++j) {
-                if (in[j].sh_type != 4 || in[j].sh_info != i || !in[j].sh_size) continue;
+            for (unsigned j = first_rela[i]; j; j = next_rela[j]) {
                 unsigned ri = section(strings + in[j].sh_name, in[j], j);
                 sec[ri].sh_info = id;
                 const Rela* r = (const Rela*)(src + in[j].sh_offset);
@@ -246,9 +267,8 @@ struct Writer {
             if (!llvm || (section_sym && needed[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
             bool mapped = false;
-            for (unsigned j = 1; j < in[table].sh_info; ++j) {
+            for (unsigned j = first_local[old]; j; j = next_sym[j]) {
                 Symbol s = syms[j];
-                if (s.st_shndx != old || s.st_info == 3) continue;
                 s.st_shndx = i;
                 if (named(old, ".export_symbol")) {
                     s.st_info = 0;
@@ -282,9 +302,8 @@ struct Writer {
         if (!llvm) {
             for (unsigned i = 1; i < comment; ++i) {
                 if (!(sec[i].sh_flags & 4)) continue;
-                for (unsigned j = in[table].sh_info; j < ns; ++j) {
+                for (unsigned j = first_global[old_sec[i]]; j; j = next_sym[j]) {
                     Symbol s = syms[j];
-                    if (s.st_shndx != old_sec[i]) continue;
                     s.st_shndx = i;
                     symbol(str + s.st_name, s, j);
                 }
