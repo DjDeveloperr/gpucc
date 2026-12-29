@@ -32,3 +32,19 @@ big transform(long a, big b, long c) {
     return b;
 }
 big use_expand(long a, big p, long b) { return expand(a, p, b); }
+
+typedef struct { long tag; const void *link; } record;
+typedef struct { record info; unsigned char indices[16]; } selection;
+extern selection adjust(selection, int);
+selection change_selection(selection a, int index) {
+    a.indices[index] += 3;
+    a.info.tag -= 1;
+    return a;
+}
+selection forward_selection(selection a, int index) {
+    return adjust(a, index);
+}
+long spilled_selection(long a, long b, long c, long d, long e, long f, long g, long h,
+                       selection s, int index) {
+    return a + h + s.info.tag + s.indices[index];
+}

@@ -503,7 +503,12 @@ static __global__ void k_a64_source_uses(const FuncJob* raw, const TuEnv* envs,
         if (ts.d_kind[i]!=TK_IDENT) continue;
         unsigned prev = ts.d_kind[i-1];
         if (prev==TK_DOT || prev==TK_ARROW) continue;
-        if (ts.d_kind[i+1]!=TK_LPAREN && prev!=TK_AMP) continue;
+        unsigned next=ts.d_kind[i+1];
+        // A bare function designator decays to a pointer when passed
+        // as an argument. This is common in callback registration.
+        bool argument=(prev==TK_LPAREN || prev==TK_COMMA) &&
+                      (next==TK_RPAREN || next==TK_COMMA);
+        if (next!=TK_LPAREN && prev!=TK_AMP && !argument) continue;
         int sid = tu_find_sym_ro(env,ts.d_src,env.sym_hash,ts.d_val[i],
                                  ts.d_src+ts.d_off[i],ts.d_len[i]);
         if (sid>=0 && (unsigned)sid!=job.sym_id && env.syms[sid].kind==SYM_FUNC)

@@ -291,6 +291,9 @@ reject unused-function 'static int gone(void) { return 1; } struct ops { int (*g
 cat >"$tmp/header.c" <<'SRC'
 static int read_value(int v) { return v + 1; }
 static int callback(int v) { return v * 2; }
+static int handler(int v) { return v - 1; }
+extern int register_handler(int, int (*)(int), int);
+static inline int subscribe(int x) { return register_handler(x, handler, 1); }
 static inline int wrapper(int x) { return read_value(x); }
 static inline int (*get_callback(void))(int) { return &callback; }
 int exported(void) { return 4; }

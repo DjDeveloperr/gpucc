@@ -72,7 +72,7 @@ The following options can also report warnings and continue compilation.
 | `-Wwrite-strings` | Direct literal initialization of a writable byte pointer in a local declaration. Full const-qualified string typing is unsupported. |
 | `-Wold-style-definition` | A definition uses an empty parameter list. K&R identifier lists are outside this check. |
 | `-Wmisleading-indentation` | Two simple statements at the same indentation follow an unbraced control statement. Checks preprocessed lines with eight-column tab stops. |
-| `-Wunused-function` | Unused static functions, excluding inline and retained definitions. Direct calls and explicit address uses in discarded inline bodies also count. |
+| `-Wunused-function` | Unused static functions, excluding inline and retained definitions. Direct calls, explicit address uses and bare callback arguments in discarded inline bodies also count. |
 | `-Wunused-variable` | Unreferenced simple scalar locals on the primitive declaration path. |
 | `-Wunused-but-set-variable` | The only later uses of a simple scalar local are direct assignments. |
 | `-Wunused-parameter` | A named parameter of a function without attributes has no use in its body. |

@@ -20,7 +20,26 @@ typedef struct { long x, y, z; } big;
 big transform(long, big, long), use_expand(long, big, long);
 big expand(long a, big b, long c) { return (big){b.y - c, b.z + a, b.x - 3}; }
 
+typedef struct { long tag; const void *link; } record;
+typedef struct { record info; unsigned char indices[16]; } selection;
+selection change_selection(selection, int), forward_selection(selection, int);
+long spilled_selection(long, long, long, long, long, long, long, long, selection, int);
+selection adjust(selection a, int index) {
+    a.info.tag += 5;
+    a.indices[index] ^= 0x80;
+    return a;
+}
+
 int main(void) {
+    int marker;
+    selection sel = {{23, &marker}, {0}};
+    sel.indices[15] = 255;
+    selection changed = change_selection(sel, 15);
+    assert(changed.info.tag == 22 && changed.info.link == &marker && changed.indices[15] == 2);
+    changed = forward_selection(sel, 15);
+    assert(changed.info.tag == 28 && changed.info.link == &marker && changed.indices[15] == 127);
+    assert(spilled_selection(1,2,3,4,5,6,7,8,sel,15) == 287);
+    assert(sel.info.tag == 23 && sel.indices[15] == 255);
     big orig = {12, 21, 35};
     big r = transform(5, orig, 7);
     assert(r.x == 17 && r.y == 21 && r.z == 28);

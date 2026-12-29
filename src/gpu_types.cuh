@@ -482,6 +482,14 @@ __device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
         const FieldRec& f = env.fields[t.members_start+i];
         const TypeRec& m = env.types[f.type_id];
         if (m.kind == TY_PTR || (ty_is_int(m) && f.name_len)) return true;
+        // A nonempty array of integer or pointer elements likewise
+        // excludes homogeneous floating-point and vector aggregates.
+        // Flexible and zero-length members provide no such evidence.
+        if (m.kind==TY_ARRAY && f.name_len && m.array_len && m.size &&
+            m.base<env.num_types) {
+            const TypeRec& elem=env.types[m.base];
+            if (elem.kind==TY_PTR || ty_is_int(elem)) return true;
+        }
     }
     return false;
 }
