@@ -112,7 +112,7 @@ class ParityTest(TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 select([dict(rows[0], **change), *rows[1:]])
 
-        for suite in ('crc', 'zlib'):
+        for suite in ('crc', 'zlib', 'lzo', 'lz4'):
             files = linux_math.SUITES[suite]
             subset = [dict(r, output=path) for r, path in zip(rows[1:], files)]
             other = dict(rows[0], status='unsupported-language')

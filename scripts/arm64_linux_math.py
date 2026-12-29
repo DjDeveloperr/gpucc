@@ -14,6 +14,8 @@ MEMBERS = ('div64', 'gcd', 'lcm', 'int_log', 'int_pow', 'int_sqrt', 'reciprocal_
 SUITES = {
     'math': [f'lib/math/{m}.o' for m in MEMBERS],
     'crc': [f'lib/crc/{m}.o' for m in ('crc7', 'crc8', 'crc16', 'crc-itu-t')],
+    'lzo': [f'lib/lzo/{m}.o' for m in ('lzo1x_compress', 'lzo1x_compress_safe', 'lzo1x_decompress_safe')],
+    'lz4': ['lib/lz4/lz4_compress.o', 'lib/lz4/lz4_decompress.o'],
     'zlib': ['lib/zlib_inflate/inffast.o', 'lib/zlib_inflate/inflate.o', 'lib/zlib_inflate/inftrees.o',
              'lib/zlib_deflate/deflate.o', 'lib/zlib_deflate/deftree.o'],
 }
@@ -62,9 +64,11 @@ def run(refs, candidates, work, suite='math'):
     renamed = work/'renamed.o'
     subprocess.run(['aarch64-linux-gnu-objcopy', '--redefine-syms', mapping, plain, renamed], check=True)
     image = work/f'{suite}.elf'
+    harness = ([f'-DTEST_{suite.upper()}', sources/'linux-block.c'] if suite in ('lzo', 'lz4')
+               else [sources/f'linux-{suite}.c'])
     subprocess.run(['aarch64-linux-gnu-gcc', '-ffreestanding', '-mgeneral-regs-only',
                     '-fno-stack-protector', '-O2', '-nostdlib', '-static', '-Wl,-Ttext=0x40080000',
-                    '-Wl,--build-id=none', sources/'linux-math-start.S', sources/f'linux-{suite}.c',
+                    '-Wl,--build-id=none', sources/'linux-math-start.S', *harness,
                     renamed, *candidates, '-lgcc', '-o', image], check=True)
     result = subprocess.run(['qemu-system-aarch64', '-machine', 'virt', '-cpu', 'max',
                              '-nographic', '-nodefaults', '-no-reboot', '-semihosting-config',
@@ -75,6 +79,8 @@ def run(refs, candidates, work, suite='math'):
         raise SystemExit(f'EL1 {suite} check failed ({result.returncode}): {output}')
     cases = {'math': '65,536 input pairs across eight objects',
              'crc': '512 CRC8 tables and 16,384 inputs across four checksum functions',
+             'lzo': '168 LZO and LZO-RLE compression and decompression cases',
+             'lz4': '168 LZ4 compression and decompression cases',
              'zlib': '24 compression and decompression cases'}
     print(f'Linux ARM64 {suite} passed for {cases[suite]}')
 

@@ -288,7 +288,7 @@ This check is separate from the ABI tests because results depend on the
 installed compiler and assembler versions. It intentionally fails on a
 single changed byte.
 
-Use the same runner with a broader Linux capture for the CRC and zlib
+Use the same runner with a broader Linux capture for CRC and compression
 checks. Each suite selects its required objects by full kernel output
 path. Other entries in the report can include unsupported languages.
 Missing or duplicate required objects fail the check.
@@ -296,6 +296,8 @@ Missing or duplicate required objects fail the check.
 ```sh
 python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite crc
 python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite zlib
+python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite lzo
+python3 scripts/arm64_linux_math.py /tmp/lib-inputs /tmp/lib.jsonl /tmp/lib-objects --suite lz4
 ```
 
 The CRC suite covers crc7, crc8, crc16 and crc-itu-t, including all
@@ -304,3 +306,11 @@ deftree, inffast, inflate and inftrees. It compares compressed bytes,
 lengths, checksums and decoded data across six input sizes and four
 compression levels. These tests exercise the selected library functions
 in a freestanding harness with its own workspace and memory routines.
+
+The `lzo` and `lz4` suites use the same three paths. Each checks 168
+round trips across 14 input lengths and three data patterns. LZO covers
+the standard and run-length encoders with both bounded and unbounded
+output APIs. LZ4 uses four acceleration settings. The two implementations
+must agree on the compressed length and every encoded byte. Both
+decoders receive exactly the expected output capacity and must restore
+the original data while preserving the byte immediately after the output.
