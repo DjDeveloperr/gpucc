@@ -62,6 +62,7 @@ struct Cursor {
         if (*p=='0' && p+1<end) {
             if (is_digit_ch(p[1])) return false;
             if (p[1]=='x' || p[1]=='X') { p+=2; base=16; }
+            else if (p[1]=='b' || p[1]=='B') { p+=2; base=2; }
         }
         const char* start=p;
         v=0;
@@ -112,7 +113,7 @@ struct Expansion {
     // One bit per nested .ifb/.ifnb. A parent's inactive bit stays set
     // across both arms of each of its nested conditions.
     unsigned nesting, inactive, seen_else;
-    char expanded[512];
+    char expanded[1024];
 
     __device__ unsigned find(Token name) const {
         for (unsigned i=0; i<count; ++i)
@@ -235,7 +236,57 @@ struct Expansion {
     }
 };
 
+// A bounded operator stack keeps nested assembly constants off the
+// device call stack. GAS gives shifts the same precedence as multiply,
+// and groups the bitwise operators above addition.
+struct Expression {
+    static constexpr unsigned limit=64;
+    uint64_t lhs[limit];
+    char op[limit];
+    unsigned depth;
+
+    __device__ static unsigned priority(char c) {
+        if (c=='~' || c=='_') return 7;
+        if (c=='*' || c=='<' || c=='>') return 6;
+        if (c=='&' || c=='|' || c=='^') return 5;
+        if (c=='+' || c=='-') return 4;
+        if (c=='=' || c=='!') return 3;
+        if (c=='A') return 2;
+        if (c=='O') return 1;
+        return 0;
+    }
+    __device__ bool push(char c, uint64_t v) {
+        if (depth==limit) return false;
+        lhs[depth]=v;
+        op[depth++]=c;
+        return true;
+    }
+    __device__ bool reduce(uint64_t& v) {
+        char c=op[--depth];
+        uint64_t l=lhs[depth];
+        switch (c) {
+            case '_': v=0-v; break;
+            case '~': v=~v; break;
+            case '*': v=l*v; break;
+            case '<': if (v>=64) return false; v=l<<v; break;
+            case '>': if (v>=64) return false; v=l>>v; break;
+            case '&': v=l&v; break;
+            case '|': v=l|v; break;
+            case '^': v=l^v; break;
+            case '+': v=l+v; break;
+            case '-': v=l-v; break;
+            case '=': v=0-uint64_t(l==v); break;
+            case '!': v=0-uint64_t(l!=v); break;
+            case 'A': v=l && v; break;
+            case 'O': v=l || v; break;
+            default: return false;
+        }
+        return true;
+    }
+};
+
 struct Plan {
+    Expression expression;
     unsigned code[max_words], count, alignment, nsym, nfix, nrel, nmacro, nalias, line;
     Symbol symbols[max_symbols];
     Fixup fix[max_fixups];
@@ -291,6 +342,7 @@ struct Plan {
         for (unsigned i=0; i<nsym; ++i) {
             auto& s=symbols[i];
             if (s.secondary) s.value+=count*4;
+            if (s.named_label && !s.defined) return false;
             if (s.weak && !s.alias) return false;
             if (s.alias) s.size=symbols[s.alias_of].size;
         }
@@ -360,44 +412,65 @@ struct Parser : Cursor {
         spaces();
         return p<end && (is_digit_ch(*p) || *p=='#' || *p=='(' || *p=='.' || *p=='-' || *p=='~');
     }
-    template<class T>
-    __device__ bool value(T& v) {
-        if (take('(')) {
-            unsigned shift;
-            if (!integer(v) || !take('<') || !take('<') || !integer(shift) ||
-                !take(')') || shift>=8*sizeof(T) || v>(~T(0)>>shift)) return false;
-            v<<=shift;
-            return true;
+    __device__ __noinline__ bool expression(uint64_t& result) {
+        auto& stack=a.expression;
+        stack.depth=0;
+        uint64_t v=0;
+        bool operand=true;
+        for (;;) {
+            spaces();
+            if (operand) {
+                if (p==end) return false;
+                if (take('+')) continue;
+                if (*p=='(' || *p=='~' || *p=='-') {
+                    char c=*p++;
+                    if (!stack.push(c=='-' ? '_' : c,0)) return false;
+                    continue;
+                }
+                if (*p=='.') {
+                    auto* s=a.symbol(token(),false);
+                    if (!s || !s->constant) return false;
+                    v=s->value;
+                } else if (!integer(v)) return false;
+                operand=false;
+                continue;
+            }
+            if (p==end || *p==',' || *p==']') break;
+            char c=*p++;
+            if (c==')') {
+                while (stack.depth && stack.op[stack.depth-1]!='(')
+                    if (!stack.reduce(v)) return false;
+                if (!stack.depth) return false;
+                --stack.depth;
+                continue;
+            }
+            if (c=='<' || c=='>') {
+                if (p==end || *p++!=c) return false;
+            } else if (c=='=' || c=='!') {
+                if (p==end || *p++!='=') return false;
+            } else if ((c=='&' || c=='|') && p<end && *p==c) {
+                ++p;
+                c=c=='&' ? 'A' : 'O';
+            } else if (c!='*' && c!='&' && c!='|' && c!='^' && c!='+' && c!='-') return false;
+            while (stack.depth && stack.priority(stack.op[stack.depth-1])>=stack.priority(c))
+                if (!stack.reduce(v)) return false;
+            if (!stack.push(c,v)) return false;
+            operand=true;
         }
-        if (p<end && *p=='.') {
-            auto* s=a.symbol(token(),false);
-            if (!s || !s->constant) return false;
-            v=s->value;
-            return true;
-        }
-        return integer(v);
+        if (operand) return false;
+        while (stack.depth) if (!stack.reduce(v)) return false;
+        result=v;
+        return true;
     }
     __device__ bool immediate(unsigned& v, bool optional_hash=false) {
-        return (take('#') || optional_hash) && value(v);
+        uint64_t full;
+        if ((!take('#') && !optional_hash) || !expression(full) || full>UINT32_MAX) return false;
+        v=unsigned(full);
+        return true;
     }
     __device__ bool mask_value(uint64_t& v, unsigned width) {
         take('#');
-        bool neg=take('-'), invert=!neg && take('~');
-        // A page mask frequently groups the entire difference.
-        bool wrapped=false;
-        if (!neg && !invert) {
-            Cursor probe=*this;
-            if (probe.take('(') && probe.take('(')) wrapped=take('(');
-        }
-        if (!value(v)) return false;
-        if (neg) v=0-v;
-        if (invert) v=~v;
-        if (take('-')) {
-            uint64_t rhs;
-            if (!integer(rhs)) return false;
-            v-=rhs;
-        }
-        if (wrapped && !take(')')) return false;
+        if (!expression(v)) return false;
         if (width==32) {
             if ((v>>32)!=0 && (v>>32)!=0xffffffffu) return false;
             v=uint32_t(v);
@@ -434,18 +507,10 @@ struct Parser : Cursor {
         return a.emit(op);
     }
     __device__ bool memory_offset(int& offset) {
-        // The '#' is optional. Page-copy loops also use differences of constants.
         take('#');
-        bool negative=take('-');
-        if (!negative) take('+');
-        unsigned value;
-        if (!integer(value) || value>32760) return false;
-        offset=negative ? -int(value) : int(value);
-        bool subtract=take('-');
-        if (subtract || take('+')) {
-            if (!integer(value) || value>32760) return false;
-            offset+=subtract ? -int(value) : int(value);
-        }
+        uint64_t v;
+        if (!expression(v) || (v>32760 && 0-v>32760)) return false;
+        offset=v>32760 ? -int(0-v) : int(v);
         return true;
     }
     __device__ bool memory_index(unsigned bits, unsigned size, Reg index) {
@@ -553,12 +618,6 @@ struct Parser : Cursor {
         if (starts_immediate()) {
             unsigned imm;
             if (n.zero() || (flags ? d.sp : d.zero()) || !immediate(imm,true)) return false;
-            bool subtract=take('-');
-            if (subtract || take('+')) {
-                unsigned rhs;
-                if (!integer(rhs) || (subtract ? rhs>imm : rhs>UINT32_MAX-imm)) return false;
-                imm=subtract ? imm-rhs : imm+rhs;
-            }
             if (take(',')) {
                 unsigned shift;
                 if (!word("lsl") || !immediate(shift,true) || (shift && shift!=12)) return false;
@@ -755,7 +814,30 @@ struct Parser : Cursor {
             if (code) return a.emit(code);
         }
         if (op.is("movz") || op.is("movn") || op.is("movk")) {
-            if (!reg(d) || !take(',') || !immediate(imm,true) || imm>65535) return false;
+            if (!reg(d) || !take(',')) return false;
+            if (take(':')) {
+                Token modifier=token();
+                uint64_t v;
+                if (d.bits!=64 || !take(':') || !expression(v)) return false;
+                unsigned group, base;
+                if (op.is("movz") && modifier.is("abs_g3")) {
+                    group=3;
+                    base=0xd2800000;
+                } else if (op.is("movz") && (modifier.is("abs_g1_s") || modifier.is("abs_g2_s"))) {
+                    group=modifier.is("abs_g1_s") ? 1 : 2;
+                    bool negative=(v>>63)!=0;
+                    if (negative) v=~v;
+                    if (v>>(group*16+15)) return false;
+                    base=negative ? 0x92800000 : 0xd2800000;
+                } else if (op.is("movk")) {
+                    group=modifier.is("abs_g0_nc") ? 0 : modifier.is("abs_g1_nc") ? 1 :
+                          modifier.is("abs_g2_nc") ? 2 : 3;
+                    if (group==3) return false;
+                    base=0xf2800000;
+                } else return false;
+                return a.emit(base|(group<<21)|((unsigned(v>>(16*group))&65535)<<5)|d.id);
+            }
+            if (!immediate(imm,true) || imm>65535) return false;
             unsigned shift=0;
             if (take(',') && (!word("lsl") || !immediate(shift,true) ||
                               shift>=d.bits || shift%16)) return false;
@@ -772,6 +854,7 @@ struct Parser : Cursor {
             if (word("j")) return a.emit(0xd503249f);
             return word("jc") && a.emit(0xd50324df);
         }
+        if (op.is("eret")) return a.emit(0xd69f03e0);
         if (op.is("ret") && done()) return a.emit(0xd65f03c0);
         if (op.is("ret") || op.is("br") || op.is("blr")) {
             unsigned bits=op.is("ret") ? 0xd65f0000 : op.is("br") ? 0xd61f0000 : 0xd63f0000;
@@ -916,9 +999,17 @@ struct Parser : Cursor {
         a.alt_field=0;
         return true;
     }
+    __device__ bool short_operand(unsigned& v) {
+        spaces();
+        if (p==end || *p!='.') return integer(v);
+        auto* s=a.symbol(token(),false);
+        if (!s || !s->constant) return false;
+        v=s->value;
+        return true;
+    }
     __device__ bool shifted_short(unsigned& result) {
         unsigned operand,shift;
-        if (!take('(') || !value(operand) || !literal("<<") || !integer(shift) ||
+        if (!take('(') || !short_operand(operand) || !literal("<<") || !integer(shift) ||
             shift>=16 || operand>(65535u>>shift) || !take(')')) return false;
         result=operand<<shift;
         return true;
@@ -942,7 +1033,7 @@ struct Parser : Cursor {
                 if (!shifted_short(val) || !take('|') || !shifted_short(rhs) || !take(')'))
                     return false;
                 val|=rhs;
-            } else if (!value(val) || val>65535) return false;
+            } else if (!short_operand(val) || val>65535) return false;
             if (!take(')')) return false;
             rec.data|=val<<((field-4)*16);
             return true;
@@ -952,17 +1043,26 @@ struct Parser : Cursor {
         a.except_field=0;
         return true;
     }
+    __device__ Symbol* label_reference() {
+        Token name=token();
+        auto* s=name.numeric() ? numeric_reference(name) : a.symbol(name,false);
+        return s && s->defined && !s->constant ? s : nullptr;
+    }
     __device__ bool difference(unsigned& length) {
         if (!take('(')) return false;
-        auto* last=numeric_reference(token());
-        if (!last || !last->defined || !take('-')) return false;
-        auto* first=numeric_reference(token());
-        if (!first || !first->defined || last->secondary!=first->secondary ||
+        auto* last=label_reference();
+        if (!last || !take('-')) return false;
+        auto* first=label_reference();
+        if (!first || last->secondary!=first->secondary ||
             last->value<first->value || !take(')')) return false;
         length=last->value-first->value;
         return true;
     }
     __device__ bool directive(Token op) {
+        if (op.is(".inst")) {
+            unsigned inst;
+            return immediate(inst,true) && a.emit(inst);
+        }
         if (op.is(".subsection")) {
             if (!a.nalt || a.secondary || !word("1")) return false;
             a.secondary=true;
@@ -976,8 +1076,9 @@ struct Parser : Cursor {
         if (op.is(".org")) {
             // Equal-size checks only. Never ignore a real change of location.
             unsigned left,right;
-            return word(".") && take('-') && difference(left) && take('+') &&
-                   difference(right) && left==right;
+            if (!word(".") || !take('-') || !difference(left) || !take('+')) return false;
+            spaces();
+            return (p<end && *p=='(' ? difference(right) : integer(right)) && left==right;
         }
         if (a.secondary)
             return (op.is(".align") || op.is(".p2align")) && word("2");
@@ -1098,15 +1199,17 @@ struct Parser : Cursor {
             s->constant=s->defined=true;
             return true;
         }
-        auto* s=a.symbol(name,false);
-        if (!s || (!s->global && !s->named_label) || s->weak || s->alias) return false;
+        auto* s=a.symbol(name,op.is(".type") && !name.local());
+        if (!s || s->weak || s->alias || s->constant) return false;
         if (op.is(".type")) {
+            if (!s->global && !name.local()) s->named_label=true;
             take(',');
             if (word("STT_NOTYPE")) return !s->function;
             s->function=word("STT_FUNC") || (take('%') && word("function"));
             return s->function;
         }
-        if (!op.is(".size") || !s->defined || s->sized || !take(',')) return false;
+        if (!op.is(".size") || (!s->global && !s->named_label) ||
+            !s->defined || s->sized || !take(',')) return false;
         s->sized=true;
         if (word(".")) {
             if (!take('-') || !token().is(s->name)) return false;
@@ -1224,11 +1327,10 @@ struct Parser : Cursor {
                 unsigned bit=1u<<frame.nesting++;
                 bool selected;
                 if (control.is(".if")) {
-                    auto* constant=a.symbol(probe.token(),false);
-                    unsigned rhs;
-                    if (!constant || !constant->constant || !probe.literal("==") ||
-                        !probe.integer(rhs) || !probe.done()) return false;
-                    selected=constant->value==rhs;
+                    static_cast<Cursor&>(*this)=probe;
+                    uint64_t v;
+                    if (!expression(v) || !done()) return false;
+                    selected=v!=0;
                 } else selected=probe.done()==control.is(".ifb");
                 if (!selected) frame.inactive|=bit;
                 continue;
@@ -1309,9 +1411,20 @@ struct Parser : Cursor {
     }
     __device__ bool parse(Cursor src, unsigned line=1) {
         if (!a.alignment) a.alignment=4;
+        const char* start=src.p;
         while (src.p<src.end) {
             a.line=line;
+            bool newline=src.p==start || src.p[-1]=='\n';
             static_cast<Cursor&>(*this)=src.next(line);
+            // GAS accepts a full-line '#' comment in preprocessed assembly.
+            spaces();
+            if (newline && end-p>=2 && *p=='#' && (p[1]==' ' || p[1]=='\t')) {
+                if (line==a.line) {
+                    while (src.p<src.end && *src.p!='\n') ++src.p;
+                    if (src.p<src.end) { ++src.p; ++line; }
+                }
+                continue;
+            }
             Token op{};
             if (!statement(op)) return false;
             if (!op.n) continue;

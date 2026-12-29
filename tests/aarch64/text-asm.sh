@@ -328,6 +328,38 @@ printf 'recover 1b, 2b\n%.0s' {1..125} >>max-exceptions.S
 # Both 12-byte record formats use section-relative relocation offsets.
 sed '/^\.global service/i .macro trap pc, fix; .pushsection __ex_table, "a"; .align 2; .long ((\\pc) - .); .long ((\\fix) - .); .short (4); .short (1); .popsection; .endm
      /^\.Ldone:/a 9: ldtr x1, [x2]; trap 9b, 8f; 8:' alternatives.S >combined.S
+cat >expressions.S <<'SRC'
+.macro high dst, val
+    .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
+        movz \dst, :abs_g1_s:\val
+    .else
+        movz \dst, :abs_g2_s:\val
+        movk \dst, :abs_g1_nc:\val
+    .endif
+    movk \dst, :abs_g0_nc:\val
+.endm
+.global vectors
+vectors:
+    high x2, (((~0 << 17) & (~0 >> (64 - 19))) | (1 << 11))
+    high x3, -0x12345678
+    high x4, 0x123456789abc
+    high x5, -0x123456789abc
+    movz x6, :abs_g3:0x8123456789abcdef
+    movk x6, :abs_g2_nc:0x8123456789abcdef
+    .inst (0xd5200000 | ((3 << 19) | (1 << 16) | (4 << 5)) | 5)
+    ldp w5,w6,[x9,#(8 + 8)]
+    stp x3,x4,[x5,#((2 * 8) + (8 * 2))]
+    add x1,x2,#(1 + 2 << 1)
+    mov x0, #0b11011
+    mrs x7, esr_el2
+    msr vbar_el2, x1
+    eret
+    .align 7
+.type vector_end STT_NOTYPE
+vector_end:
+ # Require exactly one aligned block.
+.org . - (vector_end - vectors) + 128
+SRC
 cat >system.S <<'SRC'
     mrs x0, ctr_el0
     mrs x1, MPIDR_EL1
@@ -453,7 +485,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -595,7 +627,12 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in 'msr ctr_el0, x0' 'msr MPIDR_EL1, x2' 'mrs w0, ctr_el0' 'mrs x0, oslar_el1' \
+for stmt in 'movz x1,:abs_g1_s:0x80000000' 'movk x0,:abs_g3:1' 'movz w0,:abs_g1_s:2' \
+            'movz x0,:abs_g2_s:missing' 'movk x0,:abs_g0_nc:3,lsl 16' 'mov x0,0b123' \
+            '.inst 0x100000000' '.inst 1+2 extra' 'add x0,x1,#(4 +)' 'mov x0,#(1 >> 64)' \
+            'mov x1,#(1 < 3)' 'mov x2,#(0 && )' 'mov x2,#((2 << 1)' 'mov x2,#(2 << 1))' \
+            '.type undefined STT_NOTYPE' 'x: nop; y: ret; .org . - (y - x) + 8' \
+            'msr ctr_el0, x0' 'msr MPIDR_EL1, x2' 'mrs w0, ctr_el0' 'mrs x0, oslar_el1' \
             'msr sctlr_el1, sp' 'msr S3_8_C2_C0_3, x0' 'ic iallu, x1' 'dc civac, w1' \
             'tlbi vmalle1, x0' 'dsb nonsense' 'isb ish' 'dmb' 'ubfm w0,w1,32,2' \
             'bfm x0,x1,0,64' 'sbfm w0,x1,0,2' 'cpyp [x0]!, [x1]!, x2!' '.arch_extension mops; cpyp [x0], [x1]!, x2!' \
@@ -611,7 +648,7 @@ for stmt in 'msr ctr_el0, x0' 'msr MPIDR_EL1, x2' 'mrs w0, ctr_el0' 'mrs x0, osl
             '.macro bad; .ifb; ret; .endm; bad' '.macro bad; .endif; .endm; bad' \
             '.macro bad; .ifb; .else; .else; .endif; .endm; bad' \
             '.macro bad; .ifnb yes; invalid; .endif; .endm; bad' \
-            '.macro bad; .ifnb; .if 1; .endif; .endif; .endm; bad' \
+            '.macro bad; .ifnb; .if undefined; .endif; .endif; .endm; bad' \
             'neg w0,w1,lsl 32' 'cmp x1,1-2' 'add x0,x0,4294967295+2' \
             'smc #65536' 'svc -1' 'hvc #4 extra' 'bne .Lmissing' 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
             'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4097' 'add x0,x1,#1,lsl 13' 'sub x0,x1,#16777216' \
@@ -650,10 +687,12 @@ for stmt in 'and x1,x2,#0' 'tst w1,#-1' 'orr x0,x1,#0xffffffffffffffff' \
     printf '.text\nnop\n%s\n' "$stmt" >bad.S
     reject
 done
+printf 'mov x0,#%s1%s\n' "$(printf '(%.0s' {1..65})" "$(printf ')%.0s' {1..65})" >bad.S
+reject
 printf '.macro m%s; nop; .endm\n' {1..129} >bad.S
 echo ret >>bad.S
 reject
-printf '.macro f arg; \\arg; .endm\nnop\nf "%510snop"\n' '' >bad.S
+printf '.macro f arg; \\arg; .endm\nnop\nf "%1022snop"\n' '' >bad.S
 reject
 printf 'nop\n%.0s' {1..4097} >bad.S
 reject

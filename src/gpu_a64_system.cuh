@@ -130,6 +130,13 @@ struct A64SysReg {
         if (reg("par_el1")) return 0xc3a0;
         if (reg("mdscr_el1")) return 0x8012;
         if (reg("osdlr_el1")) return 0x809c;
+        if (reg("vbar_el2")) return 0xe600;
+        if (reg("sctlr_el2")) return 0xe080;
+        if (reg("spsr_el2")) return 0xe200;
+        if (reg("esr_el2")) return 0xe290;
+        if (reg("elr_el2")) return 0xe201;
+        if (reg("mdcr_el2")) return 0xe089;
+        if (reg("sp_el1")) return 0xe208;
         if (reg("hcr_el2")) return 0xe088;
         if (reg("vtcr_el2")) return 0xe10a;
         if (reg("vttbr_el2")) return 0xe108;
