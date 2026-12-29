@@ -80,7 +80,8 @@ enum IrOpcode : uint8_t {
     IR_A64_FALLTHROUGH,
     IR_A64_COUNT, // whole-function bit count: r1 width, r2 trailing, aux input width
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
-    IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    IR_A64_DIGIT_LOOP // r1 accumulator shift, r2 bit stride, aux first input entering loop
 };
 
 struct alignas(16) IrOp {
@@ -367,6 +368,8 @@ struct X64IrRec {
 // ============================================================
 // Kernel D2: GPU Peephole Optimizer + Compare-Branch Fusion + Hot-Local Register Allocation!
 // ============================================================
+constexpr uint32_t FJ_EARLY_REGALLOC = 1u << 11;
+
 struct IrFuncMeta {
     uint32_t ir_off;
     uint32_t ir_len;
@@ -998,6 +1001,7 @@ __global__ void k_arch_d_opt_regalloc(
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
         if (slot >= num_jobs) break;
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
+        if (d_jobs[jid].func_flags & FJ_EARLY_REGALLOC) continue;
         opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr);
     }
 }

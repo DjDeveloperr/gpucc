@@ -5,7 +5,7 @@
 // Value IDs describe the low 32 bits. Track zero-extension separately:
 // a 64-bit right shift can see the high half, even for a 32-bit result.
 struct A64Leaf {
-    uint32_t code[16];
+    uint32_t code[20];
     unsigned count;
 
     __device__ void emit(A64Emitter& a) const {
@@ -17,6 +17,32 @@ struct A64Leaf {
         else if (~value <= 65535) code[count++] = 0x12800000 | (~value)<<5 | reg;
         else return false;
         return true;
+    }
+
+    // For x>0, (63-clz(x)) & ~1 == 62-(clz(x) & 62). Form the
+    // initial bit with a right shift. Use the same unsigned comparison
+    // for both conditional updates, shifting the next bit in parallel.
+    __device__ void digit_loop(const IrOp& op) {
+        constexpr unsigned x=0, y=8, m=9, trial=10, increment=11, zr=31;
+        code[count++]=0xf100001f | op.aux<<10 | x<<5; // cmp x,limit
+        code[count++]=0x54000002 | 2u<<5; // b.hs past ret
+        code[count++]=0xd65f03c0;
+        code[count++]=0xdac01000 | x<<5 | y; // clz
+        code[count++]=0xd2800000 | 3u<<21 | (1u<<14)<<5 | m; // movz m,#0x4000,lsl #48
+        code[count++]=0x92400000 | 63u<<16 | 4u<<10 | y<<5 | y; // and y,y,#62
+        code[count++]=0x9ac02400 | y<<16 | m<<5 | m; // lsrv
+        code[count++]=0xaa000000 | zr<<16 | zr<<5 | y;
+        unsigned head=count;
+        code[count++]=0x8b000000 | m<<16 | y<<5 | trial;
+        code[count++]=0xeb00001f | trial<<16 | x<<5;
+        code[count++]=0x9a800000 | m<<16 | 3u<<12 | zr<<5 | increment; // csel lo
+        code[count++]=0xd340fc00 | op.r2<<16 | m<<5 | m;
+        code[count++]=0x9a800000 | trial<<16 | 3u<<12 | zr<<5 | trial;
+        code[count++]=0x8b400000 | y<<16 | op.r1<<10 | increment<<5 | y;
+        code[count++]=0xcb000000 | trial<<16 | x<<5 | x;
+        unsigned back=(head-count) & 0x7ffff;
+        code[count++]=0xb5000000 | back<<5 | m; // cbnz
+        code[count++]=0xaa000000 | y<<16 | zr<<5 | x;
     }
 
     enum Kind : uint8_t { Unknown, Input, Constant, Mask, Mul, Left, Right, Add, Sub, Or };
@@ -103,6 +129,10 @@ struct A64Leaf {
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                        const IrOp* ops, unsigned n) {
+        if (n==1 && ops[0].op==IR_A64_DIGIT_LOOP) {
+            digit_loop(ops[0]);
+            return true;
+        }
         if (n==1 && ops[0].op==IR_A64_COUNT) {
             unsigned base=ops[0].r1==64 ? 0xdac00000 : 0x5ac00000;
             unsigned src=0;

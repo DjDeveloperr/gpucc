@@ -115,9 +115,14 @@ __device__ __noinline__ Value evaluate(const IrOp* ops, unsigned n, unsigned bit
     return {};
 }
 
+} // namespace a64_count
+
+#include "gpu_a64_digit.cuh"
+
+namespace a64_count {
 // A warp owns one translation unit. Each round reads only summaries
 // published by earlier rounds. Cap propagation at two levels of calls.
-static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, const FuncJob* jobs,
+static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* jobs,
                                 IrOp* ir, IrFuncMeta* meta, TokenStreamSoA ts) {
     __shared__ Summary known[64];
     const TuDesc& tu=tus[blockIdx.x];
@@ -181,6 +186,54 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, const Func
         }
         __syncwarp();
         if (count==available) break;
+    }
+    if (!count) return;
+    // The loop matcher needs fused comparisons and promoted locals, but
+    // must remove calls before reachability. Run the normal allocator once
+    // for callers of a known helper, even if the loop later fails to match.
+    __shared__ OptWarpSmem scratch;
+    for (unsigned base=0; base<tu.func_count; base+=32) {
+        unsigned j=tu.func_start+base+lane;
+        bool candidate=false;
+        if (base+lane<tu.func_count) {
+            const FuncJob& job=jobs[j];
+            const IrFuncMeta& fm=meta[j];
+            const TypeRec& ft=env.types[job.type_id];
+            if (!job.error_code && !(job.func_flags & (256u|512u|1024u)) &&
+                fm.ir_len>=20 && fm.ir_len<=128 && job.body_end<ts.total_tokens &&
+                job.body_end>job.body_start+1 && ft.members_count==1 && !ft.is_variadic &&
+                env.types[ft.base].kind==TY_U64 &&
+                env.types[env.params[ft.members_start].type_id].kind==TY_U64) {
+                for (unsigned i=0; i<fm.ir_len; ++i) {
+                    const IrOp& op=ir[fm.ir_off+i];
+                    if (op.op!=IR_CALL_SYM) continue;
+                    for (unsigned h=0; h<count; ++h)
+                        candidate |= known[h].sym==op.imm;
+                }
+            }
+        }
+        unsigned mask=__ballot_sync(0xffffffffu,candidate);
+        while (mask) {
+            unsigned id=tu.func_start+base+__ffs(mask)-1;
+            opt_regalloc_warp(id,lane,scratch,jobs,envs,ts.d_src,ir,meta);
+            __syncwarp();
+            mask &= mask-1;
+        }
+        if (!candidate) continue;
+        FuncJob& job=jobs[j];
+        job.func_flags |= FJ_EARLY_REGALLOC;
+        IrFuncMeta& fm=meta[j];
+        IrOp* ops=ir+fm.ir_off;
+        a64_digit::Loop loop{ops,fm.ir_len};
+        if (!loop.match(known,count)) continue;
+        unsigned start=job.body_start;
+        while (start && ts.d_kind[start-1]!=TK_SEMI && ts.d_kind[start-1]!=TK_RBRACE) --start;
+        bool safe=true;
+        for (unsigned t=start; t<job.body_end; ++t)
+            if (ts.d_kind[t]==TK_VOLATILE || ts.d_kind[t]==TK_ASM) safe=false;
+        if (!safe) continue;
+        ops[0]={IR_A64_DIGIT_LOOP,(uint8_t)loop.digit_shift,(uint8_t)loop.step,0,loop.limit,0};
+        fm.ir_len=1;
     }
 }
 } // namespace a64_count
