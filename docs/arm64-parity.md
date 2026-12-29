@@ -28,6 +28,14 @@ above an optional `--max-bytes` limit all prevent success. No reference object
 is used to populate a candidate path. Check that the process exited successfully
 before treating the report as complete. A GPU failure aborts the run.
 
+New captures record the original C file hash alongside the preprocessed
+input hash. Source mode checks the original file against this value before
+compilation and after each successful repeat. Older captures lack this
+initial check. Keep included headers and generated inputs fixed throughout.
+The checker records the gpucc executable hash in `driver_sha256` and
+verifies it again at the end. With `--socket` this identifies the client.
+Start a fresh daemon from the same executable for each compiler revision.
+
 A compilation database can contain unbuilt targets and omit other build steps.
 Check the selected build graph separately, especially for host utilities,
 assembly, Rust, generated shaders and modules. Verify the reference build's

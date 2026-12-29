@@ -320,6 +320,7 @@ def capture_one(item, root, versions, base=None, verify=False, probe_seed=False)
     if not name.endswith('.c'):
         return dict(row, status='unsupported-language')
     try:
+        row['captured_source_sha256'] = digest((cwd / name).read_bytes())
         if base:
             args, _, _ = relative_inputs(args, cwd, name, base)
             row['ccache_base_dir'] = str(base)
@@ -340,6 +341,8 @@ def capture_one(item, root, versions, base=None, verify=False, probe_seed=False)
                     msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
                     row[key] = dict(status='failed', error=msg[:1024])
         pp = subprocess.run(preprocess_args(args), cwd=cwd, capture_output=True, check=True)
+        if digest((cwd / name).read_bytes()) != row['captured_source_sha256']:
+            raise ValueError('source changed during capture')
     except (ValueError, StopIteration, OSError, subprocess.CalledProcessError) as error:
         msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
         return dict(row, status='preprocessing-failed', error=msg[:1024])
@@ -508,7 +511,10 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
             flags = flags + source_flags(args) + maps
         except ValueError as error:
             return dict(row, status='unsupported-command', error=str(error))
-        row = dict(row, source_sha256=digest((cwd / source).read_bytes()),
+        source_hash = digest((cwd / source).read_bytes())
+        if row.get('captured_source_sha256', source_hash) != source_hash:
+            return dict(row, status='capture-changed')
+        row = dict(row, source_sha256=source_hash,
                    diagnostics=[a for a in flags if is_diagnostic(a)],
                    unreplayed_flags=unreplayed_flags(args),
                    unreplayed_errors=unreplayed_errors(args),
@@ -527,6 +533,8 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
                 raise RuntimeError(f"GPU failure on {source}: {log[-1024:]}")
             return dict(row, status='rejected' if first is None else 'unstable',
                         exit=result.returncode, error=log[:1024])
+        if entry is not None and digest((cwd / source).read_bytes()) != source_hash:
+            return dict(row, status='capture-changed')
         if i == 0 and result.stderr:
             warnings = [line for line in plain_diagnostics(result.stderr).splitlines()
                         if line.startswith('gpucc: AArch64: warning:')]
@@ -559,7 +567,9 @@ def check(options):
     counts = Counter()
     omitted = Counter()
     controls = Counter()
-    compiler = [str(options.gpucc.resolve())]
+    driver = options.gpucc.resolve()
+    driver_hash = digest(driver.read_bytes())
+    compiler = [str(driver)]
     if options.socket:
         if not options.socket.is_socket():
             raise ValueError('expected an existing daemon socket')
@@ -593,12 +603,16 @@ def check(options):
                         row = dict(row, elf_layout=layout, elf_ident=ident)
                     row = compare_one(row, root, invocation, Path(tmp), options.repeat,
                                       db[row['id']] if db is not None else None, objects)
+            row['driver_sha256'] = driver_hash
+            row['daemon'] = bool(options.socket)
             print(json.dumps(row), file=out, flush=True)
             counts[row['compiler'], row['status']] += 1
             if 'reference_control' in row:
                 controls[row['compiler'], row['reference_control']['status']] += 1
             for key in ('unreplayed_flags', 'unreplayed_errors', 'unreplayed_warnings'):
                 omitted.update((row['compiler'], flag) for flag in set(row.get(key, [])))
+    if digest(driver.read_bytes()) != driver_hash:
+        raise RuntimeError('gpucc driver changed during comparison')
     for (compiler, flag), count in sorted(omitted.items()):
         print(compiler, 'unreplayed', flag, count)
     for (compiler, status), count in sorted(counts.items()):

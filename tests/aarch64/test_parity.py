@@ -69,6 +69,7 @@ class ParityTest(TestCase):
         (root / 'count').write_text('1')
         self.options = SimpleNamespace(root=root, report=root / 'results.jsonl',
                                        gpucc=root / 'gpucc', socket=None, repeat=2, max_bytes=None)
+        self.options.gpucc.write_bytes(b'test compiler')
 
     def run_gate(self, expected, *outputs):
         queue = iter(outputs)
@@ -164,6 +165,17 @@ class ParityTest(TestCase):
 
     def test_exact(self):
         self.run_gate('exact', self.ref, self.ref)
+        row = json.loads(self.options.report.read_text())
+        self.assertEqual(row['driver_sha256'], parity.digest(b'test compiler'))
+        self.assertFalse(row['daemon'])
+
+    def test_changed_driver(self):
+        def replace_driver(row, *args):
+            self.options.gpucc.write_bytes(b'new compiler')
+            return dict(row, status='exact')
+        with mock.patch.object(parity, 'compare_one', side_effect=replace_driver):
+            with self.assertRaisesRegex(RuntimeError, 'driver changed'):
+                parity.check(self.options)
 
     def test_elf_profile(self):
         self.assertEqual(parity.elf_profile({'version': 'clang version 23.1.5'}),
@@ -305,6 +317,43 @@ class ParityTest(TestCase):
             self.assertEqual(parity.check(self.options), 1)
             run.assert_not_called()
 
+    def test_capture_records_original_source(self):
+        driver = 'clang'
+        (self.root / 'test.c').write_bytes(self.source)
+        (self.root / 'test.o').write_bytes(self.ref)
+        entry = dict(directory=str(self.root), file='test.c',
+                     arguments=[driver, '-c', 'test.c', '-o', 'test.o'])
+        db = self.root / 'db.json'
+        db.write_text(json.dumps([entry]))
+        dest = self.root / 'inputs'
+        with mock.patch.object(subprocess, 'check_output', return_value='clang version test'), \
+                mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'pp')):
+            parity.capture(SimpleNamespace(root=dest, jobs=1, database=db,
+                                           ccache_base_dir=None, verify_reference=False))
+        row = json.loads((dest / 'manifest.jsonl').read_text())
+        self.assertEqual(row['status'], 'ready')
+        self.assertEqual(row['captured_source_sha256'], parity.digest(self.source))
+        self.assertEqual(row['input_sha256'], parity.digest(b'pp'))
+        self.assertNotIn('driver_sha256', row)
+
+    def test_source_change_before_or_during_check(self):
+        path = self.root / 'test.c'
+        path.write_bytes(self.source)
+        args = ['clang', '-c', 'test.c', '-o', 'test.o']
+        entry = dict(directory=str(self.root), file='test.c', arguments=args)
+        row = dict(json.loads((self.root / 'manifest.jsonl').read_text()), file='test.c',
+                   command_sha256=parity.digest(json.dumps(args).encode()),
+                   captured_source_sha256=parity.digest(self.source))
+        def compile_then_change(cmd, **kwargs):
+            path.write_bytes(b'int other;')
+            Path(cmd[-1]).write_bytes(self.ref)
+            return subprocess.CompletedProcess(cmd, 0, b'', b'')
+        with mock.patch.object(subprocess, 'run', side_effect=compile_then_change) as run:
+            for _ in range(2):
+                result = parity.compare_one(row, self.root, ['gpucc'], self.root, 2, entry)
+                self.assertEqual(result['status'], 'capture-changed')
+            run.assert_called_once()
+
     def test_source_diagnostics(self):
         options = ['-Werror=vla', '-Wno-error=vla', '-Werror=date-time',
                    '-Werror=implicit-function-declaration', '-Werror=return-type',
@@ -429,12 +478,14 @@ class ParityTest(TestCase):
         args = [driver, '-flto=6', '-ffat-lto-objects', '-c', 'lto.c', '-o', 'lto.o']
         entry = dict(directory=str(self.root), file='lto.c', arguments=args)
         (self.root / 'lto.o').write_bytes(self.ref)
+        (self.root / 'lto.c').write_bytes(self.source)
         controls = [dict(status='unstable'), dict(status='different')]
         with mock.patch.object(parity, 'reference_control', side_effect=controls) as probe, \
                 mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'input')) as pp:
             row = parity.capture_one((5, entry), self.root, {driver: 'gcc'}, probe_seed=True)
         self.assertEqual(probe.call_args_list[0].args[0], args)
         self.assertEqual(probe.call_args_list[1].args[0], args + ['-frandom-seed=' + row['probe_seed']])
+        self.assertEqual(row['captured_source_sha256'], parity.digest(self.source))
         self.assertEqual(row['reference_control'], controls[0])
         self.assertEqual(row['seeded_control'], controls[1])
         self.assertEqual(row['flags'], args[1:3])
