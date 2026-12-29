@@ -2,7 +2,7 @@
 set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-target=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu --elf-layout=gnu
+target=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu
         -O3 -fPIC -fdata-sections -c)
 cat >"$tmp/data.c" <<'SRC'
 const char *labels[] = { "second", "a mutable pointer" };
@@ -29,13 +29,17 @@ int main(void) {
     if (strcmp(suffix[0], "ferent") || strcmp(suffix[1], "ordinary")) return 3;
 }
 SRC
-for unit in data embedded interior; do
-    "${target[@]}" "$tmp/$unit.c" -o "$tmp/$unit.o"
-    aarch64-linux-gnu-readelf -SW "$tmp/$unit.o" >"$tmp/sections"
-    if [[ $unit == data ]]; then
-        grep -F '.rodata.str1.8' "$tmp/sections"
-        grep -F '.data.rel.local.labels' "$tmp/sections"
-    elif grep -F '.rodata.str1.8' "$tmp/sections"; then exit 1; fi
+for layout in gnu llvm; do
+    for unit in data embedded interior; do
+        "${target[@]}" --elf-layout="$layout" "$tmp/$unit.c" -o "$tmp/$unit.o"
+        aarch64-linux-gnu-readelf -SW "$tmp/$unit.o" >"$tmp/sections"
+        if [[ $unit == data && $layout == gnu ]]; then
+            grep -F '.rodata.str1.8' "$tmp/sections"
+            grep -F '.data.rel.local.labels' "$tmp/sections"
+        elif [[ $unit == data ]]; then
+            grep -F '.rodata.str1.1' "$tmp/sections"
+        elif grep -F '.rodata.str1.' "$tmp/sections"; then exit 1; fi
+    done
+    aarch64-linux-gnu-gcc -O2 -static "$tmp/check.c" "$tmp/"*.o -o "$tmp/test"
+    timeout 15 qemu-aarch64-static "$tmp/test"
 done
-aarch64-linux-gnu-gcc -O2 -static "$tmp/check.c" "$tmp/"*.o -o "$tmp/test"
-timeout 15 qemu-aarch64-static "$tmp/test"

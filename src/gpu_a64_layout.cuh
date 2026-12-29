@@ -128,6 +128,52 @@ struct LiteralPool {
         }
     }
 
+    // LLVM places an anonymous narrow string pool before the globals
+    // that first use it. Preserve the payload and all relocation addends.
+    // Require one absolute reference to the start of each complete string,
+    // with no code references, interior pointers or unrelated payload.
+    __device__ __noinline__ unsigned llvm_owner(const uint8_t* src, const Section* in, unsigned n,
+                                               const TuEnv& env, const Symbol* syms, unsigned ns) {
+        if (!in[2].sh_size || ns<=2 || syms[2].st_info!=3 || syms[2].st_shndx!=2 ||
+            !(env.compile_flags & CF_A64_OPT)) return 0;
+        unsigned expected=0, owner=0;
+        for (unsigned i=0; i<env.num_data_relocs; ++i) {
+            const auto& rec=env.data_relocs[i];
+            if (rec.target_kind!=REL_RODATA) continue;
+            if (rec.addend || ++expected>limit) return 0;
+        }
+        if (!expected) return 0;
+        for (unsigned i=1; i<n; ++i) {
+            if (in[i].sh_size && (in[i].sh_flags & 4)) return 0;
+            if (in[i].sh_type!=4) continue;
+            const auto* r=(const Rela*)(src+in[i].sh_offset);
+            for (unsigned j=0; j<in[i].sh_size/sizeof(Rela); ++j) {
+                if ((r[j].r_info>>32) != 2) continue;
+                unsigned k=in[i].sh_info;
+                if ((unsigned)r[j].r_info!=257 || k<=2 || k>=n || count>=expected ||
+                    in[k].sh_type!=1 || in[k].sh_size<8 || r[j].r_offset>in[k].sh_size-8) return 0;
+                if (!owner || k<owner) owner=k;
+                order[count]=count;
+                refs[count++]=r+j;
+            }
+        }
+        return count==expected && complete_strings(src+in[2].sh_offset,in) ? owner : 0;
+    }
+
+    __device__ bool complete_strings(const uint8_t* data, const Section* in) {
+        // Prove each interval is exactly one NUL-terminated string.
+        // The hash table is unused until both merge sorts have finished.
+        sort(slots,true);
+        unsigned end=0;
+        for (unsigned i=0; i<count; ++i) {
+            if (refs[order[i]]->r_addend!=end) return false;
+            while (end<in[2].sh_size && data[end]) ++end;
+            if (end==in[2].sh_size) return false;
+            ++end;
+        }
+        return end==in[2].sh_size;
+    }
+
     __device__ __noinline__ bool plan(const uint8_t* src, const Section* in, unsigned n,
                                       const TuEnv& env, const Symbol* syms, unsigned ns) {
         count=env.num_data_relocs;
@@ -154,17 +200,7 @@ struct LiteralPool {
         }
         if (used!=count) return false;
         const auto* data=src+in[2].sh_offset;
-        // Prove each interval is exactly one NUL-terminated string.
-        // The hash table is unused until both merge sorts have finished.
-        sort(slots,true);
-        unsigned end=0;
-        for (unsigned i=0; i<count; ++i) {
-            if (refs[order[i]]->r_addend!=end) return false;
-            while (end<in[2].sh_size && data[end]) ++end;
-            if (end==in[2].sh_size) return false;
-            ++end;
-        }
-        if (end!=in[2].sh_size) return false;
+        if (!complete_strings(data,in)) return false;
         sort(slots,false);
         for (unsigned i=0; i<count; ++i) slots[i]=0;
         for (unsigned i=0; i<count; ++i) {
@@ -303,21 +339,29 @@ struct Writer {
             next_rela[j] = first_rela[i];
             first_rela[i] = j;
         }
-        bool strings_only = !llvm && !first_local[2] && !first_global[2] && named(2,".rodata") &&
-                            pool.plan(src,in,h.e_shnum,env,syms,ns);
+        bool anonymous = !first_local[2] && !first_global[2] && named(2,".rodata");
+        bool strings_only = !llvm && anonymous && pool.plan(src,in,h.e_shnum,env,syms,ns);
+        unsigned owner = llvm && anonymous ? pool.llvm_owner(src,in,h.e_shnum,env,syms,ns) : 0;
+        if (owner && (named(owner,".export_symbol") || named(owner,".note.GNU-stack"))) owner=0;
         auto append = [&](unsigned i) {
             Section x = in[i];
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
             if (!llvm && x.sh_size && (x.sh_flags & 4) && (env.compile_flags & CF_A64_OPT3) &&
                 !(env.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)) && x.sh_addralign < 32)
                 x.sh_addralign = 32;
+            // LLVM keeps pointer-bearing custom data writable for dynamic
+            // relocation. Kernel objects resolve their pointers at link time.
+            if (llvm && !(env.compile_flags & CF_KERNEL_MODEL) && i>=SEC_FIRST_CUSTOM &&
+                first_rela[i] && x.sh_type==1 && x.sh_flags==2 &&
+                (first_local[i] || first_global[i]) && !named(i,".export_symbol"))
+                x.sh_flags |= 1;
             const char* name = strings + x.sh_name;
-            if (strings_only && i==2) {
-                name=".rodata.str1.8";
+            if ((strings_only || owner) && i==2) {
+                name=llvm ? ".rodata.str1.1" : ".rodata.str1.8";
                 x.sh_flags=0x32; // SHF_ALLOC | SHF_MERGE | SHF_STRINGS
-                x.sh_addralign=8;
+                x.sh_addralign=llvm ? 1 : 8;
                 x.sh_entsize=1;
-                x.sh_size=pool.size;
+                if (!llvm) x.sh_size=pool.size;
             }
             unsigned id = section(name, x, i);
             for (unsigned j = first_rela[i]; j; j = next_rela[j]) {
@@ -331,7 +375,7 @@ struct Writer {
                         // An assembler-only reference need not take the
                         // address in C. A separate addressable initializer
                         // will independently mark the same symbol.
-                        if ((uint32_t)r[k].r_info == 257 && !named(i,".export_symbol") &&
+                        if ((uint32_t)r[k].r_info == 257 && !(owner && target==2) && !named(i,".export_symbol") &&
                             !named(i,"__patchable_function_entries"))
                             significant[target] = true;
                     }
@@ -392,6 +436,8 @@ struct Writer {
         };
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
+            if (owner && i==2) continue;
+            if (owner && i==owner) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !constant_object(i)) append(i);
@@ -448,6 +494,21 @@ struct Writer {
             sec[shstr] = st;
             sec[shstr].sh_name = 2;
         }
+        // LLVM emits local data symbols in definition order even when
+        // declarations switch back to a previous section. Link subsequent
+        // objects after the most recently introduced section's first
+        // object. Keep each symbol's own section index.
+        if (llvm) {
+            unsigned last=0;
+            for (unsigned j=1; j<first_nonlocal; ++j) {
+                unsigned k=syms[j].st_shndx;
+                if (!k || k>=h.e_shnum || !new_sec[k] || syms[j].st_info==3 ||
+                    (in[k].sh_flags & 4) || in[k].sh_type==7 || named(k,".export_symbol")) continue;
+                if (first_local[k]!=j && last) next_sym[last]=j;
+                next_sym[j]=0;
+                last=j;
+            }
+        }
         unsigned section_names = names.count;
         symbol(file, {0, 4, 0, 0xfff1, 0, 0});
         if (patch) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
@@ -485,7 +546,7 @@ struct Writer {
             for (unsigned j = first_local[old]; j; j = next_sym[j]) {
                 if (new_sym[j]) continue;
                 Symbol s = syms[j];
-                s.st_shndx = i;
+                s.st_shndx = new_sec[s.st_shndx];
                 if (named(old, ".export_symbol")) {
                     s.st_info = 0;
                     s.st_size = 0;
