@@ -175,6 +175,34 @@ struct A64Emitter {
             off -= 8;
         }
     }
+    // B.cond reaches +/-1 MiB. For longer displacements use an inverted
+    // condition over an unconditional branch. Widening a branch can push
+    // another one out of range, so recompute until the layout is stable.
+    // The sizing pass already checked every target against the IR length.
+    __device__ __noinline__ void relax(const IrOp* ops, unsigned count, uint32_t* offsets) {
+        constexpr unsigned mark = 1u << 31;
+        for (;;) {
+            bool changed = false;
+            for (unsigned i=0; i<count; ++i) {
+                if (ops[i].op != IR_JCC) continue;
+                unsigned next = i+1<count ? offsets[i+1] : pos;
+                if (next-offsets[i] == 2) continue;
+                int delta = int(offsets[ops[i].imm] & ~mark) - int(offsets[i]);
+                if (delta >= -(1<<18) && delta < (1<<18)) continue;
+                offsets[i] |= mark;
+                changed = true;
+            }
+            if (!changed) return;
+            unsigned extra = 0;
+            for (unsigned i=0; i<count; ++i) {
+                unsigned old = offsets[i];
+                offsets[i] = (old & ~mark) + extra;
+                extra += old >> 31;
+            }
+            pos += extra;
+        }
+    }
+
     __device__ __noinline__ void lower(const IrOp& o, const IrFuncMeta& fm, const uint32_t* offsets) {
         unsigned k=o.op, x=o.r1, y=o.r2, d=reg(x), s=reg(y);
         int32_t v=(int32_t)o.imm;
@@ -417,10 +445,16 @@ struct A64Emitter {
         case IR_JMP: case IR_JCC: {
             if (o.imm>=fm.ir_len) { error=-104; break; }
             int delta = code ? int(offsets[o.imm])-int(pos) : 0;
-            int bound = k==IR_JMP ? 1<<25 : 1<<18;
-            if (delta < -bound || delta >= bound) error=-104;
-            emit(k==IR_JMP ? 0x14000000 | (delta & 0x3ffffff) :
-                             0x54000000 | (delta & 0x7ffff)<<5 | cond(x));
+            if (k==IR_JCC) {
+                if (delta >= -(1<<18) && delta < (1<<18)) {
+                    emit(0x54000000 | (delta & 0x7ffff)<<5 | cond(x));
+                    break;
+                }
+                emit(0x54000040 | (cond(x)^1)); // b.!cond .+8
+                --delta; // B is one word closer to a forward target
+            }
+            if (delta < -(1<<25) || delta >= (1<<25)) { error=-104; break; }
+            emit(0x14000000 | (delta & 0x3ffffff));
             break;
         }
         case IR_CALL_SYM: case IR_CALL_R64:
@@ -1219,6 +1253,8 @@ static __global__ void k_arch_d_lower_a64(
         if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
         a.lower(ops[i],fm,off);
     }
+    if (!a.error && a.pos >= (1u<<18) && !sibling && !simple && !guarded)
+        a.relax(ops,fm.ir_len,off);
     if (!a.error) {
         unsigned bytes=a.pos*4, nr=a.nr;
         unsigned co=atomicAdd(bumps+2,(bytes+15u)&~15u), ro=atomicAdd(bumps+3,nr);
