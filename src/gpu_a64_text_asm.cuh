@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_elf_format.cuh"
+#include "gpu_a64_system.cuh"
 
 // Bounded AArch64 text and Linux function export assembler. All scratch storage
 // lives in the zeroed device allocation, including the two-pass fixup table.
@@ -558,8 +559,15 @@ struct Parser : Cursor {
                 if (!integer(rhs) || (subtract ? rhs>imm : rhs>UINT32_MAX-imm)) return false;
                 imm=subtract ? imm-rhs : imm+rhs;
             }
-            if (imm>=4096) return false;
-            return a.emit(bits|0x11000000|(imm<<10));
+            if (take(',')) {
+                unsigned shift;
+                if (!word("lsl") || !immediate(shift,true) || (shift && shift!=12)) return false;
+                if (shift) bits|=1<<22;
+            } else if (imm>=4096 && !(imm&4095)) {
+                imm>>=12;
+                bits|=1<<22;
+            }
+            return imm<4096 && a.emit(bits|0x11000000|(imm<<10));
         }
         if (n.sp || d.sp || !reg(m,d.bits)) return false;
         if (take(',')) {
@@ -710,16 +718,42 @@ struct Parser : Cursor {
             if (dev_streq_cstr(op.s,3,"cpy")) return memory_operation(op,true);
             if (dev_streq_cstr(op.s,3,"set")) return memory_operation(op,false);
         }
-        if (op.is("mrs"))
-            return reg(d,64) && take(',') && word("dczid_el0") && a.emit(0xd53b00e0|d.id);
-        if (op.is("dc"))
-            return word("zva") && take(',') && reg(d,64) && a.emit(0xd50b7420|d.id);
-        if (op.is("nop")) return a.emit(0xd503201f);
-        if (op.is("yield")) return a.emit(0xd503203f);
-        if (op.is("wfe")) return a.emit(0xd503205f);
-        if (op.is("wfi")) return a.emit(0xd503207f);
-        if (op.is("sev")) return a.emit(0xd503209f);
-        if (op.is("sevl")) return a.emit(0xd50320bf);
+        if (op.is("mrs") || op.is("msr")) {
+            bool write=op.is("msr");
+            if (!write && (!reg(d,64) || !take(','))) return false;
+            Token name=token();
+            char lower[16];
+            if (!name.n || name.n>sizeof(lower)) return false;
+            for (unsigned i=0; i<name.n; ++i) {
+                char c=name.s[i];
+                lower[i]=c>='A' && c<='Z' ? c+('a'-'A') : c;
+            }
+            unsigned field=A64SysReg{lower,name.n,0}.reg_field(write);
+            if (!field || (write && (!take(',') || !reg(d,64)))) return false;
+            return a.emit((write ? 0xd5000000 : 0xd5200000)|(field<<5)|d.id);
+        }
+        if (op.is("dc")) {
+            unsigned base=word("zva") ? 0xd50b7420 : word("civac") ? 0xd50b7e20 :
+                          word("cvac") ? 0xd50b7a20 : word("cvau") ? 0xd50b7b20 :
+                          word("ivac") ? 0xd5087620 : 0;
+            return base && take(',') && reg(d,64) && a.emit(base|d.id);
+        }
+        if (op.is("ic")) {
+            if (word("iallu")) return a.emit(0xd508751f);
+            if (word("ialluis")) return a.emit(0xd508711f);
+            return word("ivau") && take(',') && reg(d,64) && a.emit(0xd50b7520|d.id);
+        }
+        if (op.is("tlbi")) return word("vmalle1") && a.emit(0xd508871f);
+        if (op.is("dmb") || op.is("dsb")) {
+            Token opt=token();
+            unsigned code=a64_data_barrier_option(op.is("dmb") ? 0xd50330bf : 0xd503309f,opt.s,opt.n);
+            return code && a.emit(code);
+        }
+        if (op.is("isb")) return (done() || word("sy")) && a.emit(0xd5033fdf);
+        if (done()) {
+            unsigned code=a64_barrier(op.s,op.n,false);
+            if (code) return a.emit(code);
+        }
         if (op.is("movz") || op.is("movn") || op.is("movk")) {
             if (!reg(d) || !take(',') || !immediate(imm,true) || imm>65535) return false;
             unsigned shift=0;
@@ -731,8 +765,6 @@ struct Parser : Cursor {
         if (op.is("svc") || op.is("hvc") || op.is("smc"))
             return immediate(imm,true) && imm<65536 &&
                    a.emit(0xd4000000|(imm<<5)|(op.is("svc") ? 1 : op.is("hvc") ? 2 : 3));
-        if (op.is("isb")) return a.emit(0xd5033fdf);
-        if (op.is("dsb")) return word("sy") && a.emit(0xd5033f9f);
         if (op.is("hint")) return immediate(imm) && imm<128 && a.emit(0xd503201f|(imm<<5));
         if (op.is("bti")) {
             if (done()) return a.emit(0xd503241f);
@@ -805,6 +837,13 @@ struct Parser : Cursor {
         if (op.is("rev")) return a.emit(bits|(d.bits==64 ? 0x5ac00c00 : 0x5ac00800));
         if (op.is("clz")) return a.emit(bits|0x5ac01000);
         if (!take(',')) return false;
+        if (op.is("ubfm") || op.is("sbfm") || op.is("bfm")) {
+            unsigned high;
+            if (!immediate(imm,true) || imm>=d.bits || !take(',') ||
+                !immediate(high,true) || high>=d.bits) return false;
+            unsigned base=op.is("ubfm") ? 0x53000000 : op.is("sbfm") ? 0x13000000 : 0x33000000;
+            return a.emit(bits|base|(d.bits==64 ? 1<<22 : 0)|(imm<<16)|(high<<10));
+        }
         if (op.is("bfi") || op.is("ubfx")) {
             unsigned width;
             if (!immediate(imm) || imm>=d.bits || !take(',') || !immediate(width) ||

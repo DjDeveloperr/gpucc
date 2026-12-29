@@ -219,17 +219,20 @@ struct A64SysReg {
 };
 
 // DMB and DSB use the same CRm field for domain and access type.
-__device__ inline unsigned a64_data_barrier(const char* text, unsigned n) {
-    if (n<6) return 0;
-    unsigned base=dev_streq_cstr(text,4,"dmb ") ? 0xd50330bfu :
-                  dev_streq_cstr(text,4,"dsb ") ? 0xd503309fu : 0;
-    if (!base) return 0;
-    auto opt = [&](const char* s) { return dev_streq_cstr(text+4,n-4,s); };
+__device__ inline unsigned a64_data_barrier_option(unsigned base, const char* text, unsigned n) {
+    auto opt = [&](const char* s) { return dev_streq_cstr(text,n,s); };
     unsigned crm=opt("oshld") ? 1 : opt("oshst") ? 2 : opt("osh") ? 3 :
                  opt("nshld") ? 5 : opt("nshst") ? 6 : opt("nsh") ? 7 :
                  opt("ishld") ? 9 : opt("ishst") ? 10 : opt("ish") ? 11 :
                  opt("ld") ? 13 : opt("st") ? 14 : opt("sy") ? 15 : 0;
     return crm ? base | crm<<8 : 0;
+}
+
+__device__ inline unsigned a64_data_barrier(const char* text, unsigned n) {
+    if (n<6) return 0;
+    unsigned base=dev_streq_cstr(text,4,"dmb ") ? 0xd50330bfu :
+                  dev_streq_cstr(text,4,"dsb ") ? 0xd503309fu : 0;
+    return base ? a64_data_barrier_option(base,text+4,n-4) : 0;
 }
 
 __device__ inline unsigned a64_barrier(const char* text, unsigned n, bool v85) {
@@ -273,7 +276,8 @@ __device__ inline unsigned a64_bl_target(const char* s, unsigned n) {
     return start;
 }
 
-__device__ inline bool a64_top_label(const TuEnv& env, const char* name, unsigned len) {
+template<class Env>
+__device__ inline bool a64_top_label(const Env& env, const char* name, unsigned len) {
     for (unsigned i=0; i<env.num_top_asms; ++i) {
         const char* s=env.asm_text+env.top_asm_offs[i];
         unsigned n=env.top_asm_lens[i];
