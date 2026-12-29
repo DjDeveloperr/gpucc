@@ -50,6 +50,8 @@ struct Symbol {
     bool internal;
     uint32_t label, alternate; // assembler string and second overload's name token
     Scalar trailing[2]; // shared second and third parameters of an overload pair
+    uint32_t inline_callee[2]; // body call token, indexed by pointee const
+    bool called;
 };
 constexpr unsigned max_symbols = 256;
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
@@ -58,7 +60,11 @@ constexpr unsigned max_params = a64_mangle::detail::MaxParams;
 // One extra slot allows checking a redeclaration even when the table is full.
 constexpr unsigned name_bytes = 3 + 3 + a64_mangle::detail::MaxId +
                                 (a64_mangle::MaxLayers + 4) * max_params + 1;
-constexpr unsigned source_tail = (max_symbols + 1) * name_bytes;
+// A paired overload can also have two private inline bodies. These
+// signatures are limited to three arguments each.
+constexpr unsigned paired_bytes = 4 * (3 + 3 + a64_mangle::detail::MaxId +
+                                       3 * (a64_mangle::MaxLayers + 4) + 1);
+constexpr unsigned source_tail = (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes);
 
 struct Parser {
     TokenStreamSoA& ts;
@@ -117,7 +123,7 @@ struct Parser {
     }
     __device__ bool add(Role role, Scalar type = {}) {
         if (kind() != TK_IDENT || count == max_symbols || lookup() || reserved()) return false;
-        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false, false, 0, 0, {}};
+        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false, false, 0, 0, {}, {}, false};
         ++pos;
         return true;
     }
@@ -265,10 +271,11 @@ struct Parser {
                                      Scalar first, a64_mangle::Type* params) {
         if (result.same_as(fn.type)) return mangle(fn, name, fn.name, params);
         if (!fn.label || !fn.arity || fn.arity > 3 || fn.internal || result.pointers != 1 ||
-            result.is_const || !first.same_as(result) || kind() != TK_SEMI) return false;
+            result.is_const || !first.same_as(result)) return false;
         result.const_mask ^= 1;
         if (!result.same_as(fn.type)) return false;
         if (!fn.alternate) {
+            if (kind() != TK_SEMI) return false;
             params[0] = {};
             if (!result.signature(params[0]) || !mangle(fn, name, fn.name, params)) return false;
             params[0] = {};
@@ -330,6 +337,11 @@ struct Parser {
         return true;
     }
 
+    __device__ uint32_t overload_target(const Symbol& fn, bool constant) const {
+        if (fn.inline_callee[constant]) return fn.inline_callee[constant];
+        return constant == bool(fn.type.const_mask) ? fn.name : fn.alternate;
+    }
+
     // Parentheses and calls are bounded independently of the GPU call stack.
     // Only declared functions may be called. No implicit C declarations.
     enum Use { NeedValue, Discard, ReturnVoid };
@@ -363,7 +375,7 @@ struct Parser {
         if (use == NeedValue && (target.pointers != 1 ||
             (target.base != fn.type.base && target.base != Kind::Void) ||
             (constant && !target.const_mask))) return false;
-        use_name(callee, constant == bool(fn.type.const_mask) ? fn.name : fn.alternate);
+        use_name(callee, overload_target(fn, constant));
         return take(TK_RPAREN) && take(TK_SEMI);
     }
 
@@ -409,6 +421,7 @@ struct Parser {
                             void_call = true;
                         }
                         if (!take(TK_LPAREN)) return false;
+                        s->called = true;
                         if (s->alternate)
                             return callee == start && overload_call(*s, callee, use, target);
                         if (s->cxx) use_name(callee, s->name);
@@ -542,7 +555,7 @@ struct Parser {
     // Header prototypes use nonthrowing declarations with GNU access
     // contracts. They do not change the call ABI. Keep the attributes in
     // the token stream and reject unknown names, arguments and definitions.
-    __device__ bool prototype_suffix(Symbol& fn, bool prior, bool needs_label, bool entry) {
+    __device__ bool prototype_suffix(Symbol& fn, bool prior, bool needs_label, bool entry, bool inlined) {
         const uint32_t start = pos;
         bool nothrow = kind() == TK_IDENT && spelling("noexcept");
         if (prior && nothrow != fn.nothrow) return false;
@@ -556,6 +569,7 @@ struct Parser {
             }
             for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_EXTENSION;
         }
+        if (inlined) return kind() == TK_LBRACE;
         if (take(TK_ASM)) {
             if (entry || fn.internal || fn.role == Definition || !take(TK_LPAREN)) return false;
             // Accept a literal identifier, optionally prefixed by an empty
@@ -604,8 +618,81 @@ struct Parser {
         return start == pos || kind() == TK_SEMI;
     }
 
+    __device__ bool inline_attributes() {
+        bool always = false, gnu = false;
+        while (take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
+            do {
+                if (!always && spelling("__always_inline__")) always = true;
+                else if (!gnu && spelling("__gnu_inline__")) gnu = true;
+                else return false;
+                ++pos;
+            } while (take(TK_COMMA));
+            if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+        }
+        return gnu && always;
+    }
+
+    // These builtins have an external libc implementation with the same
+    // signature. Require a matching asm declaration, including its exact
+    // spelling, so lowering cannot invent an implicit external function.
+    __device__ bool search_builtin(const Symbol& fn) const {
+        const char* id = ts.d_src + ts.d_off[pos];
+        unsigned n = ts.d_len[pos];
+        if (n <= 10 || !dev_streq(id+10, n-10, ts.d_src+ts.d_off[fn.label]+1,
+                                 ts.d_len[fn.label]-2)) return false;
+        if (spelling("__builtin_memchr"))
+            return fn.type.base == Kind::Void && fn.arity == 3 &&
+                   fn.trailing[0].kind == Kind::Int && fn.trailing[1].kind == Kind::ULong;
+        if (fn.type.base != Kind::Char || fn.arity != 2) return false;
+        if (spelling("__builtin_strchr") || spelling("__builtin_strrchr") ||
+            spelling("__builtin_index") || spelling("__builtin_rindex"))
+            return fn.trailing[0].kind == Kind::Int;
+        return (spelling("__builtin_strstr") || spelling("__builtin_strpbrk")) &&
+               fn.trailing[0].pointers == 1 && fn.trailing[0].base == Kind::Char &&
+               fn.trailing[0].const_mask == 1;
+    }
+
+    // A GNU extern inline definition supplies a body for substitution,
+    // separate from the external declaration. Preserve it as an inline-only
+    // function in the declaration pass. For direct forwarding, substituting
+    // the body changes only the call target, preserving argument evaluation.
+    __device__ bool inline_forwarder(Symbol& fn, uint32_t name, Scalar result,
+                                     const a64_mangle::Type* params, uint32_t globals) {
+        bool constant = result.const_mask != 0;
+        if (fn.called || fn.inline_callee[constant] || count - globals != fn.arity ||
+            !take(TK_LBRACE) || !take(TK_RETURN) || kind() != TK_IDENT) return false;
+        uint32_t callee = pos;
+        Symbol* target = lookup();
+        if (target) {
+            if (target == &fn || !target->alternate || target->arity != fn.arity ||
+                target->type.base != result.base || (fn.nothrow && !target->nothrow)) return false;
+            for (unsigned i = 1; i < fn.arity; ++i)
+                if (!target->trailing[i-1].same_as(fn.trailing[i-1])) return false;
+            target->called = true;
+        } else {
+            if (!search_builtin(fn)) return false;
+            target = &fn;
+        }
+        ++pos;
+        if (!take(TK_LPAREN)) return false;
+        for (unsigned i = 0; i < fn.arity; ++i) {
+            if (i && !take(TK_COMMA)) return false;
+            if (lookup() != symbols + globals + i) return false;
+            ++pos;
+        }
+        if (!take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        use_name(callee, overload_target(*target, constant));
+        fn.inline_callee[constant] = callee;
+        Symbol local = fn;
+        local.internal = true;
+        return mangle(local, name, name, params);
+    }
+
     enum Linkage { Inherit, C, Cxx };
     __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal) {
+        bool inlined = external && take(TK_INLINE);
+        if (inlined && !inline_attributes()) return false;
         uint32_t start = pos;
         Scalar result;
         if (!type(result) || kind() != TK_IDENT) return false;
@@ -613,7 +700,7 @@ struct Parser {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if (internal || (!single && linkage != C && !external) || result.kind == Kind::Void ||
+            if (inlined || internal || (!single && linkage != C && !external) || result.kind == Kind::Void ||
                 result.is_const || !add(Value, result)) return false;
             if (take(TK_ASSIGN)) {
                 if (!integer()) return false;
@@ -635,6 +722,7 @@ struct Parser {
             fn.cxx = linkage != C;
             fn.internal = internal;
         }
+        if (inlined && !fn.alternate) return false;
         if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const)) return false;
         if (fn.cxx && (result.restricted ||
                        (result.pointers && result.base == Kind::Invalid))) return false;
@@ -677,9 +765,11 @@ struct Parser {
         fn.start = start;
         fn.arity = arity;
         bool different = fn.cxx && !result.same_as(fn.type);
-        if (!prototype_suffix(fn, prior != nullptr, different, entry)) return false;
+        if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined)) return false;
         if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
-        if (!take(TK_SEMI)) {
+        if (inlined) {
+            if (!inline_forwarder(fn, name, result, params, globals)) return false;
+        } else if (!take(TK_SEMI)) {
             if (fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
             fn.role = Definition;
             bool returned = false;

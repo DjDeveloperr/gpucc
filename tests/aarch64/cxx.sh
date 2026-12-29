@@ -157,6 +157,45 @@ if grep -Eq ' U (_Z|read_code$)' "$tmp/overloads.nm"; then exit 1; fi
 aarch64-linux-gnu-gcc -static "$tmp/check-alias.c" "$tmp/overloads.o" -o "$tmp/overloads"
 timeout 15 qemu-aarch64-static "$tmp/overloads"
 
+cat >"$tmp/forward.cc" <<'SRC'
+extern "C++" {
+    extern char *target(char *, int) noexcept asm("route_target");
+    extern const char *target(const char *, int) noexcept asm("route_target");
+    extern char *choose(char *, int) noexcept asm("route_outer");
+    extern const char *choose(const char *, int) noexcept asm("route_outer");
+    extern __inline __attribute__((__always_inline__)) __attribute__((__gnu_inline__))
+    char *choose(char *s, int c) noexcept { return target(s,c); }
+    extern __inline __attribute__((__gnu_inline__, __always_inline__))
+    const char *choose(const char *s, int c) noexcept { return target(s,c); }
+    extern void *scan(void *, int, unsigned long) noexcept asm("memchr");
+    extern const void *scan(const void *, int, unsigned long) noexcept asm("memchr");
+    extern __inline __attribute__((__always_inline__, __gnu_inline__))
+    const void *scan(const void *s, int c, unsigned long n) noexcept {
+        return __builtin_memchr(s,c,n);
+    }
+}
+extern "C" char *select_byte(char *s, int c) { return choose(s,c); }
+extern "C" const char *select_const(const char *s, int c) { return choose(s,c); }
+extern "C" const void *search(const void *s, int c, unsigned long n) { return scan(s,c,n); }
+SRC
+cat >"$tmp/forward-check.c" <<'SRC'
+extern char *select_byte(char *, int);
+extern const char *select_const(const char *, int);
+extern const void *search(const void *, int, unsigned long);
+char *route_target(char *s, int n) { return s+n; }
+int main(void) {
+    char s[] = "abcd";
+    return select_byte(s, 1) != s+1 || select_const(s, 2) != s+2 || search(s, 'd', 4) != s+3;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/forward.cc" -o "$tmp/forward.o"
+aarch64-linux-gnu-nm "$tmp/forward.o" >"$tmp/forward.nm"
+grep -Eq ' U route_target$' "$tmp/forward.nm"
+grep -Eq ' U memchr$' "$tmp/forward.nm"
+if grep -Eq ' (route_outer|__builtin_[^ ]+|_Z[^ ]+)$' "$tmp/forward.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -static "$tmp/forward-check.c" "$tmp/forward.o" -o "$tmp/forward"
+timeout 15 qemu-aarch64-static "$tmp/forward"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64

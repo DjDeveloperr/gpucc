@@ -134,6 +134,51 @@ int main() {
                  "static int part(const void *p, const void *q) { return p == q; }"
                  "extern \"C\" int wrapper(void *p) { return part(p,p); }",
                  "_Z7consumePvPKvS_ use _Z7consumePvPKvS_ _ZL4partPKvS0_ wrapper _ZL4partPKvS0_"));
+    // Retain private GNU inline bodies and verify direct calls use their
+    // forwarded target rather than the original external assembly label.
+    assert(lower(R"cpp(extern "C++" {
+    extern char *target(char *, int) noexcept asm("route_target");
+    extern const char *target(const char *, int) noexcept asm("route_target");
+    extern char *choose(char *, int) noexcept asm("route_outer");
+    extern const char *choose(const char *, int) noexcept asm("route_outer");
+    extern __inline __attribute__((__always_inline__)) __attribute__((__gnu_inline__))
+    char *choose(char *s, int c) noexcept { return target(s,c); }
+    extern __inline __attribute__((__gnu_inline__, __always_inline__))
+    const char *choose(const char *s, int c) noexcept { return target(s,c); }
+    extern void *scan(void *, int, unsigned long) noexcept asm("memchr");
+    extern const void *scan(const void *, int, unsigned long) noexcept asm("memchr");
+    extern __inline __attribute__((__always_inline__, __gnu_inline__))
+    const void *scan(const void *s, int c, unsigned long n) noexcept {
+        return __builtin_memchr(s,c,n);
+    }
+}
+extern "C" char *select_byte(char *s, int c) { return choose(s,c); }
+extern "C" const char *select_const(const char *s, int c) { return choose(s,c); }
+extern "C" const void *search(const void *s, int c, unsigned long n) { return scan(s,c,n); }
+)cpp",
+                 "_Z6targetPci _Z6targetPKci _Z6choosePci _Z6choosePKci "
+                 "_ZL6choosePci _Z6targetPci _ZL6choosePKci _Z6targetPKci "
+                 "_Z4scanPvim _Z4scanPKvim _ZL4scanPKvim _Z4scanPKvim "
+                 "select_byte _Z6targetPci select_const _Z6targetPKci search _Z4scanPKvim"));
+    const std::string search_proto =
+        "char *find(char *, int) noexcept asm(\"strchr\");"
+        "const char *find(const char *, int) noexcept asm(\"strchr\");";
+    const std::string always =
+        "extern inline __attribute__((__always_inline__, __gnu_inline__)) ";
+    const std::string head = always + "char *find(char *s, int c) noexcept ";
+    const std::string good = "{ return __builtin_strchr(s, c); }";
+    assert(lower(search_proto + head + good, "_Z4findPci _Z4findPKci _ZL4findPci _Z4findPci"));
+    for (const char* bad : {
+        "{ return __builtin_strchr(c,s); }", "{ return __builtin_strchr(s,c+1); }",
+        "{ return __builtin_strchr(s,0); }", "{ return __builtin_strchr(s,c); return s; }",
+        "{ return __builtin_strrchr(s,c); }", "{ return __builtin_unknown(s,c); }",
+        "{ return find(s,c); }", "{ return s; }", "{ }", ";"
+    }) assert(!lower(search_proto + head + bad));
+    assert(!lower(search_proto + head + good + head + good));
+    assert(!lower(search_proto + "char *before(char *s) { return find(s,1); }" + head + good));
+    assert(!lower(search_proto + always + "char *find(char *s, int c) " + good));
+    assert(!lower(search_proto + "extern inline char *find(char *s, int c) noexcept " + good));
+    assert(!lower("char *find(char *, int) noexcept asm(\"strchr\");" + head + good));
     const std::string pair =
         "extern \"C++\" {"
         "extern void *locate(void *, int, unsigned long) noexcept(true) __asm (\"search_bytes\");"
