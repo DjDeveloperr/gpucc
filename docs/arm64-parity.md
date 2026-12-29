@@ -31,9 +31,16 @@ before treating the report as complete. A GPU failure aborts the run.
 A compilation database can contain unbuilt targets and omit other build steps.
 Check the selected build graph separately, especially for host utilities,
 assembly, Rust, generated shaders and modules. Verify the reference build's
-own repeatability before attributing discrepancies to gpucc. For a separate
-reproducibility control, GCC LTO builds can use a fixed, unique per-object
-`-frandom-seed` for both runs. Keep the unmodified baseline for comparison.
+own repeatability before attributing discrepancies to gpucc.
+
+For GCC LTO, `capture --probe-lto-seed` runs the ordinary
+`--verify-reference` checks and two additional compiles with the same
+`-frandom-seed` derived from the output path. The probe skips commands
+that already specify a seed. The manifest records `probe_seed` and
+`seeded_control` separately. A seeded status of `different` means the
+two new outputs agree with each other but differ from the original object.
+Only the unmodified reference determines acceptance. The probe does not
+enable LTO in gpucc.
 
 ## Selecting a complete thin archive
 
@@ -72,7 +79,9 @@ even if an individual object matches. Source mode also lists the selected warnin
 options passed to gpucc in `diagnostics`. The `unreplayed_errors` field
 tracks remaining `-Werror` and `-Werror=...` options and blocks acceptance
 if any were skipped. Likewise `unreplayed_warnings` lists other omitted
-warning options. Source mode replays `-Wall`, `-Wextra` and `-Wunused` with
+warning options. A supported `--warning-suppression-mappings=FILE` is
+read from the source build environment during replay. Keep the mapping
+file and its path available for each check. Source mode replays `-Wall`, `-Wextra` and `-Wunused` with
 [gpucc’s current group coverage](arm64-diagnostics.md). The driver checks
 apply only to the command gpucc actually receives, so the report fails
 if flags were skipped even when the reduced command passes all checks.

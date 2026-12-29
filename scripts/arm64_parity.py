@@ -252,7 +252,7 @@ def unreplayed_flags(args):
             replayed[a] -= 1
         elif (a.startswith(('-O', '-f', '-m', '-std=', '-g', '-Wa,', '-Xassembler',
                             '--warning-suppression-mappings', '-Xclang'))
-              and not a.startswith(excluded) and a not in DIAGNOSTIC_FORMAT):
+              and not a.startswith(excluded) and not is_diagnostic(a)):
             missing.append(a)
     return missing
 
@@ -298,7 +298,7 @@ def relative_inputs(args, cwd, source, base):
     return result, source, [f'-fmacro-prefix-map={key}={maps[key]}' for key in sorted(maps, key=len)]
 
 
-def capture_one(item, root, versions, base=None, verify=False):
+def capture_one(item, root, versions, base=None, verify=False, probe_seed=False):
     i, entry = item
     args = command(entry)
     cwd = Path(entry['directory'])
@@ -324,12 +324,21 @@ def capture_one(item, root, versions, base=None, verify=False):
             args, _, _ = relative_inputs(args, cwd, name, base)
             row['ccache_base_dir'] = str(base)
             row['effective_sha256'] = digest(json.dumps(args).encode())
-        if verify:
-            try:
-                row['reference_control'] = reference_control(args, cwd, row['reference_sha256'])
-            except (OSError, subprocess.CalledProcessError) as error:
-                msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
-                row['reference_control'] = dict(status='failed', error=msg[:1024])
+        if verify or probe_seed:
+            controls = [('reference_control', args)]
+            # A separate experiment only. Never replace the acceptance
+            # reference, modify the recorded flags or feed a seed to gpucc.
+            if (probe_seed and row['lto'] and Path(args[0]).name.split('-')[-1] == 'gcc'
+                    and not any(a.startswith('-frandom-seed') for a in args)):
+                seed = digest(str(path).encode())[:16]
+                row['probe_seed'] = seed
+                controls.append(('seeded_control', [*args, '-frandom-seed=' + seed]))
+            for key, invocation in controls:
+                try:
+                    row[key] = reference_control(invocation, cwd, row['reference_sha256'])
+                except (OSError, subprocess.CalledProcessError) as error:
+                    msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
+                    row[key] = dict(status='failed', error=msg[:1024])
         pp = subprocess.run(preprocess_args(args), cwd=cwd, capture_output=True, check=True)
     except (ValueError, StopIteration, OSError, subprocess.CalledProcessError) as error:
         msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
@@ -359,7 +368,8 @@ def capture(options):
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool, (root / 'manifest.jsonl').open('x') as out:
         counts = Counter()
         def process(item):
-            return capture_one(item, root, versions, options.ccache_base_dir, options.verify_reference)
+            return capture_one(item, root, versions, options.ccache_base_dir, options.verify_reference,
+                               getattr(options, 'probe_lto_seed', False))
         for row in pool.map(process, enumerate(db)):
             print(json.dumps(row), file=out, flush=True)
             counts[row['status']] += 1
@@ -371,7 +381,21 @@ DIAGNOSTIC_FORMAT = {'-fdiagnostics-color', '-fno-diagnostics-color',
                      '-fdiagnostics-color=auto', '-fdiagnostics-color=always',
                      '-fdiagnostics-color=never', '-fdiagnostics-show-inlining-chain',
                      '-fno-diagnostics-show-inlining-chain'}
-WARNING_OPTIONS = {'all', 'extra', 'unused', 'missing-field-initializers', 'sign-compare',
+WARNING_OPTIONS = {'thread-safety', 'thread-safety-pointer', 'thread-safety-beta',
+                   'psabi', 'enum-enum-conversion',
+                   'enum-compare-conditional',
+                   'frame-address',
+                   'address-of-packed-member',
+                   'default-const-init-unsafe',
+                   'gnu',
+                   'format-truncation-non-kprintf',
+                   'format-overflow-non-kprintf',
+                   'missing-format-attribute',
+                   'unused-const-variable',
+                   'microsoft-anon-tag',
+                   'unaligned-access',
+                   'trigraphs',
+                   'all', 'extra', 'unused', 'missing-field-initializers', 'sign-compare',
                    'type-limits', 'tautological-constant-out-of-range-compare',
                    'shift-negative-value', 'unterminated-string-initialization',
                    'format-truncation', 'format-overflow', 'nonnull-compare', 'maybe-uninitialized',
@@ -392,6 +416,8 @@ DIAGNOSTICS.update({'-Wno-error', '-Wno-frame-larger-than', '-Wno-error=frame-la
 
 
 def is_diagnostic(arg):
+    if arg.startswith('--warning-suppression-mappings='):
+        return bool(arg.partition('=')[2])
     if arg in DIAGNOSTICS or arg in DIAGNOSTIC_FORMAT:
         return True
     if arg.startswith(('-Wframe-larger-than=', '-Werror=frame-larger-than=')):
@@ -592,6 +618,8 @@ if __name__ == '__main__':
     cap.add_argument('-j', '--jobs', type=int, default=1)
     cap.add_argument('--ccache-base-dir', type=Path, help='rewrite absolute source and include paths under this base')
     cap.add_argument('--verify-reference', action='store_true', help='check two clean reference recompilations against the build')
+    cap.add_argument('--probe-lto-seed', action='store_true',
+                     help='also test GCC LTO repeatability with a fixed per-output seed, implies --verify-reference')
     cap.set_defaults(func=capture)
     run = sub.add_parser('check', help='compare whole objects, returning nonzero for incomplete coverage')
     run.add_argument('root', type=Path)

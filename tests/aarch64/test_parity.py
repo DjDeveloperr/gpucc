@@ -310,8 +310,10 @@ class ParityTest(TestCase):
                 '-fno-diagnostics-show-inlining-chain', '-fdiagnostics-color=never',
                 '-fdiagnostics-color=unexpected', '-fdiagnostics-future',
                 '--warning-suppression-mappings=/build/path.txt', '-Xclang']
-        self.assertEqual(parity.source_flags(args), args[1:5])
-        self.assertEqual(parity.unreplayed_flags(args), args[5:])
+        self.assertEqual(parity.source_flags(args), args[1:5] + [args[7]])
+        self.assertEqual(parity.unreplayed_flags(args), args[5:7] + [args[8]])
+        self.assertEqual(parity.unreplayed_flags(['cc', '--warning-suppression-mappings=']),
+                         ['--warning-suppression-mappings='])
 
     def test_warning_report(self):
         line = b'gpucc: AArch64: warning: no previous prototype in f (TU 0) [-Wmissing-prototypes]'
@@ -328,7 +330,8 @@ class ParityTest(TestCase):
     def test_warning_audit(self):
         args = ['gcc', '-Wunhandled', '-Wthread-safety', '-Wno-future', '-Werror=other',
                 '-Werror=vla', '-Wa,-march=armv8-a', '-Wp,-MD,file.d', '-Wl,-z,now']
-        self.assertEqual(parity.unreplayed_warnings(args), args[1:4])
+        self.assertEqual(parity.unreplayed_warnings(args), [args[1], args[3]])
+        self.assertIn('-Wthread-safety', parity.source_flags(args))
         row = dict(id=0, compiler='gcc', status='exact', unreplayed_warnings=['-Wunhandled'])
         with mock.patch.object(parity, 'compare_one', return_value=row):
             self.assertEqual(parity.check(self.options), 1)
@@ -362,6 +365,23 @@ class ParityTest(TestCase):
             self.assertEqual(result['status'], expected)
             self.assertEqual(len(result['hashes']), 2)
         self.assertTrue(all(not path.exists() for path in seen))
+
+    def test_lto_seed_does_not_replace_reference(self):
+        driver = 'aarch64-linux-gnu-gcc'
+        args = [driver, '-flto=6', '-ffat-lto-objects', '-c', 'lto.c', '-o', 'lto.o']
+        entry = dict(directory=str(self.root), file='lto.c', arguments=args)
+        (self.root / 'lto.o').write_bytes(self.ref)
+        controls = [dict(status='unstable'), dict(status='different')]
+        with mock.patch.object(parity, 'reference_control', side_effect=controls) as probe, \
+                mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, b'input')) as pp:
+            row = parity.capture_one((5, entry), self.root, {driver: 'gcc'}, probe_seed=True)
+        self.assertEqual(probe.call_args_list[0].args[0], args)
+        self.assertEqual(probe.call_args_list[1].args[0], args + ['-frandom-seed=' + row['probe_seed']])
+        self.assertEqual(row['reference_control'], controls[0])
+        self.assertEqual(row['seeded_control'], controls[1])
+        self.assertEqual(row['flags'], args[1:3])
+        self.assertEqual(pp.call_args.args[0], parity.preprocess_args(args))
+        self.assertEqual((self.root / '5/reference.o').read_bytes(), self.ref)
 
     def test_reference_control_blocks_acceptance(self):
         manifest = self.root / 'manifest.jsonl'
