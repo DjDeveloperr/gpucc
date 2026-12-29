@@ -521,6 +521,54 @@ invoke:
     hvc #1
     ret
 SRC
+cat >switch.S <<'SRC'
+.macro choose n=0
+    .ifdef .Lstate
+        .if .Lstate != -1
+            .error "bad state"
+        .endif
+    .else
+        .if (\n % 2) != 0
+            .error "bad alignment"
+        .endif
+    .endif
+    .set .Lstate, ((\n + 2) / 2)
+    .if .Lstate==1
+        mov w0, #1
+    .elseif .Lstate>4
+        mov w0, #4
+    .elseif .Lstate>1
+        mov w0, #.Lstate
+    .else
+        .error "bad choice"
+    .endif
+    .set .Lstate, -1
+.endm
+choose
+choose 6
+choose 8
+.Lskip:
+.if ((48-3-1)/11) > 4
+    .error "bad quotient"
+.else
+    .set .Lagain, .Lskip
+.endif
+b.ne .Lagain
+.pushsection .shared, "a"
+pointer .req x1
+1:  ldaxr w2, [pointer]
+    stxr w3, w2, [pointer]
+    cbnz w3, 1b
+.unreq pointer
+.popsection
+.pushsection .shared, "a"
+ptr .req x4
+ldxr x5, [ptr]
+stlxr w6, x5, [ptr]
+tlbi vaae1, ptr
+.unreq ptr
+ret
+SRC
 cat >expressions.S <<'SRC'
 .macro high dst, val
     .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
@@ -922,7 +970,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1164,7 +1212,11 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             '.macro bad; .ifb; ret; .endm; bad' '.macro bad; .endif; .endm; bad' \
             '.macro bad; .ifb; .else; .else; .endif; .endm; bad' \
             '.macro bad; .ifnb yes; invalid; .endif; .endm; bad' \
-            '.macro bad; .ifnb; .if undefined; .endif; .endif; .endm; bad' \
+            '.macro bad; .ifnb yes; .if undefined; .endif; .endif; .endm; bad' \
+            '.if 1; .else; .elseif 2; .endif' '.if 1; nop' '.if 1; .else; .else; .endif' \
+            '.if 0; .ifzz 1; .endif; .endif' '.ifdef; .endif' 'mov x0, #(1/0)' 'mov x0, #(4%0)' \
+            'stxr w1,w1,[x2]' 'stlxr w0,x1,[x0]' 'ldaxr x2,[x3,#8]' 'ldxr w2,[xzr]' \
+            'stxr x1,x2,[x3]' '.unreq absent' '.set .Lab, .Lmissing' 'tlbi vaae1, w0' \
             'neg w0,w1,lsl 32' 'cmp x1,1-2' 'add x0,x0,4294967295+2' \
             'smc #65536' 'svc -1' 'hvc #4 extra' 'bne .Lmissing' 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq .Lmissing' \
             'ldr x1, =123' 'ldr x2, =.Lmissing' 'ldr w3, =bare' 'ldr x0, =foo; .ltorg; ret' \

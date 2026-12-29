@@ -90,6 +90,7 @@ struct Symbol {
     char name[128];
     unsigned value, size, index;
     unsigned alias_of, section;
+    uint64_t absolute;
     bool global, declared, defined, function, constant, sized, weak, export_label;
     bool named_label, alias, secondary, rodata, metadata;
 };
@@ -111,13 +112,16 @@ struct Fixup {
 struct Macro { Token name; Cursor params, body; };
 // A callee may borrow its arguments from the caller's expanded statement.
 // Keep each statement alive until all calls from it have returned.
-struct Expansion {
+struct Conditional {
+    unsigned nesting, inactive, seen_else, matched;
+};
+struct Expansion : Conditional {
     Cursor body;
     Token names[max_params], values[max_params];
     unsigned count, required;
     // One bit per nested .ifb/.ifnb. A parent's inactive bit stays set
     // across both arms of each of its nested conditions.
-    unsigned nesting, inactive, seen_else, invocation;
+    unsigned invocation;
     Cursor repeat_args;
     const char* repeat_start;
     unsigned iterations, remaining;
@@ -207,7 +211,7 @@ struct Expansion {
         body=macro.body;
         invocation=serial;
         repeat_args={};
-        nesting=inactive=seen_else=remaining=0;
+        nesting=inactive=seen_else=matched=remaining=0;
         if (!parameters(macro.params)) return false;
         unsigned next=0, assigned=0;
         bool named=false;
@@ -266,7 +270,7 @@ struct Expansion {
             values[i]=parent.values[i];
         }
         invocation=parent.invocation;
-        nesting=inactive=seen_else=iterations=0;
+        nesting=inactive=seen_else=matched=iterations=0;
         body.p=repeat_start=parent.body.p;
         unsigned ignored=0;
         while (parent.body.p<parent.body.end) {
@@ -327,7 +331,7 @@ struct Expression {
 
     __device__ static unsigned priority(char c) {
         if (c=='~' || c=='_' || c=='N') return 7;
-        if (c=='*' || c=='<' || c=='>') return 6;
+        if (c=='*' || c=='/' || c=='%' || c=='<' || c=='>') return 6;
         if (c=='&' || c=='|' || c=='^') return 5;
         if (c=='+' || c=='-') return 4;
         if (c=='=' || c=='!' || c=='L' || c=='G') return 3;
@@ -349,6 +353,10 @@ struct Expression {
             case '~': v=~v; break;
             case 'N': v=!v; break;
             case '*': v=l*v; break;
+            case '/': case '%':
+                if (!v || (l==(uint64_t(1)<<63) && v==~uint64_t(0))) return false;
+                v=c=='/' ? int64_t(l)/int64_t(v) : int64_t(l)%int64_t(v);
+                break;
             case '<': if (v>=64) return false; v=l<<v; break;
             case '>': if (v>=64) return false; v=l>>v; break;
             case '&': v=l&v; break;
@@ -473,8 +481,17 @@ struct Plan {
         }
         return true;
     }
+    __device__ bool close_nested() {
+        if (!count || !pool()) return false;
+        nested_pool=pool_offset;
+        nested_end=nsym;
+        pool_offset=nliterals=nloads=0;
+        leave(nested);
+        return true;
+    }
     __device__ bool resolve() {
-        if (stream==Nested) return false;
+        // LLVM finalizes the active section even without an explicit pop.
+        if (stream==Nested && !close_nested()) return false;
         if (stream==Resumed) leave(resumed);
         if (data_only()) {
             if (!popped || !data_bytes || (data_bytes&3)) return false;
@@ -623,7 +640,7 @@ struct Parser : Cursor {
                 if (*p=='.') {
                     auto* s=a.symbol(token(),false);
                     if (!s) return false;
-                    if (s->constant) v=s->value;
+                    if (s->constant) v=s->absolute;
                     else {
                         if (!s->defined || s->metadata || s->rodata || !take('-')) return false;
                         auto* first=a.symbol(token(),false);
@@ -667,7 +684,7 @@ struct Parser : Cursor {
             } else if ((c=='&' || c=='|') && p<end && *p==c) {
                 ++p;
                 c=c=='&' ? 'A' : 'O';
-            } else if (c!='*' && c!='&' && c!='|' && c!='^' && c!='+' && c!='-') return false;
+            } else if (c!='*' && c!='/' && c!='%' && c!='&' && c!='|' && c!='^' && c!='+' && c!='-') return false;
             while (stack.depth && stack.priority(stack.op[stack.depth-1])>=stack.priority(c))
                 if (!stack.reduce(v)) return false;
             if (!stack.push(c,v)) return false;
@@ -1131,7 +1148,17 @@ struct Parser : Cursor {
             return offset>=0 && offset%8==0 && take(']') &&
                    a.emit(0xf9800000|((unsigned(offset)/8)<<10)|(n.id<<5)|value);
         }
+        if (op.is("ldxr") || op.is("ldaxr") || op.is("stxr") || op.is("stlxr")) {
+            bool load=*op.s=='l';
+            if (!load && (!reg(m,32) || !take(','))) return false;
+            if (!reg(d) || !take(',') || !take('[') || !reg(n,64,true) || n.zero() || !take(']'))
+                return false;
+            if (!load && (m.id==d.id || (!n.sp && m.id==n.id))) return false;
+            unsigned base=load ? 0x885f7c00 : 0x88007c00|(m.id<<16);
+            return a.emit(base|(d.bits==64 ? 1u<<30 : 0)|(op.n==5 ? 1u<<15 : 0)|(n.id<<5)|d.id);
+        }
         if (op.is("tlbi")) {
+            if (word("vaae1")) return take(',') && reg(n,64) && a.emit(0xd5088760|n.id);
             if (word("alle2")) return a.emit(0xd50c871f);
             if (word("alle1")) return a.emit(0xd50c879f);
             return word("vmalle1") && a.emit(0xd508871f);
@@ -1368,6 +1395,7 @@ struct Parser : Cursor {
         if (p==end || *p!='.') return integer(v);
         auto* s=a.symbol(token(),false);
         if (!s || !s->constant) return false;
+        if (s->absolute>65535) return false;
         v=s->value;
         return true;
     }
@@ -1700,14 +1728,7 @@ struct Parser : Cursor {
             return true;
         }
         if (op.is(".popsection")) {
-            if (a.stream==Plan::Nested) {
-                if (!a.count || !a.pool()) return false;
-                a.nested_pool=a.pool_offset;
-                a.nested_end=a.nsym;
-                a.pool_offset=a.nliterals=a.nloads=0;
-                a.leave(a.nested);
-                return true;
-            }
+            if (a.stream==Plan::Nested) return a.close_nested();
             if (!a.pushed || a.popped || !a.count) return false;
             if (a.nested_flags) {
                 if (a.nliterals) return false;
@@ -1777,6 +1798,14 @@ struct Parser : Cursor {
         }
         Token name=token();
         if (name.numeric()) return false;
+        if (op.is(".unreq")) {
+            for (unsigned i=0; i<a.nalias; ++i) if (name.is(a.aliases[i].name)) {
+                --a.nalias;
+                if (i!=a.nalias) a.aliases[i]=a.aliases[a.nalias];
+                return true;
+            }
+            return false;
+        }
         if (op.is(".global") || op.is(".globl") || op.is(".weak")) {
             auto* s=a.symbol(name,true);
             if (!s || name.local() || s->constant || s->weak) return false;
@@ -1802,19 +1831,34 @@ struct Parser : Cursor {
                 s->defined=s->function=true;
                 return true;
             }
-            if (s->defined) {
-                unsigned value;
-                if (!s->constant || !integer(value) || (!op.is(".set") && value!=s->value))
-                    return false;
-                s->value=value;
-                return true;
-            }
+            uint64_t value;
             if (word(".")) {
-                if (!take('-')) return false;
+                if (s->defined || !take('-')) return false;
                 auto* start=a.symbol(token(),false);
                 if (!start || !start->defined || start->constant || start->section!=a.stream) return false;
-                s->value=4*a.count-start->value;
-            } else if (!integer(s->value)) return false;
+                value=4*a.count-start->value;
+            } else {
+                Cursor probe=*this;
+                Token rhs=probe.token();
+                if (op.is(".set") && rhs.local() && probe.done()) {
+                    auto* target=a.symbol(rhs,false);
+                    if (!target || !target->defined || target==s || target->metadata || target->rodata)
+                        return false;
+                    if (!target->constant) {
+                        if (s->defined) return false;
+                        s->section=target->section;
+                        s->secondary=target->secondary;
+                        s->value=target->value;
+                        s->defined=true;
+                        p=end;
+                        return true;
+                    }
+                }
+                if (!expression(value)) return false;
+            }
+            if (s->defined && (!s->constant || (!op.is(".set") && value!=s->absolute))) return false;
+            s->absolute=value;
+            s->value=unsigned(value);
             s->constant=s->defined=true;
             return true;
         }
@@ -1835,7 +1879,7 @@ struct Parser : Cursor {
             s->size=4*a.count-s->value;
         } else {
             auto* size=a.symbol(token(),false);
-            if (!size || !size->constant) return false;
+            if (!size || !size->constant || size->absolute>UINT32_MAX) return false;
             s->size=size->value;
         }
         return true;
@@ -1920,6 +1964,7 @@ struct Parser : Cursor {
             for (unsigned i=0; i<a.nalias; ++i) if (op.is(a.aliases[i].name)) return false;
             auto& alias=a.aliases[a.nalias++];
             for (unsigned i=0; i<op.n; ++i) alias.name[i]=op.s[i];
+            alias.name[op.n]=0;
             alias.reg=r;
             alias.vector_class=kind;
             return true;
@@ -1936,6 +1981,65 @@ struct Parser : Cursor {
             op=token();
             if (!op.n && !done()) return false;
         }
+        return true;
+    }
+    // A false outer condition suppresses evaluation of inner expressions.
+    // Still track the structure, including .elseif after a matched branch.
+    __device__ bool conditional(Conditional& c, bool& skip) {
+        Cursor probe=*this;
+        Token op=probe.token();
+        skip=true;
+        bool more=op.is(".elseif");
+        if (op.is(".else") || op.is(".endif") || more) {
+            if (!c.nesting) return false;
+            unsigned bit=1u<<(c.nesting-1);
+            if (!more && !probe.done()) return false;
+            if (op.is(".endif")) {
+                --c.nesting;
+                c.matched&=~bit;
+                c.seen_else&=~bit;
+                c.inactive&=~bit;
+                return true;
+            }
+            if (c.seen_else&bit) return false;
+            if (!more) c.seen_else|=bit;
+            c.inactive&=~bit;
+            if (c.inactive || (c.matched&bit)) {
+                c.inactive|=bit;
+                return true;
+            }
+            if (!more) return true;
+        } else if (op.is(".if") || op.is(".ifb") || op.is(".ifnb") ||
+                   op.is(".ifc") || op.is(".ifnc") || op.is(".ifdef") || op.is(".ifndef")) {
+            if (c.nesting==32) return false;
+            ++c.nesting;
+            if (c.inactive) return true;
+        } else {
+            if (op.n>=3 && dev_streq_cstr(op.s,3,".if")) return false;
+            skip=c.inactive!=0;
+            return true;
+        }
+        unsigned bit=1u<<(c.nesting-1);
+        bool selected;
+        if (op.is(".ifc") || op.is(".ifnc")) {
+            Token left=probe.token();
+            if (!probe.take(',')) return false;
+            Token right=probe.token();
+            if (!probe.done()) return false;
+            selected=dev_streq(left.s,left.n,right.s,right.n)==op.is(".ifc");
+        } else if (op.is(".ifdef") || op.is(".ifndef")) {
+            Token name=probe.token();
+            if (!name.n || name.numeric() || !probe.done()) return false;
+            auto* symbol=a.symbol(name,false);
+            selected=bool(symbol && symbol->defined)==op.is(".ifdef");
+        } else if (op.is(".if") || more) {
+            static_cast<Cursor&>(*this)=probe;
+            uint64_t v;
+            if (!expression(v) || !done()) return false;
+            selected=v!=0;
+        } else selected=probe.done()==op.is(".ifb");
+        if (selected) c.matched|=bit;
+        else c.inactive|=bit;
         return true;
     }
     // Iterative expansion keeps the device stack bounded. Only original
@@ -1960,47 +2064,9 @@ struct Parser : Cursor {
             }
             if (++steps>max_expanded_statements || !frame.substitute(frame.body.next(ignored),*this))
                 return false;
-            Cursor probe=*this;
-            Token control=probe.token();
-            if (control.is(".ifb") || control.is(".ifnb") || control.is(".if") ||
-                control.is(".ifc") || control.is(".ifnc")) {
-                if (frame.nesting==32) return false;
-                unsigned bit=1u<<frame.nesting++;
-                bool selected;
-                if (control.is(".ifc") || control.is(".ifnc")) {
-                    Token left=probe.token();
-                    if (!probe.take(',')) return false;
-                    Token right=probe.token();
-                    if (!probe.done()) return false;
-                    selected=dev_streq(left.s,left.n,right.s,right.n)==control.is(".ifc");
-                } else if (control.is(".if")) {
-                    static_cast<Cursor&>(*this)=probe;
-                    uint64_t v;
-                    if (!expression(v) || !done()) return false;
-                    selected=v!=0;
-                } else selected=probe.done()==control.is(".ifb");
-                if (!selected) frame.inactive|=bit;
-                continue;
-            }
-            if (control.is(".else") || control.is(".endif")) {
-                if (!frame.nesting || !probe.done()) return false;
-                unsigned bit=1u<<(frame.nesting-1);
-                if (control.is(".else")) {
-                    if (frame.seen_else&bit) return false;
-                    frame.seen_else|=bit;
-                    frame.inactive^=bit;
-                } else {
-                    frame.seen_else&=~bit;
-                    frame.inactive&=~bit;
-                    --frame.nesting;
-                }
-                continue;
-            }
-            // Never lose the matching .else or .endif to a conditional
-            // directive we cannot parse, even in a skipped branch.
-            if ((control.n>=3 && dev_streq_cstr(control.s,3,".if")) ||
-                control.is(".elseif")) return false;
-            if (frame.inactive) continue;
+            bool skip;
+            if (!conditional(frame,skip)) return false;
+            if (skip) continue;
             Token op{};
             if (!statement(op)) return false;
             if (!op.n) continue;
@@ -2064,7 +2130,7 @@ struct Parser : Cursor {
             frame.body=body;
             frame.invocation=serial;
             frame.repeat_args={};
-            frame.nesting=frame.inactive=frame.seen_else=0;
+            frame.nesting=frame.inactive=frame.seen_else=frame.matched=0;
             frame.count=1;
             frame.names[0]=name;
             frame.values[0]=args.token();
@@ -2073,6 +2139,7 @@ struct Parser : Cursor {
         return true;
     }
     __device__ bool parse(Cursor src, unsigned line=1) {
+        Conditional top{};
         if (!a.alignment) a.alignment=4;
         const char* start=src.p;
         while (src.p<src.end) {
@@ -2088,6 +2155,9 @@ struct Parser : Cursor {
                 }
                 continue;
             }
+            bool skip;
+            if (!conditional(top,skip)) return false;
+            if (skip) continue;
             Token op{};
             if (!statement(op)) return false;
             if (!op.n) continue;
@@ -2103,7 +2173,7 @@ struct Parser : Cursor {
                 if (!a.frames[0].bind(*macro,*this,a.invocations++) || !expand()) return false;
             } else if (!simple(op) || !done()) return false;
         }
-        return (!a.pushed || a.popped) && a.resolve();
+        return !top.nesting && (!a.pushed || a.popped) && a.resolve();
     }
 };
 
