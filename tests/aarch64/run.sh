@@ -774,6 +774,14 @@ aarch64-linux-gnu-objdump -d "$tmp/leaf.o" >"$tmp/leaf.s"
 test "$(grep -c 'madd' "$tmp/leaf.s")" -ge 4
 aarch64-linux-gnu-gcc -static -O2 tests/aarch64/leaf-check.c "$tmp/leaf.o" -o "$tmp/leaf"
 qemu-aarch64-static "$tmp/leaf"
+"${target[@]}" -O3 -fPIC -ffunction-sections -c tests/aarch64/fields.c -o "$tmp/fields.o"
+for fn in key_diff reverse_index indirect_diff nested_diff different_link same_link accept volume; do
+    aarch64-linux-gnu-objdump -d --disassemble="$fn" "$tmp/fields.o" >"$tmp/field.s"
+    grep -qw ret "$tmp/field.s"
+    if grep -qw sp "$tmp/field.s"; then exit 1; fi
+done
+aarch64-linux-gnu-gcc -static -O2 tests/aarch64/fields-check.c "$tmp/fields.o" -o "$tmp/fields"
+qemu-aarch64-static "$tmp/fields"
 "${target[@]}" -O3 -fPIC -pthread -c tests/aarch64/rmw.c -o "$tmp/rmw.o"
 aarch64-linux-gnu-objdump -dr "$tmp/rmw.o" >"$tmp/rmw.s"
 for op in ldaxrb ldaxrh ldaxr ldxr stlxrb stlxrh stlxr stxr clrex dmb; do

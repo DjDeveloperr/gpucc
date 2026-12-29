@@ -2,6 +2,7 @@
 #include "gpu_a64_popcount.cuh"
 #include "gpu_a64_power.cuh"
 #include "gpu_a64_lookup.cuh"
+#include "gpu_a64_fields.cuh"
 
 // Select short, frameless integer expressions after register allocation.
 // Value IDs describe the low 32 bits. Track zero-extension separately:
@@ -150,6 +151,14 @@ struct A64Leaf {
             }
             code[count++]=base | 0x1000 | src<<5; // clz
             return true;
+        }
+        if (n<=64 && !ft.is_variadic && ft.members_count>=1 && ft.members_count<=2 &&
+            (env.compile_flags & CF_A64_OPT)) {
+            unsigned first=env.types[env.params[ft.members_start].type_id].kind;
+            if (first==TY_PTR || first==TY_STRUCT) {
+                count=a64_fields::select(env,ft,ops,n,code);
+                if (count) return true;
+            }
         }
         if (n>=16 && n<=96 && !ft.is_variadic && ft.members_count==3)
             return a64_lookup::select(env,ft,ops,n,lookup);
