@@ -31,13 +31,15 @@ before treating the report as complete. A GPU failure aborts the run.
 For preprocessed assembly sources with the `.S` suffix, pass
 `--source-db` to `check`. The original working directory supplies binary
 inputs named by `.incbin`. Keep those files fixed across capture and replay.
-The GPU assembler accepts one section per file. For data, use
-`.section .rodata,"a"` with
-`.global` or `.globl` declarations before their labels, `.incbin` with
-one quoted path, and `.balign`, `.byte` and `.zero` with one unsigned
-decimal argument each. Put one statement on each line. The current
-limits are 512 operations, 64 labels, 16 nonempty binary inputs, 4096-byte
-alignment and 64 MiB of data. Run `tests/aarch64/data-asm.sh` to compare
+For data, the GPU assembler accepts up to 16 distinct read-only PROGBITS
+sections named `.rodata` or `.init.*` with flag `"a"`. Put each statement
+on its own line. Declare exported labels with `.global` or `.globl` before
+defining them. Other labels are local. Use `.incbin` with one quoted path,
+`.balign`, `.align`, `.p2align`, `.byte` or `.zero` with one unsigned decimal
+argument, or `.long` and `.quad` for differences between previously defined
+labels in the same section. The assembler accepts empty files within a
+nonempty section. Limits are 512 operations, 64 labels, 16 binary inputs,
+65536-byte alignment and 64 MiB including padding. Run `tests/aarch64/data-asm.sh` to compare
 complete objects with Clang, check dependencies and exercise rejection paths.
 
 For instructions, use the default `.text` section. The device supports selected

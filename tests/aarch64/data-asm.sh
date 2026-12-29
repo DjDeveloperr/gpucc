@@ -38,14 +38,57 @@ data_begin:
 data_end:
 .incbin "resources/payload one.bin"
 SRC
+touch empty.bin
+cat >packed.S <<'SRC'
+.section ".init.rodata","a",%progbits
+.align 8
+.globl packed_data
+packed_data:
+table_start:
+part_start:
+.incbin "resources/payload one.bin"
+part_end:
+.incbin "empty.bin"
+table_end:
+.align 8
+.globl total
+total:
+.quad table_end - table_start
+.align 8
+.globl partial
+partial:
+.quad part_end - part_start
+SRC
+cat >split.S <<'SRC'
+.section .init.image,"a"
+begin:
+.incbin "resources/payload one.bin"
+end:
+.section .init.image.info,"a"
+.globl image_size, negative_size
+image_size:
+.quad end - begin
+negative_size:
+.long begin - end
+SRC
+cat >page.S <<'SRC'
+.globl page_start, page_end
+.section .rodata
+.balign 16384
+page_start:
+.incbin "resources/payload one.bin"
+.balign 16384
+page_end:
+SRC
 flags=(--target=aarch64-linux-gnu -Iresources -fintegrated-as)
-for unit in blob many; do
+for unit in packed split page blob many; do
     clang "${flags[@]}" -c "$unit.S" -o reference.o
     for i in 1 2 3; do
         "$cc" "${flags[@]}" --elf-layout=llvm -MMD -MP -MF deps.d -c "$unit.S" -o "$i.o"
         cmp "$i.o" reference.o
     done
     grep -F 'resources/payload\ one.bin' deps.d
+    if [[ $unit == packed ]]; then grep -F empty.bin deps.d; fi
     if [[ $unit == blob ]]; then grep -F layout.h deps.d; fi
 done
 # Never reuse the last object when the external payload changes.
@@ -57,10 +100,10 @@ cmp updated.o reference.o
 "$cc" "${flags[@]}" -E -P blob.S -o blob.i
 grep -E '\.balign[[:space:]]+32' blob.i
 for stmt in '.incbin "missing"' '.incbin "payload.bin",1' '.balign 3' '.balign 0' \
-            '.global missing' 'undeclared:' '.byte 040' '.byte 256' '.zero 9999999999' \
+            '.global missing' '.align 17' '.quad x - y' $'again:\nagain:' $'a:\n.section .init.x,"a"\nb:\n.quad b-a' '.byte 040' '.byte 256' '.zero 9999999999' \
             '.byte 12 junk' '.text' 'ret'; do
     printf '.section .rodata,"a"\n.byte 1\n%s\n' "$stmt" >bad.S
     if "$cc" "${flags[@]}" -c bad.S -o bad.o 2>error.log; then exit 1; fi
-    grep -E 'invalid data assembly|missing, empty or oversized' error.log
+    grep -E 'invalid data assembly|missing or oversized' error.log
     test ! -e bad.o
 done

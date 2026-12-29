@@ -5,20 +5,27 @@
 #include <filesystem>
 #include <fstream>
 
-// AArch64 preprocessed assembly, one read-only data or executable section.
+// AArch64 preprocessed assembly, read-only data sections or a single code section.
 // The host supplies only the bytes requested by .incbin. Both parsing and
 // object construction stay on device. Unsupported statements fail the TU.
 namespace a64_data_asm {
 constexpr unsigned max_ops=512, max_labels=64, max_files=16;
-constexpr unsigned max_payload=64u<<20, max_align=4096;
-constexpr unsigned metadata=16384;
-enum Kind { Align, Label, Blob, Byte, Zero };
-struct Op { Kind kind; unsigned arg, offset; };
+constexpr unsigned max_payload=64u<<20, max_align=65536, max_sections=16;
+constexpr unsigned metadata=32768;
+enum Kind { Align, Label, Blob, Byte, Zero, Delta32, Delta64 };
+struct Op { Kind kind; unsigned arg, rhs, offset, section; };
+struct Section {
+    char name[128];
+    unsigned alignment, base, size;
+    bool mapped;
+};
 struct Plan {
+    Section sections[max_sections];
+    unsigned nsections, values[max_labels], owners[max_labels];
     Op ops[max_ops];
     char labels[max_labels][128], paths[max_files][1024];
-    bool defined[max_labels];
-    unsigned nops, nlabels, nfiles, line, alignment, text_size;
+    bool defined[max_labels], global[max_labels];
+    unsigned nops, nlabels, nfiles, line, text_size;
     bool valid;
 };
 
@@ -42,7 +49,8 @@ struct Parser {
         p=start;
         return false;
     }
-    __device__ bool symbol(bool declare, unsigned& id) {
+    enum Use { Declare, Define, Refer };
+    __device__ bool symbol(Use use, unsigned& id) {
         spaces();
         const char* start=p;
         while (p<end && ((*p>='a' && *p<='z') || (*p>='A' && *p<='Z') ||
@@ -51,14 +59,44 @@ struct Parser {
         if (!n || n>=sizeof(plan.labels[0])) return false;
         for (id=0; id<plan.nlabels; ++id)
             if (dev_streq_cstr(start,n,plan.labels[id])) break;
-        if (declare) {
-            if (id!=plan.nlabels || id>=max_labels) return false;
+        if (use==Refer) return id<plan.nlabels && plan.defined[id];
+        if (id==plan.nlabels) {
+            if (id==max_labels) return false;
             ++plan.nlabels;
             for (unsigned i=0; i<n; ++i) plan.labels[id][i]=start[i];
-            return true;
         }
-        if (id==plan.nlabels || plan.defined[id] || !take(":")) return false;
-        plan.defined[id]=true;
+        if (plan.defined[id]) return false;
+        if (use==Declare) {
+            if (plan.global[id]) return false;
+            plan.global[id]=true;
+        } else {
+            if (!take(":")) return false;
+            plan.defined[id]=true;
+            plan.owners[id]=plan.nsections-1;
+        }
+        return true;
+    }
+    __device__ bool section() {
+        if (plan.nsections==max_sections) return false;
+        bool quoted=take("\"");
+        const char* start=p;
+        if (!take(".rodata") && !take(".init.")) return false;
+        if (start[1]=='i') {
+            const char* suffix=p;
+            while (p<end && (is_ident_cont_ch(*p) || *p=='.')) ++p;
+            if (suffix==p) return false;
+        }
+        auto& sec=plan.sections[plan.nsections];
+        unsigned n=p-start;
+        if (n>=sizeof(sec.name) || (quoted && !take("\""))) return false;
+        for (unsigned i=0; i<plan.nsections; ++i)
+            if (dev_streq_cstr(start,n,plan.sections[i].name)) return false;
+        if (take(",")) {
+            if (!take("\"a\"") || (take(",") && !take("%progbits"))) return false;
+        } else if (!dev_streq_cstr(start,n,".rodata")) return false;
+        for (unsigned i=0; i<n; ++i) sec.name[i]=start[i];
+        sec.alignment=1;
+        ++plan.nsections;
         return true;
     }
     __device__ bool number(unsigned& value) {
@@ -73,19 +111,31 @@ struct Parser {
         return true;
     }
     __device__ bool statement() {
-        if (!plan.alignment) {
-            if (!word(".section") || !take(".rodata") || !take(",") || !take("\"a\"")) return false;
-            plan.alignment=1;
+        if (word(".section")) return section();
+        unsigned id;
+        if (word(".global") || word(".globl")) {
+            do { if (!symbol(Declare,id)) return false; } while (take(","));
             return true;
         }
-        unsigned id;
-        if (word(".global") || word(".globl")) return symbol(true,id);
-        if (plan.nops==max_ops) return false;
+        if (!plan.nsections || plan.nops==max_ops) return false;
         Op& op=plan.ops[plan.nops++];
-        if (word(".balign")) {
+        op.section=plan.nsections-1;
+        auto& sec=plan.sections[op.section];
+        bool quad=word(".quad");
+        bool exponent=!quad && (word(".align") || word(".p2align"));
+        if (exponent || word(".balign")) {
             op.kind=Align;
-            if (!number(op.arg) || !op.arg || op.arg>max_align || (op.arg & (op.arg-1))) return false;
-            if (op.arg>plan.alignment) plan.alignment=op.arg;
+            if (!number(op.arg)) return false;
+            if (exponent) {
+                if (op.arg>16) return false;
+                op.arg=1u<<op.arg;
+            }
+            if (!op.arg || op.arg>max_align || (op.arg & (op.arg-1))) return false;
+            if (op.arg>sec.alignment) sec.alignment=op.arg;
+        } else if (quad || word(".long")) {
+            op.kind=quad ? Delta64 : Delta32;
+            if (!symbol(Refer,op.arg) || !take("-") || !symbol(Refer,op.rhs) ||
+                plan.owners[op.arg]!=plan.owners[op.rhs]) return false;
         } else if (word(".incbin")) {
             if (plan.nfiles==max_files || !take("\"")) return false;
             op.kind=Blob;
@@ -105,7 +155,7 @@ struct Parser {
             if (!number(op.arg) || op.arg>255) return false;
         } else {
             op.kind=Label;
-            if (!symbol(false,op.arg)) return false;
+            if (!symbol(Define,op.arg)) return false;
         }
         return true;
     }
@@ -130,7 +180,7 @@ struct Image {
     Plan plan;
     Blobs blobs;
     unsigned length;
-    a64_layout::NameTable<max_labels+5> names;
+    a64_layout::NameTable<max_labels+4+max_sections> names;
     a64_text_asm::Plan text;
 };
 
@@ -140,10 +190,13 @@ __global__ void parse(const char* src, unsigned n, Image* image) {
     Parser data{src,src+n,plan};
     data.spaces();
     while (data.p<data.end && *data.p=='\n') { ++data.p; data.spaces(); }
-    if (data.word(".section") && data.take(".rodata")) {
+    if (data.word(".section") || data.word(".globl") || data.word(".global")) {
         data.p=src;
         plan.valid=data.parse();
-    } else {
+        if (plan.valid || plan.nsections) return;
+        plan.nfiles=0;
+    }
+    {
         a64_text_asm::Parser text{{},image->text};
         plan.valid=text.parse({src,src+n});
         plan.line=image->text.line;
@@ -161,49 +214,92 @@ __global__ void layout(Image* image, uint8_t* dst, unsigned cap) {
         image->length=a64_text_asm::layout(image->text,dst,cap);
         return;
     }
-    unsigned pos=0, base=align_up(64,plan.alignment);
-    for (unsigned i=0; i<plan.nops; ++i) {
-        auto& op=plan.ops[i];
-        op.offset=pos;
-        switch (op.kind) {
-            case Label: break;
-            case Align: pos=align_up(pos,op.arg); break;
-            case Byte: dst[base+pos++]=op.arg; break;
-            case Blob: pos+=image->blobs.size[op.arg]; break;
-            case Zero: pos+=op.arg; break;
+    // A section is opened once. Label differences refer to earlier
+    // definitions in one section, even if the result lives in another.
+    unsigned end=64, locals=1;
+    for (unsigned i=0; i<plan.nsections; ++i) {
+        auto& sec=plan.sections[i];
+        sec.base=align_up(end,sec.alignment);
+        for (unsigned j=0; j<plan.nops; ++j) {
+            auto& op=plan.ops[j];
+            if (op.section!=i) continue;
+            op.offset=sec.base+sec.size;
+            unsigned n=0;
+            switch (op.kind) {
+                case Label:
+                    plan.values[op.arg]=sec.size;
+                    if (!plan.global[op.arg]) ++locals;
+                    break;
+                case Align: n=align_up(sec.size,op.arg)-sec.size; break;
+                case Blob: n=image->blobs.size[op.arg]; break;
+                case Byte: n=1; break;
+                case Zero: n=op.arg; break;
+                case Delta32: n=4; break;
+                case Delta64: n=8; break;
+            }
+            if (op.offset>max_payload+64 || n>max_payload+64-op.offset) return;
+            if (op.kind==Byte) dst[op.offset]=op.arg;
+            if (op.kind==Delta32 || op.kind==Delta64) {
+                uint64_t v=uint64_t(plan.values[op.arg])-plan.values[op.rhs];
+                for (unsigned k=0; k<n; ++k) dst[op.offset+k]=uint8_t(v>>(8*k));
+            }
+            if (n && !sec.mapped) {
+                sec.mapped=true;
+                ++locals;
+            }
+            sec.size+=n;
         }
-        if (pos>max_payload) return;
+        if (!sec.size) return;
+        end=sec.base+sec.size;
     }
-    if (!pos) return;
-    unsigned symoff=align_up(base+pos,8), symsize=(plan.nlabels+2)*sizeof(Elf64_Sym_Dev);
+    unsigned symoff=align_up(end,8), symsize=(plan.nlabels+1+plan.nsections)*sizeof(Elf64_Sym_Dev);
     unsigned stroff=symoff+symsize;
+    if (stroff>=cap) return;
     auto& names=image->names;
-    unsigned str=names.add(".strtab"), text=names.add(".text"), data=names.add(".rodata");
-    unsigned sym=names.add(".symtab"), mapping=names.add("$d");
+    unsigned str=names.add(".strtab"), text=names.add(".text"), sym=names.add(".symtab");
+    unsigned mapping=names.add("$d");
     for (unsigned j=0; j<plan.nlabels; ++j) names.add(plan.labels[j]);
+    unsigned data=names.count;
+    for (unsigned i=0; i<plan.nsections; ++i) names.add(plan.sections[i].name);
     unsigned len=names.write((char*)dst+stroff,cap-stroff,0,names.count,true);
-    unsigned shoff=align_up(stroff+len,8);
-    if (!len || shoff+5*sizeof(Elf64_Shdr_Dev)>cap) return;
+    unsigned shoff=align_up(stroff+len,8), count=plan.nsections+4;
+    if (!len || shoff+count*sizeof(Elf64_Shdr_Dev)>cap) return;
     auto* hdr=(Elf64_Ehdr_Dev*)dst;
-    *hdr={{0x7f,'E','L','F',2,1,1},1,183,1,0,0,shoff,0,64,0,0,64,5,1};
+    *hdr={{0x7f,'E','L','F',2,1,1},1,183,1,0,0,shoff,0,64,0,0,64,(uint16_t)count,1};
     auto* sec=(Elf64_Shdr_Dev*)(dst+shoff);
     sec[1]={names.offset[str],3,0,0,stroff,len,0,0,1,0};
     sec[2]={names.offset[text],1,6,0,64,0,0,0,4,0};
-    sec[3]={names.offset[data],1,2,0,base,pos,0,0,plan.alignment,0};
-    sec[4]={names.offset[sym],2,0,0,symoff,symsize,1,2,8,sizeof(Elf64_Sym_Dev)};
+    for (unsigned i=0; i<plan.nsections; ++i) {
+        auto& d=plan.sections[i];
+        sec[i+3]={names.offset[data+i],1,2,0,d.base,d.size,0,0,d.alignment,0};
+    }
+    sec[count-1]={names.offset[sym],2,0,0,symoff,symsize,1,locals,8,sizeof(Elf64_Sym_Dev)};
     auto* tab=(Elf64_Sym_Dev*)(dst+symoff);
-    tab[1]={names.offset[mapping],0,0,3,0,0};
+    unsigned next=1;
     for (unsigned i=0; i<plan.nops; ++i) {
         auto& op=plan.ops[i];
-        if (op.kind==Label) tab[op.arg+2]={names.offset[mapping+1+op.arg],16,0,3,op.offset,0};
+        auto& d=plan.sections[op.section];
+        uint16_t idx=op.section+3;
+        if (op.kind==Label) {
+            if (!plan.global[op.arg])
+                tab[next++]={names.offset[mapping+1+op.arg],0,0,idx,plan.values[op.arg],0};
+        } else if (d.mapped && op.kind!=Align && !(op.kind==Zero && !op.arg) &&
+                   !(op.kind==Blob && !image->blobs.size[op.arg])) {
+            tab[next++]={names.offset[mapping],0,0,idx,0,0};
+            d.mapped=false;
+        }
     }
-    image->length=shoff+5*sizeof(Elf64_Shdr_Dev);
+    if (next!=locals) return;
+    for (unsigned i=0; i<plan.nlabels; ++i)
+        if (plan.global[i])
+            tab[next++]={names.offset[mapping+1+i],16,0,(uint16_t)(plan.owners[i]+3),plan.values[i],0};
+    image->length=shoff+count*sizeof(Elf64_Shdr_Dev);
 }
 
 __global__ void emit_blobs(const Image* image, const uint8_t* inputs, uint8_t* dst) {
     const auto& op=image->plan.ops[blockIdx.y];
     if (!image->length || op.kind!=Blob) return;
-    unsigned base=align_up(64,image->plan.alignment)+op.offset;
+    unsigned base=op.offset;
     for (unsigned i=blockIdx.x*blockDim.x+threadIdx.x; i<image->blobs.size[op.arg]; i+=gridDim.x*blockDim.x)
         dst[base+i]=inputs[image->blobs.input[op.arg]+i];
 }
@@ -247,15 +343,15 @@ inline bool assemble(const TokenStreamSoA& ts, CompiledObjResult& out,
             path=fs::path(dir)/name;
         }
         auto len=fs::is_regular_file(path,ec) ? fs::file_size(path,ec) : uintmax_t(-1);
-        if (ec || !len || len>max_payload-bytes.size()) {
-            fprintf(stderr,"gpucc: AArch64: missing, empty or oversized .incbin '%s'\n",path.c_str());
+        if (ec || len>max_payload-bytes.size()) {
+            fprintf(stderr,"gpucc: AArch64: missing or oversized .incbin '%s'\n",path.c_str());
             return false;
         }
         blobs.size[i]=len;
         blobs.input[i]=bytes.size();
         bytes.resize(bytes.size()+len);
         std::ifstream file(path,std::ios::binary);
-        if (!file.read((char*)bytes.data()+blobs.input[i],len) || file.peek()!=EOF) {
+        if (!file || (len && !file.read((char*)bytes.data()+blobs.input[i],len)) || file.peek()!=EOF) {
             fprintf(stderr,"gpucc: AArch64: could not read .incbin '%s'\n",path.c_str());
             return false;
         }
