@@ -73,7 +73,7 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,  // r1 = callee-save mask for fixed AArch64 inputs
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
-    IR_A64_COPY_PARAM, IR_A64_FP_UNARY, IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR, IR_A64_RMW,
+    IR_A64_COPY_PARAM, IR_A64_FP, IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR, IR_A64_RMW,
     IR_A64_GUARD_SAVE, IR_A64_GUARD_CHECK,
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
     IR_A64_PMULL, IR_A64_VECTOR, IR_A64_LD4, IR_A64_ST4, IR_A64_LDR_Q, IR_A64_STR_Q,
@@ -195,8 +195,8 @@ struct X64IrRec {
     __device__ void a64_copy_param(unsigned size) {
         emit_ir(IR_A64_COPY_PARAM, R10, R11, size);
     }
-    __device__ void a64_fp_unary(uint8_t op, bool single) {
-        emit_ir(IR_A64_FP_UNARY, op, single);
+    __device__ void a64_fp(uint8_t op, bool single, bool wide = false) {
+        emit_ir(IR_A64_FP, op, single, wide);
     }
     __device__ void a64_vector_mem(bool store, unsigned q, unsigned count = 1) {
         emit_ir(store ? IR_A64_STR_Q : IR_A64_LDR_Q, q, R10, count);

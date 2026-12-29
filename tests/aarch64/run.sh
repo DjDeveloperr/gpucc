@@ -228,6 +228,35 @@ for mode in -fno-math-errno -fmath-errno; do
         -lm -o "$tmp/math"
     qemu-aarch64-static "$tmp/math"
 done
+"${target[@]}" -O3 -fno-math-errno -fno-trapping-math -c tests/aarch64/scalar-fp.c -o "$tmp/scalar-fp.o"
+test -z "$(aarch64-linux-gnu-nm -u "$tmp/scalar-fp.o")"
+aarch64-linux-gnu-objdump -d "$tmp/scalar-fp.o" >"$tmp/scalar-fp.asm"
+for op in frintp frintm frintz frintx fminnm fmaxnm fmadd ucvtf scvtf fcvtzu fcvtzs; do
+    grep -qw "$op" "$tmp/scalar-fp.asm"
+done
+aarch64-linux-gnu-gcc -static -O2 tests/aarch64/scalar-fp-check.c "$tmp/scalar-fp.o" -lm -o "$tmp/scalar-fp"
+qemu-aarch64-static "$tmp/scalar-fp"
+"${target[@]}" -O3 -fno-builtin -c tests/aarch64/scalar-fp.c -o "$tmp/no-builtins.o"
+aarch64-linux-gnu-nm -u "$tmp/no-builtins.o" >"$tmp/no-builtins.nm"
+for sym in ceil floor rint trunc fma fmin fmax copysign ldexp; do
+    grep -qw "$sym" "$tmp/no-builtins.nm"
+    grep -qw "${sym}f" "$tmp/no-builtins.nm"
+done
+aarch64-linux-gnu-objdump -d "$tmp/no-builtins.o" >"$tmp/no-builtins.asm"
+grep -qw fmadd "$tmp/no-builtins.asm" # explicit builtins still lower
+cat >"$tmp/fp-policy.c" <<'SRC'
+extern double ceil(double) __asm__("other_ceil");
+extern double ldexp(double, int);
+double renamed(double x) { return ceil(x); }
+double scale(double x, int n) { return ldexp(x, n); }
+double floor(double x) { return x + 1; }
+double defined_here(double x) { return floor(x); }
+SRC
+"${target[@]}" -O3 -fno-math-errno -c "$tmp/fp-policy.c" -o "$tmp/fp-policy.o"
+aarch64-linux-gnu-nm -u "$tmp/fp-policy.o" >"$tmp/fp-policy.nm"
+grep -qw other_ceil "$tmp/fp-policy.nm"
+grep -qw ldexp "$tmp/fp-policy.nm"
+if aarch64-linux-gnu-objdump -d "$tmp/fp-policy.o" | grep -E 'frint[mp]'; then exit 1; fi
 "${target[@]}" -O2 -mstrict-align -c tests/aarch64/unaligned.c -o "$tmp/unaligned.o"
 aarch64-linux-gnu-objdump -dr "$tmp/unaligned.o" >"$tmp/unaligned.asm"
 grep -q 'ldrb' "$tmp/unaligned.asm"

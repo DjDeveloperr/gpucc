@@ -271,14 +271,8 @@ struct A64Emitter {
             emit(0xf100058c); // subs x12,x12,#1
             emit(0x54ffffa1); // b.ne -12
             break;
-        case IR_A64_FP_UNARY:
-            if (x==2) {
-                // lrint rounds according to FPCR and raises inexact.
-                emit(y ? 0x1e274000 : 0x1e674000); // frintx
-                emit(y ? 0x9e380008 : 0x9e780008); // fcvtzs x8,s0/d0
-                break;
-            }
-            emit((x ? 0x1e21c000 : 0x1e20c000) | (y ? 0 : 0x400000)); // fsqrt/fabs s0 or d0
+        case IR_A64_FP:
+            A64Fp::lower(*this, x, y, o.imm);
             break;
         case IR_A64_LDR_Q: case IR_A64_STR_Q:
             for (unsigned j=0; j<unsigned(o.imm); ++j)
@@ -1295,7 +1289,7 @@ static __global__ void k_arch_d_lower_a64(
     else if (simple) leaf.emit(a);
     else if (guarded) ratio.emit(a,nonleaf);
     else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
-        if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP_UNARY ||
+        if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP ||
             (ops[i].op>=IR_A64_PMULL && ops[i].op<=IR_A64_STR_Q))) {
             a.error=-105;
             break;

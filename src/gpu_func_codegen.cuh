@@ -11,6 +11,7 @@
 #include "gpu_a64_system.cuh"
 #include "gpu_a64_format.cuh"
 #include "gpu_a64_memory.cuh"
+#include "gpu_a64_fp.cuh"
 #endif
 
 // ============================================================
@@ -1951,6 +1952,25 @@ struct FuncCompilerT {
             return;
         }
 
+#ifdef GPUCC_ARCH_D_ONLY
+        // Use the actual integer width and signedness. In particular, an
+        // unsigned 64-bit conversion needs neither a branch nor a signed
+        // intermediate on AArch64. Narrow integer results remain extended.
+        if (env->compile_flags & CF_AARCH64) {
+            if (ty_is_int(f) && tf) {
+                a.a64_fp(f.is_unsigned ? A64Fp::FromUnsigned : A64Fp::FromSigned,
+                         t.kind==TY_F32, f.size==8);
+                return;
+            }
+            if (ff && ty_is_int(t)) {
+                a.a64_fp(t.is_unsigned ? A64Fp::ToUnsigned : A64Fp::ToSigned,
+                         f.kind==TY_F32, t.size==8);
+                if (t.size<4 || (t.size==4 && !t.is_unsigned)) emit_cast(TID_I64,to_tid);
+                return;
+            }
+        }
+#endif
+
         if (!ff && tf) {
             // Integer -> Float/Double
             if (f.kind == TY_U64) {
@@ -3015,13 +3035,105 @@ struct FuncCompilerT {
         return gen_postfix_addr(base, depth + 1, taking_address);
     }
 
-    // The direct-call shortcut must defer every library candidate to
-    // gen_primary, where declarations and errno policy are checked.
-    __device__ static bool a64_math_library(uint64_t h) {
-        return h == decl_fnv1a_cstr("sqrt") || h == decl_fnv1a_cstr("sqrtf") ||
-               h == decl_fnv1a_cstr("fabs") || h == decl_fnv1a_cstr("fabsf") ||
-               h == decl_fnv1a_cstr("lrint") || h == decl_fnv1a_cstr("lrintf");
+#ifdef GPUCC_ARCH_D_ONLY
+    // Fold exact, normal-to-normal scaling of a floating literal. Leave
+    // dynamic exponents, rounding, range errors and special values to libm.
+    __device__ bool fold_a64_ldexp(bool single) {
+        unsigned i=2;
+        bool neg=cur.kind(i)==TK_MINUS;
+        if (neg || cur.kind(i)==TK_PLUS) ++i;
+        if (cur.kind(i)!=TK_FLOAT || (cur.tok_flags(i)&TF_LDOUBLE) ||
+            cur.kind(i+1)!=TK_COMMA) return false;
+        uint64_t bits=cur.tok_val(i);
+        bool narrow=cur.tok_flags(i)&TF_FLOAT32;
+        i+=2;
+        bool down=cur.kind(i)==TK_MINUS;
+        if (down || cur.kind(i)==TK_PLUS) ++i;
+        if (cur.kind(i)!=TK_INT || cur.tok_val(i)>2046 || cur.kind(i+1)!=TK_RPAREN) return false;
+        int shift=(int)cur.tok_val(i)*(down ? -1 : 1);
+        int exp=(int)((bits>>52)&2047);
+        if (!exp || exp==2047 || exp+shift<=0 || exp+shift>=2047) return false;
+        // Token values are binary64, including literals with an f suffix.
+        // Only skip a binary32 conversion if it would be exact.
+        constexpr int lo=1023-126, hi=1023+127;
+        constexpr uint64_t lost=(1ULL<<(52-23))-1;
+        if ((single || narrow) && (exp<lo || exp>hi || (bits&lost))) return false;
+        if (single && (exp+shift<lo || exp+shift>hi)) return false;
+        bits+=uint64_t(shift)<<52;
+        if (neg) bits^=1ULL<<63;
+        emit_float_imm(bits,single);
+        cur.pos+=i+2;
+        return true;
     }
+
+    __device__ __noinline__ bool gen_a64_math(A64Fp fn, int depth, ExprVal& result) {
+        unsigned tid=fn.single ? TID_F32 : TID_F64;
+        unsigned ret=fn.op==A64Fp::Lrint ? TID_I64 : tid;
+        unsigned count=fn.arity();
+        if (!fn.builtin) {
+            if (env->compile_flags & CF_NO_BUILTIN) return false;
+            uint64_t h=cur.tok_val();
+            const char* nm=cur.tok_str();
+            unsigned nl=cur.tok_len();
+            if (find_local(h,nm,nl)>=0) return false;
+            int id=tu_find_sym(*env,cur.src,env->sym_hash,h,nm,nl);
+            if (id<0) return false;
+            const SymRec& sym=env->syms[id];
+            if (sym.kind!=SYM_FUNC || sym.is_defined || sym.linkage==LINK_STATIC ||
+                sym.asm_name_len || sym.alias_len) return false;
+            // Defer diagnostics for calls preceding their prototype to gen_call.
+            unsigned here=tag_cur_off(cur.tok_off());
+            if ((env->compile_flags & CF_ERR_IMPLICIT) &&
+                !((here^sym.name_off)&0xc0000000u) && sym.name_off>here) return false;
+            const TypeRec& ft=env->types[sym.type_id];
+            if (ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count!=count ||
+                env->types[ft.base].kind!=env->types[ret].kind ||
+                ft.members_start>env->max_params || count>env->max_params-ft.members_start) return false;
+            for (unsigned i=0; i<count; ++i) {
+                unsigned param=env->params[ft.members_start+i].type_id;
+                unsigned want=fn.op==A64Fp::Ldexp && i==1 ? TID_I32 : tid;
+                if (env->types[param].kind!=env->types[want].kind) return false;
+            }
+        }
+        result={ret,false,0,0};
+        if (fn.op==A64Fp::Ldexp) return fold_a64_ldexp(fn.single);
+        if ((fn.op==A64Fp::Sqrt || fn.op==A64Fp::Lrint) && !(env->compile_flags & CF_NO_MATH_ERRNO)) {
+            if (!fn.builtin) return false;
+            // Explicit builtins still need libm when errno is observable.
+            const char* name=fn.op==A64Fp::Lrint ? (fn.single ? "lrintf" : "lrint") :
+                                                   (fn.single ? "sqrtf" : "sqrt");
+            int id=find_or_add_extern_func(name,dev_strlen(name),ret);
+            if (id<0) { err_code=-99; return true; }
+            cur.pos++;
+            result=gen_call(env->syms[id].type_id,id,depth+1,tid);
+            return true;
+        }
+
+        // Save converted operands across arbitrary nested expressions and
+        // calls. Reuse only our own slots, as for ordinary call arguments.
+        cur.pos+=2;
+        int before=frame_used;
+        int slot=count>1 ? alloc_stack(8*(count-1),8) : 0;
+        int after=frame_used;
+        for (unsigned i=0; i<count; ++i) {
+            if (i && !cur.match(TK_COMMA)) { err_code=-102; return true; }
+            ExprVal v=gen_assign(depth+1);
+            if (fn.op==A64Fp::Abs && (env->warnings.enabled & AW_ABSOLUTE)) {
+                const TypeRec& arg=env->types[v.type_id];
+                if (ty_is_int(arg) || (ty_is_float(arg) && arg.size>env->types[tid].size))
+                    warnings |= AW_ABSOLUTE;
+            }
+            emit_cast(v.type_id,tid);
+            if (i+1<count) a.movsd_mx(RBP,slot+8*(int)i,XMM0);
+        }
+        if (!cur.match(TK_RPAREN)) err_code=-102;
+        if (count==3) a.movsd_xm(XMM2,RBP,slot);
+        if (count>=2) a.movsd_xm(XMM1,RBP,slot+(count==3 ? 8 : 0));
+        if (frame_used==after) frame_used=before;
+        a.a64_fp(fn.op,fn.single);
+        return true;
+    }
+#endif
 
     __device__ __noinline__ ExprVal gen_primary_addr(int depth) {
         if (cur.kind() == TK_IDENT) {
@@ -3557,42 +3669,9 @@ struct FuncCompilerT {
                     a.asm_barrier();
                     return {get ? TID_U32 : TID_VOID, false, 0, 0};
                 }
-                bool builtin = h == decl_fnv1a_cstr("__builtin_sqrt") || h == decl_fnv1a_cstr("__builtin_sqrtf") ||
-                               h == decl_fnv1a_cstr("__builtin_fabs") || h == decl_fnv1a_cstr("__builtin_fabsf") ||
-                               h == decl_fnv1a_cstr("__builtin_lrint") || h == decl_fnv1a_cstr("__builtin_lrintf");
-                bool library = a64_math_library(h);
-                if (library && !(env->compile_flags & CF_NO_BUILTIN) && find_local(h, nm, nl) < 0) {
-                    int32_t id = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
-                    library = id >= 0 && env->syms[id].kind == SYM_FUNC && !env->syms[id].is_defined &&
-                              env->syms[id].linkage != LINK_STATIC && !env->syms[id].asm_name_len;
-                } else library = false;
-                if (builtin || library) {
-                    bool root = nm[builtin ? 10 : 0] == 's';
-                    bool round = nm[builtin ? 10 : 0] == 'l';
-                    bool single = nm[nl-1] == 'f';
-                    uint32_t tid = single ? TID_F32 : TID_F64;
-                    if ((!root && !round) || (env->compile_flags & CF_NO_MATH_ERRNO)) {
-                        cur.pos += 2;
-                        ExprVal v = gen_assign(depth + 1);
-                        if (!cur.match(TK_RPAREN)) err_code = -102;
-                        if (!root && !round && (env->warnings.enabled & AW_ABSOLUTE)) {
-                            const TypeRec& arg=env->types[v.type_id];
-                            if (ty_is_int(arg) || (ty_is_float(arg) && arg.size>env->types[tid].size))
-                                warnings |= AW_ABSOLUTE;
-                        }
-                        emit_cast(v.type_id, tid);
-                        a.a64_fp_unary(round ? 2 : root, single);
-                        return {round ? TID_I64 : tid, false, 0, 0};
-                    }
-                    // With errno enabled even explicit builtins may need libm.
-                    if (builtin) {
-                        const char* fn = round ? (single ? "lrintf" : "lrint") : (single ? "sqrtf" : "sqrt");
-                        int32_t id = find_or_add_extern_func(fn, dev_strlen(fn), round ? TID_I64 : tid);
-                        if (id < 0) { err_code = -99; return {tid, false, 0, 0}; }
-                        cur.pos++;
-                        return gen_call(env->syms[id].type_id, id, depth + 1, tid);
-                    }
-                }
+                A64Fp fn=A64Fp::find(h);
+                ExprVal result{};
+                if (fn.op && gen_a64_math(fn,depth,result)) return result;
             }
             if ((env->compile_flags & CF_AARCH64) && cur.kind(1) == TK_LPAREN &&
                 (h == decl_fnv1a_cstr("__atomic_load_n") || h == decl_fnv1a_cstr("__atomic_store_n"))) {
@@ -4839,6 +4918,14 @@ struct FuncCompilerT {
                 return {dt,false,0,0};
             }
             if (ty_is_float(env->types[dt])) {
+#ifdef GPUCC_ARCH_D_ONLY
+                // Subtraction from +0 loses the sign of -0 in copysign
+                // arguments and can quiet a signaling NaN.
+                if (env->compile_flags & CF_AARCH64) {
+                    a.a64_fp(A64Fp::Neg,env->types[dt].kind==TY_F32);
+                    return {dt,false,0,0};
+                }
+#endif
                 a.pxor_xx(XMM1, XMM1);
                 if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
                 else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
@@ -5884,7 +5971,10 @@ struct FuncCompilerT {
                         uint32_t fnl = cur.tok_len();
                         // These calls need the target's builtin policy, including
                         // errno, local definitions and explicit symbol aliases.
-                        bool math = (env->compile_flags & CF_AARCH64) && a64_math_library(fh);
+                        bool math = false;
+#ifdef GPUCC_ARCH_D_ONLY
+                        math = (env->compile_flags & CF_AARCH64) && A64Fp::find(fh).op;
+#endif
                         if (!math && find_local(fh, fnm, fnl) < 0) {
                             int32_t fsid = find_global_sym_cached(fh, fnm, fnl);
                             if (fsid >= 0 && env->syms[fsid].kind == SYM_FUNC) {
