@@ -402,6 +402,15 @@ walk:
     path compare, x3
     ret
 SRC
+cat >suffix.S <<'SRC'
+#define DEST v4
+#define SRC1 v5
+#define SRC2 v6
+#define ALIAS DEST
+mov DEST.d[0], x8
+ld1 {SRC1.4s,SRC2.4s},[x1]
+add ALIAS.4s,SRC1.4s,SRC2.4s
+SRC
 cat >vectors.S <<'SRC'
 .arch armv8-a+crypto
 ld1 {v3.16b}, [x2]
@@ -706,7 +715,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -722,6 +731,10 @@ reject() {
     test ! -s actual.o
     grep -Eq 'rejected at line|unsupported or invalid' error.log
 }
+for gap in ' ' '/**/'; do
+    printf '#define DEST v4\nmov DEST%s.d[0], x8\n' "$gap" >bad.S
+    reject
+done
 cp max-exceptions.S bad.S
 echo 'recover 1b, 2b' >>bad.S
 reject

@@ -1652,6 +1652,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         CompileProfile wp{};
         std::vector<uint32_t> dependencies;
         vfs.strict_pp = (opt.compile_flags & CF_AARCH64) != 0;
+        vfs.assembly_pp = opt.data_asm;
         vfs.diagnostic_color = opt.warnings.color;
         vfs.undef_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNDEF)
             ? ((opt.warnings.errors & AW_UNDEF) ? 2 : 1) : 0;

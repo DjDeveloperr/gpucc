@@ -425,6 +425,7 @@ struct GpuVfs {
     char*          d_data;          // all unique file contents concatenated
     uint32_t       data_size;
     bool           strict_pp;
+    bool           assembly_pp;
     bool           error_date_time;
     bool           diagnostic_color;
     uint8_t        trigraph_severity;

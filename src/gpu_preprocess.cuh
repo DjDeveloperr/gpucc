@@ -754,6 +754,25 @@ struct PpOutBuf {
         if (take < n) overflow = true;
         len += n;
     }
+    // In assembly, an identifier can carry an adjacent arrangement or
+    // instruction suffix. Synthetic rescan padding between the identifier
+    // and its dot is not whitespace from the source. Preserve actual spaces
+    // (including comments) and padding after numbers, e.g. N.5 with N=1.
+    __device__ __noinline__ void join_asm_suffixes() {
+        uint32_t w = 0;
+        for (uint32_t i = 0; i < len; ++i) {
+            char c = buf[i];
+            if (c == '.' && w && buf[w-1] == PP_PAD) {
+                uint32_t end = w;
+                while (end && buf[end-1] == PP_PAD) --end;
+                uint32_t start = end;
+                while (start && is_ident_cont_ch((unsigned char)buf[start-1])) --start;
+                if (start < end && is_ident_start_ch((unsigned char)buf[start])) w = end;
+            }
+            buf[w++] = c;
+        }
+        len = w;
+    }
     // Directive expansion and oversized chunks write directly to their destination.
     __device__ __forceinline__ void finish() {
         for (uint32_t k = 0; k < len && k < cap; ++k) buf[k] = pp_output_char(buf[k]);
@@ -11494,6 +11513,7 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
             ectx.counter = first;
             pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
             out.putc('\n');
+            if (vfs.assembly_pp && !out.overflow) out.join_asm_suffixes();
             if (attempt == 0) {
                 if (!out.overflow) {
                     uint32_t exact = out.len;
