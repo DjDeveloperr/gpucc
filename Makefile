@@ -29,6 +29,7 @@ build/gpucc: $(OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(OBJS) -o $@
 
 test: all
+	./tests/expression-depth.sh
 	@echo "==> Running C99 torture suite (Arch D)..."
 	./build/gpucc tests/c99_torture.c -lm -o build/test_c99_torture && ./build/test_c99_torture
 	@echo "==> Running kernel features test suite..."
@@ -44,6 +45,7 @@ clean:
 
 .PHONY: test-aarch64
 test-aarch64: all
+	./tests/expression-depth.sh aarch64
 	./tests/aarch64/run.sh
 	./tests/aarch64/debug.sh
 	./tests/aarch64/diagnostics.sh

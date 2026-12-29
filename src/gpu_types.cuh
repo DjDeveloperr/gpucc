@@ -253,6 +253,7 @@ struct TuEnv {
     uint32_t      param_scratch_exhausted;
     uint32_t      num_compound_literals;
     uint32_t      storage_exhausted; // sticky failure across parallel initializer allocations
+    uint32_t      expression_exhausted; // sticky across declaration and function workers
     uint32_t      invalid_top_asm;   // file-scope errors survive dead-function pruning
 
     RelocRec*     data_relocs;

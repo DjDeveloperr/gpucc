@@ -687,8 +687,9 @@ struct FuncCompilerT {
         uint8_t ost[24];
         int vsp = 0, osp = 0;
         bool expect_val = true;
-        auto apply_top = [&]() -> bool {
-            uint8_t op = ost[--osp];
+        // Only the guarded reduction loops pop operators. Every slot below
+        // osp was written by a bounded push, including '(' markers.
+        auto apply_op = [&](uint8_t op) -> bool {
             if (op >= 30) {
                 if (vsp < 1) return false;
                 ConstEval::ce_apply_unary(op, vst[vsp - 1], vct[vsp - 1]);
@@ -711,7 +712,7 @@ struct FuncCompilerT {
                 } else if (k == TK_CHAR) {
                     if (vsp >= 24) return -1;
                     vst[vsp] = (int64_t)__ldg(cur.vals + p);
-                    vct[vsp] = (__ldg(cur.ts->d_flags + p) & TF_WIDE) && wchar_tid(*env) == TID_U32 ? 1 : 0;
+                    vct[vsp] = ConstEval::ce_char_ct(*env, __ldg(cur.ts->d_flags + p));
                     vsp++; expect_val = false;
                 } else if (k == TK_LPAREN) {
                     if (osp >= 24) return -1;
@@ -726,23 +727,9 @@ struct FuncCompilerT {
                     int32_t li = find_local(h, nm, nl);
                     if (li >= 0) {
                         const LocalVar& lv = sc->locals[li];
-                        if (lv.kind == 0 && lv.known_kind == 1) {
-                            if (vsp >= 24) return -1;
-                            vst[vsp] = lv.enum_val;
-                            const TypeRec& t = env->types[lv.type_id];
-                            if (!ty_is_int(t)) return 0;
-                            vct[vsp] = t.size < 4 ? 0 : (t.size == 8 ? 2 : 0) + t.is_unsigned;
-                            vsp++; expect_val = false;
-                        } else if (lv.kind == 3) {
-                            if (vsp >= 24) return -1;
-                            vst[vsp] = lv.enum_val;
-                            vct[vsp] = ConstEval::ce_enum_ct(vst[vsp]);
-                            vsp++; expect_val = false;
-                        } else if (lv.kind == 2) {
-                            return -1; // local typedef (possible cast)
-                        } else {
-                            return 0;  // runtime local variable!
-                        }
+                        if (lv.kind == 2 || vsp >= 24) return -1; // possible cast or full stack
+                        if (!ConstEval::ce_local(*env, lv, vst[vsp], vct[vsp])) return 0;
+                        vsp++; expect_val = false;
                     } else {
                         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
                         if (sid >= 0 && env->syms[sid].kind == SYM_ENUMVAL) {
@@ -765,7 +752,7 @@ struct FuncCompilerT {
                 }
             } else {
                 if (k == TK_RPAREN) {
-                    while (osp > 0 && ost[osp - 1] != 0u) { if (!apply_top()) return -1; }
+                    while (osp > 0 && ost[osp - 1] != 0u) { if (!apply_op(ost[--osp])) return -1; }
                     if (osp == 0) return -1;
                     osp--; // pop OP_LPAREN
                 } else {
@@ -773,7 +760,7 @@ struct FuncCompilerT {
                     int pr = ConstEval::ce_prec(bop);
                     if (pr > 0) {
                         while (osp > 0 && ost[osp - 1] != 0u && ConstEval::ce_prec(ost[osp - 1]) >= pr) {
-                            if (!apply_top()) return -1;
+                            if (!apply_op(ost[--osp])) return -1;
                         }
                         if (osp >= 24) return -1;
                         ost[osp++] = bop;
@@ -791,7 +778,7 @@ struct FuncCompilerT {
         if (expect_val) return -1;
         while (osp > 0) {
             if (ost[osp - 1] == 0u) return -1;
-            if (!apply_top()) return -1;
+            if (!apply_op(ost[--osp])) return -1;
         }
         if (vsp != 1) return -1;
         out_val = vst[0];
@@ -1105,7 +1092,8 @@ struct FuncCompilerT {
                 }
                 if (d == 0 && comma_at != UINT32_MAX) {
                     int64_t tmp1 = 0, tmp2 = 0;
-                    if (is_range_pure_const(p + 2, comma_at, tmp1) && is_range_pure_const(comma_at + 1, q - 1, tmp2)) {
+                    if (is_range_pure_const(p + 2, comma_at, tmp1, pdep + 1) &&
+                        is_range_pure_const(comma_at + 1, q - 1, tmp2, pdep + 1)) {
                         p = q - 1;
                         continue;
                     }
@@ -3021,9 +3009,21 @@ struct FuncCompilerT {
         return {rtid, false, 0, 0};
     }
 
+    // A placeholder value only lets callers unwind. Stop consuming this
+    // range so an unparsed operand cannot be treated as another statement.
+    __device__ __forceinline__ bool expression_too_deep(int depth) {
+        if (depth <= 128) return false;
+        err_code = -117;
+        // x86 lowering reuses the job error field. Keep the TU failure
+        // independent of that field and of any speculative IR rewinds.
+        atomicExch(&env->expression_exhausted, 1u);
+        cur.pos = cur.end;
+        return true;
+    }
+
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
     __device__ __noinline__ ExprVal gen_addr(int depth, bool taking_address = false) {
-        if (depth > 128) return {TID_I32, true, 0, 0};
+        if (expression_too_deep(depth)) return {TID_I32, true, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
             cur.pos++;
@@ -3589,7 +3589,7 @@ struct FuncCompilerT {
 #endif
 
     __device__ __noinline__ ExprVal gen_primary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (expression_too_deep(depth)) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
 
         if (k == TK_INT) {
@@ -4940,7 +4940,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_unary(int depth) {
-        if (depth > 128) return {TID_I32, false, 0, 0};
+        if (expression_too_deep(depth)) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
 
@@ -5975,6 +5975,7 @@ struct FuncCompilerT {
 
     // Iterative non-recursive binary + parenthesized expression parser with direct imm/leaf emission & const folding!
     __device__ __noinline__ ExprVal gen_binop(int min_prec, int depth) {
+        if (expression_too_deep(depth)) return {TID_I32, false, 0, 0};
         BinFrame stk[16];
         int sp = 0;
         uint32_t lhs_tok_s = cur.pos;
@@ -6584,6 +6585,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_assign(int depth) {
+        if (expression_too_deep(depth)) return {TID_I32, false, 0, 0};
         // Arch E Fast-Path: direct stack-local scalar assignment `x = rhs` / `(x) = rhs` / `x op= rhs` / `(x) op= rhs`!
         // Zero rewind, zero IR_LEA [RBP+slot], zero outer PUSH/POP -> unlocks RegAlloc for EVERY local!
         {
@@ -6851,7 +6853,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
-        if (depth > 128) return;
+        if (expression_too_deep(depth)) return;
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
         const TypeRec& t = env->types[tid];

@@ -253,6 +253,7 @@ void gpu_run_backend_arch_c(
         out.tu_off[i]       = h_elf_out[i].out_off;
         out.tu_size[i]      = h_elf_out[i].out_size;
         out.tu_text_size[i] = h_elf_out[i].text_size;
+        if (h_elf_out[i].expression_failed(i)) out.failed = true;
         code_sum += h_elf_out[i].text_size;
     }
     prof.total_code_bytes = code_sum;
@@ -566,6 +567,7 @@ static void run_arch_ab_common(
         out.tu_off[i] = h_elf_out[i].out_off;
         out.tu_size[i] = h_elf_out[i].out_size;
         out.tu_text_size[i] = h_elf_out[i].text_size;
+        if (h_elf_out[i].expression_failed(i)) out.failed = true;
         code_sum += h_elf_out[i].text_size;
     }
     prof.total_code_bytes = code_sum;

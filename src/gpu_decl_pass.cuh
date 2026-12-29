@@ -927,6 +927,8 @@ struct ConstEval {
     int        depth;
     const LocalTypedefTable* ltabs = nullptr;
     bool       failed = false;
+    bool       exhausted = false;
+    uint8_t    primary_depth = 0;
     uint8_t    last_ct = 0; // 0=I32, 1=U32, 2=I64, 3=U64
 
     __device__ static __forceinline__ uint8_t ce_int_lit_ct(uint64_t uv, uint16_t fl) {
@@ -945,6 +947,31 @@ struct ConstEval {
         if (ev >= -2147483648LL && ev <= 2147483647LL) return 0;
         if (ev > 2147483647LL && ev <= 0xFFFFFFFFLL) return 1;
         return 2;
+    }
+
+    __device__ static __forceinline__ uint8_t ce_char_ct(const TuEnv& env, uint16_t flags) {
+        return (flags & TF_WIDE) && wchar_tid(env) == TID_U32 ? 1 : 0;
+    }
+
+    // A known local retains its declared type even when its value fits in
+    // int. All expression stacks must apply the same integer promotions.
+    __device__ static __forceinline__ bool ce_local(const TuEnv& env, const LocalVar& lv,
+                                                     int64_t& v, uint8_t& ct) {
+        if (lv.kind == 3) {
+            v = lv.enum_val;
+            ct = ce_enum_ct(v);
+            return true;
+        }
+        if (lv.kind != 0 || lv.known_kind != 1) return false;
+        const TypeRec& t = env.types[lv.type_id];
+        if (!ty_is_int(t) || t.size > 8) return false;
+        v = lv.enum_val;
+        ct = t.size < 4 ? 0 : (t.size == 8 ? 2 : 0) + t.is_unsigned;
+        return true;
+    }
+
+    __device__ __forceinline__ int32_t local_at(uint32_t p) const {
+        return ltabs ? ltabs->find_local_var(cur.src, cur.vals[p], cur.src + cur.offs[p], cur.lens[p]) : -1;
     }
 
     // Both iterative evaluators use the same operator codes and precedence.
@@ -1263,8 +1290,14 @@ struct ConstEval {
         return true;
     }
 
+    __device__ int64_t fail_depth() {
+        failed = exhausted = true;
+        last_ct = 0;
+        cur.pos = cur.end;
+        return 0;
+    }
+
     __device__ int64_t eval_primary() {
-        if (depth > 32) { last_ct = 0; return 0; }
         uint8_t k = cur.kind();
         if (k == TK_INT) {
             uint64_t uv = cur.tok_val();
@@ -1275,8 +1308,8 @@ struct ConstEval {
         }
         if (k == TK_CHAR) {
             int64_t v = (int64_t)cur.tok_val();
+            last_ct = ce_char_ct(env, cur.tok_flags());
             cur.pos++;
-            last_ct = 0;
             return v;
         }
         if (k == TK_FLOAT) {
@@ -1287,15 +1320,12 @@ struct ConstEval {
             return (int64_t)dv;
         }
         if (k == TK_IDENT) {
-            if (ltabs) {
-                int32_t li = ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len());
-                if (li >= 0 && (ltabs->locals[li].kind == 3 ||
-                    (ltabs->locals[li].kind == 0 && ltabs->locals[li].known_kind == 1))) {
-                    cur.pos++;
-                    int64_t ev = ltabs->locals[li].enum_val;
-                    last_ct = ce_enum_ct(ev);
-                    return ev;
-                }
+            int32_t li = local_at(cur.pos);
+            if (li >= 0) {
+                cur.pos++;
+                int64_t v = 0;
+                if (!ce_local(env, ltabs->locals[li], v, last_ct)) { failed = true; last_ct = 0; }
+                return v;
             }
             uint64_t ih = cur.tok_val();
             int32_t sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, ih, cur.tok_str(), cur.tok_len());
@@ -1522,13 +1552,28 @@ struct ConstEval {
     }
 
     __device__ int64_t eval_unary() {
-        uint8_t k = cur.kind();
-        if (k == TK_PLUS)  { cur.pos++; return eval_unary(); }
-        if (k == TK_MINUS) { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(31, v, last_ct); return v; }
-        if (k == TK_TILDE) { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(32, v, last_ct); return v; }
-        if (k == TK_BANG)  { cur.pos++; int64_t v = eval_unary(); ce_apply_unary(33, v, last_ct); return v; }
-        if (k == TK_EXTENSION) { cur.pos++; return eval_unary(); }
-        return eval_primary();
+        // Reuse the input as the operator stack when a prefix chain exceeds
+        // the iterative evaluator's capacity. Apply prefixes right to left.
+        uint32_t first = cur.pos;
+        while (true) {
+            uint8_t k = cur.kind();
+            if (k != TK_PLUS && k != TK_MINUS && k != TK_TILDE && k != TK_BANG && k != TK_EXTENSION) break;
+            cur.pos++;
+        }
+        uint32_t p = cur.pos;
+        // Count nested parentheses, casts and builtins separately from
+        // type parser depth. Extra grouping must not change sizeof(T).
+        if (depth + primary_depth > 32) return fail_depth();
+        ++primary_depth;
+        int64_t v = eval_primary();
+        --primary_depth;
+        while (p > first) {
+            uint8_t k = __ldg(cur.kinds + --p);
+            if (k == TK_MINUS) ce_apply_unary(31, v, last_ct);
+            else if (k == TK_TILDE) ce_apply_unary(32, v, last_ct);
+            else if (k == TK_BANG) ce_apply_unary(33, v, last_ct);
+        }
+        return v;
     }
 
     __device__ int64_t eval_prec(int min_prec) {
@@ -1589,8 +1634,14 @@ struct ConstEval {
                 ct = ce_int_lit_ct(uv, __ldg(cur.ts->d_flags + p));
                 return true;
             }
-            if (ak == TK_CHAR) { v = (int64_t)__ldg(tvals + p); ct = 0; return true; }
+            if (ak == TK_CHAR) {
+                v = (int64_t)__ldg(tvals + p);
+                ct = ce_char_ct(env, __ldg(cur.ts->d_flags + p));
+                return true;
+            }
             if (ak == TK_IDENT) {
+                int32_t li = local_at(p);
+                if (li >= 0) return ce_local(env, ltabs->locals[li], v, ct);
                 int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, __ldg(tvals + p),
                                           cur.src + __ldg(cur.offs + p), __ldg(cur.lens + p));
                 if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) {
@@ -1721,13 +1772,24 @@ struct ConstEval {
                 if (k == TK_CHAR) {
                     if (vsp >= 62) { cur.pos = save_pos; return false; }
                     vals[vsp] = (int64_t)__ldg(tvals + pos);
-                    vct[vsp]  = 0;
+                    vct[vsp] = ce_char_ct(env, __ldg(cur.ts->d_flags + pos));
                     vsp++;
                     pos++;
                     expect_val = false;
                     continue;
                 }
                 if (k == TK_IDENT && (pos + 1 >= end || __ldg(kinds + pos + 1) != TK_LPAREN)) {
+                    int32_t li = local_at(pos);
+                    if (li >= 0) {
+                        if (vsp >= 62 || !ce_local(env, ltabs->locals[li], vals[vsp], vct[vsp])) {
+                            cur.pos = save_pos;
+                            return false;
+                        }
+                        vsp++;
+                        pos++;
+                        expect_val = false;
+                        continue;
+                    }
                     uint64_t eh = __ldg(tvals + pos);
                     if (eh == last_ev_h && last_ev_h != 0) {
                         if (vsp >= 62) { cur.pos = save_pos; return false; }
@@ -1823,7 +1885,7 @@ struct ConstEval {
                                     wc.pos = ws;
                                     wv = wev.eval_prec(1);
                                 }
-                                if (wc.pos == we && vsp < 62) {
+                                if (!wev.failed && wc.pos == we && vsp < 62) {
                                     vals[vsp] = (int64_t)__popcll((unsigned long long)wv);
                                     vct[vsp]  = 1;
                                     vsp++;
@@ -2017,69 +2079,68 @@ struct ConstEval {
                         TokCursor ncur{cur.ts, p0, p_lt, cur.dscr};
                         ConstEval nev{ncur, env, depth + 1, ltabs};
                         int64_t nv = nev.eval_cond();
-                        uint64_t uv = (uint64_t)nv;
-                        int64_t ans = (uv < 2ULL) ? 0LL : (int64_t)(63 - __clzll(uv));
-                        cur.pos = p2 + nlen + 9u;
-                        skip_ternary_tokens(false);
-                        last_ct = 0;
-                        return ans;
+                        if (nev.exhausted) return fail_depth();
+                        if (!nev.failed && ncur.pos == p_lt) {
+                            uint64_t uv = (uint64_t)nv;
+                            int64_t ans = (uv < 2ULL) ? 0LL : (int64_t)(63 - __clzll(uv));
+                            cur.pos = p2 + nlen + 9u;
+                            skip_ternary_tokens(false);
+                            last_ct = 0;
+                            return ans;
+                        }
                     }
                 }
             }
         }
 
-        int64_t chosen = 0;
-        uint8_t chosen_ct = 0;
-        bool has_chosen = false;
-        for (int iter = 0; iter < 256; iter++) {
+        // Each untaken arm consumes both '?' and ':'. The token range
+        // bounds this loop, even for generated chains longer than 256 arms.
+        while (true) {
             int64_t c = 0;
             if (!try_fast_eval_int_const(c)) c = eval_prec(1);
-            uint8_t cct = last_ct;
-            if (!cur.match(TK_QUEST)) {
-                last_ct = has_chosen ? chosen_ct : cct;
-                return has_chosen ? chosen : c;
-            }
+            if (!cur.match(TK_QUEST)) return c;
             if (c) {
-                int64_t t = c;
-                uint8_t tct = cct;
                 if (cur.kind() != TK_COLON) {
+                    if (depth + primary_depth >= 40) return fail_depth();
                     depth++;
-                    t = (depth <= 40) ? eval_cond() : 0;
-                    tct = last_ct;
+                    c = eval_cond();
                     depth--;
                 }
-                if (!has_chosen) { chosen = t; chosen_ct = tct; has_chosen = true; }
-                if (!cur.match(TK_COLON)) {
-                    last_ct = chosen_ct;
-                    return chosen;
-                }
-                // Short-circuit: answer is already chosen -> skip remaining dead else/ternary tail in O(1)!
-                skip_ternary_tokens(false);
-                last_ct = chosen_ct;
-                return chosen;
-            } else {
-                // Condition is FALSE -> skip untaken `then` branch without recursive eval!
-                if (cur.kind() != TK_COLON) skip_ternary_tokens(true);
-                if (!cur.match(TK_COLON)) {
-                    last_ct = 0;
-                    return 0;
-                }
+                if (cur.match(TK_COLON)) skip_ternary_tokens(false);
+                else failed = true;
+                return c;
+            }
+            if (cur.kind() != TK_COLON) skip_ternary_tokens(true);
+            if (!cur.match(TK_COLON)) {
+                failed = true;
+                last_ct = 0;
+                return 0;
             }
         }
-        last_ct = chosen_ct;
-        return chosen;
+    }
+
+    // Speculative folds can simply decline. Declaration and initializer
+    // callers consume a value directly, so preserve exhaustion through
+    // the TU capacity checks even when the cursor reached the end.
+    __device__ int64_t eval_required() {
+        int64_t v = eval_cond();
+        if (exhausted) {
+            if (env.single_threaded) env.expression_exhausted = 1;
+            else atomicExch(&env.expression_exhausted, 1u);
+        }
+        return v;
     }
 };
 
 static __device__ __noinline__ int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
     ConstEval ev{cur, env, depth + 1, ltabs};
-    return ev.eval_cond();
+    return ev.eval_required();
 }
 
 static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
     ConstEval ev{cur, env, depth + 1};
-    return ev.eval_cond();
+    return ev.eval_required();
 }
 
 // ============================================================
@@ -5852,7 +5913,7 @@ static __device__ __noinline__ void warp_exec_int_expr_array(
             if (!cev.try_fast_eval_int_const(val, false) || ec.pos != ee) {
                 ec.pos = es;
                 val = cev.eval_cond();
-                lane_ok = (ec.pos == ee);
+                lane_ok = (!cev.failed && ec.pos == ee);
             }
         }
         if (__ballot_sync(0xFFFFFFFFu, !lane_ok) != 0u) { ok = 0; break; }
@@ -6455,7 +6516,7 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                     if (!icev.try_fast_eval_int_const(iv, false) || ic.pos != q) {
                         ic.pos = es + 1u;
                         iv = icev.eval_cond();
-                        if (ic.pos != q) lane_ok = false;
+                        if (icev.failed || ic.pos != q) lane_ok = false;
                     }
                     if (lane_ok && (iv < 0 || iv >= 1000000LL)) lane_ok = false;
                     if (lane_ok) {
@@ -6467,7 +6528,7 @@ static __device__ __noinline__ void warp_exec_designated_flat_array(
                             if (!vcev.try_fast_eval_int_const(my_val, false) || vc.pos != ee) {
                                 vc.pos = my_vs;
                                 my_val = vcev.eval_cond();
-                                if (vc.pos != ee) lane_ok = false;
+                                if (vcev.failed || vc.pos != ee) lane_ok = false;
                             }
                         } else {
                             // Verify every token in [my_vs, ee) is TK_STR (or single 0 for char* NULL)!

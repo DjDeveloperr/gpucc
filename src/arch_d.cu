@@ -242,6 +242,7 @@ __global__ void k_clone_pch_envs(
     }
 
     if (tid == 0) {
+        dst.expression_exhausted = src.expression_exhausted;
         dst.num_types       = nt;
         dst.num_fields      = nf;
         dst.num_params      = np;
@@ -5582,6 +5583,10 @@ static void run_arch_d_pipeline(
     CUDA_CHECK(cudaMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
     auto report_capacity = [&](uint32_t tu, const TuEnv& e) {
         out.failed = true;
+        if (e.expression_exhausted) {
+            fprintf(stderr,"gpucc: AArch64: TU %u expression nesting capacity exceeded\n",tu);
+            return;
+        }
         if (e.param_scratch_exhausted) {
             fprintf(stderr,"gpucc: AArch64: TU %u function parameter capacity exceeded\n",tu);
             return;
@@ -6574,6 +6579,7 @@ static void run_arch_d_pipeline(
                                  job.error_code == -108 ? "invalid or missing return value [-Werror=return-type]" :
                                  job.error_code == -111 ? "implicit integer/pointer conversion [-Werror=int-conversion]" :
                                  job.error_code == -112 ? "incompatible pointer types [-Werror=incompatible-pointer-types]" :
+                                 job.error_code == -117 ? "expression nesting capacity exceeded" :
                                  job.error_code == -116 ? "call argument capacity exceeded" :
                                  job.error_code == -115 ? "control flow capacity exceeded" :
                                  job.error_code == -114 ? "divisor differs from array element size [-Werror=sizeof-array-div]" :
@@ -6984,6 +6990,7 @@ static void run_arch_d_pipeline(
 
     uint64_t code_sum = 0;
     for (uint32_t i = 0; i < num_tus; i++) {
+        if (h_elf_out[i].expression_failed(i)) { out.failed = true; return; }
         if (layout.kind && !h_elf_out[i].out_size) {
             fprintf(stderr, "gpucc: AArch64 ELF layout capacity or unsupported relocation in TU %u\n", i);
             out.failed = true;

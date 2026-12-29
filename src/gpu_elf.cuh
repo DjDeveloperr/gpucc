@@ -44,7 +44,13 @@ struct ElfOutputDesc {
     uint32_t text_off;          // offset of .text within TU's ELF buffer
     uint32_t relat_off;         // offset of .rela.text within TU's ELF buffer
     uint32_t has_cust_exec;     // non-zero if TU has functions in custom sections
-    uint32_t pad;
+    uint32_t expression_exhausted;
+
+    bool expression_failed(uint32_t tu) const {
+        if (!expression_exhausted) return false;
+        fprintf(stderr, "gpucc: TU %u expression nesting capacity exceeded\n", tu);
+        return true;
+    }
 };
 
 // ============================================================
@@ -498,9 +504,11 @@ static __global__ void k_elf_layout_tus(
 
     const TuDesc& td = d_tus[tu];
     TuEnv& env = d_envs[tu];
-    if (env.has_real_asm == 2u) {
+    if (env.has_real_asm == 2u || env.expression_exhausted) {
         if (tid == 0u) {
-            d_out[tu] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            ElfOutputDesc desc{};
+            desc.expression_exhausted = env.expression_exhausted;
+            d_out[tu] = desc;
             d_tu_elf_sizes[tu] = 0;
         }
         return;
@@ -867,7 +875,6 @@ static __global__ void k_elf_layout_tus(
         desc.text_off         = 0u;
         desc.relat_off        = 0u;
         desc.has_cust_exec    = s_has_cust_exec;
-        desc.pad              = 0u;
         d_out[tu]             = desc;
         d_tu_elf_sizes[tu]    = sz;
     }
