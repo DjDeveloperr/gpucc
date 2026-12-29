@@ -12,8 +12,33 @@ namespace gpu_cxx {
 using a64_mangle::Kind;
 enum Role : uint8_t { Alias, Opaque, Record, Function, Definition, Value, ThreadValue, Callback };
 struct Scalar {
-    Kind kind; // Invalid for pointers, which remain available to C wrappers
+    Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
     bool is_const;
+    Kind base;
+    uint8_t pointers, const_mask;
+    bool restricted;
+
+    __device__ bool same_as(const Scalar& other) const {
+        return kind == other.kind && is_const == other.is_const && base == other.base &&
+               pointers == other.pointers && const_mask == other.const_mask && restricted == other.restricted;
+    }
+
+    __device__ bool signature(a64_mangle::Type& t) const {
+        // Opaque tags need their fully qualified ABI names. A pointer to
+        // such a tag is still legal in a C linkage declaration.
+        t.kind = pointers ? base : kind;
+        if (t.kind == Kind::Invalid || restricted) return false;
+        unsigned depth = 0;
+        for (unsigned i = 0; i < pointers; ++i) {
+            if (const_mask & (1u << i)) {
+                if (depth == a64_mangle::MaxLayers) return false;
+                t.layers[depth++] = a64_mangle::Layer::Const;
+            }
+            if (depth == a64_mangle::MaxLayers) return false;
+            t.layers[depth++] = a64_mangle::Layer::Pointer;
+        }
+        return true; // function parameters discard top-level const
+    }
 };
 struct Symbol {
     uint32_t name, start, arity;
@@ -22,12 +47,15 @@ struct Symbol {
     Scalar type;
     bool cxx;
     bool nothrow;
+    bool internal;
 };
 constexpr unsigned max_symbols = 256;
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
-// _Z + decimal length + identifier + up to two bytes per parameter + NUL.
+// _Z[L] + decimal length + identifier + parameter encodings + NUL.
+// A parameter has at most MaxLayers qualifiers and a builtin or Sxx_ substitution.
 // One extra slot allows checking a redeclaration even when the table is full.
-constexpr unsigned name_bytes = 2 + 3 + a64_mangle::detail::MaxId + 2 * max_params + 1;
+constexpr unsigned name_bytes = 3 + 3 + a64_mangle::detail::MaxId +
+                                (a64_mangle::MaxLayers + 4) * max_params + 1;
 constexpr unsigned source_tail = (max_symbols + 1) * name_bytes;
 
 struct Parser {
@@ -87,7 +115,7 @@ struct Parser {
     }
     __device__ bool add(Role role, Scalar type = {}) {
         if (kind() != TK_IDENT || count == max_symbols || lookup() || reserved()) return false;
-        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false};
+        symbols[count++] = {pos, 0, 0, ts.d_off[pos], ts.d_len[pos], role, type, false, false, false};
         ++pos;
         return true;
     }
@@ -97,7 +125,7 @@ struct Parser {
     __device__ bool type(Scalar& out, bool field = false) {
         bool prefix = take(TK_CONST);
         bool opaque = false;
-        out = {Kind::Invalid, false};
+        out = {};
         if (kind() == TK_IDENT && spelling("bool")) ts.d_kind[pos] = TK_BOOL;
         if (kind() == TK_IDENT && (spelling("wchar_t") || spelling("char16_t") || spelling("char32_t"))) {
             out.kind = spelling("wchar_t") ? Kind::WChar : spelling("char16_t") ? Kind::Char16 : Kind::Char32;
@@ -140,8 +168,16 @@ struct Parser {
         out.is_const = out.is_const || prefix || suffix;
         if (opaque && kind() != TK_STAR) return false;
         while (take(TK_STAR)) {
-            out = {Kind::Invalid, take(TK_CONST)};
-            if (kind() == TK_RESTRICT && !spelling("restrict")) ++pos;
+            if (out.pointers == 8) return false;
+            if (!out.pointers) out.base = out.kind;
+            if (out.is_const) out.const_mask |= 1u << out.pointers;
+            ++out.pointers;
+            out.kind = Kind::Invalid;
+            out.is_const = take(TK_CONST);
+            if (kind() == TK_RESTRICT && !spelling("restrict")) {
+                out.restricted = true;
+                ++pos;
+            }
         }
         return true;
     }
@@ -198,6 +234,7 @@ struct Parser {
     __device__ bool mangle(const Symbol& fn, uint32_t token, const a64_mangle::Type* params) {
         a64_mangle::Function signature{};
         signature.name.id = {ts.d_src + fn.off, fn.len};
+        if (fn.internal) signature.linkage = a64_mangle::Linkage::Internal;
         signature.params = params;
         signature.count = fn.arity;
         if (next_name >= ts.src_cap) return false;
@@ -443,8 +480,8 @@ struct Parser {
         return take(TK_SEMI);
     }
 
-    // C header prototypes use nonthrowing declarations with GNU access
-    // contracts. They do not change the C call ABI. Keep the attributes in
+    // Header prototypes use nonthrowing declarations with GNU access
+    // contracts. They do not change the call ABI. Keep the attributes in
     // the token stream and reject unknown names, arguments and definitions.
     __device__ bool prototype_suffix(Symbol& fn, bool prior) {
         const uint32_t start = pos;
@@ -486,7 +523,8 @@ struct Parser {
         return start == pos || kind() == TK_SEMI;
     }
 
-    __device__ bool declaration(bool single, bool block, bool external) {
+    enum Linkage { Inherit, C, Cxx };
+    __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal) {
         uint32_t start = pos;
         Scalar result;
         if (!type(result) || kind() != TK_IDENT) return false;
@@ -494,7 +532,7 @@ struct Parser {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if ((!single && !block && !external) || result.kind == Kind::Void ||
+            if (internal || (!single && linkage != C && !external) || result.kind == Kind::Void ||
                 result.is_const || !add(Value, result)) return false;
             if (take(TK_ASSIGN)) {
                 if (!integer()) return false;
@@ -507,14 +545,18 @@ struct Parser {
         Symbol* prior = lookup();
         if (prior) {
             if (prior->role != Function && prior->role != Definition) return false;
-            if ((single || block) && prior->cxx) return false;
+            if (linkage != Inherit && (linkage == Cxx) != prior->cxx) return false;
+            if (internal && !prior->internal) return false;
             ++pos;
         } else if (!add(Function, result)) return false;
         Symbol& fn = prior ? *prior : symbols[count-1];
-        if (!prior) fn.cxx = !block && !single;
-        if (entry && (!fn.cxx || result.kind != Kind::Int || result.is_const)) return false;
-        if (fn.cxx && (result.kind == Kind::Invalid || result.kind != fn.type.kind ||
-                       result.is_const != fn.type.is_const)) return false;
+        if (!prior) {
+            fn.cxx = linkage != C;
+            fn.internal = internal;
+        }
+        if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const)) return false;
+        if (fn.cxx && (!result.same_as(fn.type) || result.restricted ||
+                       (result.pointers && result.base == Kind::Invalid))) return false;
         uint32_t globals = count;
         // C wrappers may have pointer types. Keep exact token matching for
         // those signatures, including C linkage inherited by a definition.
@@ -535,8 +577,7 @@ struct Parser {
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
                 if (fn.cxx) {
-                    if (t.kind == Kind::Invalid) return false;
-                    params[arity].kind = t.kind; // top-level const is discarded
+                    if (!t.signature(params[arity])) return false;
                 } else if (prior) {
                     if (arity >= fn.arity) return false;
                     for (uint32_t i = arg; i < pos; ++i)
@@ -552,7 +593,7 @@ struct Parser {
         fn.start = start;
         fn.arity = arity;
         if (fn.cxx && !entry && !mangle(fn, name, params)) return false;
-        if (!fn.cxx && !prototype_suffix(fn, prior != nullptr)) return false;
+        if (!prototype_suffix(fn, prior != nullptr)) return false;
         if (!take(TK_SEMI)) {
             if (fn.role == Definition || !take(TK_LBRACE)) return false;
             fn.role = Definition;
@@ -582,6 +623,7 @@ struct Parser {
     __device__ bool lower() {
         // The top two bits of backend name offsets identify PCH/synthetic strings.
         if (ts.src_size > 0x40000000u - source_tail) return false;
+        Linkage scopes[32];
         unsigned blocks = 0;
         while (kind() != TK_EOF) {
             if (take(TK_SEMI)) continue;
@@ -621,17 +663,22 @@ struct Parser {
             }
             bool external = take(TK_EXTERN);
             bool single = external && kind() == TK_STR;
+            Linkage linkage = blocks ? scopes[blocks-1] : Inherit;
             if (single) {
-                if (!spelling("\"C\"")) return false;
+                if (spelling("\"C\"")) linkage = C;
+                else if (spelling("\"C++\"")) linkage = Cxx;
+                else return false;
                 ts.d_kind[pos-1] = TK_SEMI;
                 ts.d_kind[pos++] = TK_SEMI;
                 if (kind() == TK_LBRACE) {
-                    ++blocks;
+                    if (blocks == 32) return false;
+                    scopes[blocks++] = linkage;
                     ts.d_kind[pos++] = TK_SEMI;
                     continue;
                 }
             }
-            if (!declaration(single, blocks != 0, external && !single)) return false;
+            bool internal = !external && linkage != C && take(TK_STATIC);
+            if (!declaration(single, linkage, external && !single, internal)) return false;
         }
         return !blocks && pos + 1 == ts.total_tokens && lower_wide_types();
     }

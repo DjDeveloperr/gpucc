@@ -124,6 +124,16 @@ int main() {
                  "thread_local void *context; thread_local unsigned count = 3;"
                  "extern \"C\" int apply(const void *a, const void *b) {"
                  "count = count + 1; return compare(a, b, context); }", "apply compare"));
+    assert(lower("typedef int *P; int *duplicate(P); int *duplicate(int *p) { return p; }"
+                 "int load(const int *p, const int *q) { return *p+*q; }"
+                 "int layers(const int *const *, int **, const int *, int *);"
+                 "int info(char16_t *, const wchar_t *, char16_t *);",
+                 "_Z9duplicatePi _Z9duplicatePi _Z4loadPKiS0_ _Z6layersPKPKiPPiS0_S3_ _Z4infoPDsPKwS_"));
+    assert(lower("extern \"C\" { extern \"C++\" { int consume(void *, const void *, void *) noexcept; }"
+                 "int use(void *p) { return consume(p,p,p); } }"
+                 "static int part(const void *p, const void *q) { return p == q; }"
+                 "extern \"C\" int wrapper(void *p) { return part(p,p); }",
+                 "_Z7consumePvPKvS_ use _Z7consumePvPKvS_ _ZL4partPKvS0_ wrapper _ZL4partPKvS0_"));
     assert(lower("int first(void); int first() { return 2; } int main() { return first(); }",
                  "_Z5firstv _Z5firstv main _Z5firstv"));
     assert(lower("int all(bool, char, signed char, unsigned char, short, unsigned short int,"
@@ -164,7 +174,8 @@ int main() {
     }
     assert(lower(full, names));
     assert(!lower(full + "int extra();"));
-    assert(!lower(full, "", gpu_cxx::source_tail - 1));
+    const unsigned used = (gpu_cxx::max_symbols + 1) * (2 + 3 + 255 + encoded.size() + 1);
+    assert(!lower(full, "", used - 1));
     for (const char* bad : {
         "extern \"C\" { extern int f(int) noexcept(false); }",
         "extern \"C\" int f(int) noexcept { return 1; }",
@@ -186,10 +197,13 @@ int main() {
         "int f(char); int f(signed char);", "int f(long); int f(long long);",
         "int f(); int f(int);", "int f() {return 0;} int f() {return 2;}",
         "int f(); extern \"C\" int f();", "extern \"C\" int f(int); int f(double);",
-        "extern \"C\" int _Z1fv(); int f();", "int f(int &);", "int f(int *);",
-        "typedef int *P; int f(P);", "int *f();", "int f(int[]);", "int f(void x);",
+        "extern \"C\" int _Z1fv(); int f();", "int f(int &);", "int f(int *); int f(const int *);",
+        "int f(int *); int f(unsigned *);", "int *f(); char *f();", "int *f(); const int *f();",
+        "typedef struct Tag Tag; int f(Tag *);", "int f(int *********);", "int f(const int ********);",
+        "static int main(){return 0;}", "int f(); static int f();",
+        "extern \"C\" int f(); extern \"C++\" int f();", "extern \"Rust\" int f();", "int f(int[]);", "int f(void x);",
         "int f(int, void);", "int f(int, ...);", "int f(int = 3);", "int x;",
-        "int f() noexcept;", "int f() { return missing(); }", "int f(int); int g(){return f();}",
+        "int f() noexcept; int f();", "int f() { return missing(); }", "int f(int); int g(){return f();}",
         "int f(int); int g(){return f(1,2);}", "int f(); int g() { return f; }",
         "int main(int);", "void main();", "int main() { return main(); }",
         "int operator+(int);", "int class();", "namespace ns { int f(); }",

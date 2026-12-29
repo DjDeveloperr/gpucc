@@ -88,6 +88,34 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/ptr.cc" <<'SRC'
+extern "C" {
+    extern "C++" {
+        typedef int *P;
+        int *duplicate(P p) { return p; }
+        int load(const int *p, const int *q) { return *p + *q; }
+    }
+}
+static int part(const void *p, const void *q) { return p == q; }
+extern "C" int wrapper(void *p) { return part(p, p); }
+SRC
+cat >"$tmp/use.cpp" <<'SRC'
+int *duplicate(int *);
+int load(const int *, const int *);
+extern "C" int wrapper(void *);
+int main() {
+    int x = 4, y = 7;
+    return duplicate(&x) != &x || load(&x, &y) != 11 || wrapper(&x) != 1;
+}
+SRC
+"${cc[@]}" -std=c++17 -c "$tmp/ptr.cc" -o "$tmp/ptr.o"
+aarch64-linux-gnu-nm "$tmp/ptr.o" >"$tmp/ptr.nm"
+grep -Eq ' T _Z9duplicatePi$' "$tmp/ptr.nm"
+grep -Eq ' T _Z4loadPKiS0_$' "$tmp/ptr.nm"
+grep -Eq ' t _ZL4partPKvS0_$' "$tmp/ptr.nm"
+aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/use.cpp" "$tmp/ptr.o" -o "$tmp/ptr"
+timeout 15 qemu-aarch64-static "$tmp/ptr"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64
@@ -125,11 +153,11 @@ reject 'int f(long); int f(long long);'
 reject 'int f(char); int f(unsigned char);'
 reject 'int f(int); long f(int);'
 reject 'int f(); extern "C" int f();'
-reject 'int f(int *);'
+reject 'int f(int *); int f(const int *);'
 reject 'int f(int, ...);'
 reject 'int f(int); int g() { return f(); }'
 reject 'int f(int); int g() { return f(1, 2); }'
-reject 'extern "C++" int other();'
+reject 'extern "Rust" int other();'
 reject 'extern "C" { int f();'
 reject 'extern "C" int f(int); int f(double x) { return 1; }'
 reject 'extern "C" int f(int &x) { return x; }'
