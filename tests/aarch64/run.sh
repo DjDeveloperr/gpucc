@@ -820,3 +820,8 @@ done
 aarch64-linux-gnu-gcc -O2 -static tests/aarch64/count-check.c \
     "$tmp/count.o" "$tmp/count-control.o" -o "$tmp/count"
 qemu-aarch64-static "$tmp/count"
+
+"${target[@]}" -O2 -c tests/aarch64/callback.c -o "$tmp/callback.o"
+aarch64-linux-gnu-gcc -O2 -static tests/aarch64/callback-check.c \
+    "$tmp/callback.o" -o "$tmp/callback"
+qemu-aarch64-static "$tmp/callback"

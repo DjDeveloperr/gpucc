@@ -3685,7 +3685,10 @@ static __device__ __noinline__ uint32_t parse_declarator(
             uint32_t max_lp = (pcap < 32u) ? pcap : 32u;
             FuncParamRec* pbase_ptr = ds ? (ds->pbuf ? ds->pbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->param_stack)) : nullptr;
             FuncParamRec* lp = pbase_ptr ? (pbase_ptr + pmark) : nullptr;
-            if (ds) ds->param_sp = pmark + max_lp;
+            // Nested callback declarations share this scratch buffer.
+            // Reserve only initialized entries. Reserving max_lp here
+            // leaves no space for the inner signature in the 24-slot
+            // deferred declaration parser.
             int np = 0;
             bool variadic = false;
 
@@ -3812,6 +3815,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                             pr.name_len  = __ldg(cur.lens + pntok);
                         }
                         lp[np++] = pr;
+                        ds->param_sp = pmark + (uint32_t)np;
                     }
                     if (!cur.match(TK_COMMA)) break;
                 }
