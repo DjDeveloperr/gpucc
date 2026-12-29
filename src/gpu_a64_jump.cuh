@@ -43,7 +43,9 @@ static __device__ __noinline__ bool a64_parse_jump(const char* text, unsigned le
             !accept("\"a\"") || !accept("\n") ||
             !accept(".word") || !accept("661b") || !accept("-") || !accept(".") || !accept("\n") ||
             !accept(".word") || !accept("alt_cb_patch_nops") || !accept("-") || !accept(".") || !accept("\n") ||
-            !accept(".hword") || !accept("(1 << 15) | (%[cpucap])") || !accept("\n") ||
+            !accept(".hword") || !accept("(") || !accept("1") || !accept("<<") || !accept("15") ||
+            !accept(")") || !accept("|") || !accept("(") || !accept("%[cpucap]") ||
+            !accept(")") || !accept("\n") ||
             !accept(".byte") || !accept("662b-661b") || !accept("\n") ||
             !accept(".byte") || !accept("664f-663f") || !accept("\n") ||
             !accept(".popsection") || !accept("\n") || !accept("663:") ||

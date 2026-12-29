@@ -65,7 +65,13 @@ for mode in native split llvm; do
     aarch64-linux-gnu-gcc -static -O2 "$tmp/check.c" "$tmp/gpu.o" -Wl,-T,"$tmp/test.ld" -o "$tmp/test"
     timeout 10 qemu-aarch64-static "$tmp/test"
 done
-for change in 's/feature(1)/feature(32768)/' 's/662b-661b/662b-661b+4/' 's/1 << 15/1 << 14/'; do
+# A stringized macro can leave spaces inside the parentheses.
+sed 's/(1 << 15) | (%\[cpucap\])/(1 << 15 ) | ( %[cpucap] )/' "$tmp/cap.c" >"$tmp/spaces.c"
+grep -F '15 )' "$tmp/spaces.c"
+"${target[@]}" "$tmp/spaces.c" -o "$tmp/spaces.o"
+aarch64-linux-gnu-objcopy --dump-section .altinstructions="$tmp/spaces.bin" "$tmp/spaces.o"
+cmp "$tmp/ref.bin" "$tmp/spaces.bin"
+for change in 's/feature(1)/feature(32768)/' 's/662b-661b/662b-661b+4/' 's/1 << 15/1 << 14/' 's/1 << 15/1 << 15 + 1/'; do
     sed "$change" "$tmp/cap.c" >"$tmp/bad.c"
     if "${target[@]}" "$tmp/bad.c" -o "$tmp/bad.o" 2>"$tmp/err"; then exit 1; fi
     grep -F 'unsupported assembly' "$tmp/err"
