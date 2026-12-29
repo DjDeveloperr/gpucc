@@ -5569,15 +5569,13 @@ struct WarpDeclSmem {
     uint32_t out_extra1;
     uint32_t elem_s[32];
     uint32_t elem_e[32];
-    // 32-entry batched deferred function buffer (~1.1 KB SMEM -> 32x MLP on tu_find_sym + SymRec + FuncJob writes!)
+    // 32-entry batch of deferred function declarations.
     uint32_t fb_n;
     uint32_t fb_start[32];
     uint32_t fb_end[32];
     uint32_t fb_ntok[32];
     uint32_t fb_body_e[32];
     uint32_t fb_meta[32]; // (end_kind << 16) | qflags
-    uint64_t fb_nh[32];
-    int32_t  fb_sid[32];
     // SMEM-persisted lane-0 cross-dispatch state (eliminates ~100 caller-saved register spills across __noinline__ calls!)
     uint32_t st_start_pos;
     uint32_t st_base_tid, st_decl_tid;
@@ -7338,6 +7336,35 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
     warp_exec_ref_scan(ts, env, ws, lane);
 }
 
+// Insert a batch in lane order, exactly as repeated head insertion would.
+// All lanes participate. Only the first insertion in a bucket reads its old
+// head, and only the last publishes a new head. Callers sync before reuse.
+__device__ __forceinline__ void warp_link_decl_symbols(
+    TuEnv& env, uint32_t lane, uint64_t hash, uint32_t sid,
+    uint32_t insert_mask, bool upgrade)
+{
+    uint32_t slot = (uint32_t)hash & (TU_SYM_HASH_CAP - 1u);
+    uint32_t peers = __match_any_sync(0xFFFFFFFFu, slot);
+    uint32_t inserts = peers & insert_mask;
+    uint32_t below = (1u << lane) - 1u;
+    uint32_t prior = inserts & below;
+    // Pick a valid shuffle source even when the result is unused.
+    uint32_t prev_sid = __shfl_sync(0xFFFFFFFFu, sid, 31 - __clz(prior | 1u));
+    bool insert = (insert_mask & (1u << lane)) != 0u;
+    if (insert) env.syms[sid].next_hash = prior ? (int32_t)prev_sid : env.sym_hash[slot];
+
+    // A cache slot may alias several buckets. Only a full hash match
+    // invalidates it, with one writer even for repeated enumerator hashes.
+    DeclHotCache* hc = env.hot_cache;
+    uint32_t cs = (uint32_t)hash & (DHC_SYM_CAP - 1u);
+    bool invalidate = (insert || upgrade) && hc && hc->sym_h[cs] == hash;
+    uint32_t hits = __ballot_sync(0xFFFFFFFFu, invalidate);
+    if (invalidate && !(hits & peers & below)) hc->sym_meta[cs] = 0u;
+
+    __syncwarp();
+    if ((inserts >> lane) == 1u) env.sym_hash[slot] = (int32_t)sid;
+}
+
 // 32-Lane Batched Warp-Parallel Function Registration (32x MLP on tu_find_sym + SymRec + FuncJob + DeferredFuncDecl!)
 // Called INLINE from warp_exec_scan_batch (zero return to caller, zero register spills!)
 __device__ inline void warp_flush_func_batch_inline(
@@ -7362,19 +7389,15 @@ __device__ inline void warp_flush_func_batch_inline(
     uint64_t nh   = active ? __ldg(ts.d_val + ntok) : 0ULL;
     uint32_t no   = active ? __ldg(ts.d_off + ntok) : 0u;
     uint32_t nl   = active ? __ldg(ts.d_len + ntok) : 0u;
-    if (active) ws.fb_nh[lane] = nh;
     // ALL 32 LANES run tu_find_sym_ro IN PARALLEL -> 32x GDDR6/L2 memory-level parallelism!
     int32_t sid = active ? tu_find_sym_ro(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl) : -1;
-    if (active) ws.fb_sid[lane] = sid;
     __syncwarp();
 
-    // Check for any intra-batch duplicate symbol names (rare <1% of batches!) or already-defined func redefs
-    bool dup_in_batch = false;
-    if (active) {
-        for (uint32_t j = 0; j < lane; j++) {
-            if (ws.fb_nh[j] == nh) { dup_in_batch = true; break; }
-        }
-    }
+    // Active lanes are a prefix, so no inactive hash can precede an active
+    // lane. Equal full hashes still take the ordered, name-checking path.
+    uint32_t below = (1u << lane) - 1u;
+    uint32_t same_hash = __match_any_sync(0xFFFFFFFFu, (unsigned long long)nh);
+    bool dup_in_batch = active && (same_hash & below) != 0u;
     uint32_t meta     = active ? ws.fb_meta[lane] : 0u;
     uint8_t  end_kind = (uint8_t)(meta >> 16);
     uint16_t qflags   = (uint16_t)(meta & 0xFFFFu);
@@ -7391,7 +7414,7 @@ __device__ inline void warp_flush_func_batch_inline(
         if (lane == 0) {
             for (uint32_t i = 0; i < n; i++) {
                 uint32_t nt = ws.fb_ntok[i];
-                uint64_t h  = ws.fb_nh[i];
+                uint64_t h  = __ldg(ts.d_val + nt);
                 uint32_t o  = __ldg(ts.d_off + nt);
                 uint32_t l  = __ldg(ts.d_len + nt);
                 uint32_t m  = ws.fb_meta[i];
@@ -7493,7 +7516,6 @@ __device__ inline void warp_flush_func_batch_inline(
     bool is_sc = (((qflags & SF_STATIC) || is_gnu_ext_inl) && !(qflags & SF_USED));
 
     uint32_t def_mask  = __ballot_sync(0xFFFFFFFFu, need_def);
-    uint32_t below     = (1u << lane) - 1u;
     uint32_t tot_def   = __popc(def_mask);
 
     // Reserve deferred chunk slots & sym slots on lane 0, broadcast base offsets!
@@ -7593,43 +7615,13 @@ __device__ inline void warp_flush_func_batch_inline(
         } else {
             deferred_arr[didx] = {tu_id, start_p, end_tok + 1u, UINT32_MAX, my_sid_u, UINT32_MAX, 0, 0, qflags};
         }
-        ws.fb_sid[lane] = (int32_t)my_sid_u;
     } else if (has_didx) {
         deferred_arr[didx].skip = 1;
     }
     uint32_t valid_nsym_mask = __ballot_sync(0xFFFFFFFFu, need_nsym && sym_ok);
     uint32_t valid_job_mask  = __ballot_sync(0xFFFFFFFFu, my_jslot != UINT32_MAX);
-    __syncwarp();
-
-    // Lane 0 links the newly created symbols into env.sym_hash[] & preserves hot typedefs in s_hot!
+    warp_link_decl_symbols(env, lane, nh, my_sid_u, valid_nsym_mask, need_def && sid >= 0);
     if (lane == 0) {
-        DeclHotCache* hc = env.hot_cache;
-        uint32_t rem = valid_nsym_mask;
-        while (rem != 0u) {
-            int b = __ffs(rem) - 1;
-            rem &= rem - 1u;
-            int32_t idx = ws.fb_sid[b];
-            uint64_t h  = ws.fb_nh[b];
-            uint32_t slot = (uint32_t)(h & (TU_SYM_HASH_CAP - 1u));
-            env.syms[idx].next_hash = env.sym_hash[slot];
-            env.sym_hash[slot] = idx;
-            if (hc) {
-                uint32_t cs = (uint32_t)(h & (DHC_SYM_CAP - 1u));
-                if (hc->sym_h[cs] == h) hc->sym_meta[cs] = 0u;
-            }
-        }
-        // Also update s_hot for existing prototypes upgraded to defs
-        uint32_t up_mask = def_mask & ~nsym_mask;
-        while (up_mask != 0u) {
-            int b = __ffs(up_mask) - 1;
-            up_mask &= up_mask - 1u;
-            int32_t idx = ws.fb_sid[b];
-            if (idx >= 0 && hc) {
-                uint64_t h = ws.fb_nh[b];
-                uint32_t cs = (uint32_t)(h & (DHC_SYM_CAP - 1u));
-                if (hc->sym_h[cs] == h) hc->sym_meta[cs] = 0u;
-            }
-        }
         if (base_sym + tot_nsym <= env.max_syms) env.num_syms = base_sym + tot_nsym;
         else {
             env.symbols_exhausted = 1;
@@ -8142,6 +8134,7 @@ __device__ inline void exec_fast_enum_warp_dev(
     int64_t min_val = 0;
     uint64_t max_pos = 0;
     if (!is_expr) {
+        __syncwarp(); // Publish preceding lane-0 symbol and cache updates to all lanes.
         uint32_t below = (1u << lane) - 1u;
         for (uint32_t p = lb + 1u; p < rb; p += 32u) {
             uint32_t pos = p + lane;
@@ -8154,8 +8147,6 @@ __device__ inline void exec_fast_enum_warp_dev(
                 my_h = __ldg(tvals + pos);
                 my_o = __ldg(ts.d_off + pos);
                 my_l = __ldg(ts.d_len + pos);
-                volatile int32_t pf = env.sym_hash[my_h & (TU_SYM_HASH_CAP - 1u)];
-                (void)pf;
                 if (pos + 1u < rb && __ldg(kinds + pos + 1u) == TK_ASSIGN) {
                     has_val = true;
                     uint8_t vk = __ldg(kinds + pos + 2u);
@@ -8214,25 +8205,9 @@ __device__ inline void exec_fast_enum_warp_dev(
                 dst.val        = my_val;
                 dst.is_defined = 1;
             }
-            __syncwarp();
+            uint32_t valid = __ballot_sync(0xFFFFFFFFu, is_id && my_sid < env.max_syms);
+            warp_link_decl_symbols(env, lane, my_h, my_sid, valid, false);
             if (lane == 0) {
-                DeclHotCache* hc = env.hot_cache;
-                uint32_t rem = id_mask;
-                uint32_t rk = 0u;
-                while (rem != 0u) {
-                    int b = __ffs(rem) - 1;
-                    rem &= rem - 1u;
-                    uint32_t sid = base_sym + rk++;
-                    if (sid >= env.max_syms) break;
-                    uint64_t h = __ldg(tvals + p + (uint32_t)b);
-                    uint32_t slot = (uint32_t)(h & (TU_SYM_HASH_CAP - 1u));
-                    env.syms[sid].next_hash = env.sym_hash[slot];
-                    env.sym_hash[slot] = (int32_t)sid;
-                    if (hc) {
-                        uint32_t cs = (uint32_t)(h & (DHC_SYM_CAP - 1u));
-                        if (hc->sym_h[cs] == h) hc->sym_meta[cs] = 0u;
-                    }
-                }
                 if (base_sym + cnt > env.max_syms) env.symbols_exhausted = 1;
                 env.num_syms = (base_sym + cnt <= env.max_syms) ? (base_sym + cnt) : env.max_syms;
             }
