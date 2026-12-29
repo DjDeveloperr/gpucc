@@ -170,6 +170,14 @@ PYMASK
 cp "$root/tests/aarch64/text-asm-logical.S" logical.S
 # Header-style declarations have no effect until called. Statements
 # between definitions, including register aliases and code, still run.
+cat >prefix.S <<'SRC'
+.irp reg,x0,x1
+mov \reg, #0
+.endr
+.globl after_prefix
+after_prefix:
+ret
+SRC
 cat >macros.S <<'SRC'
 .macro dormant a:req b:req c:req d:req e:req f:req g:req h:req i:req j:req
     .rept 2
@@ -214,7 +222,7 @@ entry: landing
     landing j
     ret
 SRC
-for src in stack.S bits.S crc.S loop.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o

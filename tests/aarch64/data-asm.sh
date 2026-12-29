@@ -72,13 +72,23 @@ negative_size:
 .long begin - end
 SRC
 cat >page.S <<'SRC'
+.macro only_when_used arg
+    .word \arg
+.endm
+.irp n,0,1,2
+.equ .Lindex_\n, \n
+.endr
+.macro optional_flags, feat=0
+.endm
 .globl page_start, page_end
 .section .rodata
-.balign 16384
+.balign (1 << 14)
 page_start:
 .incbin "resources/payload one.bin"
-.balign 16384
+.balign (1 << 14)
 page_end:
+.previous
+optional_flags
 SRC
 flags=(--target=aarch64-linux-gnu -Iresources -fintegrated-as)
 for unit in packed split page blob many; do
@@ -107,3 +117,8 @@ for stmt in '.incbin "missing"' '.incbin "payload.bin",1' '.balign 3' '.balign 0
     grep -E 'invalid data assembly|missing or oversized' error.log
     test ! -e bad.o
 done
+# A nonempty macro cannot be silently discarded after the data.
+sed '/.macro optional_flags/a\    nop' page.S >bad.S
+if "$cc" "${flags[@]}" -c bad.S -o bad.o 2>error.log; then exit 1; fi
+grep 'invalid data assembly' error.log
+test ! -e bad.o

@@ -187,7 +187,7 @@ struct Parser {
         return true;
     }
     __device__ bool parse() {
-        for (plan.line=1; p<end; ++plan.line) {
+        for (; p<end; ++plan.line) {
             spaces();
             if (p==end) break;
             if (*p!='\n' && !statement()) return false;
@@ -216,9 +216,13 @@ __global__ void parse(const char* src, unsigned n, Image* image) {
     if (src[n]) return;
     a64_text_asm::Parser pre{{},image->text};
     a64_text_asm::Cursor cursor{src,src+n};
+    // Consume header declarations once. An .irp can also emit actual
+    // code, in which case the text parser must keep everything it emitted.
+    pre.a.alignment=4;
     unsigned line=1;
     while (cursor.p<cursor.end) {
         auto start=cursor.p;
+        plan.line=line;
         static_cast<a64_text_asm::Cursor&>(pre)=cursor.next(line);
         if (pre.done()) continue;
         auto op=pre.token();
@@ -229,23 +233,24 @@ __global__ void parse(const char* src, unsigned n, Image* image) {
             if (!pre.simple(op) || !pre.done()) return;
         } else {
             cursor.p=start;
+            line=plan.line;
             break;
         }
     }
     Parser data{cursor.p,src+n,plan,pre};
     data.spaces();
     while (data.p<data.end && *data.p=='\n') { ++data.p; data.spaces(); }
-    if (data.word(".section") || data.word(".globl") || data.word(".global")) {
+    bool header=!pre.a.count && !pre.a.nfix && !pre.a.nexport && !pre.a.crc && pre.a.alignment==4;
+    for (unsigned i=0; i<pre.a.nsym; ++i) if (!pre.a.symbols[i].constant) header=false;
+    if (header && (data.word(".section") || data.word(".globl") || data.word(".global"))) {
         data.p=cursor.p;
-        if (pre.a.count || pre.a.nfix) return;
-        for (unsigned i=0; i<pre.a.nsym; ++i) if (!pre.a.symbols[i].constant) return;
         plan.valid=data.parse();
         if (plan.valid || plan.nsections) return;
         plan.nfiles=0;
     }
     {
         a64_text_asm::Parser text{{},image->text};
-        plan.valid=text.parse(cursor);
+        plan.valid=text.parse(cursor,line);
         plan.line=image->text.line;
         plan.text_size=4*image->text.count;
     }

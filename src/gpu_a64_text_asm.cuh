@@ -911,9 +911,8 @@ struct Parser : Cursor {
         } while (!args.done());
         return true;
     }
-    __device__ bool parse(Cursor src) {
-        unsigned line=1;
-        a.alignment=4;
+    __device__ bool parse(Cursor src, unsigned line=1) {
+        if (!a.alignment) a.alignment=4;
         while (src.p<src.end) {
             a.line=line;
             static_cast<Cursor&>(*this)=src.next(line);
