@@ -241,7 +241,7 @@ __global__ void parse(const char* src, unsigned n, Image* image) {
     data.spaces();
     while (data.p<data.end && *data.p=='\n') { ++data.p; data.spaces(); }
     bool header=!pre.a.count && !pre.a.nfix && !pre.a.nexport && !pre.a.crc &&
-                !pre.a.section_flags && !pre.a.mops && pre.a.alignment==4;
+                !pre.a.section_flags && !pre.a.mops && !pre.a.memtag && pre.a.alignment==4;
     for (unsigned i=0; i<pre.a.nsym; ++i) if (!pre.a.symbols[i].constant) header=false;
     if (header && (data.word(".section") || data.word(".globl") || data.word(".global"))) {
         data.p=cursor.p;

@@ -360,6 +360,25 @@ vector_end:
  # Require exactly one aligned block.
 .org . - (vector_end - vectors) + 128
 SRC
+cat >memtag.S <<'SRC'
+.arch armv8.5-a+memtag
+.global tagged
+tagged:
+    stgm xzr, [x0]
+    stgm x4, [x2]
+    ldgm x3, [x1]
+    stg x4, [x1]
+    stg sp, [x1, #-16]
+    stg x4, [x1], #((16))
+    stg x4, [x1, #16]!
+    stzg x4, [x1]
+    st2g x4, [x1, #-4096]
+    stz2g x0, [x0], #(((16)) * 2)
+    ldg x4, [x1]
+    ldg x3, [sp, 4080]
+    dc gzva, x3
+    ret
+SRC
 cat >system.S <<'SRC'
     mrs x0, ctr_el0
     mrs x1, MPIDR_EL1
@@ -485,7 +504,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -627,7 +646,14 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in 'movz x1,:abs_g1_s:0x80000000' 'movk x0,:abs_g3:1' 'movz w0,:abs_g1_s:2' \
+for stmt in 'stg xzr,[x1]' 'ldg sp,[x1]' 'ldg x1,[xzr]' 'stgm sp,[x2]' 'ldg x1,[x2],#16' \
+            'stgm x1,[x0,#0]' 'ldgm x1,[x2,#16]' 'stg x0,[x1]!' 'ldg x0,[x1,#16]!' \
+            'stzg x1,[x2,#4096]' 'stg x0,[x1],#8' 'st2g w0,[x1]' 'dc gzva, sp' \
+            '.arch_extension nomemtag; stgm x0,[x1]' '.arch armv8-a; ldg x0,[x1]'; do
+    printf '.arch armv8.5-a+memtag\n%s\n' "$stmt" >bad.S
+    reject
+done
+for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,:abs_g3:1' 'movz w0,:abs_g1_s:2' \
             'movz x0,:abs_g2_s:missing' 'movk x0,:abs_g0_nc:3,lsl 16' 'mov x0,0b123' \
             '.inst 0x100000000' '.inst 1+2 extra' 'add x0,x1,#(4 +)' 'mov x0,#(1 >> 64)' \
             'mov x1,#(1 < 3)' 'mov x2,#(0 && )' 'mov x2,#((2 << 1)' 'mov x2,#(2 << 1))' \

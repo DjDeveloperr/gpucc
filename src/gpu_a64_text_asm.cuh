@@ -295,7 +295,7 @@ struct Plan {
     Macro macros[max_macros];
     struct Alias { char name[64]; Reg reg; } aliases[64];
     Expansion frames[max_depth];
-    bool crc, mops;
+    bool crc, mops, memtag;
     // This plan has one instruction stream. When it is pushed into a
     // named section, the default .text remains an empty ELF section.
     char rela_name[133];
@@ -536,7 +536,37 @@ struct Parser : Cursor {
         return take(']') && a.emit(bits|0x00200800|(index.id<<16)|(option<<13)|
                                     (unsigned(scaled)<<12));
     }
+    __device__ bool tag_memory(Token op) {
+        bool multi=op.is("ldgm") || op.is("stgm");
+        bool load=op.is("ldg");
+        Reg t,base;
+        // STG permits SP as the tag source. LDG and the multiple-tag
+        // transfers instead interpret register 31 as XZR.
+        if (!reg(t,64,!load && !multi) || (!load && !multi && t.zero()) ||
+            !take(',') || !take('[') || !reg(base,64,true) || base.zero()) return false;
+        unsigned bits=(base.id<<5)|t.id;
+        if (multi)
+            return take(']') && a.emit((op.is("ldgm") ? 0xd9e00000 : 0xd9a00000)|bits);
+        int offset=0;
+        unsigned mode=load ? 0 : 2;
+        if (take(',')) {
+            if (!memory_offset(offset) || !take(']')) return false;
+            if (!load && take('!')) mode=3;
+        } else {
+            if (!take(']')) return false;
+            if (!load && take(',')) {
+                if (!memory_offset(offset)) return false;
+                mode=1;
+            }
+        }
+        if (offset%16 || offset < -4096 || offset>4080) return false;
+        unsigned opc=load || op.is("stzg") ? 1 : op.is("st2g") ? 2 : op.is("stz2g") ? 3 : 0;
+        return a.emit(0xd9200000|(opc<<22)|((unsigned(offset/16)&511)<<12)|(mode<<10)|bits);
+    }
     __device__ bool memory(Token op) {
+        if (a.memtag && (op.is("ldg") || op.is("ldgm") || op.is("stgm") ||
+                         op.is("stg") || op.is("stzg") || op.is("st2g") || op.is("stz2g")))
+            return tag_memory(op);
         bool load=op.s[0]=='l', non_temporal=op.is("ldnp") || op.is("stnp");
         bool pair_word=op.is("ldpsw");
         bool pair=pair_word || non_temporal || op.is("ldp") || op.is("stp");
@@ -794,7 +824,7 @@ struct Parser : Cursor {
         if (op.is("dc")) {
             unsigned base=word("zva") ? 0xd50b7420 : word("civac") ? 0xd50b7e20 :
                           word("cvac") ? 0xd50b7a20 : word("cvau") ? 0xd50b7b20 :
-                          word("ivac") ? 0xd5087620 : 0;
+                          word("ivac") ? 0xd5087620 : a.memtag && word("gzva") ? 0xd50b7480 : 0;
             return base && take(',') && reg(d,64) && a.emit(base|d.id);
         }
         if (op.is("ic")) {
@@ -1133,15 +1163,22 @@ struct Parser : Cursor {
         if (op.is(".arch_extension")) {
             if (word("mops")) a.mops=true;
             else if (word("nomops")) a.mops=false;
+            else if (word("memtag")) a.memtag=true;
+            else if (word("nomemtag")) a.memtag=false;
             else return false;
             return true;
         }
         if (op.is(".arch") || op.is(".cpu")) {
-            if (op.is(".arch") ? !(word("armv8") && take('-') && word("a")) : !word("generic"))
-                return false;
-            a.crc=a.mops=false;
+            bool v85=false;
+            if (op.is(".arch")) {
+                v85=word("armv8.5");
+                if ((!v85 && !word("armv8")) || !take('-') || !word("a")) return false;
+            } else if (!word("generic")) return false;
+            a.crc=v85;
+            a.mops=a.memtag=false;
             while (take('+')) {
                 if (word("crc")) a.crc=true;
+                else if (word("memtag")) a.memtag=true;
                 else if (!word("crypto")) return false;
             }
             return true;
