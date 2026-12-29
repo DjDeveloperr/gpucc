@@ -94,8 +94,9 @@ frame exceeds 2,048 bytes. Function checks report once per affected function.
 The preprocessor checks active branches, including forced headers. It
 can miss identifiers inside nested macros and complex expressions.
 Enabling `-Wundef` bypasses header and conditional caches that omit diagnostics.
-Direct `__has_attribute(name)` probes in conditional directives recognize
-selected attributes, including `aligned`, `section`, `packed` and `weak`.
+On ARM64, `#ifdef __has_attribute` and `defined(__has_attribute)` recognize
+the built-in probe. Conditional directives can query selected attributes,
+including `aligned`, `section`, `packed`, `fallthrough` and `weak`.
 An explicit macro definition takes priority. This does not implement
 general feature introspection.
 Warning severity does not affect the emitted instructions.
