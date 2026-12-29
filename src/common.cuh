@@ -408,6 +408,7 @@ struct VfsFileEntry {
     uint32_t data_len;
     uint64_t path_hash;     // hash of canonical path
     int32_t  include_dir_id;// which -I index it came from (-1 if local)
+    uint32_t input_define_count; // root only, checked against its private directives
     uint64_t guard_hash;    // 0 if no simple #ifndef GUARD, else FNV-1a of GUARD macro
     uint32_t guard_off;     // offset in vfs_paths
     uint32_t guard_len;
@@ -452,6 +453,7 @@ struct GpuVfs {
     // CLI -include forced header file IDs (processed before every TU)
     int32_t        force_inc_fids[8];
     uint32_t       num_force_inc;
+    uint32_t       input_defs_base; // 0 or first private file, indexed by root file ID
 };
 
 // ============================================================

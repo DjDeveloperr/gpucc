@@ -7128,6 +7128,29 @@ __device__ __noinline__ bool pp_verify_dep_list_serial(
     return true;
 }
 
+// Private files contain only command-line definitions. Install the
+// predecoded directives in order, without entering a file or changing the
+// dependency bitmap, then let the normal include stack process -include.
+__device__ __forceinline__ void pp_install_input_defines(
+    const GpuVfs& vfs, const PpVfsShared& sh, PpTuState& st, int32_t root,
+    const VfsDirEntry* dirs, const uint32_t* starts, const uint32_t* ends)
+{
+    const uint32_t fid = vfs.input_defs_base + (uint32_t)root;
+    if (root < 0 || fid >= vfs.num_files ||
+        ends[fid] - starts[fid] != vfs.d_files[root].input_define_count) {
+        st.err_code = -16;
+        return;
+    }
+    for (uint32_t i = starts[fid]; i < ends[fid]; ++i) {
+        const VfsDirEntry& d = dirs[i];
+        if (d.kind != DIR_DEFINE || d.macro_def_id == UINT32_MAX) {
+            st.err_code = -16;
+            return;
+        }
+        pp_install_macro_def(st, sh, d.macro_def_id, d.arg_hash);
+    }
+}
+
 __device__ __noinline__ void run_pp_skeleton_one(
     uint32_t tu,
     int32_t root_fid,
@@ -7222,7 +7245,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
         uint32_t cflags = (gflags & GAP_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : CHK_NORMAL;
         bool is_hdr = (fr.file_id >= 0 && fr.file_id != root_fid);
-        if (is_hdr && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
+        if (is_hdr && !vfs.input_defs_base && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
         emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
     };
 
@@ -7427,15 +7450,21 @@ __device__ __noinline__ void run_pp_skeleton_one(
         for (uint32_t i = 0; i < num_predefs; i++) {
             pp_install_macro_def(st, sh, d_predef_ids[i]);
         }
-        for (int fi = (int)vfs.num_force_inc - 1; fi >= 0; fi--) {
-            if (vfs.force_inc_fids[fi] >= 0) push_file(vfs.force_inc_fids[fi]);
-        }
     } else {
         // Emit cached pre-expanded forced-header blob as chunk 0 (skipped if cloned from a Multi-PCH!)
         if (!skip_tmpl_blob && sh.tmpl_pp_len > 0) {
             emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
         }
         push_file(root_fid);
+        if (vfs.input_defs_base)
+            pp_install_input_defines(vfs, sh, st, root_fid, d_dirs, d_fdir_start, d_fdir_end);
+    }
+    // With per-input definitions even a shared forced header can expand
+    // differently. Delay it until each TU has its own macro environment.
+    if (is_template_build != bool(vfs.input_defs_base)) {
+        for (int fi = (int)vfs.num_force_inc - 1; fi >= 0; fi--) {
+            if (vfs.force_inc_fids[fi] >= 0) push_file(vfs.force_inc_fids[fi]);
+        }
     }
 
     while (inc_sp > 0) {
@@ -9038,7 +9067,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             {
                 uint32_t cflags = (gflags & GAP_RAW_COPY_SAFE) ? CHK_RAW_COPY_SAFE : CHK_NORMAL;
                 bool is_hdr = (fr.file_id >= 0 && fr.file_id != root_fid);
-                if (is_hdr && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
+                if (is_hdr && !vfs.input_defs_base && !(cflags & CHK_RAW_COPY_SAFE)) cflags |= CHK_CACHEABLE;
                 emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, cflags, cur_did);
             }
             if (before_cond_dir && cont_pbal == 0 && nchunks > prev_nc && ((gflags & GAP_UNBAL_OPEN_PAREN) != 0)) {
@@ -9122,6 +9151,12 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             bool skip_tmpl = (d_tu_pch_id && d_tu_pch_id[tu] >= 0);
             if (!skip_tmpl && sh.tmpl_pp_len > 0) emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
             push_file_scalar(root_fid);
+            if (vfs.input_defs_base) {
+                pp_install_input_defines(vfs, sh, lst, root_fid, d_dirs, d_fdir_start, d_fdir_end);
+                for (int fi = (int)vfs.num_force_inc - 1; fi >= 0; fi--) {
+                    if (vfs.force_inc_fids[fi] >= 0) push_file_scalar(vfs.force_inc_fids[fi]);
+                }
+            }
             s_ctrl[0] = (uint32_t)inc_sp;
             s_ctrl[1] = nchunks;
             s_ctrl[2] = lst.epoch;
@@ -12416,7 +12451,8 @@ inline bool run_gpu_preprocessor(
         (const uint32_t*)C.global_bloom.ptr
     };
     // Cached header actions and fallback results omit diagnostic events.
-    if (vfs.undef_severity) {
+    // Isolate private macro environments across TUs, including retries.
+    if (vfs.undef_severity || vfs.input_defs_base) {
         p1h.state=nullptr;
         iffb.state=nullptr;
     }
@@ -12533,6 +12569,7 @@ inline bool run_gpu_preprocessor(
                     const char* reason = code == -11 ? "macro table full" :
                                          code == -12 ? "forced header expansion overflow" :
                                          code == -15 ? "date or time macro in forced input [-Werror=date-time]" :
+                                         code == -16 ? "invalid per-input macro definitions" :
                                          code == -13 ? "source chunk limit exceeded" :
                                          code == -14 ? "include depth or count exceeded" : "preprocessor error";
                     fprintf(stderr, "gpucc: TU %u: %s (%d)\n", tu, reason, code);

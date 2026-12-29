@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "input_defines.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -370,6 +371,7 @@ struct HostVfsBuilder {
     std::vector<std::string> inc_dirs;
     std::vector<int>         inc_dir_fds;
     std::string predefs;
+    uint32_t input_defs_base = 0;
     std::string cached_cwd;
 
     std::string paths_buf;
@@ -1714,7 +1716,8 @@ struct HostVfsBuilder {
         uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr,
         const std::vector<std::string>& macro_maps = {},
-        bool cxx = false)
+        bool cxx = false,
+        const InputDefines& input_defines = {})
     {
         daemon_cache = raw_source_limit ? nullptr : dcache; // cached C files have normalized bytes
         close_inc_dir_fds();
@@ -1896,7 +1899,7 @@ struct HostVfsBuilder {
                   "#define __GNUC_PATCHLEVEL__ 0\n"
                   "#define __GNUC_STDC_INLINE__ 1\n";
         }
-        for (auto& def : cli_defines) {
+        auto append_define = [](std::string& pd, const std::string& def) {
             auto eq = def.find('=');
             pd += "#define ";
             if (eq == std::string::npos) {
@@ -1905,7 +1908,8 @@ struct HostVfsBuilder {
                 pd.append(def.data(), eq); pd.push_back(' ');
                 pd.append(def.data() + eq + 1, def.size() - eq - 1); pd.push_back('\n');
             }
-        }
+        };
+        for (const auto& def : cli_defines) append_define(pd, def);
         predefs = std::move(pd);
 
         paths_buf.reserve(tu_paths.size() >= 256 ? (1024 * 1024) : (128 * 1024));
@@ -1966,6 +1970,25 @@ struct HostVfsBuilder {
             plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan);
         }
 
+        // Pass 0 decodes these private directives like other VFS content,
+        // including macro classification and mutability for #if folding.
+        // Keep them out of header lookup and dependency tracking.
+        if (!input_defines.empty()) {
+            if (input_defines.size() != tu_file_ids.size() || max_pchs) return {};
+            input_defs_base = (uint32_t)files.size();
+            for (size_t i = 0; i < tu_file_ids.size(); ++i) {
+                // Unique roots are loaded in input order before any header.
+                if (tu_file_ids[i] != (int32_t)i) {
+                    fprintf(stderr, "gpucc: --input-define requires distinct input paths\n");
+                    return {};
+                }
+                std::string text;
+                for (const auto& def : input_defines[i]) append_define(text, def);
+                files[i].input_define_count = (uint32_t)input_defines[i].size();
+                add_virtual_file("<input-define-" + std::to_string(i) + ">", text);
+            }
+        }
+
         // Remap only the macro spelling. Includes, dependency tracking, and
         // daemon validation must continue to use the real filesystem paths.
         for (auto& f : files) {
@@ -2003,7 +2026,8 @@ struct HostVfsBuilder {
         while (cap < files.size() * 4) cap <<= 1;
         built_hash_cap = cap;
         built_htab.assign(cap, VfsLookupSlot{0, 0, 0, -1});
-        for (uint32_t i = 0; i < files.size(); i++) {
+        uint32_t lookup_count = input_defs_base ? input_defs_base : (uint32_t)files.size();
+        for (uint32_t i = 0; i < lookup_count; i++) {
             uint64_t h = files[i].path_hash;
             uint32_t slot = (uint32_t)(h & (cap - 1));
             while (built_htab[slot].file_id != -1) slot = (slot + 1) & (cap - 1);
@@ -2077,6 +2101,7 @@ struct HostVfsBuilder {
         out_vfs.error_date_time = error_date_time;
         out_vfs.macro_end_line = macro_end_line;
         out_vfs.predefs_len  = (uint32_t)predefs.size();
+        out_vfs.input_defs_base = input_defs_base;
 
         char* d_slab = nullptr;
         if (slab) {

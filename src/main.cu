@@ -54,6 +54,7 @@ struct CliOpts {
     std::vector<std::string> link_flags;
     std::vector<std::string> inc_dirs;
     std::vector<std::string> defines;
+    InputDefines input_defines;
     std::vector<std::string> force_includes;
     std::vector<std::string> macro_maps;
     std::vector<std::string> system_dirs, dep_targets;
@@ -131,6 +132,7 @@ static void print_usage(FILE* fp) {
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
+        "  --input-define=N:NAME[=VALUE]  Define an object macro for ARM64 Linux C input N (zero-based)\n"
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
         "  --profile              Print per-stage GPU pipeline timings\n"
@@ -451,6 +453,7 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
 }
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
+    PendingInputDefines pending_defines;
     bool char_set = false, unsupported_blanket_error = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
     bool optimize_size = false, no_markers = false, explicit_addrsig = false;
@@ -566,6 +569,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
         else if (a == "-isystem" && i + 1 < argc) { opt.system_dirs.push_back(argv[++i]); }
         else if (a.rfind("-isystem",0) == 0 && a.size() > 8) opt.system_dirs.push_back(a.substr(8));
+        else if (a.rfind("--input-define", 0) == 0) {
+            if (a.rfind("--input-define=", 0) != 0) {
+                fprintf(stderr,"gpucc: expected --input-define=N:NAME[=VALUE]\n");
+                return false;
+            }
+            pending_defines.emplace_back(opt.defines.size(), a.substr(sizeof("--input-define=")-1));
+        }
         else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
@@ -982,6 +992,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         opt.compile_only = true;
     }
+    if (!pending_defines.empty()) {
+        if (!(opt.compile_flags & CF_AARCH64) || windows || opt.cxx || opt.rust || opt.data_asm) {
+            fprintf(stderr,"gpucc: --input-define requires ARM64 Linux C inputs\n");
+            return false;
+        }
+        if (!resolve_input_defines(opt.inputs.size(), opt.defines, pending_defines, opt.input_defines)) {
+            fprintf(stderr,"gpucc: invalid --input-define=N:NAME[=VALUE] for %zu inputs\n",opt.inputs.size());
+            return false;
+        }
+    }
     if (opt.force_includes.size() > 8) {
         fprintf(stderr, "gpucc: at most eight forced includes are supported\n");
         return false;
@@ -1236,6 +1256,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
+        for (size_t i = 0; i < opt.input_defines.size(); ++i) {
+            env_key.append("T:").append(std::to_string(i)).push_back('\0');
+            for (const auto& def : opt.input_defines[i]) env_key.append("TD:").append(def).push_back('\0');
+        }
         for (const auto& s : opt.macro_maps) { env_key.append("M:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
 
@@ -1276,7 +1300,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps, opt.cxx);
+            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps, opt.cxx, opt.input_defines);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);

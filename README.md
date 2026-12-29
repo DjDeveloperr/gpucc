@@ -63,6 +63,17 @@ For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](
 
 ---
 
+## Per-input macros for ARM64 Linux C builds
+
+Use `--input-define=N:NAME[=VALUE]` to vary object-like macros within a batch. Inputs are numbered from zero in command-line order, after expanding file lists. Repeated definitions follow command-line order, including shared `-D` options. Each input sees its own definitions before processing any `-include` header.
+
+```bash
+./build/gpucc --target=aarch64-linux-gnu -c --outdir out -include config.h \
+    --input-define=0:FEATURE=3 --input-define=1:FEATURE=7 a.c b.c
+```
+
+Use distinct input paths and keep `-D__KERNEL__` shared because it sets language defaults for the batch. Run `tests/aarch64/input-defines.sh` to compare batch objects against separate compilations.
+
 ## Experimental Windows ARM64 objects
 
 Arch D can write an ordinary ARM64 COFF object on the GPU for a single small C input.
