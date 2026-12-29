@@ -605,3 +605,15 @@ echo '#include "recursive.h"' >"$tmp/recursive.c"
 if "${target[@]}" -c "$tmp/recursive.c" -o "$tmp/recursive.o" 2>"$tmp/err"; then exit 1; fi
 grep 'include depth or count exceeded' "$tmp/err"
 test ! -e "$tmp/recursive.o"
+# A chain of argument substitutions must release unused scratch space
+# even when the argument has been marked safe to skip on rescan.
+{
+    printf '#define BASE "%08192d"\n' 0
+    echo '#define PASS0(x) x'
+    for level in {1..9}; do
+        echo "#define PASS$level(x) PASS$((level-1))(x)"
+    done
+    echo '_Static_assert(sizeof(PASS9(BASE)) == 8193, "truncated substitution");'
+} >"$tmp/deep.c"
+"${target[@]}" -E -P "$tmp/deep.c" -o "$tmp/deep.i"
+aarch64-linux-gnu-gcc -fsyntax-only "$tmp/deep.i"

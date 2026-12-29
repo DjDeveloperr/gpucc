@@ -896,6 +896,7 @@ struct PpExpCtx {
     int                min_hs_hit;
     uint64_t           call_exp_bloom[4];
     uint32_t           counter = 0;
+    bool               incomplete = false;
 };
 
 // Forward declaration
@@ -2818,7 +2819,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     if (avail > 8192u && want > (avail * 3u) / 4u) want = (avail * 3u) / 4u;
     uint32_t sub_cap = 0;
     char* sub_buf = scr.alloc(want, sub_cap);
-    if (sub_cap < 16u) { scr.restore(smark); return false; }
+    if (sub_cap < 16u) { ctx.incomplete = true; scr.restore(smark); return false; }
 
     PpIterFrame& sf = stk[parent_sp + 1];
     sf.kind      = ITF_SUBST;
@@ -4031,6 +4032,7 @@ __device__ __forceinline__ void pp_expand_iter(
             f.out = out;
 
             char* sub_buf = out.buf;
+            if (out.overflow || out.len > out.cap) ctx.incomplete = true;
             uint32_t sub_actual = (out.len <= out.cap) ? out.len : out.cap;
             uint32_t lines = stk[sp-1].u.scan.call_arg_lines;
             if (lines) {
@@ -4042,6 +4044,16 @@ __device__ __forceinline__ void pp_expand_iter(
             int32_t smid = f.u.subst.mid;
             uint32_t smark = f.scr_mark;
             if (!skips) scr.pos = smark + ((sub_actual + 7u) & ~7u);
+            else if (ctx.vfs->strict_pp) {
+                // Keep the rescan skip list immediately after the used bytes.
+                // Leaving it above the entire speculative substitution buffer
+                // pins up to 192 KiB per nesting level (e.g. FIELD_GET).
+                uint32_t end = smark + ((sub_actual + 7u) & ~7u);
+                auto* compact = (PpSpanSkip*)(scr.base + end);
+                for (int k = 0; k < n_skips; ++k) compact[k] = skips[k];
+                skips = compact;
+                scr.pos = end + n_skips * sizeof(PpSpanSkip);
+            }
 
             if (sub_actual <= 64u && !pp_slice_needs_expand_fast(sub_buf, sub_actual, st, bloom, ctx.gbloom, ctx.deps, hmask)) {
                 PpOutBuf& pout = stk[sp - 1].out;
@@ -11342,11 +11354,11 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         // Pasting a number into another macro name can change how many
         // counters expand. Reject that case instead of numbering later
         // chunks incorrectly. A failed staging allocation also loses text.
-        if (counters.failed && (!out.len || out.overflow ||
+        if (counters.failed && (ectx.incomplete || !out.len || out.overflow ||
             (counters.bases && ectx.counter - first != counters.counts[cid])))
             atomicExch(counters.failed, 1u);
         if (claim_fill) {
-            bool ok = (!ectx.counter && dlog && !dlog->overflow && !out.overflow && out.len > 0 && out.len <= 1048576u);
+            bool ok = (!ectx.counter && !ectx.incomplete && dlog && !dlog->overflow && !out.overflow && out.len > 0 && out.len <= 1048576u);
             if (ok) {
                 uint32_t h_off = atomicAdd(hc.buf_bump, (out.len + 15u) & ~15u);
                 uint32_t d_off = (dlog->cnt > 0) ? atomicAdd(hc.deps_bump, dlog->cnt) : 0u;
@@ -12525,7 +12537,7 @@ inline bool run_gpu_preprocessor(
             if (stage_cap < 128ULL * 1024 * 1024) stage_cap = 128ULL * 1024 * 1024;
             if (stage_cap > 512ULL * 1024 * 1024) stage_cap = 512ULL * 1024 * 1024;
             d_stage_buf = C.stage_buf.ensure<char>(stage_cap);
-            const uint32_t exp_scratch_sz  = 524288u;
+            const uint32_t exp_scratch_sz  = vfs.strict_pp ? 1048576u : 524288u;
             const uint32_t worker_out_cap  = 393216u;
 
             PpCounters counters{};
@@ -12576,7 +12588,8 @@ inline bool run_gpu_preprocessor(
                     d_feed = d_scid;
                 }
 
-                uint32_t ew = (tot_m < max_exp_w) ? tot_m : max_exp_w;
+                uint32_t limit = vfs.strict_pp ? max_exp_w / 2 : max_exp_w;
+                uint32_t ew = (tot_m < limit) ? tot_m : limit;
                 char* d_exp_scr   = C.exp_scr.ensure<char>((size_t)ew * exp_scratch_sz);
                 char* d_wout      = C.worker_out.ensure<char>((size_t)ew * worker_out_cap);
                 PpCallCache* d_cc = C.exp_ccache.ensure<PpCallCache>(ew);
