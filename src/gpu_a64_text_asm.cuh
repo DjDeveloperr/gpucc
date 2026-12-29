@@ -6,7 +6,7 @@
 // Bounded AArch64 text and Linux function export assembler. All scratch storage
 // lives in the zeroed device allocation, including the two-pass fixup table.
 namespace a64_text_asm {
-constexpr unsigned max_words=4096, max_symbols=256, max_fixups=512, max_macros=128;
+constexpr unsigned max_words=4096, max_symbols=512, max_fixups=512, max_macros=128;
 constexpr unsigned max_exports=64, max_alternatives=64, max_exceptions=128;
 constexpr unsigned capacity=128*1024;
 constexpr unsigned max_params=16, max_depth=8, max_expanded_statements=16384;
@@ -370,7 +370,7 @@ struct Plan {
     unsigned section_flags;
     bool pushed, popped;
     unsigned invocations;
-    RelativePair records[max_alternatives+max_exceptions];
+    RelativePair alternatives[max_alternatives], exceptions[max_exceptions];
     unsigned alt_end[max_alternatives][2];
     unsigned nalt, nexcept, alt_field, except_field, nsecondary;
     unsigned alt_first, except_first;
@@ -421,7 +421,7 @@ struct Plan {
         }
         count+=nsecondary;
         for (unsigned i=0; i<nalt+nexcept; ++i) {
-            auto& rec=records[i];
+            auto& rec=i<nalt ? alternatives[i] : exceptions[i-nalt];
             for (unsigned j=0; j<2; ++j) {
                 auto& start=symbols[rec.start[j]];
                 if (!start.defined || start.global || start.constant || start.rodata) return false;
@@ -439,7 +439,7 @@ struct Plan {
             if (s.constant) return false;
             if (f.secondary) f.pc+=count-nsecondary;
             if (s.global || s.rodata) {
-                if (!f.relocation || f.secondary || (s.rodata && f.width)) return false;
+                if (!f.relocation || (s.rodata && f.width)) return false;
                 if (s.rodata) roreferenced=true;
                 ++nrel;
             } else {
@@ -594,7 +594,7 @@ struct Parser : Cursor {
     // resolve to a read-only section and byte addend in the second pass.
     __device__ bool relocated(unsigned op, unsigned type) {
         Token name=token();
-        if (a.secondary || name.numeric() || a.nfix==max_fixups) return false;
+        if (name.numeric() || a.nfix==max_fixups) return false;
         auto* s=a.symbol(name,true);
         if (!s || s->constant || (s->defined && !s->global)) return false;
         if (!name.local()) s->global=true;
@@ -605,7 +605,8 @@ struct Parser : Cursor {
             if (!integer(magnitude) || magnitude>0x7fffffff) return false;
             addend=negative ? -int(magnitude) : int(magnitude);
         }
-        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type,addend,false};
+        a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
+                         0,a.line,type,addend,a.secondary};
         return a.emit(op);
     }
     __device__ bool memory_offset(int& offset) {
@@ -898,6 +899,15 @@ struct Parser : Cursor {
                a.emit(bits|(src.id<<16)|(count.id<<5)|dest.id);
     }
     __device__ __noinline__ bool vector_instruction(Token op);
+    __device__ static bool system_field(Token t, unsigned& field) {
+        if (t.n<2 || t.n>3 || *t.s!='c') return false;
+        field=0;
+        for (unsigned i=1; i<t.n; ++i) {
+            if (!is_digit_ch(t.s[i])) return false;
+            field=field*10+(t.s[i]-'0');
+        }
+        return field<=15;
+    }
     __device__ bool instruction(Token op) {
         spaces();
         if (op.is("ld1") || op.is("st1") || op.is("ld1r") || op.is("umov"))
@@ -933,6 +943,16 @@ struct Parser : Cursor {
             unsigned field=A64SysReg{lower,name.n,0}.reg_field(write);
             if (!field || (write && (!take(',') || !reg(d,64)))) return false;
             return a.emit((write ? 0xd5000000 : 0xd5200000)|(field<<5)|d.id);
+        }
+        if (op.is("sys")) {
+            unsigned op1,op2,crn,crm;
+            if (!immediate(op1,true) || op1>7 ||
+                !take(',') || !system_field(token(),crn) ||
+                !take(',') || !system_field(token(),crm) ||
+                !take(',') || !immediate(op2,true) || op2>7) return false;
+            d.id=31;
+            if (take(',') && !reg(d,64)) return false;
+            return a.emit(0xd5080000|(op1<<16)|(crn<<12)|(crm<<8)|(op2<<5)|d.id);
         }
         if (op.is("dc")) {
             unsigned base=word("zva") ? 0xd50b7420 : word("civac") ? 0xd50b7e20 :
@@ -1141,7 +1161,7 @@ struct Parser : Cursor {
     // One Linux alternative record: two PC-relative words, a capability
     // and two lengths expressed as differences of numeric labels.
     __device__ bool alternative_field(Token op) {
-        auto& rec=a.records[a.nalt];
+        auto& rec=a.alternatives[a.nalt];
         unsigned field=a.alt_field++;
         if (field<=2) {
             if (!op.is(".word")) return false;
@@ -1184,7 +1204,7 @@ struct Parser : Cursor {
         return true;
     }
     __device__ bool exception_field(Token op) {
-        auto& rec=a.records[a.nalt+a.nexcept];
+        auto& rec=a.exceptions[a.nexcept];
         unsigned field=a.except_field++;
         if (field==1) return op.is(".align") && word(a.kvm_exceptions ? "3" : "2");
         if (a.kvm_exceptions) {
@@ -1202,7 +1222,8 @@ struct Parser : Cursor {
             }
         } else if (field<=3) {
             if (!op.is(".long") || !take('(') || !take('(')) return false;
-            auto* target=numeric_reference(token());
+            Token name=token();
+            auto* target=name.numeric() ? numeric_reference(name) : a.symbol(name,false);
             if (!target || !take(')') || !take('-') || !word(".") || !take(')')) return false;
             rec.start[field-2]=unsigned(target-a.symbols);
             return true;
@@ -1322,7 +1343,8 @@ struct Parser : Cursor {
                 return true;
             }
             if (word(".altinstructions")) {
-                if (!a.count || a.alignment<4 || a.nalt==max_alternatives || a.nexcept || a.nexport ||
+                if (!a.count || a.alignment<4 || a.nalt==max_alternatives ||
+                    (!a.nalt && a.nexcept) || a.nexport ||
                     !take(',') || !literal("\"a\"")) return false;
                 if (!a.nalt) a.alt_first=a.nsym;
                 a.alt_field=1;
@@ -1845,7 +1867,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     // Relocation offsets are relative to the beginning of each table.
     auto* pairrel=(Elf64_Rela_Dev*)(dst+altreloff);
     for (unsigned i=0; i<pairs; ++i) {
-        auto& rec=a.records[i];
+        auto& rec=i<a.nalt ? a.alternatives[i] : a.exceptions[i-a.nalt];
         unsigned offset=i<a.nalt ? 12*i : stride*(i-a.nalt);
         if (i<a.nalt || !a.kvm_exceptions) {
             uint8_t* out=dst+(i<a.nalt ? altoff : exceptoff)+offset;
@@ -1873,8 +1895,10 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
             uint8_t(s.weak ? 34 : s.function ? 18 : 16),0,uint16_t(s.defined ? codeidx : 0),s.value,s.size};
     }
     auto* rel=(Elf64_Rela_Dev*)(dst+reloff);
-    for (unsigned i=0; i<a.nfix; ++i) {
+    // LLVM emits relocations in subsection order, independent of source order.
+    for (unsigned pass=0; pass<(a.nsecondary ? 2u : 1u); ++pass) for (unsigned i=0; i<a.nfix; ++i) {
         auto& f=a.fix[i];
+        if (f.secondary!=bool(pass)) continue;
         auto& s=a.symbols[f.target];
         if (s.rodata) *rel++={f.pc*4,(uint64_t(rosym)<<32)|f.relocation,int64_t(s.value)+f.addend};
         else if (s.global) *rel++={f.pc*4,(uint64_t(s.index)<<32)|f.relocation,f.addend};

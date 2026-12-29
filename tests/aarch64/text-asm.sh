@@ -415,14 +415,27 @@ walk:
 11: nop
 12: .subsection 1
 13: cbnz x1, .Lagain\@
+    adrp x2, table + 24
+    ldr x2, [x2, :lo12:table + 24]
 14: .previous
     .ifnc \extra,
         add x0, x0, \extra
     .endif
 .endm
     path test
+    bl helper
+.Lfault:
+    sys 3, c7, c12, 1, x0
+    sys #0, c15, c0, #7
+    .pushsection __ex_table,"a"
+    .align 2
+    .long ((.Lfault) - .)
+    .long ((9f) - .)
+    .short (1)
+    .short (0)
+    .popsection
     path compare, x3
-    ret
+9:  ret
 SRC
 cat >suffix.S <<'SRC'
 #define DEST v4
@@ -944,6 +957,8 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             '.arch_extension mops; cpyewn [x0]!, [x0]!, x2!' '.arch_extension mops; setp [x0]!, x2!, x0' \
             '.arch_extension mops; setmt [x0]!, w1!, x2' '.arch_extension mops; sete [xzr]!, x1!, x2' \
             '.arch_extension mops; .arch_extension nomops; sete [x0]!, x1!, x2' \
+            'sys 8,c1,c2,3' 'sys 3,c1,c16,3,x0' 'sys 1,c0x7,c0,1' 'sys 1,c0,c2,1,w1' \
+            'sys 0,c0,c2,8' 'sys 0,c1,,2' 'sys 3,c1,c2,1,' 'sys 0,c2,c4,2,sp' \
             'mrs w0, dczid_el0' 'dc zva, w1' 'tst x0, #((1 << 14) - 1' \
             'adrp w0, target' 'adrp sp, target' 'adrp x4, .Llocal' 'adrp x0, 5f' \
             'adrp x0, sym+missing' 'adrp x0, sym+-8' 'ubfiz w1,w2,#25,#8' 'ubfiz x2,x1,#8,#0' 'ldr x0,[x0,:lo12:slot]!' 'ldr x0,[x0,:got_lo12:slot]' \
@@ -1003,6 +1018,6 @@ reject
 printf 'b .Ltarget\n%.0s' {1..513} >bad.S
 echo '.Ltarget: ret' >>bad.S
 reject
-printf '.L%s: nop\n' {1..257} >bad.S
+printf '.L%s: nop\n' {1..513} >bad.S
 reject
 echo 'AArch64 text assembler parity and rejection tests passed'
