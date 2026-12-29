@@ -160,6 +160,7 @@ struct LiteralPool {
 struct Writer {
     LiteralPool pool;
     Section sec[max_sec];
+    const uint8_t* copy_from[max_sec];
     Symbol sym[max_sym];
     unsigned old_sec[max_sec], new_sec[max_sec], new_sym[max_sym];
     bool needed[max_sym], significant[max_sym];
@@ -596,8 +597,10 @@ struct Writer {
             } else {
                 const uint8_t* data = src + in[old_sec[i]].sh_offset;
                 if (patch && i>=patch && i<patch+2*sites) data+=8*((i-patch)/2);
-                for (unsigned j = 0; j < x.sh_size; ++j)
-                    out[j] = data[j];
+                // Only unchanged payloads can be copied after all offsets
+                // are final. Leave synthetic sections and relocations above
+                // or below to their dedicated encoders.
+                copy_from[i] = data;
             }
         }
         sec[tab].sh_size = nsym * sizeof(Symbol);
@@ -706,6 +709,19 @@ __global__ void k_write(A64LayoutOptions opts, const TuDesc* tus, const TuEnv* e
             d.out_size = writer.emit(src+d.out_off, dst+off, 2*d.out_size + extra_bytes, envs[t],
                                      opts.paths + f.path_off, f.path_len, opts, sym_map + (size_t)t * stride);
             d.out_off = off;
+        }
+        __syncthreads();
+        // The output ranges are disjoint. Split sections among warps and
+        // use byte accesses even for packed and unaligned data.
+        if (desc[t].out_size) {
+            for (unsigned i=1+threadIdx.x/32; i<writer.nsec; i+=blockDim.x/32) {
+                const uint8_t* data=writer.copy_from[i];
+                if (!data) continue;
+                const auto& s=writer.sec[i];
+                uint8_t* out=dst+desc[t].out_off+s.sh_offset;
+                for (unsigned j=threadIdx.x%32; j<s.sh_size; j+=32)
+                    out[j]=data[j];
+            }
         }
         __syncthreads();
     }
