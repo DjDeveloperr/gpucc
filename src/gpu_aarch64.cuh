@@ -721,7 +721,8 @@ static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc*
 }
 
 static __host__ __device__ bool a64_decl_overflow(const TuEnv& e) {
-    return e.storage_exhausted || e.symbols_exhausted || e.num_syms > e.max_syms || e.num_types > e.max_types ||
+    return e.storage_exhausted || e.field_scratch_exhausted || e.symbols_exhausted ||
+           e.num_syms > e.max_syms || e.num_types > e.max_types ||
            e.num_fields > e.max_fields || e.num_params > e.max_params;
 }
 

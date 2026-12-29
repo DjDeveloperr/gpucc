@@ -2743,6 +2743,24 @@ static __device__ __noinline__ void bind_count_field(
     }
 }
 
+// On ARM64, reserve only fields already parsed. A nested anonymous
+// aggregate can borrow the rest until its fields move to the TU arena.
+// Never advertise a truncated layout if the shared scratch fills up.
+static __device__ __forceinline__ bool reserve_decl_field(
+    TuEnv& env, DeclScratchHdr* ds, unsigned start, unsigned used, unsigned capacity,
+    FieldRec* fields)
+{
+    if (used < capacity && fields) {
+        if (env.compile_flags & CF_AARCH64) ds->field_sp = start + used + 1;
+        return true;
+    }
+    if (env.compile_flags & CF_AARCH64) {
+        if (env.single_threaded) env.field_scratch_exhausted = 1;
+        else atomicExch(&env.field_scratch_exhausted,1u);
+    }
+    return false;
+}
+
 static __device__ __noinline__ void parse_struct_body_fields_dev(
     const TokenStreamSoA& ts, const DeferredStructDef& def, TuEnv& env, DeclScratchHdr* ds)
 {
@@ -2750,11 +2768,11 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
     uint32_t fmark = ds ? ds->field_sp : 0;
     uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
-    uint32_t max_lf = (fcap < 256u) ? fcap : 256u;
+    uint32_t max_lf = ((env.compile_flags & CF_AARCH64) || fcap < 256u) ? fcap : 256u;
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
-    if (ds) ds->field_sp = fmark + max_lf;
+    if (ds && !(env.compile_flags & CF_AARCH64)) ds->field_sp = fmark + max_lf;
 
     while (cur.pos < def.rbrace && cur.kind() != TK_RBRACE) {
         uint32_t f_before = cur.pos;
@@ -2847,7 +2865,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                     uint32_t nt = p++;
                     uint8_t nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                             FieldRec f{};
                             f.type_id   = qtid;
                             f.name_hash = __ldg(cur.vals + nt);
@@ -2863,7 +2881,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                         __ldg(kinds + p + 3) == TK_SEMI) {
                         uint32_t alen = (uint32_t)__ldg(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                             FieldRec f{};
                             f.type_id   = atid;
                             f.name_hash = __ldg(cur.vals + nt);
@@ -2879,7 +2897,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
                         fp_p < end_p && __ldg(kinds + fp_p) == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                             FieldRec f{};
                             f.type_id   = fntid;
                             f.name_hash = __ldg(cur.vals + fnnt);
@@ -2896,7 +2914,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
         uint16_t ff = 0, fa = 0;
         uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, 2);
         if (cur.match(TK_SEMI)) {
-            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && (uint32_t)nf < max_lf && lfields) {
+            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                 FieldRec f{}; f.type_id = base_tid; f.is_anon = 1;
                 f.offset = fa; f.pad = (ff & SF_PACKED) ? 1 : 0;
                 lfields[nf++] = f;
@@ -2925,7 +2943,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
             if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
                 skip_gnu_attrs(cur, env, dff, dfa);
             }
-            if ((uint32_t)nf < max_lf && lfields) {
+            if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                 FieldRec f{};
                 f.type_id = ftid;
                 f.count_field = count;
@@ -3097,16 +3115,16 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
     cur.pos++; // consume '{'
 
     // Collect fields in per-worker VRAM scratchpad (zero 8KB stack array!)
-    // Adaptive slice sizes support 25+ nested anonymous structs/unions (e.g. Linux `struct slab`) while keeping 256 top-level fields!
+    // Other targets retain depth-limited slices for nested struct and union declarations.
     uint32_t fmark = ds ? ds->field_sp : 0;
     uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
     uint32_t want  = (depth <= 1) ? 256u : ((depth <= 3) ? 128u : 64u);
-    uint32_t max_lf = (fcap < want) ? fcap : want;
+    uint32_t max_lf = ((env.compile_flags & CF_AARCH64) || fcap < want) ? fcap : want;
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
-    if (ds) ds->field_sp = fmark + max_lf; // reserve slice across nested struct parses!
+    if (ds && !(env.compile_flags & CF_AARCH64)) ds->field_sp = fmark + max_lf; // reserve slice across nested struct parses!
 
     while (cur.pos < cur.end && cur.kind() != TK_RBRACE) {
         uint32_t f_before = cur.pos;
@@ -3200,7 +3218,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                     uint32_t nt = p++;
                     uint8_t nk = (p < end_p) ? __ldg(kinds + p) : TK_EOF;
                     if (nk == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                             FieldRec f{};
                             f.type_id   = qtid;
                             f.name_hash = __ldg(cur.vals + nt);
@@ -3216,7 +3234,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                         __ldg(kinds + p + 3) == TK_SEMI) {
                         uint32_t alen = (uint32_t)__ldg(cur.vals + p + 1);
                         uint32_t atid = tu_make_array(env, qtid, alen, true);
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                             FieldRec f{};
                             f.type_id   = atid;
                             f.name_hash = __ldg(cur.vals + nt);
@@ -3232,7 +3250,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                     uint32_t fntid = 0, fnnt = UINT32_MAX;
                     if (try_parse_fast_fnptr_field_dev(*cur.ts, env, qtid, fp_p, end_p, false, fntid, fnnt) &&
                         fp_p < end_p && __ldg(kinds + fp_p) == TK_SEMI) {
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                             FieldRec f{};
                             f.type_id   = fntid;
                             f.name_hash = __ldg(cur.vals + fnnt);
@@ -3250,7 +3268,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
         uint32_t base_tid = parse_type_specifiers(cur, env, ff, fa, depth + 1);
         if (cur.match(TK_SEMI)) {
             // Anonymous struct/union member!
-            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && (uint32_t)nf < max_lf && lfields) {
+            if ((env.types[base_tid].kind == TY_STRUCT || env.types[base_tid].kind == TY_UNION) && reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                 FieldRec f{};
                 f.type_id = base_tid; f.is_anon = 1;
                 f.offset = fa; f.pad = (ff & SF_PACKED) ? 1 : 0; // stash per-field align/packed until layout!
@@ -3285,7 +3303,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                         name_tok = p;
                         cur.pos = p + 1;
                         fast_ok = true;
-                        if ((uint32_t)nf < max_lf && lfields) {
+                        if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                             FieldRec f{};
                             f.type_id   = ftid;
                             f.offset    = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0;
@@ -3314,7 +3332,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
             }
             unsigned count = (env.compile_flags & CF_AARCH64) && cur.kind() == TK_ATTRIBUTE ? parse_count_attribute(cur) : 0;
             skip_gnu_attrs(cur, env, dff, dfa);
-            if ((uint32_t)nf < max_lf && lfields) {
+            if (reserve_decl_field(env,ds,fmark,nf,max_lf,lfields)) {
                 FieldRec f{};
                 f.type_id = ftid;
                 f.count_field = count;

@@ -233,6 +233,7 @@ struct TuEnv {
     uint32_t      data_cap;
 
     uint32_t      bss_size;
+    uint32_t      field_scratch_exhausted;
     uint32_t      storage_exhausted; // sticky failure across parallel initializer allocations
 
     RelocRec*     data_relocs;

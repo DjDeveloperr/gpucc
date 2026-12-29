@@ -4153,8 +4153,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             return;
         }
 
-        my_sc->dscr.field_sp = 0;
-        my_sc->dscr.param_sp = 0;
+        // The worker pool may contain stale pointer and capacity fields.
+        my_sc->dscr.init();
         my_sc->if_jmp_sp     = 0;
 
         bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
@@ -4232,8 +4232,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             return;
         }
         cr.ir_off = ir_off;
-        my_sc->dscr.field_sp = 0;
-        my_sc->dscr.param_sp = 0;
+        // The worker pool may contain stale pointer and capacity fields.
+        my_sc->dscr.init();
         my_sc->if_jmp_sp     = 0;
 
         bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
@@ -5459,6 +5459,10 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
     auto report_capacity = [&](uint32_t tu, const TuEnv& e) {
         out.failed = true;
+        if (e.field_scratch_exhausted) {
+            fprintf(stderr,"gpucc: AArch64: TU %u aggregate field scratch capacity exceeded\n",tu);
+            return;
+        }
         if (e.storage_exhausted) {
             fprintf(stderr,"gpucc: AArch64: TU %u static storage capacity exceeded "
                     "(data %u/%u, rodata %u/%u, bss %u/%u)\n",tu,e.data_size,e.data_cap,

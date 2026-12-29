@@ -10261,7 +10261,7 @@ static __global__ void k_arch_c_func_codegen(
         fc.env = &d_envs[fj.tu_id];
         fc.a   = {d_code_arena + code_off, 0, est_code, d_reloc_arena + rel_off, 0, est_rel, false};
         fc.sc  = my_sc;
-        my_sc->dscr.field_sp = 0; my_sc->dscr.param_sp = 0; my_sc->if_jmp_sp = 0;
+        my_sc->dscr.init(); my_sc->if_jmp_sp = 0;
         fc.func_sym_id  = fj.sym_id;
         fc.func_type_id = fj.type_id;
 
