@@ -6595,6 +6595,19 @@ struct FuncCompilerT {
             if (!zero_done && t.size > 0) emit_zero_stack(base_rbp_off, t.size);
             cur.pos++;
             if (cur.kind()==TK_RBRACE) warnings |= env->warnings.enabled & AW_C2X;
+            // In a braced aggregate, a lone integer zero initializes the
+            // first scalar through any elided braces. The rest is already
+            // zero. In particular, do not copy an entire nested struct
+            // from address zero. Re-zero an explicitly repeated subobject.
+            if ((env->compile_flags & CF_AARCH64) &&
+                (t.kind==TY_ARRAY || t.kind==TY_STRUCT || t.kind==TY_UNION) &&
+                cur.kind()==TK_INT && !cur.tok_val() &&
+                (cur.kind(1)==TK_RBRACE || (cur.kind(1)==TK_COMMA && cur.kind(2)==TK_RBRACE))) {
+                if (zero_done && t.size) emit_zero_stack(base_rbp_off,t.size);
+                cur.pos += cur.kind(1)==TK_COMMA ? 3 : 2;
+                while (clit_parens>0 && cur.match(TK_RPAREN)) --clit_parens;
+                return;
+            }
             uint64_t seen_elements = 0;
             auto mark_init = [&](unsigned index) {
                 if ((env->warnings.enabled & AW_OVERRIDE) && index<64) {

@@ -53,6 +53,7 @@ test-aarch64: all
 	./tests/aarch64/fields.sh
 	./tests/aarch64/large-switch.sh
 	./tests/aarch64/ratio.sh
+	./tests/aarch64/zero-aggregate.sh
 	./tests/aarch64/short-circuit.sh
 	./tests/aarch64/prototype-linkage.sh
 	./tests/aarch64/tls.sh
