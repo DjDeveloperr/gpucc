@@ -213,7 +213,7 @@ def source_flags(args):
     return result
 
 
-def compare_one(row, root, compiler, work, repeat, entry=None):
+def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
     folder = root / str(row['id'])
     source = folder / Path(row['file']).name
     ref = (folder / 'reference.o').read_bytes()
@@ -260,6 +260,9 @@ def compare_one(row, root, compiler, work, repeat, entry=None):
             first = data
         elif data != first:
             return dict(row, status='unstable', first=digest(first), second=digest(data))
+    if objects is not None:
+        with (objects / f"{row['id']}.o").open('xb') as out:
+            out.write(first)
     return dict(row, status='exact' if first == ref else 'different',
                 candidate_sha256=digest(first), reference_bytes=len(ref),
                 candidate_bytes=len(first), runs=repeat,
@@ -291,6 +294,9 @@ def check(options):
     selected = set(getattr(options, 'ids', None) or [])
     if not selected.issubset(range(len(rows))):
         raise ValueError('unknown input id')
+    objects = getattr(options, 'objects', None)
+    if objects is not None:
+        objects.mkdir()
     with tempfile.TemporaryDirectory() as tmp, options.report.open('x') as out:
         for row in sorted(rows, key=lambda r: r.get('size', -1)):
             if row['status'] == 'ready':
@@ -300,7 +306,7 @@ def check(options):
                     row = dict(row, status='not-run')
                 else:
                     row = compare_one(row, root, compiler, Path(tmp), options.repeat,
-                                      db[row['id']] if db is not None else None)
+                                      db[row['id']] if db is not None else None, objects)
             print(json.dumps(row), file=out, flush=True)
             counts[row['compiler'], row['status']] += 1
             omitted.update((row['compiler'], flag) for flag in set(row.get('unreplayed_flags', [])))
@@ -328,6 +334,7 @@ if __name__ == '__main__':
     run.add_argument('--max-bytes', type=int, help='record larger inputs as not-run')
     run.add_argument('--source-db', type=Path, help='run gpucc on original sources in a trusted build tree')
     run.add_argument('--ids', nargs='+', type=int, help='test these database indices and mark other inputs not-run')
+    run.add_argument('--objects', type=Path, help='retain repeat-consistent GPU objects by database index in a new directory')
     run.set_defaults(func=check)
     options = parser.parse_args()
     sys.exit(options.func(options))

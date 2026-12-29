@@ -67,8 +67,18 @@ class ParityTest(TestCase):
     def test_extra_bytes(self):
         self.run_gate('different', self.ref + b'x', self.ref + b'x')
 
+    def test_preserve_candidate(self):
+        self.options.objects = self.root / 'candidates'
+        self.run_gate('different', self.ref + b'x', self.ref + b'x')
+        self.assertEqual((self.options.objects / '0.o').read_bytes(), self.ref + b'x')
+        self.options.report.unlink()
+        with self.assertRaises(FileExistsError):
+            parity.check(self.options)
+
     def test_second_run_differs(self):
+        self.options.objects = self.root / 'candidates'
         self.run_gate('unstable', self.ref, self.ref + b'x')
+        self.assertFalse(list(self.options.objects.iterdir()))
 
     def test_missing_second_output(self):
         self.run_gate('unstable', self.ref, None)

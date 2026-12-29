@@ -82,3 +82,9 @@ Other ready inputs remain in the report with status `not-run`, and an
 incomplete run exits nonzero. The `mode` field distinguishes `source` from
 `preprocessed` inputs. Compare diagnostics from both modes to isolate
 preprocessing failures.
+
+Pass `--objects /tmp/gpu-objects` to retain candidates for disassembly or
+runtime tests. The directory must be new. Each file is named by database
+index, such as `52.o`. Only valid AArch64 candidates identical across the
+requested runs are retained. This includes candidates marked `different`.
+Check the report and the candidate hash before using an object.
