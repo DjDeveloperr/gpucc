@@ -329,6 +329,37 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/stream-check.c" "$tmp/stream.o" -o "$tmp/stream"
 timeout 15 qemu-aarch64-static "$tmp/stream"
 
+cat >"$tmp/null.cc" <<'SRC'
+typedef decltype(nullptr) Null;
+unsigned width(Null n) { return sizeof(n); }
+static __inline unsigned short flip16(unsigned short x) {
+    return __builtin_bswap16(x);
+}
+static inline unsigned flip32(unsigned x) {
+    (static_cast<void>(0));
+    return __builtin_bswap32(x);
+}
+__extension__ static __inline unsigned long flip64(unsigned long x) {
+    return __builtin_bswap64(x);
+}
+extern "C" int run() {
+    return width(nullptr) == 8 && flip16(0x2134) == 0x3421 &&
+        flip32(0x12345678u) == 0x78563412u && flip64(0x1UL) == 0x100000000000000UL;
+}
+extern "C" void *nothing() { return nullptr; }
+SRC
+cat >"$tmp/null-check.cpp" <<'SRC'
+unsigned width(decltype(nullptr));
+extern "C" int run();
+extern "C" void *nothing();
+int main() { return width(nullptr) != sizeof(nullptr) || !run() || nothing() != nullptr; }
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/null.cc" -o "$tmp/null.o"
+aarch64-linux-gnu-nm "$tmp/null.o" >"$tmp/null.nm"
+grep -Eq ' T _Z5widthDn$' "$tmp/null.nm"
+aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/null-check.cpp" "$tmp/null.o" -o "$tmp/null-test"
+timeout 15 qemu-aarch64-static "$tmp/null-test"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64

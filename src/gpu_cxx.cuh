@@ -44,21 +44,18 @@ struct Scalar {
     }
 };
 struct Symbol {
-    uint32_t name, start, arity;
+    uint32_t name, start;
     uint32_t off, len; // original spelling, even after rewriting token 'name'
-    Role role;
-    Scalar type;
-    bool cxx;
-    bool nothrow;
-    bool internal;
     uint32_t label, alternate; // assembler string and second overload's name token
-    Scalar first, trailing[2]; // types for direct record and overload calls
+    // C uses slot zero for a private inline definition. C++ uses both
+    // slots for forwarding targets, indexed by pointee const.
+    uint32_t inline_callee[2];
+    Scalar type, first, trailing[2];
+    uint8_t arity, tag_id;
+    Role role;
+    bool cxx, nothrow, internal;
     bool records, prototype_only, variadic;
-    uint32_t inline_callee[2]; // body call token, indexed by pointee const
-    uint32_t c_inline; // private C linkage body, separate from its external prototype
-    uint8_t tag_id; // one-based record tag for explicit struct typedefs
-    bool called;
-    bool takes_pointer; // first parameter, for deallocator attributes
+    bool called, takes_pointer;
 };
 constexpr unsigned max_symbols = 512;
 static_assert(sizeof(Symbol) * max_symbols <= 48 * 1024, "C++ symbol table exceeds static shared memory");
@@ -169,7 +166,17 @@ struct Parser {
         bool opaque = false;
         out = {};
         if (kind() == TK_IDENT && spelling("bool")) ts.d_kind[pos] = TK_BOOL;
-        if (kind() == TK_IDENT && (spelling("wchar_t") || spelling("char16_t") || spelling("char32_t"))) {
+        if (kind() == TK_IDENT && spelling("decltype")) {
+            // nullptr_t has the size and calling convention of a pointer,
+            // but its type identity and its Itanium encoding are distinct.
+            uint32_t start = pos++;
+            if (prefix || !take(TK_LPAREN) || !spelling("nullptr") ||
+                !take(TK_IDENT) || !take(TK_RPAREN)) return false;
+            ts.d_kind[start] = ts.d_kind[start+1] = TK_EXTENSION;
+            ts.d_kind[start+2] = TK_VOID;
+            ts.d_kind[start+3] = TK_STAR;
+            out.kind = Kind::NullPtr;
+        } else if (kind() == TK_IDENT && (spelling("wchar_t") || spelling("char16_t") || spelling("char32_t"))) {
             out.kind = spelling("wchar_t") ? Kind::WChar : spelling("char16_t") ? Kind::Char16 : Kind::Char32;
             bool half = out.kind == Kind::Char16 || (out.kind == Kind::WChar && short_wchar);
             // Preserve the original spelling for C linkage redeclaration checks.
@@ -211,6 +218,7 @@ struct Parser {
         }
         bool suffix = take(TK_CONST);
         if (prefix && suffix) return false;
+        if (out.kind == Kind::NullPtr && (prefix || suffix || kind() == TK_STAR)) return false;
         out.is_const = out.is_const || prefix || suffix;
         if (opaque && kind() != TK_STAR) return false;
         while (take(TK_STAR)) {
@@ -475,7 +483,17 @@ struct Parser {
         return false;
     }
 
+    __device__ bool null_literal() {
+        if (kind() != TK_IDENT || !spelling("nullptr")) return false;
+        ts.d_val[pos] = 0;
+        ts.d_flags[pos] = 0;
+        ts.d_kind[pos++] = TK_INT;
+        return true;
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false) {
+        if (target.kind == Kind::NullPtr || (target.pointers && spelling("nullptr")))
+            return null_literal() && take(TK_SEMI);
         const uint32_t start = pos;
         bool void_call = false;
         int remaining[32]; // -1 grouping, -2 builtin_expect, positive call arity
@@ -501,6 +519,17 @@ struct Parser {
                         dereference = false;
                         continue;
                     }
+                } else if (k == TK_BUILTIN_BSWAP16 || k == TK_BUILTIN_BSWAP32 || k == TK_BUILTIN_BSWAP64) {
+                    ++pos;
+                    if (!take(TK_LPAREN)) return false;
+                    Symbol* arg = lookup();
+                    if (!arg || arg->role != Value || ts.d_kind[arg->name+1] == TK_LBRACK) return false;
+                    Kind t = arg->type.kind;
+                    if (k == TK_BUILTIN_BSWAP16 ? t != Kind::UShort :
+                        k == TK_BUILTIN_BSWAP32 ? t != Kind::UInt : t != Kind::ULong && t != Kind::ULongLong)
+                        return false;
+                    ++pos;
+                    if (!take(TK_RPAREN)) return false;
                 } else if (take(TK_BUILTIN_EXPECT)) {
                     if (depth == 32 || !take(TK_LPAREN)) return false;
                     remaining[depth++] = -2;
@@ -533,7 +562,8 @@ struct Parser {
                 } else if (k == TK_IDENT) {
                     Symbol* s = lookup();
                     if (!s || s->role == Alias || s->role == Opaque || s->role == Record ||
-                        s->role == VaList || s->type.by_value() || s->prototype_only) return false;
+                        s->role == VaList || s->type.by_value() || s->type.kind == Kind::NullPtr ||
+                        s->prototype_only) return false;
                     ++pos;
                     if (s->role == Value || s->role == ThreadValue) {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
@@ -547,13 +577,15 @@ struct Parser {
                         }
                         if (!take(TK_LPAREN)) return false;
                         s->called = true;
-                        if (s->c_inline) use_name(callee, s->c_inline);
+                        if (!s->cxx && s->inline_callee[0]) use_name(callee, s->inline_callee[0]);
                         if (s->records)
                             return callee == start && record_call(*s, use, target);
                         if (s->alternate)
                             return callee == start && overload_call(*s, callee, use, target);
                         if (s->cxx) use_name(callee, s->name);
-                        if (s->arity) {
+                        if (s->first.kind == Kind::NullPtr) {
+                            if (!null_literal()) return false;
+                        } else if (s->arity) {
                             if (depth == 32) return false;
                             remaining[depth++] = int(s->arity);
                             continue;
@@ -611,7 +643,7 @@ struct Parser {
         Scalar t;
         if (!type(t) || t.kind == Kind::Void || !add(Value, t)) return false;
         if (!storage && take(TK_ASSIGN)) return expression(NeedValue, t);
-        if (!take(TK_LBRACK) || !integer()) return false;
+        if (t.kind == Kind::NullPtr || !take(TK_LBRACK) || !integer()) return false;
         uint64_t size = ts.d_val[pos-1];
         if (!size || !take(TK_RBRACK) || !take(TK_ASSIGN) || !take(TK_LBRACE)) return false;
         while (kind() != TK_RBRACE) {
@@ -778,14 +810,15 @@ struct Parser {
     __device__ bool thread_definition() {
         ts.d_kind[pos++] = TK_THREAD;
         Scalar result;
-        if (!type(result)) return false;
+        if (!type(result) || result.kind == Kind::NullPtr) return false;
         if (take(TK_LPAREN)) {
             if (!take(TK_STAR) || !add(Callback, result) || !take(TK_RPAREN) || !take(TK_LPAREN)) return false;
             Symbol& fn = symbols[count-1];
             if (kind() != TK_RPAREN) {
                 do {
                     Scalar param;
-                    if (!type(param) || param.kind == Kind::Void || fn.arity == max_params) return false;
+                    if (!type(param) || param.kind == Kind::Void || param.kind == Kind::NullPtr ||
+                        fn.arity == max_params) return false;
                     ++fn.arity;
                 } while (take(TK_COMMA));
             }
@@ -851,7 +884,7 @@ struct Parser {
                 if (!take(TK_COMMA) || !integer()) return false;
                 uint64_t fmt = ts.d_val[pos-1];
                 if (!fmt || fmt > fn.arity || !(strings & (1ull << (fmt-1)))) return false;
-                if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != (fn.variadic ? fn.arity+1 : 0) ||
+                if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != (fn.variadic ? fn.arity+1u : 0u) ||
                     !take(TK_RPAREN)) return false;
             } else if (fn.type.pointers && spelling("__malloc__")) {
                 ++pos;
@@ -919,7 +952,7 @@ struct Parser {
         ts.d_len[name] = n + fn.len;
         ts.d_val[name] = fnv1a_hash(dst, n + fn.len);
         next_name += n + fn.len + 1;
-        fn.c_inline = name;
+        fn.inline_callee[0] = name;
         return true;
     }
 
@@ -997,7 +1030,7 @@ struct Parser {
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
             if (inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
-                result.kind == Kind::Void ||
+                result.kind == Kind::Void || result.kind == Kind::NullPtr ||
                 result.is_const || !add(Value, result)) return false;
             if (take(TK_ASSIGN)) {
                 if (!integer()) return false;
@@ -1020,7 +1053,7 @@ struct Parser {
             fn.internal = internal;
         }
         if (inlined && (fn.cxx ? !always || !fn.alternate :
-                        always || !prior || fn.called || fn.c_inline || fn.label)) return false;
+                        always || !prior || fn.called || fn.inline_callee[0] || fn.label)) return false;
         if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const)) return false;
         if (fn.cxx && (result.restricted ||
                        (result.pointers && result.base == Kind::Invalid))) return false;
@@ -1052,6 +1085,7 @@ struct Parser {
                 if (!type(t, !fn.cxx)) return false;
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
+                if (t.kind == Kind::NullPtr && (arity || kind() == TK_COMMA)) return false;
                 if (t.pointers == 1 && t.base == Kind::Char) strings |= 1ull << arity;
                 if (!arity) {
                     fn.takes_pointer = t.pointers != 0;
@@ -1083,6 +1117,7 @@ struct Parser {
         if (!take(TK_RPAREN) || (prior && (arity != fn.arity || variadic != fn.variadic)) ||
             (entry && arity)) return false;
         fn.variadic = variadic;
+        if (first.kind == Kind::NullPtr && arity != 1) return false;
         if (variadic || (fn.records && (arity > 3 || array_parameter))) fn.prototype_only = true;
         if (!inlined) fn.start = start;
         fn.arity = arity;
@@ -1105,6 +1140,18 @@ struct Parser {
                     } else if (!expression(NeedValue, result, no_calls)) return false;
                     returned = true;
                     break;
+                }
+                // Explicit discard of an integer constant. Keep the
+                // expression in the body and lower only the cast syntax.
+                if (take(TK_LPAREN)) {
+                    uint32_t cast = pos;
+                    if (!spelling("static_cast") || !take(TK_IDENT) || !take(TK_LT) ||
+                        !take(TK_VOID) || !take(TK_GT) || !take(TK_LPAREN) || !integer() ||
+                        !take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_SEMI)) return false;
+                    ts.d_kind[cast] = TK_EXTENSION;
+                    ts.d_kind[cast+1] = TK_LPAREN;
+                    ts.d_kind[cast+3] = TK_RPAREN;
+                    continue;
                 }
                 Symbol* s = lookup();
                 if (s && (s->role == Function || s->role == Definition || s->role == Callback)) {
@@ -1132,7 +1179,8 @@ struct Parser {
                 ts.d_kind[pos++] = TK_SEMI;
                 continue;
             }
-            if (take(TK_EXTENSION) && kind() != TK_EXTERN && kind() != TK_TYPEDEF) return false;
+            if (take(TK_EXTENSION) && kind() != TK_EXTERN && kind() != TK_TYPEDEF &&
+                kind() != TK_STATIC) return false;
             if (take(TK_STRUCT) || take(TK_UNION)) {
                 if (!record(false) || !take(TK_SEMI)) return false;
                 continue;
@@ -1187,6 +1235,7 @@ struct Parser {
                 }
             }
             bool internal = !external && linkage != C && take(TK_STATIC);
+            if (internal) take(TK_INLINE);
             if (!declaration(single, linkage, external && !single, internal)) return false;
         }
         return !blocks && pos + 1 == ts.total_tokens && lower_wide_types();

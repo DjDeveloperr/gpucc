@@ -178,6 +178,22 @@ int main() {
         "int f(S *) noexcept; extern inline __attribute__((__gnu_inline__)) int f(S *p) noexcept {return slow(p);}",
         "int f(S *); extern inline __attribute__((__gnu_inline__)) int __attribute__((__leaf__)) f(S *p) {return slow(p);}"
     }) assert(!lower(stream + "extern \"C\" {" + bad + "}"));
+    assert(lower("typedef decltype(nullptr) Nil; int size(Nil);"
+                 "int size(decltype(nullptr) n) { return sizeof(n); }"
+                 "int use() { return size(nullptr); } extern \"C\" void *clear() { return nullptr; }",
+                 "_Z4sizeDn _Z4sizeDn _Z3usev _Z4sizeDn clear"));
+    assert(lower("static inline unsigned swap(unsigned x) { (static_cast<void>(0));"
+                 "return __builtin_bswap32(x); } unsigned trigger() { return swap(3); }",
+                 "_ZL4swapj _Z7triggerv _ZL4swapj"));
+    for (const char* bad : {
+        "typedef decltype(0) Nil;", "typedef decltype(nullptr + 1) Nil;", "typedef decltype() Nil;",
+        "int f(decltype(nullptr)); int f(void *);", "int f(decltype(nullptr)); int y(){ return f(1); }",
+        "int f(decltype(nullptr) x) { return x+1; }", "int f(){ return nullptr; }",
+        "decltype(nullptr) f(){ return 5; }", "thread_local decltype(nullptr) n = 2;",
+        "extern \"C\" decltype(nullptr) n = 1;", "void f(){ (static_cast<int>(1)); }",
+        "void f(){ (static_cast<void>(unknown())); }", "int f(float x){return __builtin_bswap32(x);}",
+        "unsigned f(unsigned x){ return __builtin_bswap64(x); }"
+    }) assert(!lower(bad));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";

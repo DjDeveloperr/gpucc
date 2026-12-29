@@ -12,6 +12,7 @@ extern "C" void export_data(Byte*, unsigned, const Byte*, unsigned, Format) {}
 extern "C" void sort_data(void*, Size, Size, int (*)(const void*, const void*, void*), void*) {}
 [[gnu::used]] static int compare(const void*, const void*) { return 0; }
 [[gnu::used]] static void shift(int&, int&) {}
+void overload(decltype(nullptr)) {}
 void overload(unsigned) {}
 void overload(int) {}
 void overload(char, signed char, Byte, short, unsigned short, long, Size,
@@ -168,6 +169,7 @@ int main(int argc, char** argv) {
     check({{text("sort_data")}, nullptr, 0, Linkage::C});
     test({text("compare")}, {cptr, cptr}, local);
     test({text("shift")}, {ref, ref}, local);
+    test({text("overload")}, {{K::NullPtr}});
     test({text("overload")}, {u});
     test({text("overload")}, {{K::Int}});
     test({text("overload")}, {{K::Char}, {K::SChar}, {K::UChar}, {K::Short}, {K::UShort},
