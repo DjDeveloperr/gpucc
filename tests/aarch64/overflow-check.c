@@ -32,7 +32,18 @@ static int test(unsigned long left, unsigned long right) {
     return 0;
 }
 
+extern int predicate_side_effects(int, int, unsigned *);
+extern int predicate_fields(int, int);
 int main(void) {
+    unsigned calls = 0;
+    if (!predicate_side_effects(127, 1, &calls) || calls != 1 ||
+        predicate_side_effects(126, 1, &calls) || calls != 2) return 2;
+    for (int a = -65; a <= 65; ++a) {
+        for (int b = -65; b <= 65; ++b) {
+            int flags = (a+b < 0 || a+b > 31) + 2 * (a-b < -32 || a-b > 31);
+            if (predicate_fields(a, b) != flags) return 3;
+        }
+    }
     unsigned long values[] = {0, 1, -1, 2, -2, 127, 128, -128, 65535, 65536,
                               INT32_MAX, INT32_MIN, UINT32_MAX, INT64_MAX, INT64_MIN};
     for (unsigned i = 0; i < sizeof(values)/sizeof(*values); ++i)

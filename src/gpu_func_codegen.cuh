@@ -3179,6 +3179,15 @@ struct FuncCompilerT {
             a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
             return {tu_make_array(*env, elem, slen / env->types[elem].size, true), true, 0, 0};
         }
+#ifdef GPUCC_ARCH_D_ONLY
+        if ((env->compile_flags & CF_AARCH64) && k==TK_IDENT &&
+            cur.tok_len()==24 && cur.kind(1)==TK_LPAREN) {
+            uint64_t h=cur.tok_val();
+            if (h==decl_fnv1a_cstr("__builtin_add_overflow_p")) k=TK_BUILTIN_ADD_OVF;
+            if (h==decl_fnv1a_cstr("__builtin_sub_overflow_p")) k=TK_BUILTIN_SUB_OVF;
+            if (h==decl_fnv1a_cstr("__builtin_mul_overflow_p")) k=TK_BUILTIN_MUL_OVF;
+        }
+#endif
         if (k == TK_IDENT) {
             uint64_t h = cur.tok_val();
             const char* nm = cur.tok_str();
@@ -4199,6 +4208,9 @@ struct FuncCompilerT {
             return {rt, false, 0, 0};
         }
         if (k == TK_BUILTIN_ADD_OVF || k == TK_BUILTIN_SUB_OVF || k == TK_BUILTIN_MUL_OVF) {
+            // The lexer gives the pointer forms dedicated token kinds.
+            // gen_primary maps the ARM64 predicate names at dispatch.
+            bool overflow_predicate = cur.kind()==TK_IDENT;
             cur.pos++; cur.match(TK_LPAREN);
             ExprVal va = gen_assign(depth + 1);
             a.push(RAX);
@@ -4209,9 +4221,12 @@ struct FuncCompilerT {
             ExprVal vp = gen_assign(depth + 1);
             cur.match(TK_RPAREN);
             uint32_t dt = ty_decay(*env, vp.type_id);
-            uint32_t res_tid = (env->types[dt].kind == TY_PTR) ? env->types[dt].base : TID_U64;
+            // GCC's _p forms evaluate the third expression for side
+            // effects, then use its unpromoted type as the result range.
+            uint32_t res_tid = overflow_predicate ? dt :
+                (env->types[dt].kind == TY_PTR) ? env->types[dt].base : TID_U64;
             const TypeRec& rt = env->types[res_tid];
-            a.mov_rr64(R10, RAX); // res_ptr
+            if (!overflow_predicate) a.mov_rr64(R10, RAX); // res_ptr
             a.pop(R11);           // b
             a.pop(RAX);           // a
             bool is64 = (rt.size == 8);
@@ -4223,16 +4238,21 @@ struct FuncCompilerT {
                 const TypeRec& left = env->types[va.type_id];
                 const TypeRec& right = env->types[vb.type_id];
                 if (!ty_is_int(left) || !ty_is_int(right) || !ty_is_int(rt) ||
-                    rt.kind == TY_BOOL || rt.kind == TY_ENUM || env->types[dt].kind != TY_PTR) {
+                    left.size>8 || right.size>8 || rt.size>8 ||
+                    rt.kind == TY_BOOL || rt.kind == TY_ENUM ||
+                    (!overflow_predicate && env->types[dt].kind != TY_PTR)) {
                     err_code = -103;
                 } else {
                     auto format = [](const TypeRec& t) {
                         return (t.size * 8 - 1) | (t.is_unsigned ? 64u : 0u);
                     };
                     unsigned op = k == TK_BUILTIN_ADD_OVF ? 0 : k == TK_BUILTIN_SUB_OVF ? 1 : 2;
+                    unsigned result=format(rt);
+                    if (overflow_predicate && vp.bit_width)
+                        result=(result & 64u) | (vp.bit_width-1u);
                     a.checked_arithmetic(format(left) | (format(right) << 8) |
-                              (format(rt) << 16) | (op << 24));
-                    emit_store(res_tid, R10, 0);
+                              (result << 16) | (op << 24));
+                    if (!overflow_predicate) emit_store(res_tid, R10, 0);
                     a.mov_rr64(RAX, RCX);
                 }
                 return {TID_BOOL, false, 0, 0};

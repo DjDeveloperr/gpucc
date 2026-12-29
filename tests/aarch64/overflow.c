@@ -5,6 +5,10 @@
         int x = __builtin_add_overflow(a, b, r);                         \
         int y = __builtin_sub_overflow(a, b, r + 1);                     \
         int z = __builtin_mul_overflow(a, b, r + 2);                     \
+        int px = __builtin_add_overflow_p(a, b, (R)0);                   \
+        int py = __builtin_sub_overflow_p(a, b, (R)0);                   \
+        int pz = __builtin_mul_overflow_p(a, b, (R)0);                   \
+        if (px != x || py != y || pz != z) return -1;                   \
         return x + 2 * y + 4 * z;                                       \
     }
 
@@ -17,3 +21,12 @@ CHECKED(narrow16, unsigned long, long, unsigned short)
 CHECKED(widen, short, unsigned int, long)
 CHECKED(mixed, long, unsigned long, unsigned long)
 CHECKED(mixed_signed, unsigned long, long, long)
+
+int predicate_side_effects(int a, int b, unsigned *calls) {
+    return __builtin_add_overflow_p(a, b, (signed char)(*calls)++);
+}
+struct widths { unsigned u:5; signed s:6; };
+int predicate_fields(int a, int b) {
+    struct widths w = {0};
+    return __builtin_add_overflow_p(a, b, w.u) + 2 * __builtin_sub_overflow_p(a, b, w.s);
+}
