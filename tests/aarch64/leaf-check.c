@@ -2,7 +2,13 @@ extern unsigned extract_byte(unsigned char), extract_half(unsigned short);
 extern unsigned char pack_byte(unsigned), other_shift(unsigned);
 extern unsigned short pack_half(unsigned);
 extern unsigned signed_shift(int), other_mask(unsigned char);
+extern unsigned short fold(unsigned short, const unsigned char *, unsigned long);
+extern unsigned short fold_other(unsigned short, const unsigned char *, unsigned long);
 int main(void) {
+    const unsigned char data[] = {0x34, 0x33, 0x9d};
+    if (fold(0xabcd, 0, 0) != 0xabcd) return 8;
+    if (fold(0x1234, data, 3) != 0x67ca) return 9;
+    if (fold_other(0x1234, data, 1) != 0x7721) return 10;
     unsigned x = 17;
     for (unsigned i = 0; i < 65536; ++i) {
         unsigned b = i & 255;

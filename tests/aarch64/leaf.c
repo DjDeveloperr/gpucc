@@ -22,3 +22,15 @@ unsigned signed_shift(int x) {
 unsigned other_mask(unsigned char x) {
     return (x & 11) + (x >> 3) * 5;
 }
+
+// Both loops index with the low byte. Only the first shifts the high
+// byte down to participate in the next low byte.
+static const unsigned short steps[256] = {0x4321, 0x1234, [255]=0x6789};
+unsigned short fold(unsigned short s, const unsigned char *p, unsigned long n) {
+    while (n--) s = (s >> 8) ^ steps[(s & 255) ^ *p++];
+    return s;
+}
+unsigned short fold_other(unsigned short s, const unsigned char *p, unsigned long n) {
+    while (n--) s = (s << 8) ^ steps[(s & 255) ^ *p++];
+    return s;
+}

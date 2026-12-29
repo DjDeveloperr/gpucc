@@ -458,6 +458,18 @@ struct Writer {
                 previous=j;
             }
         }
+        // LLVM MC interns a local constant at its first instruction use,
+        // but relocates ADRP/ADD against the containing section plus offset.
+        // Exclude mergeable sections, TLS and interposable symbols.
+        auto page_section = [&](const Rela& r) -> unsigned {
+            unsigned j=r.r_info>>32, type=r.r_info;
+            if (!llvm || (type!=275 && type!=277) || j>=first_nonlocal || syms[j].st_info!=1)
+                return 0;
+            unsigned k=syms[j].st_shndx;
+            if (!k || k>=table || k>=ns || in[k].sh_type!=1 || in[k].sh_flags!=2 ||
+                syms[k].st_info!=3 || syms[k].st_shndx!=k || !new_sec[k]) return 0;
+            return k;
+        };
         unsigned section_names = names.count;
         symbol(file, {0, 4, 0, 0xfff1, 0, 0});
         if (patch) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
@@ -472,6 +484,31 @@ struct Writer {
                 if (pass != phase) continue;
             }
             if (sec[i].sh_type == 4 || (patch && i>=patch && i<patch+2*sites)) continue;
+            // Relocations within a text section are in instruction order.
+            // Consume each once, before the mapping symbol of the patch
+            // entry for its function (or at the end of unpatched text).
+            unsigned ri=first_rela[old], cursor=0;
+            auto code_constants = [&](uint64_t end) {
+                if (!llvm || !(sec[i].sh_flags & 4)) return;
+                while (ri) {
+                    const auto* refs=(const Rela*)(src+in[ri].sh_offset);
+                    while (cursor<in[ri].sh_size/sizeof(Rela)) {
+                        const auto& r=refs[cursor];
+                        if (r.r_offset>=end) return;
+                        ++cursor;
+                        unsigned k=page_section(r);
+                        if (!k) continue;
+                        needed[k]=true;
+                        unsigned j=r.r_info>>32;
+                        if (new_sym[j]) continue;
+                        Symbol s=syms[j];
+                        s.st_shndx=new_sec[k];
+                        symbol(str+s.st_name,s,j);
+                    }
+                    ri=next_rela[ri];
+                    cursor=0;
+                }
+            };
             if (patch && old==1) {
                 const auto* rel=(const Rela*)(src+in[old_sec[patch+1]].sh_offset);
                 for (unsigned k=0; k<sites; ++k) {
@@ -482,6 +519,7 @@ struct Writer {
                     *--end='p'; *--end='m'; *--end='t'; *--end='L'; *--end='.';
                     symbol(end,{0,0,0,(uint16_t)i,(uint64_t)rel[k].r_addend,0});
                     if (!k) symbol("$x",{0,0,0,(uint16_t)i,0,0});
+                    code_constants(k+1<sites ? (uint64_t)rel[k+1].r_addend : sec[i].sh_size);
                     symbol("$d",{0,0,0,(uint16_t)(patch+2*k),0,0});
                 }
             }
@@ -524,6 +562,7 @@ struct Writer {
                 if (offset<sec[i].sh_size)
                     symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, offset, 0});
             }
+            if (!patch || old!=1) code_constants(sec[i].sh_size);
             // GNU as interns the local object name at its first use,
             // even when the referenced array is defined later.
             if (!llvm && sec[i+1].sh_type==4) {
@@ -702,6 +741,11 @@ struct Writer {
                     if (old >= ns || !new_sym[old]) return 0;
                     out[j] = r[j];
                     if (site) out[j].r_offset=0;
+                    unsigned page=page_section(r[j]);
+                    if (page && new_sym[page]) {
+                        out[j].r_addend+=syms[old].st_value;
+                        old=page;
+                    }
                     // Resolve local ABS64 references to single-object
                     // constant sections through the section symbol. The
                     // predicate proves zero offset, preserving the addend.

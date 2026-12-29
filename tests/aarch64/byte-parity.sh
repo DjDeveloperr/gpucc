@@ -7,6 +7,27 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp tests/aarch64/{count,export-count}.c "$tmp/"
 cp "$tmp/export-count.c" "$tmp/patched.c"
+# Two local tables share .rodata. The second needs a nonzero addend,
+# and two different reductions refer to it across patch sites.
+cat >"$tmp/lookup.c" <<'SRC'
+typedef unsigned char B;
+typedef unsigned short H;
+static const B perm[256] = {17, 241, 31, 5, 7, 89, [255]=97};
+B walk(B s, const B *in, unsigned long n) {
+    while (n--) s = perm[s ^ *in++];
+    return s;
+}
+static const H words[256] = {323, 901, 113, 271, 317, [251]=7};
+H mix(H s, const B *in, unsigned long n) {
+    while (n--) s = (s >> 8) ^ words[(s & 255) ^ *in++];
+    return s;
+}
+H reverse(H s, const B *in, unsigned long n) {
+    while (n--) s = (s << 8) ^ words[(s >> 8) ^ *in++];
+    return s;
+}
+SRC
+cp "$tmp/lookup.c" "$tmp/lookup-patched.c"
 cat >"$tmp/field.c" <<'SRC'
 unsigned extract_byte(unsigned char x) {
     return (x & 7) + (x >> 3) * 19;
@@ -110,6 +131,13 @@ with (root/'dense.c').open('w') as f:
         print('};', file=f)
 db = []
 for stem, command in [
+    ('lookup', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
+                '-fno-PIE', '-mgeneral-regs-only', '-mbranch-protection=pac-ret',
+                '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('lookup-patched', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
+                        '-fno-PIE', '-mgeneral-regs-only', '-mbranch-protection=pac-ret',
+                        '-fpatchable-function-entry=4,2', '-fno-asynchronous-unwind-tables',
+                        '-fno-unwind-tables']),
     ('field', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mbranch-protection=pac-ret', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('ordered', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
