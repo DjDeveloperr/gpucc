@@ -454,6 +454,48 @@ and v4.16b, v2.16b, v1.16b
 orr v1.8b, v3.8b, v4.8b
 bif v7.16b, v4.16b, v2.16b
 SRC
+cat >vector-alias.S <<'SRC'
+pmull v4.8h,v5.8b,v6.8b
+pmull2 v4.8h,v5.16b,v6.16b
+movi v2.2d,#0xffffffff
+movi v7.2d,#0xff000000000000ff
+tbl v6.16b,{v7.16b},v8.16b
+tbx v6.16b,{v7.16b},v8.16b
+mov v1.h[2],v2.h[0]
+mov v1.d[1],v2.d[0]
+mov v1.d[0],v2.d[1]
+mov v1.s[1],v2.s[3]
+.arch armv8-a+crypto
+sha1c q12,s7,v4.4s
+sha1m q12,s7,v4.4s
+sha1p q12,s7,v4.4s
+sha1h s13,s12
+sha1su0 v8.4s,v9.4s,v10.4s
+sha1su1 v8.4s,v11.4s
+ldr s7,[x0,#16]
+str s7,[x0,#16]
+str d7,[x0,#16]
+ldr q7,[x0,#16]
+movz w6,:abs_g0_nc:0x81234567
+movk w6,:abs_g1:0x81234567
+acc .req q3
+word_a .req s2
+block .req v3
+scratch .req v9
+dest .req v13
+.macro step variant
+    sha1\variant acc,word_a,scratch.4s
+.endm
+step c
+step p
+ldr word_a, [sp, #16]
+sha1su1 block.4s, scratch.4s
+st1 {block.4s}, [x2]
+mov dest.h[5], block.h[7]
+mov dest.b[15], scratch.b[14]
+movi dest.2d, #0xff00ff00ff00ff00
+pmull2 dest.8h, scratch.16b, block.16b
+SRC
 cat >memtag.S <<'SRC'
 .arch armv8.5-a+memtag
 .global tagged
@@ -598,7 +640,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -742,7 +784,15 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in 'ld1 {v0.16b,v2.16b}, [x1]' 'ld1 {v1.4s-v5.4s}, [x0]' 'ld1 {v0.4s-v3.4s}, [x0], #16' \
+for stmt in 'scratch .req v0; add x1,scratch,x2' 'tmp .req v0; tmp .req v1' \
+            'tmp .req x0; add tmp.4s,v2.4s,v3.4s' 'tmp .req s0; mov tmp.16b,v1.16b' \
+            'ldr s4,[x5, #3]' 'ldr s3,[x4, #16384]' 'ldr q1,[xzr]' 'str d3,[x2,#8]!' \
+            'sha1c q0,s1,v2.4s' '.arch armv8-a+aes; sha1m q1,s2,v3.4s' \
+            '.arch armv8-a+crypto; sha1c q0,d1,v2.4s' '.arch armv8-a+crypto; sha1p q0,s1,v2.2s' \
+            '.arch armv8-a+crypto; sha1su0 v0.8h,v1.8h,v2.8h' \
+            'mov v0.h[1],v1.b[0]' 'mov v2.h[3],v1.h[8]' 'movi v2.2d,#0xfe' \
+            'pmull2 v3.8h,v2.8b,v1.8b' 'pmull v3.4h,v2.8b,v1.8b' 'tbl v0.16b,{v1.8b},v2.16b' \
+            'ld1 {v0.16b,v2.16b}, [x1]' 'ld1 {v1.4s-v5.4s}, [x0]' 'ld1 {v0.4s-v3.4s}, [x0], #16' \
             'ld1 {v1.4s,v2.16b}, [x0]' 'st1 {v1.8h}, [xzr]' 'st1 {v2.4s}, [x0], w1' \
             'add v32.4s,v0.4s,v0.4s' 'add v0.1d,v0.1d,v0.1d' 'mov v0.d[2], x0' \
             'mov v1.s[1], x2' 'umov x0,v1.s[1]' 'umov w1,v2.b[16]' 'dup v0.2d,w0' \

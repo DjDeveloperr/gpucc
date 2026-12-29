@@ -21,13 +21,15 @@ struct VectorReg {
         }
         return p!=start;
     }
-    __device__ bool parse(Token t) {
-        if (t.n<2 || (*t.s!='v' && *t.s!='d')) return false;
-        const char* p=t.s+1, *end=t.s+t.n;
-        if (!decimal(p,end,id)) return false;
-        scalar=*t.s=='d';
+    __device__ bool parse(Parser& parser) {
+        Token t=parser.token();
+        const char* p=t.s, *end=t.s+t.n;
+        while (p<end && *p!='.') ++p;
+        char kind=parser.vector_class({t.s,unsigned(p-t.s)},id);
+        if (!kind) return false;
+        scalar=kind!='v';
         if (scalar) {
-            size=3;
+            size=kind=='q' ? 4 : kind=='s' ? 2 : 3;
             lanes=1;
             return p==end;
         }
@@ -52,14 +54,14 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
     Reg r;
     unsigned imm;
     if (op.is("ld1") || op.is("st1")) {
-        if (!take('{') || !d.parse(token()) || d.scalar || !d.lanes) return false;
+        if (!take('{') || !d.parse(*this) || d.scalar || !d.lanes) return false;
         unsigned count=1;
         if (take('-')) {
-            if (!n.parse(token()) || !n.same(d)) return false;
+            if (!n.parse(*this) || !n.same(d)) return false;
             count=((n.id-d.id)&31)+1;
             if (count<2 || count>4) return false;
         } else while (take(',')) {
-            if (count==4 || !n.parse(token()) || !n.same(d) || n.id!=((d.id+count)&31))
+            if (count==4 || !n.parse(*this) || !n.same(d) || n.id!=((d.id+count)&31))
                 return false;
             ++count;
         }
@@ -82,31 +84,77 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
         return a.emit(code);
     }
     if (op.is("umov")) {
-        if (!reg(r) || !take(',') || !n.parse(token()) || !n.lane(*this,imm) ||
+        if (!reg(r) || !take(',') || !n.parse(*this) || !n.lane(*this,imm) ||
             r.bits!=(n.size==3 ? 64u : 32u)) return false;
         return a.emit(0x0e003c00|(n.size==3 ? 1<<30 : 0)|(imm<<16)|(n.id<<5)|r.id);
     }
-    if (!d.parse(token())) return false;
+    if (!d.parse(*this)) return false;
     if (!d.lanes) {
-        return (op.is("ins") || op.is("mov")) && d.lane(*this,imm) && take(',') &&
-               reg(r,d.size==3 ? 64 : 32) && a.emit(0x4e001c00|(imm<<16)|(r.id<<5)|d.id);
+        if ((!op.is("ins") && !op.is("mov")) || !d.lane(*this,imm) || !take(',')) return false;
+        const char* start=p;
+        if (reg(r,d.size==3 ? 64 : 32)) return a.emit(0x4e001c00|(imm<<16)|(r.id<<5)|d.id);
+        p=start;
+        unsigned src;
+        return n.parse(*this) && n.size==d.size && n.lane(*this,src) &&
+               a.emit(0x6e000400|(imm<<16)|((src-(1u<<d.size))<<10)|(n.id<<5)|d.id);
     }
     if (!take(',')) return false;
+    if (d.scalar && (op.is("ldr") || op.is("str"))) {
+        if (!take('[') || !reg(r,64,true) || r.zero()) return false;
+        int offset=0;
+        if (take(',') && !memory_offset(offset)) return false;
+        if (!take(']') || offset<0 || unsigned(offset)%d.bytes() || (offset>>d.size)>=4096) return false;
+        unsigned code=d.size==4 ? 0x3d800000 : d.size==3 ? 0xfd000000 : 0xbd000000;
+        return a.emit(code|(unsigned(op.is("ldr"))<<22)|((unsigned(offset)>>d.size)<<10)|
+                      (r.id<<5)|d.id);
+    }
+    if (a.sha2 && d.scalar && op.is("sha1h"))
+        return d.size==2 && n.parse(*this) && d.same(n) && a.emit(0x5e280800|(n.id<<5)|d.id);
+    if (a.sha2 && d.scalar && (op.is("sha1c") || op.is("sha1p") || op.is("sha1m"))) {
+        if (d.size!=4 || !n.parse(*this) || !n.scalar || n.size!=2 || !take(',') ||
+            !m.parse(*this) || m.size!=2 || m.lanes!=4) return false;
+        unsigned kind=op.is("sha1c") ? 0 : op.is("sha1p") ? 1 : 2;
+        return a.emit(0x5e000000|(kind<<12)|(m.id<<16)|(n.id<<5)|d.id);
+    }
     if (d.scalar || d.lanes==1) {
-        if (!d.scalar || (!op.is("add") && !op.is("sub")) || !n.parse(token()) ||
-            !n.same(d) || !take(',') || !m.parse(token()) || !m.same(d)) return false;
+        if (!d.scalar || d.size!=3 || (!op.is("add") && !op.is("sub")) || !n.parse(*this) ||
+            !n.same(d) || !take(',') || !m.parse(*this) || !m.same(d)) return false;
         return a.emit((op.is("add") ? 0x5ee08400 : 0x7ee08400)|(m.id<<16)|(n.id<<5)|d.id);
     }
     if (op.is("movi")) {
-        if (d.size==3 || !immediate(imm,true) || imm>255) return false;
+        if (d.size==3) {
+            uint64_t mask;
+            if (!mask_value(mask,64)) return false;
+            imm=0;
+            for (unsigned i=0; i<8; ++i) {
+                unsigned byte=(mask>>(8*i))&255;
+                if (byte!=0 && byte!=255) return false;
+                if (byte) imm|=1u<<i;
+            }
+            return a.emit(0x6f00e400|((imm>>5)<<16)|((imm&31)<<5)|d.id);
+        }
+        if (!immediate(imm,true) || imm>255) return false;
         unsigned cmode=d.size==0 ? 14 : d.size==1 ? 8 : 0;
         return a.emit(0x0f000400|d.q()|((imm>>5)<<16)|(cmode<<12)|((imm&31)<<5)|d.id);
     }
     if (op.is("dup"))
         return reg(r,d.size==3 ? 64 : 32) &&
                a.emit(0x0e000c00|d.q()|(1u<<(16+d.size))|(r.id<<5)|d.id);
-    if (!n.parse(token()) || !n.same(d)) return false;
+    if (op.is("tbl") || op.is("tbx")) {
+        if (d.size || !take('{') || !n.parse(*this) || n.lanes!=16 ||
+            !take('}') || !take(',') || !m.parse(*this) || !m.same(d)) return false;
+        return a.emit(0x0e000000|d.q()|(m.id<<16)|(unsigned(op.is("tbx"))<<12)|(n.id<<5)|d.id);
+    }
+    if (op.is("pmull") || op.is("pmull2")) {
+        unsigned lanes=op.is("pmull") ? 8 : 16;
+        if (d.size!=1 || d.lanes!=8 || !n.parse(*this) || n.size || n.lanes!=lanes ||
+            !take(',') || !m.parse(*this) || !m.same(n)) return false;
+        return a.emit(0x0e20e000|n.q()|(m.id<<16)|(n.id<<5)|d.id);
+    }
+    if (!n.parse(*this) || !n.same(d)) return false;
     unsigned bits=d.q()|(n.id<<5)|d.id;
+    if (a.sha2 && op.is("sha1su1"))
+        return d.size==2 && d.lanes==4 && a.emit(0x1e281800|bits);
     if (op.is("mov")) return !d.size && a.emit(0x0ea01c00|bits|(n.id<<16));
     if (op.is("rev32") || op.is("rev64"))
         return d.size<(op.is("rev32") ? 2u : 3u) &&
@@ -125,8 +173,10 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
                       op.is("sri") ? 0x2f004400 : 0x2f000400;
         return a.emit(code|bits|((left ? width+imm : 2*width-imm)<<16));
     }
-    if (!m.parse(token()) || !m.same(d)) return false;
+    if (!m.parse(*this) || !m.same(d)) return false;
     bits|=m.id<<16;
+    if (a.sha2 && op.is("sha1su0"))
+        return d.size==2 && d.lanes==4 && a.emit(0x1e003000|bits);
     if (op.is("ext"))
         return !d.size && take(',') && immediate(imm,true) && imm<d.lanes &&
                a.emit(0x2e000000|bits|(imm<<11));

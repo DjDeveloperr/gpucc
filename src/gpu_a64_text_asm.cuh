@@ -310,9 +310,9 @@ struct Plan {
     Export exports[max_exports];
     unsigned nexport, export_size;
     Macro macros[max_macros];
-    struct Alias { char name[64]; Reg reg; } aliases[64];
+    struct Alias { char name[64]; Reg reg; char vector_class; } aliases[64];
     Expansion frames[max_depth];
-    bool crc, mops, memtag, crypto;
+    bool crc, mops, memtag, crypto, sha2;
     // This plan has one instruction stream. When it is pushed into a
     // named section, the default .text remains an empty ELF section.
     char rela_name[133];
@@ -424,8 +424,26 @@ struct Parser : Cursor {
         Token t=token();
         bool ok=builtin_reg(t,r);
         for (unsigned i=0; !ok && i<a.nalias; ++i)
-            if (t.is(a.aliases[i].name)) { r=a.aliases[i].reg; ok=true; }
+            if (!a.aliases[i].vector_class && t.is(a.aliases[i].name)) {
+                r=a.aliases[i].reg;
+                ok=true;
+            }
         return ok && (sp || !r.sp) && (!width || r.bits==width);
+    }
+    __device__ char vector_class(Token name, unsigned& id) {
+        if (name.n>=2 && is_digit_ch(name.s[1]) &&
+            (*name.s=='v' || *name.s=='s' || *name.s=='d' || *name.s=='q')) {
+            Cursor digits{name.s+1,name.s+name.n};
+            if (digits.integer(id) && digits.done() && id<32) return *name.s;
+        }
+        for (unsigned i=0; i<a.nalias; ++i) {
+            auto& alias=a.aliases[i];
+            if (alias.vector_class && name.is(alias.name)) {
+                id=alias.reg.id;
+                return alias.vector_class;
+            }
+        }
+        return 0;
     }
     __device__ bool starts_immediate() {
         spaces();
@@ -824,12 +842,11 @@ struct Parser : Cursor {
     __device__ bool instruction(Token op) {
         spaces();
         if (op.is("ld1") || op.is("st1") || op.is("umov")) return vector_instruction(op);
-        if (end-p>=2 && (*p=='v' || *p=='d') && is_digit_ch(p[1])) {
-            const char* suffix=p+2;
-            while (suffix<end && is_digit_ch(*suffix)) ++suffix;
-            if ((*p=='v' && suffix<end && *suffix=='.') ||
-                (*p=='d' && (suffix==end || !is_ident_cont_ch(*suffix))))
-                return vector_instruction(op);
+        if (p<end && !(end-p>=2 && (*p=='x' || *p=='w') && is_digit_ch(p[1]))) {
+            const char* suffix=p;
+            while (suffix<end && is_ident_cont_ch(*suffix)) ++suffix;
+            unsigned id;
+            if (suffix!=p && vector_class({p,unsigned(suffix-p)},id)) return vector_instruction(op);
         }
         Reg d,n,m;
         unsigned imm;
@@ -878,7 +895,12 @@ struct Parser : Cursor {
             if (take(':')) {
                 Token modifier=token();
                 uint64_t v;
-                if (d.bits!=64 || !take(':') || !expression(v)) return false;
+                if (!take(':') || !expression(v)) return false;
+                if (op.is("movz") && modifier.is("abs_g0_nc"))
+                    return a.emit(d.sf()|0x52800000|((unsigned(v)&65535)<<5)|d.id);
+                if (op.is("movk") && modifier.is("abs_g1"))
+                    return v<=UINT32_MAX && a.emit(d.sf()|0x72a00000|(unsigned(v>>16)<<5)|d.id);
+                if (d.bits!=64) return false;
                 unsigned group, base;
                 if (op.is("movz") && modifier.is("abs_g3")) {
                     group=3;
@@ -1195,8 +1217,12 @@ struct Parser : Cursor {
             return !take(',') || (take('%') && word("progbits"));
         }
         if (op.is(".arch_extension")) {
-            if (word("crypto") || word("aes")) a.crypto=true;
-            else if (word("nocrypto") || word("noaes")) a.crypto=false;
+            if (word("crypto")) a.crypto=a.sha2=true;
+            else if (word("nocrypto")) a.crypto=a.sha2=false;
+            else if (word("aes")) a.crypto=true;
+            else if (word("noaes")) a.crypto=false;
+            else if (word("sha2")) a.sha2=true;
+            else if (word("nosha2")) a.sha2=false;
             else if (word("mops")) a.mops=true;
             else if (word("nomops")) a.mops=false;
             else if (word("memtag")) a.memtag=true;
@@ -1211,11 +1237,13 @@ struct Parser : Cursor {
                 if ((!v85 && !word("armv8")) || !take('-') || !word("a")) return false;
             } else if (!word("generic")) return false;
             a.crc=v85;
-            a.mops=a.memtag=a.crypto=false;
+            a.mops=a.memtag=a.crypto=a.sha2=false;
             while (take('+')) {
                 if (word("crc")) a.crc=true;
                 else if (word("memtag")) a.memtag=true;
-                else if (word("crypto") || word("aes")) a.crypto=true;
+                else if (word("crypto")) a.crypto=a.sha2=true;
+                else if (word("aes")) a.crypto=true;
+                else if (word("sha2")) a.sha2=true;
                 else return false;
             }
             return true;
@@ -1358,13 +1386,20 @@ struct Parser : Cursor {
         if (a.except_field) return exception_field(op);
         if (*op.s=='.') return directive(op);
         if (word(".req")) {
-            Reg r,old;
-            if (op.n>=sizeof(a.aliases[0].name) || op.numeric() || !reg(r) || a.nalias==64) return false;
-            if (builtin_reg(op,old)) return old.id==r.id && old.bits==r.bits && old.sp==r.sp;
+            Reg r{},old;
+            if (op.n>=sizeof(a.aliases[0].name) || op.numeric() || a.nalias==64) return false;
+            Cursor probe=*this;
+            char kind=vector_class(probe.token(),r.id);
+            if (kind) p=probe.p;
+            else if (!reg(r)) return false;
+            if (builtin_reg(op,old))
+                return !kind && old.id==r.id && old.bits==r.bits && old.sp==r.sp;
+            if (vector_class(op,old.id)) return false;
             for (unsigned i=0; i<a.nalias; ++i) if (op.is(a.aliases[i].name)) return false;
             auto& alias=a.aliases[a.nalias++];
             for (unsigned i=0; i<op.n; ++i) alias.name[i]=op.s[i];
             alias.reg=r;
+            alias.vector_class=kind;
             return true;
         }
         return instruction(op);
