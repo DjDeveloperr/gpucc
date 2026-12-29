@@ -168,7 +168,7 @@ for width, reg in [(32, 'w'), (64, 'x')]:
                 print(f'mov {reg}4, #{mask:#x}', file=out)
 PYMASK
 cp "$root/tests/aarch64/text-asm-logical.S" logical.S
-for src in stack.S bits.S crc.S loop.S logical.S masks-*.S; do
+for src in stack.S bits.S crc.S loop.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -184,6 +184,23 @@ reject() {
     test ! -s actual.o
     grep -Eq 'rejected at line|unsupported or invalid' error.log
 }
+# Invalid addressing modes must be rejected by both assemblers.
+for stmt in 'ldp x0,x1,[x1,16]!' 'stp w2,w3,[x2],-8' 'ldp w0,w1,[x3],256' \
+            'stp x1,x2,[sp,-520]!' 'ldpsw w0,w1,[sp]' 'ldpsw x0,x1,[sp,2]' \
+            'ldnp x0,x1,[sp],16' 'stnp w0,w1,[sp,4]!' 'ldp x0,x1,[sp,x2]' \
+            'ldrsw w0,[x1]' 'ldrsb w0,[x0],1' 'ldrsh x1,[sp,8192]' 'ldrsw x2,[sp,257]' \
+            'ldrsb x0,[sp,-257]' 'ldrsw x2,[sp,256]!' 'ldur x0,[sp,256]' \
+            'ldursb x0,[sp],1' 'sttrb w0,[x1,x2]' 'ldtrsw w0,[x1]' 'strsb w0,[x1]' \
+            'ldr x0,[sp,w1]' 'ldr x0,[sp,sp]' 'str x0,[x1,x2]!' 'ldrh w0,[x1,x2],2' \
+            'ldrb w0,[x1,x2,lsl #1]' 'ldrsw x0,[x1,x2,lsl #3]' 'str w0,[x1,x2,lsl]' \
+            'ldr x0,[x1,x2,uxtw]' 'strh w0,[x1,w2,sxtx]' 'ldrsb x0,[x1,w2,lsl #0]'; do
+    printf '.text\nnop\n%s\n' "$stmt" >bad.S
+    if clang "${flags[@]}" -c bad.S -o expected.o 2>clang.log; then
+        echo "clang accepted $stmt" >&2
+        exit 1
+    fi
+    reject
+done
 for stmt in 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
             'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4096' \
             'add x1,x2,#1 junk' 'ldp x0,x0,[sp]' 'ldr x2,[x2],#8' 'str w1,[xzr]' \

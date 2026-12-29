@@ -219,44 +219,104 @@ struct Parser : Cursor {
         a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),width,a.line};
         return a.emit(op);
     }
+    __device__ bool memory_offset(int& offset) {
+        // The '#' is optional. Page-copy loops also use differences of constants.
+        take('#');
+        bool negative=take('-');
+        if (!negative) take('+');
+        unsigned value;
+        if (!integer(value) || value>32760) return false;
+        offset=negative ? -int(value) : int(value);
+        if (take('-')) {
+            if (!integer(value) || value>32760) return false;
+            offset-=int(value);
+        }
+        return true;
+    }
+    __device__ bool memory_index(unsigned bits, unsigned size, Reg index) {
+        unsigned option=3; // Unextended X register.
+        bool scaled=false;
+        if (take(',')) {
+            Token extend=token();
+            if (index.bits==32) {
+                if (extend.is("uxtw")) option=2;
+                else if (extend.is("sxtw")) option=6;
+                else return false;
+            } else if (extend.is("sxtx")) option=7;
+            else if (!extend.is("lsl")) return false;
+            spaces();
+            if (p<end && *p!=']') {
+                take('#');
+                unsigned shift;
+                if (!integer(shift) || (shift && shift!=size)) return false;
+                // For byte accesses an explicit #0 still sets the scale bit.
+                scaled=shift==size;
+            } else if (option==3) return false;
+        } else if (index.bits!=64) return false;
+        return take(']') && a.emit(bits|0x00200800|(index.id<<16)|(option<<13)|
+                                    (unsigned(scaled)<<12));
+    }
     __device__ bool memory(Token op) {
-        bool load=op.s[0]=='l', pair=op.is("ldp") || op.is("stp");
-        bool byte=op.is("ldrb") || op.is("strb"), half=op.is("ldrh") || op.is("strh");
+        bool load=op.s[0]=='l', non_temporal=op.is("ldnp") || op.is("stnp");
+        bool pair_word=op.is("ldpsw");
+        bool pair=pair_word || non_temporal || op.is("ldp") || op.is("stp");
         Reg t,u{},base;
-        if (!reg(t,(byte || half) ? 32 : 0) || !take(',')) return false;
+        if (!reg(t,pair_word ? 64 : 0) || !take(',')) return false;
         if (pair && (!reg(u,t.bits) || !take(',') || (load && u.id==t.id))) return false;
         if (!take('[') || !reg(base,64,true) || base.zero()) return false;
-        bool inside=take(','), post=false, pre=false;
-        if (!inside) {
+
+        unsigned bits=(base.id<<5)|t.id, size=t.bits==32 ? 2 : 3;
+        bool unscaled=false, unprivileged=false;
+        if (!pair) {
+            // Scalar forms share the same size and opc fields across addressing modes.
+            Cursor form{op.s+2,op.s+op.n};
+            unscaled=form.take('u');
+            unprivileged=!unscaled && form.take('t');
+            if (!form.take('r')) return false;
+            bool sign=load && form.take('s');
+            if (form.take('b')) size=0;
+            else if (form.take('h')) size=1;
+            else if (sign) {
+                if (!form.take('w') || t.bits!=64) return false;
+                size=2;
+            }
+            if (!form.done() || (!sign && size<2 && t.bits!=32)) return false;
+            unsigned opc=sign ? (t.bits==64 ? 2 : 3) : unsigned(load);
+            bits|=0x38000000|(size<<30)|(opc<<22);
+        }
+        bool imm9_only=unscaled || unprivileged, post=false, pre=false;
+        int offset=0;
+        if (take(',')) {
+            spaces();
+            if (p<end && (is_ident_start_ch(*p) || *p=='.')) {
+                Reg index;
+                return !pair && !imm9_only && reg(index) && memory_index(bits,size,index);
+            }
+            if (!memory_offset(offset) || !take(']')) return false;
+            pre=take('!');
+        } else {
             if (!take(']')) return false;
             post=take(',');
+            if (post && !memory_offset(offset)) return false;
         }
-        int offset=0;
-        if (inside || post) {
-            if (!take('#')) return false;
-            bool negative=take('-');
-            unsigned n;
-            if (!integer(n) || n>32760) return false;
-            offset=negative ? -int(n) : int(n);
+        if (pre || post) {
+            if (non_temporal || imm9_only) return false;
+            if (!base.sp && (base.id==t.id || (pair && base.id==u.id))) return false;
         }
-        if (inside) {
-            if (!take(']')) return false;
-            pre=take('!');
-        }
-        if ((pre || post) && !base.sp && (base.id==t.id || (pair && base.id==u.id))) return false;
-        unsigned bits=(unsigned(load)<<22)|(base.id<<5)|t.id;
         if (pair) {
-            int scale=t.bits/8;
+            int scale=pair_word ? 4 : t.bits/8;
             if (offset%scale || offset/scale < -64 || offset/scale>63) return false;
-            return a.emit(0x28000000|t.sf()|bits|((pre ? 3u : post ? 1u : 2u)<<23)|
+            unsigned mode=non_temporal ? 0 : pre ? 3 : post ? 1 : 2;
+            unsigned width=pair_word ? 0x40000000u : t.sf();
+            return a.emit(0x28000000|width|bits|(unsigned(load)<<22)|(mode<<23)|
                           ((unsigned(offset/scale)&127)<<15)|(u.id<<10));
         }
-        unsigned size=byte ? 0 : half ? 1 : t.bits==32 ? 2 : 3;
-        bits|=0x38000000|(size<<30);
-        if (!pre && !post && offset>=0 && !(offset&((1<<size)-1)) && (offset>>size)<4096)
+        if (!imm9_only && !pre && !post && offset>=0 &&
+            !(offset&((1<<size)-1)) && (offset>>size)<4096)
             return a.emit(bits|0x01000000|(unsigned(offset>>size)<<10));
         if (offset < -256 || offset>255) return false;
-        return a.emit(bits|((unsigned(offset)&511)<<12)|(pre ? 0xc00 : post ? 0x400 : 0));
+        unsigned mode=pre ? 3 : unprivileged ? 2 : post ? 1 : 0;
+        return a.emit(bits|((unsigned(offset)&511)<<12)|(mode<<10));
     }
     __device__ bool arithmetic(Token op) {
         bool cmp=op.is("cmp"), sub=cmp || op.is("sub") || op.is("subs");
@@ -415,8 +475,8 @@ struct Parser : Cursor {
         if (op.is("tbz") || op.is("tbnz"))
             return reg(d) && take(',') && immediate(imm) && imm<d.bits && take(',') &&
                    branch(0x36000000|(op.n==4 ? 1<<24 : 0)|((imm&32)<<26)|((imm&31)<<19)|d.id,14);
-        if (op.is("ldr") || op.is("str") || op.is("ldp") || op.is("stp") ||
-            op.is("ldrb") || op.is("strb") || op.is("ldrh") || op.is("strh")) return memory(op);
+        if (op.n>=3 && (dev_streq_cstr(op.s,2,"ld") || dev_streq_cstr(op.s,2,"st")))
+            return memory(op);
         if (op.is("add") || op.is("sub") || op.is("adds") || op.is("subs") || op.is("cmp"))
             return arithmetic(op);
         if (op.is("and") || op.is("orr") || op.is("eor") || op.is("ands") || op.is("tst") ||
