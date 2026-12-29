@@ -9168,11 +9168,22 @@ struct FuncCompilerT {
     }
 
     // ---- Statement Codegen ----
-    // A nonzero literal has no false edge. Keep explicit breaks in the
-    // graph so -Wreturn-type can still see a reachable exit.
+    // Only fold immutable conditions. A local variable may change on
+    // the back edge, even when its initial value is known.
     __device__ bool take_true_loop_condition(unsigned delimiter) {
-        if (!(env->compile_flags & CF_AARCH64) || cur.kind()!=TK_INT ||
-            cur.kind(1)!=delimiter || !cur.tok_val()) return false;
+        if (!(env->compile_flags & CF_AARCH64) || cur.kind(1)!=delimiter) return false;
+        if (cur.kind()==TK_IDENT) {
+            auto h=cur.tok_val();
+            auto name=cur.tok_str();
+            auto len=cur.tok_len();
+            int local=find_local(h,name,len);
+            if (local>=0) {
+                if (sc->locals[local].kind!=3 || !sc->locals[local].enum_val) return false;
+            } else {
+                int sid=tu_find_sym(*env,cur.src,env->sym_hash,h,name,len);
+                if (sid<0 || env->syms[sid].kind!=SYM_ENUMVAL || !env->syms[sid].val) return false;
+            }
+        } else if (cur.kind()!=TK_INT || !cur.tok_val()) return false;
         ++cur.pos;
         return true;
     }

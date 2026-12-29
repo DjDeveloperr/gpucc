@@ -24,13 +24,19 @@ reject return-type 'int f(int x) { for (; 1 ;) { if (x) break; return 1; } }'
 reject return-type 'int f(int x) { do { if (x) break; return 1; } while (1); }'
 reject return-type 'int f(int x) { while (1 && x) return 1; }'
 reject return-type 'int f(void) { while (0) return 1; }'
+reject return-type 'enum { forever=0 }; int f(void) { while (forever) return 1; }'
+reject return-type 'enum { forever=1 }; int f(int forever) { while (forever) return 1; }'
+reject return-type 'enum { forever=1 }; int f(int x) { while (forever) { if (x) break; return 1; } }'
 cat >"$tmp/loops.c" <<'SRC'
+enum { forever=1 };
+int e(int n) { while (forever) { switch (n--) { case 0: return n; default: break; } } }
+int g(int n) { enum { more=2 }; for (; more ;) { if (!n--) return n; } }
 int a(int n) { while (1) { if (n-- > 0) continue; return n; } }
 int b(int n) { for (int i=0; 1; ++i) { if (i==n) return i+3; } }
 int c(int n) { do { if (!n--) return n; } while (1); }
 int d(int n) { while (1) { if (!n--) break; } return n; }
 int main(void) {
-    return a(9)!=-1 || b(7)!=10 || c(3)!=-1 || d(6)!=-1;
+    return a(9)!=-1 || b(7)!=10 || c(3)!=-1 || d(6)!=-1 || e(5)!=-1 || g(4)!=-1;
 }
 SRC
 "${target[@]}" -O2 -Werror=return-type -static "$tmp/loops.c" -o "$tmp/loops"
