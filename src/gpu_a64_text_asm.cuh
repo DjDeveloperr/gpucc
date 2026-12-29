@@ -114,6 +114,9 @@ struct Expansion {
     // One bit per nested .ifb/.ifnb. A parent's inactive bit stays set
     // across both arms of each of its nested conditions.
     unsigned nesting, inactive, seen_else, invocation;
+    Cursor repeat_args;
+    const char* repeat_start;
+    unsigned iterations;
     char expanded[1024];
 
     __device__ unsigned find(Token name) const {
@@ -182,6 +185,7 @@ struct Expansion {
     __device__ bool bind(const Macro& macro, Cursor args, unsigned serial) {
         body=macro.body;
         invocation=serial;
+        repeat_args={};
         nesting=inactive=seen_else=0;
         if (!parameters(macro.params)) return false;
         unsigned next=0, assigned=0;
@@ -213,6 +217,37 @@ struct Expansion {
             args.take(',');
         }
         return !required;
+    }
+    __device__ bool next_iteration() {
+        if (++iterations>64 || !repeat_args.take(',')) return false;
+        values[count-1]=repeat_args.token();
+        body.p=repeat_start;
+        return values[count-1].n!=0;
+    }
+    // The child borrows the parent's expanded .irp header. Keep its body
+    // in the original source and reuse the surrounding macro bindings.
+    __device__ bool repeat(Expansion& parent, Cursor header) {
+        Token name=header.token();
+        if (!name.n || name.numeric() || *name.s=='.' || parent.count==max_params ||
+            parent.find(name)!=parent.count) return false;
+        count=parent.count+1;
+        for (unsigned i=0; i<parent.count; ++i) {
+            names[i]=parent.names[i];
+            values[i]=parent.values[i];
+        }
+        names[count-1]=name;
+        repeat_args=header;
+        invocation=parent.invocation;
+        nesting=inactive=seen_else=iterations=0;
+        repeat_start=parent.body.p;
+        unsigned ignored=0;
+        while (parent.body.p<parent.body.end) {
+            body.end=parent.body.p;
+            Cursor item=parent.body.next(ignored);
+            if (item.word(".endr")) return item.done() && next_iteration();
+            if (item.word(".irp") || item.word(".rept")) return false;
+        }
+        return false;
     }
     __device__ bool substitute(Cursor stmt, Cursor& out) {
         unsigned n=0;
@@ -700,17 +735,27 @@ struct Parser : Cursor {
             }
             return imm<4096 && a.emit(bits|0x11000000|(imm<<10));
         }
-        if (n.sp || d.sp || !reg(m,d.bits)) return false;
+        if (!reg(m)) return false;
         if (take(',')) {
             Token shift=token();
-            unsigned amount;
+            unsigned ext=shift.is("uxtb") ? 0 : shift.is("uxth") ? 1 :
+                         shift.is("uxtw") ? 2 : shift.is("uxtx") ? 3 :
+                         shift.is("sxtb") ? 4 : shift.is("sxth") ? 5 :
+                         shift.is("sxtw") ? 6 : shift.is("sxtx") ? 7 : 8;
+            unsigned amount=0;
+            if (ext<8) {
+                if (n.zero() || (flags ? d.sp : d.zero()) ||
+                    ((ext&3)==3 ? d.bits!=64 || m.bits!=64 : m.bits!=32) ||
+                    (!done() && (!immediate(amount,true) || amount>4))) return false;
+                return a.emit(bits|0x0b200000|(m.id<<16)|(ext<<13)|(amount<<10));
+            }
             if (!immediate(amount,true) || amount>=d.bits) return false;
             if (shift.is("lsr")) bits|=1<<22;
             else if (shift.is("asr")) bits|=2<<22;
             else if (!shift.is("lsl")) return false;
             bits|=amount<<10;
         }
-        return a.emit(bits|0x0b000000|(m.id<<16));
+        return !n.sp && !d.sp && m.bits==d.bits && a.emit(bits|0x0b000000|(m.id<<16));
     }
     // A logical immediate repeats a rotated, nonempty run of ones. Find the
     // smallest element, then rotate its 0-to-1 boundary to bit zero.
@@ -883,6 +928,19 @@ struct Parser : Cursor {
             if (word("iallu")) return a.emit(0xd508751f);
             if (word("ialluis")) return a.emit(0xd508711f);
             return word("ivau") && take(',') && reg(d,64) && a.emit(0xd50b7520|d.id);
+        }
+        if (op.is("prfm")) {
+            Token hint=token();
+            if (hint.n!=9 || hint.s[3]!='l' || hint.s[4]<'1' || hint.s[4]>'3') return false;
+            Token kind{hint.s,3},policy{hint.s+5,4};
+            unsigned type=kind.is("pld") ? 0 : kind.is("pli") ? 1 : kind.is("pst") ? 2 : 3;
+            if (type==3 || (!policy.is("keep") && !policy.is("strm")) ||
+                !take(',') || !take('[') || !reg(n,64,true) || n.zero()) return false;
+            int offset=0;
+            if (take(',') && !memory_offset(offset)) return false;
+            unsigned value=(type<<3)|(unsigned(hint.s[4]-'1')<<1)|unsigned(policy.is("strm"));
+            return offset>=0 && offset%8==0 && take(']') &&
+                   a.emit(0xf9800000|((unsigned(offset)/8)<<10)|(n.id<<5)|value);
         }
         if (op.is("tlbi")) return word("vmalle1") && a.emit(0xd508871f);
         if (op.is("dmb") || op.is("dsb")) {
@@ -1483,6 +1541,10 @@ struct Parser : Cursor {
             auto& frame=a.frames[depth-1];
             if (frame.body.p==frame.body.end) {
                 if (frame.nesting) return false;
+                if (frame.repeat_args.p && !frame.repeat_args.done()) {
+                    if (!frame.next_iteration()) return false;
+                    continue;
+                }
                 --depth;
                 continue;
             }
@@ -1532,6 +1594,11 @@ struct Parser : Cursor {
             Token op{};
             if (!statement(op)) return false;
             if (!op.n) continue;
+            if (op.is(".irp")) {
+                if (depth==max_depth || !a.frames[depth].repeat(frame,*this)) return false;
+                ++depth;
+                continue;
+            }
             if (op.is(".rept")) {
                 // A one-instruction NOP body, sized by an earlier label range.
                 unsigned length, divisor;
@@ -1579,6 +1646,7 @@ struct Parser : Cursor {
             auto& frame=a.frames[0];
             frame.body=body;
             frame.invocation=serial;
+            frame.repeat_args={};
             frame.nesting=frame.inactive=frame.seen_else=0;
             frame.count=1;
             frame.names[0]=name;

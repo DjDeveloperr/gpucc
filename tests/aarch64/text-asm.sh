@@ -526,6 +526,34 @@ ldp q3,q4,[x9,#32]
 .byte 7
 .short 0x1234
 SRC
+cat >extended.S <<'SRC'
+add x0,x1,w2,sxtw
+sub x3,x4,w5,sxtw #4
+subs x9,x10,w11,uxtw #3
+add x2,x4,w0,sxtb #2
+cmp x2,w0,uxth
+add w1,w2,w3,sxtw #1
+prfm pldl1strm, [x1]
+prfm pstl3keep, [sp,#64]
+add x9,sp,w10,uxtw #4
+subs xzr,x3,w9,sxth
+cmp w2,w3,uxtb
+add x3,x4,x5,sxtx
+prfm plil2keep, [x2, #32760]
+.macro combine dst, src
+    eor \dst\().16b, \dst\().16b, \src\().16b
+.endm
+.macro reduce dst, first, last
+    cbz w9,.Lskip\@
+    combine \dst, \first
+.Lskip\@: .irp item, v3, v4, v5
+        combine \dst, \item
+    .endr
+    combine \dst, \last
+.endm
+reduce v0, v1, v2
+reduce v8, v9, v10
+SRC
 cat >memtag.S <<'SRC'
 .arch armv8.5-a+memtag
 .global tagged
@@ -670,7 +698,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -820,7 +848,12 @@ for stmt in '.quad missing' '.fill 8193,1,0' '.fill 8192,1,0; .byte 0' '.byte 25
     printf 'ret\n.section ".rodata","a"\n%s\n' "$stmt" >bad.S
     reject
 done
-for stmt in 'ldp d1,s2,[x3]' 'stp q1,q2,[x3,8]' 'ldp s1,s1,[sp]' 'ldp d1,d2,[sp,512]' \
+for stmt in 'add x0,x1,x2,sxtw' 'add x1,x2,w3,uxtw 5' 'add x1,x2,w3,lsl #1' \
+            'sub w1,w2,x3,sxtx' 'cmp x1,w2,foo' 'sub x1,xzr,w3,uxtw' \
+            'prfm pldl1strm,[xzr]' 'prfm pldl4keep,[x1]' 'prfm pstl1keep,[x1,#4]' \
+            'prfm plil2keep,[x2,#32768]' 'prfm pldl1strm,[x3],#8' \
+            '.macro f; .irp n,0,1; nop; .endm; f' '.macro f; .irp n,0,; nop; .endr; .endm; f' \
+            '.macro f; .irp n,0,1; unsupported; .endr; .endm; f' 'ldp d1,s2,[x3]' 'stp q1,q2,[x3,8]' 'ldp s1,s1,[sp]' 'ldp d1,d2,[sp,512]' \
             'ld1r {v0.2d}, [x1], #16' 'ld1r {v0.2d,v1.2d}, [sp]' 'ld1r {v2.4s}, [xzr]' \
             'b .Ldata; .section ".rodata","a"; .Ldata: .word 7' 'scratch .req v0; add x1,scratch,x2' 'tmp .req v0; tmp .req v1' \
             'tmp .req x0; add tmp.4s,v2.4s,v3.4s' 'tmp .req s0; mov tmp.16b,v1.16b' \
