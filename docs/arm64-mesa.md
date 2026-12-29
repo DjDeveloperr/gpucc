@@ -97,3 +97,58 @@ the build's compiler, utility and BLAKE3 support archives. Only the NIR
 archive changes. Review the link maps for the members each executable
 actually pulls in. A successful link and test run covers those calls and
 leaves whole-object byte comparisons unchanged.
+
+## Relinking multiple complete C archives
+
+Use `arm64_mesa_relink.py` to replace several libraries in the same test.
+Prepare a separate [ordered archive database and source report](arm64-parity.md#selecting-a-complete-thin-archive)
+for each library, with `--verify-reference`, at least two repeats and
+retained objects. For example, to test the NIR builder and core suites
+with GPU candidates for every C member of both NIR and Mesa utility, run
+
+```sh
+python3 scripts/arm64_mesa_relink.py /results/combined \
+    --archive src/compiler/nir/libnir.a /results/nir-db.json /results/nir.jsonl /results/nir-objects \
+    --archive src/util/libmesa_util.a /results/util-db.json /results/util.jsonl /results/util-objects \
+    --support src/compiler/libcompiler.a --support src/util/blake3/libblake3.a \
+    --nir-tests /src
+```
+
+Archive paths are relative to the recorded build directory. Other paths
+are relative to the invoking directory. Use a new output directory and
+the original, trusted, unchanged build environment. The tool runs the
+recorded preprocessor commands again to check included inputs. It needs
+the build's `compile_commands.json`, GNU thin archives, GNU AArch64 cross
+tools and GNU ld maps. Avoid whitespace and parentheses in link paths.
+
+Use `--gtest DIR` for prebuilt GoogleTest objects. For other suites replace
+`--nir-tests /src` with `--tests main.o checks.o` supplying a complete
+AArch64 harness. Repeat `--archive` once per library under test and
+`--support` once per shared CPU-built Mesa thin archive. Both executables
+must exit successfully under QEMU within 120 seconds each and produce
+identical combined output. Use `--link-only` to skip execution.
+
+The tool verifies archive order, complete reports, command and source
+hashes, replay flags, reference controls, external definitions, TLS
+imports and packed object bytes. Only C members enter the rebuilt
+archives. Unsupported non-C members are listed and excluded from both.
+All C rows must identify the same gpucc driver. A daemon run identifies
+the client executable only. For older reports that **all** lack a driver
+hash, `--allow-legacy-driver` explicitly records unknown identity. Mixed
+identities still fail. Use trusted reports since matching hashes alone
+cannot establish which compiler created an object.
+
+Each link must extract at least one member from each rebuilt archive.
+The tool checks both GNU ld extraction tables, rejects unexpected loads
+and checks CPU test and support objects for copies of original members
+or definitions overlapping the tested C libraries. The numbered output
+directories follow `--archive` order. On success, `links.json` lists
+member IDs by archive and side, excluded sources, CPU harness hashes,
+selected support objects and runtime archives. `tests_passed` is null
+for link-only runs. Extraction does not establish execution of every
+function. Stable `different` objects remain byte-parity failures even
+when the logs agree.
+
+Run `python3 tests/aarch64/test_mesa_relink.py` for CPU-only fixtures.
+The integration cases use small GCC objects on both sides and skip when
+the required cross tools are missing.

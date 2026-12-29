@@ -157,6 +157,26 @@ def run_nir(opt, db, records):
         subprocess.run([opt.runner, exe], check=True, timeout=60)
 
 
+def compile_tests(opt, cwd, out, flags, src, test_dir, tests, suite):
+    flags = flags + ['-I' + str(src / 'gtest/include'), '-I' + str(src / 'gtest')]
+    common = []
+    sources = []
+    for unit in ('gtest-all', 'gtest_main'):
+        if opt.gtest:
+            common.append(opt.gtest.resolve() / (unit + '.o'))
+        else:
+            sources.append(src / 'gtest/src' / (unit + '.cc'))
+    sources.extend(test_dir / (test + '.cpp') for test in tests)
+    extra = {'util': 'mesa-queue.cpp', 'unpack': 'mesa-unpack.cpp'}
+    if suite in extra:
+        sources.append(Path(__file__).resolve().parents[1] / 'tests/aarch64' / extra[suite])
+    for source in sources:
+        obj = out / (source.stem + '.o')
+        subprocess.run([opt.cxx, *flags, '-std=c++20', '-O1', '-c', source, '-o', obj], cwd=cwd, check=True)
+        common.append(obj)
+    return common
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('suite', choices=[*SUITES, 'nir', 'nir-tests'])
@@ -201,22 +221,7 @@ def main():
                     dict.fromkeys(pairs, cwd / 'src/util/libmesa_util.a'))
         test_dir = src / 'util/tests'
         support = []
-    flags += ['-I' + str(src / 'gtest/include'), '-I' + str(src / 'gtest')]
-    common = []
-    sources = []
-    for unit in ('gtest-all', 'gtest_main'):
-        if opt.gtest:
-            common.append(opt.gtest.resolve() / (unit + '.o'))
-        else:
-            sources.append(src / 'gtest/src' / (unit + '.cc'))
-    sources.extend(test_dir / (test + '.cpp') for test in tests)
-    extra = {'util': 'mesa-queue.cpp', 'unpack': 'mesa-unpack.cpp'}
-    if opt.suite in extra:
-        sources.append(Path(__file__).resolve().parents[1] / 'tests/aarch64' / extra[opt.suite])
-    for source in sources:
-        obj = out / (source.stem + '.o')
-        subprocess.run([opt.cxx, *flags, '-std=c++20', '-O1', '-c', source, '-o', obj], cwd=cwd, check=True)
-        common.append(obj)
+    common = compile_tests(opt, cwd, out, flags, src, test_dir, tests, opt.suite)
     for kind, selected in pairs.items():
         exe = out / kind
         # Explicit objects precede the support archive. The archive must not
