@@ -131,6 +131,43 @@ def command(entry):
     return args
 
 
+def archive_database(options):
+    """Select every thin archive member by its full output path, in link order."""
+    archive = options.archive.resolve()
+    with archive.open('rb') as f:
+        if f.read(8) != b'!<thin>\n':
+            raise ValueError('expected a thin archive with paths to the original objects')
+    listing = subprocess.check_output([options.ar, 't', str(archive)], text=True)
+    # GNU ar resolves paths against the archive directory when given
+    # an absolute archive path. Do not guess from ambiguous basenames.
+    members = [Path(name) for name in listing.splitlines()]
+    if not members or any(not member.is_absolute() for member in members):
+        raise ValueError('expected absolute paths from ar t on a nonempty thin archive')
+    members = [member.resolve() for member in members]
+    if len(set(members)) != len(members):
+        raise ValueError('duplicate archive member path')
+    by_output = dict.fromkeys(members)
+    for entry in json.loads(options.database.read_text()):
+        args = command(entry)
+        if '-o' not in args or '-c' not in args:
+            continue
+        index = args.index('-o') + 1
+        if index >= len(args):
+            raise ValueError('missing output after -o')
+        path = (Path(entry['directory']) / args[index]).resolve()
+        if path in by_output:
+            if by_output[path] is not None:
+                raise ValueError(f'multiple commands for {path}')
+            by_output[path] = entry
+    missing = [str(path) for path, entry in by_output.items() if entry is None]
+    if missing:
+        raise ValueError(f'{len(missing)} archive members lack compile commands, first {missing[0]}')
+    with options.output.open('x') as out:
+        json.dump(list(by_output.values()), out, indent=2)
+        out.write('\n')
+    print(f'{len(members)} archive members selected')
+
+
 def input_args(args):
     # Preserve the build's preprocessor, target, optimization macros and include
     # order. Don't let the original dependency or object paths receive writes.
@@ -539,6 +576,12 @@ def check(options):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(required=True)
+    select = sub.add_parser('archive-db', help='select all commands for a thin archive in link order')
+    select.add_argument('database', type=Path)
+    select.add_argument('archive', type=Path)
+    select.add_argument('output', type=Path, help='new compilation database')
+    select.add_argument('--ar', default='ar', help='GNU ar executable')
+    select.set_defaults(func=archive_database)
     cap = sub.add_parser('capture', help='preprocess a trusted compilation database beside its built objects')
     cap.add_argument('database', type=Path)
     cap.add_argument('root', type=Path)

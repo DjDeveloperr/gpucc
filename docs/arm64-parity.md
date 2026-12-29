@@ -35,6 +35,29 @@ own repeatability before attributing discrepancies to gpucc. For a separate
 reproducibility control, GCC LTO builds can use a fixed, unique per-object
 `-frandom-seed` for both runs. Keep the unmodified baseline for comparison.
 
+## Selecting a complete thin archive
+
+Run `archive-db` inside the original build environment to select a library
+by its actual members. For example, from the Mesa build directory, run
+
+```sh
+python3 /gpucc/scripts/arm64_parity.py archive-db compile_commands.json \
+    src/util/libmesa_util.a /tmp/utility-commands.json
+python3 /gpucc/scripts/arm64_parity.py capture /tmp/utility-commands.json \
+    /tmp/utility-inputs --verify-reference
+python3 /gpucc/scripts/arm64_parity.py check /tmp/utility-inputs /tmp/utility.jsonl \
+    --source-db /tmp/utility-commands.json --gpucc /gpucc/build/gpucc \
+    --match-elf --repeat 3 --objects /tmp/utility-objects
+```
+
+This uses GNU `ar t` on an absolute archive path and matches full object
+paths to explicit `-c` and `-o` commands. The new database follows archive
+order and retains other languages, including unsupported C++ inputs.
+Selection fails on duplicate paths, missing or ambiguous commands, empty
+archives and ordinary archives that store member contents. The check
+compares individual objects. Archive metadata and the final link require
+separate verification.
+
 ## Interpreting compiler options
 
 The GPU invocation preserves the order of the recorded options it replays.

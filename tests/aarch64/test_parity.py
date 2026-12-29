@@ -12,6 +12,45 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'scripts'))
 import arm64_parity as parity
 
 
+class ArchiveDatabaseTest(TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        d = Path(tmp.name)
+        self.opt = SimpleNamespace(ar='ar', archive=d/'utils.a', database=d/'db.json',
+                                   output=d/'selected.json')
+        self.opt.archive.write_bytes(b'!<thin>\n')
+        self.rows = [dict(directory=str(d), file=name, arguments=['cc', '-c', name, '-o', obj])
+                     for name, obj in [('one.c', 'a/item.o'), ('two.cpp', 'b/item.o'), ('other.c', 'other.o')]]
+        self.members = [str(d/'b/item.o'), str(d/'a/item.o')]
+
+    def select(self):
+        self.opt.database.write_text(json.dumps(self.rows))
+        with mock.patch.object(subprocess, 'check_output', return_value='\n'.join(self.members)):
+            parity.archive_database(self.opt)
+
+    def test_order_and_languages(self):
+        self.select()
+        self.assertEqual(json.loads(self.opt.output.read_text()), [self.rows[1], self.rows[0]])
+        with self.assertRaises(FileExistsError):
+            self.select()
+
+    def test_incomplete_or_ambiguous(self):
+        for listing in [[], ['item.o'], [*self.members, self.members[0]], ['/unknown.o']]:
+            with self.subTest(listing=listing), mock.patch.object(self, 'members', listing):
+                with self.assertRaises(ValueError):
+                    self.select()
+                self.assertFalse(self.opt.output.exists())
+        self.rows.append(self.rows[0])
+        with self.assertRaisesRegex(ValueError, 'multiple commands'):
+            self.select()
+
+    def test_regular_archive(self):
+        self.opt.archive.write_bytes(b'!<arch>\n')
+        with self.assertRaisesRegex(ValueError, 'thin archive'):
+            self.select()
+
+
 class ParityTest(TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
