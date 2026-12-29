@@ -75,6 +75,7 @@ enum IrOpcode : uint8_t {
     IR_A64_COPY_PARAM, IR_A64_FP_UNARY, IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR,
     IR_A64_GUARD_SAVE, IR_A64_GUARD_CHECK,
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
+    IR_A64_PMULL, IR_A64_EOR_Q, IR_A64_LDR_Q, IR_A64_STR_Q,
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
     IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
 };
@@ -156,6 +157,12 @@ struct X64IrRec {
     }
     __device__ void a64_fp_unary(bool sqrt, bool single) {
         emit_ir(IR_A64_FP_UNARY, sqrt, single);
+    }
+    __device__ void a64_vector_mem(bool store, unsigned q) {
+        emit_ir(store ? IR_A64_STR_Q : IR_A64_LDR_Q, q, R10);
+    }
+    __device__ void a64_vector_op(bool multiply) {
+        emit_ir(multiply ? IR_A64_PMULL : IR_A64_EOR_Q);
     }
     __device__ void a64_system(uint32_t word, unsigned site = 0) {
         emit_ir(IR_A64_SYSTEM, 0, 0, word, site);
@@ -420,7 +427,7 @@ __device__ inline void opt_regalloc_warp(
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
         if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_A64_SYSTEM ||
-            op == IR_A64_LDAR || op == IR_A64_STLR || op == IR_RAW_BYTES) my_asm = 1u;
+            op == IR_A64_LDAR || op == IR_A64_STLR || (op >= IR_A64_PMULL && op <= IR_A64_STR_Q) || op == IR_RAW_BYTES) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
             if (sid < nsyms) {

@@ -1720,7 +1720,7 @@ struct HostVfsBuilder {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         }
 
-        bool is_kernel = (compile_flags & CF_KERNEL_MODEL) != 0;
+        bool is_kernel = (compile_flags & CF_KERNEL_MODEL) && !(compile_flags & CF_AARCH64);
         for (auto& d : cli_defines) {
             if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
         }
@@ -1731,7 +1731,9 @@ struct HostVfsBuilder {
         pd += "#define __STDC__ 1\n";
         if (!(compile_flags & CF_AARCH64))
             pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
-        pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
+        if (compile_flags & CF_STRICT_ANSI) pd += "#define __STRICT_ANSI__ 1\n";
+        if (compile_flags & CF_C17) pd += "#define __STDC_VERSION__ 201710L\n";
+        else pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
         pd +=
             "#define __GPUCC__ 1\n";
         if (compile_flags & CF_AARCH64) {

@@ -111,6 +111,7 @@ def target_flags(args):
     exact = {'-pthread', '-O0', '-O1', '-O2', '-O3', '-Os', '-mcmodel=tiny', '-mcmodel=small',
              '-fno-math-errno', '-fmath-errno', '-fno-trapping-math', '-ftrapping-math',
              '-fexperimental-late-parse-attributes', '-fstrict-flex-arrays=3',
+             '-march=armv8-a+crypto', '-march=armv8-a',
              '-Wa,-march=armv8.5-a', '-Wa,-march=armv8-a', '-fintegrated-as', '-mstrict-align', '-mno-strict-align', '-fms-anonymous-structs',
              '-ffixed-x18', '-mlittle-endian', '-fno-common', '-fno-omit-frame-pointer',
              '-fno-optimize-sibling-calls', '-fasynchronous-unwind-tables', '-funwind-tables',

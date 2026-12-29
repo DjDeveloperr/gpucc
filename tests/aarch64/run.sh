@@ -232,14 +232,20 @@ cat >"$tmp/fill.c" <<'SRC'
 void *fill(void *dst, int value, unsigned long n) {
     return __builtin_memset(dst, value, n);
 }
+void *copy(void *dst, const void *src, unsigned long n) {
+    return __builtin_memcpy(dst, src, n);
+}
 SRC
 cat >"$tmp/fill-check.c" <<'SRC'
 extern void *fill(void *, int, unsigned long);
+extern void *copy(void *, const void *, unsigned long);
 int main(void) {
-    unsigned char buf[514] = {0};
+    unsigned char buf[514] = {0}, dst[515] = {0};
     for (int n = 0; n <= 512; ++n) {
         if (fill(buf + 1, 0x1ff, n) != buf + 1 || buf[0] || buf[n+1]) return 1;
         for (int j = 1; j <= n; ++j) if (buf[j] != 255) return 2;
+        if (copy(dst + 2, buf + 1, n) != dst + 2 || dst[1] || dst[n+2]) return 3;
+        for (int j = 2; j < n + 2; ++j) if (dst[j] != 255) return 4;
     }
 }
 SRC
@@ -461,4 +467,62 @@ for mode in kernel user; do
     done
     test -s "$tmp/ref.bin"
     cmp "$tmp/ref.bin" "$tmp/gpu.bin"
+done
+# ARMv8 PMULL, unaligned vector loads, register and stack arguments.
+"${target[@]}" -O2 -march=armv8-a+crypto -c tests/aarch64/neon.c -o "$tmp/neon.o"
+aarch64-linux-gnu-objdump -dr "$tmp/neon.o" >"$tmp/neon.asm"
+grep -E '[[:space:]]pmull[[:space:]]' "$tmp/neon.asm"
+if grep -E 'R_AARCH64_CALL26.*memcpy' "$tmp/neon.asm"; then exit 1; fi
+aarch64-linux-gnu-gcc -O2 -static -march=armv8-a+crypto tests/aarch64/neon-check.c "$tmp/neon.o" -o "$tmp/neon"
+qemu-aarch64-static -cpu max "$tmp/neon"
+if "${target[@]}" -march=armv8-a+crypto -march=armv8-a -c tests/aarch64/neon.c -o "$tmp/off.o"; then exit 1; fi
+test ! -e "$tmp/off.o"
+# Active directives must stop emission, including errors in forced headers.
+cat >"$tmp/conditional.c" <<'SRC'
+#if BAD
+#error invalid configuration
+#include "absent.h"
+#endif
+int good(void) { return 1; }
+SRC
+"${target[@]}" -c "$tmp/conditional.c" -o "$tmp/good.o"
+if "${target[@]}" -DBAD -c "$tmp/conditional.c" -o "$tmp/bad-pp.o" 2>"$tmp/error"; then exit 1; fi
+grep 'active #error.*invalid configuration' "$tmp/error"
+test ! -e "$tmp/bad-pp.o"
+echo '#include "missing-header.h"' >"$tmp/missing.c"
+if "${target[@]}" -c "$tmp/missing.c" -o "$tmp/missing.o" 2>"$tmp/error"; then exit 1; fi
+grep 'unresolved include.*missing-header.h' "$tmp/error"
+test ! -e "$tmp/missing.o"
+echo '#error bad forced header' >"$tmp/forced-error.h"
+if "${target[@]}" -include "$tmp/forced-error.h" -c "$tmp/conditional.c" -o "$tmp/forced.o" 2>"$tmp/error"; then exit 1; fi
+grep 'active #error.*bad forced header' "$tmp/error"
+test ! -e "$tmp/forced.o"
+cat >"$tmp/standard.c" <<'SRC'
+#if __STDC_VERSION__ != EXPECTED
+#error wrong C standard
+#endif
+#if defined(__STRICT_ANSI__) != STRICT
+#error wrong dialect
+#endif
+int version(void) { return __STDC_VERSION__; }
+SRC
+for std in c11 gnu11 c17 gnu17; do
+    strict=0
+    version=201112L
+    if [[ $std == c* ]]; then strict=1; fi
+    if [[ $std == *17 ]]; then version=201710L; fi
+    "${target[@]}" -std=c17 -std="$std" -DEXPECTED="$version" -DSTRICT="$strict" \
+        -c "$tmp/standard.c" -o "$tmp/standard.o"
+done
+"${target[@]}" -O2 -mgeneral-regs-only -c tests/aarch64/prefetch.c -o "$tmp/prefetch.o"
+aarch64-linux-gnu-objdump -d "$tmp/prefetch.o" >"$tmp/prefetch.asm"
+for hint in pldl1keep pstl1keep pldl1strm pstl3keep pldl2keep; do
+    grep -E "prfm[[:space:]]+$hint," "$tmp/prefetch.asm"
+done
+aarch64-linux-gnu-gcc -static "$tmp/prefetch.o" -o "$tmp/prefetch"
+qemu-aarch64-static "$tmp/prefetch"
+for args in 'p, 2' 'p, 0, 4'; do
+    echo "void bad(char *p) { __builtin_prefetch($args); }" >"$tmp/hint.c"
+    if "${target[@]}" -c "$tmp/hint.c" -o "$tmp/hint.o"; then exit 1; fi
+    test ! -e "$tmp/hint.o"
 done

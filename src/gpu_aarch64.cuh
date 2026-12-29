@@ -242,6 +242,21 @@ struct A64Emitter {
         case IR_A64_FP_UNARY:
             emit((x ? 0x1e21c000 : 0x1e20c000) | (y ? 0 : 0x400000)); // fsqrt/fabs s0 or d0
             break;
+        case IR_A64_LDR_Q: case IR_A64_STR_Q:
+            emit((k == IR_A64_LDR_Q ? 0x3dc00140 : 0x3d800140) | x); // qN,[x10]
+            break;
+        case IR_A64_PMULL:
+            emit(0x9e670110); // fmov d16,x8
+            emit(0x9e670171); // fmov d17,x11
+            emit(0x0ef1e210); // pmull v16.1q,v16.1d,v17.1d
+            emit(0x3d800150); // str q16,[x10]
+            break;
+        case IR_A64_EOR_Q:
+            emit(0x3dc00070); // ldr q16,[x3]
+            emit(0x3dc00111); // ldr q17,[x8]
+            emit(0x6e311e10); // eor v16.16b,v16.16b,v17.16b
+            emit(0x3d800150); // str q16,[x10]
+            break;
         case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;
         case IR_A64_LDAR: case IR_A64_STLR: {
             // Acquire into x8 from [x8], or release x8 to [x3].
@@ -563,7 +578,8 @@ static __global__ void k_arch_d_lower_a64(
     }
     a.entry(env.compile_flags, nonleaf);
     for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
-        if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP_UNARY)) {
+        if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP_UNARY ||
+            (ops[i].op>=IR_A64_PMULL && ops[i].op<=IR_A64_STR_Q))) {
             a.error=-105;
             break;
         }

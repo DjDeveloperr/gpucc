@@ -266,6 +266,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             if (i + 1 < argc && std::string(argv[i+1]) == "-max-store-memset=4294967294") ++i;
             else unsupported_arm = a;
         }
+        else if (a == "-march=armv8-a+crypto") opt.compile_flags |= CF_A64_CRYPTO;
+        else if (a == "-march=armv8-a") opt.compile_flags &= ~CF_A64_CRYPTO;
         else if (a == "-Wa,-march=armv8.5-a") opt.compile_flags |= CF_A64_AS_V85;
         else if (a == "-Wa,-march=armv8-a") opt.compile_flags &= ~CF_A64_AS_V85;
         else if (a.rfind("-Wa,", 0) == 0 || a == "-Xassembler") unsupported_arm = a;
@@ -347,7 +349,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             unsupported_arm = a;
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
-        else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") { opt.is_c11 = true; }
+        else if (a == "-std=gnu11" || a == "-std=c11" || a == "-std=gnu17" || a == "-std=c17") {
+            opt.is_c11 = true;
+            opt.compile_flags &= ~(CF_C17 | CF_STRICT_ANSI);
+            if (a == "-std=c17" || a == "-std=gnu17") opt.compile_flags |= CF_C17;
+            if (a == "-std=c11" || a == "-std=c17") opt.compile_flags |= CF_STRICT_ANSI;
+        }
         else if ((a == "-l" || a == "-L") && i + 1 < argc) { opt.link_flags.push_back(a + argv[++i]); }
         else if (a.rfind("-l", 0) == 0 || a.rfind("-L", 0) == 0 || a.rfind("-Wl,", 0) == 0 ||
                  a == "-pthread" || a == "-static" || a == "-shared" || a == "-rdynamic") {
@@ -413,6 +420,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
+        if ((opt.compile_flags & CF_A64_CRYPTO) && !(opt.compile_flags & CF_NO_SSE)) {
+            for (const char* feature : {"__ARM_NEON=1", "__ARM_NEON_FP=0xE", "__ARM_FEATURE_CRYPTO=1",
+                                        "__ARM_FEATURE_AES=1", "__ARM_FEATURE_SHA2=1"})
+                opt.defines.emplace_back(feature);
+            // Use gpucc's intrinsic definitions ahead of foreign compiler
+            // resource headers, preserving explicit -I overrides and -nostdinc.
+            bool resource = !opt.nostdinc;
+            for (const auto& dir : opt.system_dirs)
+                if (access((dir + "/arm_neon.h").c_str(), R_OK) == 0) resource = true;
+            if (resource) opt.system_dirs.insert(opt.system_dirs.begin(), opt.builtin_inc + "/aarch64");
+        }
         if (freestanding || no_builtin) opt.compile_flags |= CF_NO_BUILTIN;
         if (no_trapping_math) opt.defines.emplace_back("__NO_TRAPPING_MATH__=1");
         if (opt.compile_flags & CF_NO_MATH_ERRNO) opt.defines.emplace_back("__NO_MATH_ERRNO__=1");
@@ -432,7 +450,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
+        opt.compile_flags &= ~(CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO);
     }
     opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());
@@ -1031,7 +1049,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 
         CompileProfile wp{};
         std::vector<uint32_t> dependencies;
-        gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.deps ? &dependencies : nullptr);
+        vfs.strict_pp = (opt.compile_flags & CF_AARCH64) != 0;
+        bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.deps ? &dependencies : nullptr);
         auto tw_s2 = std::chrono::high_resolution_clock::now();
 
         CompiledObjResult obj_out;
@@ -1053,7 +1072,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             }
         }
 
-        switch (opt.arch) {
+        if (!frontend_ok) obj_out.failed = true;
+        else switch (opt.arch) {
             case ARCH_A_TU_THREAD:   gpu_run_backend_arch_a(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, d_tus, w_count, wp, obj_out); break;

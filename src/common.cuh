@@ -74,6 +74,9 @@ enum CompileFlags : uint64_t {
     CF_STACK_GLOBAL  = 1ull << 32,
     CF_A64_UNWIND    = 1ull << 33,
     CF_A64_AS_V85    = 1ull << 34, // assembler features only, not the C target
+    CF_A64_CRYPTO    = 1ull << 35, // ARMv8 AES/PMULL and SHA extensions
+    CF_C17           = 1ull << 36,
+    CF_STRICT_ANSI   = 1ull << 37,
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
@@ -395,6 +398,7 @@ struct VfsLookupSlot {
 struct GpuVfs {
     char*          d_data;          // all unique file contents concatenated
     uint32_t       data_size;
+    bool           strict_pp;
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     char*          d_paths;         // all file paths
     uint32_t       paths_size;

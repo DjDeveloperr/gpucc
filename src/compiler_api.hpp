@@ -154,7 +154,7 @@ void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
 // frontend.cu
-void gpu_run_frontend(
+bool gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,

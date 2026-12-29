@@ -480,11 +480,23 @@ __device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
     return false;
 }
 
+// The built-in NEON header uses two reserved fields to describe one
+// 128-bit vector. Other 16-byte structs follow the normal composite ABI.
+__device__ inline bool a64_vector(const TuEnv& env, const TypeRec& t) {
+    if (!(env.compile_flags & CF_A64_CRYPTO) || t.kind != TY_STRUCT ||
+        t.size != 16 || t.members_count != 2 || t.members_start + 1 >= env.max_fields) return false;
+    const FieldRec* f = env.fields + t.members_start;
+    return f[0].type_id == TID_U64 && f[1].type_id == TID_U64 &&
+           f[0].name_hash == fnv1a_hash("__gpucc_neon_lo", 15) &&
+           f[1].name_hash == fnv1a_hash("__gpucc_neon_hi", 15);
+}
+
 // For small integer composites AAPCS64 assigns one or two consecutive
 // general registers. Keep rejecting FP classes and over-aligned parameters.
 __device__ inline bool a64_abi_type(const TuEnv& env, uint32_t tid) {
     const TypeRec& t = env.types[tid];
     if (!ty_is_agg(t)) return t.kind != TY_F80 && t.size <= 8;
+    if (a64_vector(env,t)) return !(env.compile_flags & CF_NO_SSE);
     if (t.size > 16) return a64_indirect_struct(env,t);
     if (t.kind == TY_I128 || t.kind == TY_U128 || !t.size || t.align > 8) return false;
     SysvClass c = classify_sysv_agg(env, tid);

@@ -58,7 +58,8 @@ enum DirKind : uint8_t {
     DIR_PRAGMA_ONCE  = 13,
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
-    DIR_PRAGMA_PACK  = 16
+    DIR_PRAGMA_PACK  = 16,
+    DIR_ERROR        = 17
 };
 
 enum GapFlags : uint8_t {
@@ -6150,6 +6151,8 @@ __global__ void k_vfs_predecode_dirs(
         d.kind = DIR_ELSE;
     } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "endif")) {
         d.kind = DIR_ENDIF;
+    } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "error")) {
+        d.kind = DIR_ERROR;
     } else if ((kw_l == 7 && dev_streq_cstr(data + kw_s, 7, "include")) ||
                (kw_l == 12 && dev_streq_cstr(data + kw_s, 12, "include_next"))) {
         bool is_next = (kw_l == 12);
@@ -7455,6 +7458,11 @@ __device__ __noinline__ void run_pp_skeleton_one(
         fr.line = end_line_no;
         if (d_p1_prof) n_dirs_vis++;
 
+        if (dk == DIR_ERROR) {
+            rec_ok = false;
+            if (!st.err_code) st.err_code = cur_did + 1;
+            continue;
+        }
         // O(1) fast path: #define installs pre-parsed shared VfsMacroDef in 1 global load!
         if (dk == DIR_DEFINE) {
             uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
@@ -7514,6 +7522,10 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     if (e > 1) target = vfs_resolve_include(vfs, fr.file_id, inc_s + 1, e - 1, quoted, dk == DIR_INCLUDE_NEXT);
                 }
                 scr.restore(sm);
+            }
+            if (target < 0) {
+                rec_ok = false;
+                if (!st.err_code) st.err_code = cur_did + 1;
             }
             if (target >= 0) {
                 if (rec_ok && inc_sp - 1 == rec_sp) {
@@ -8360,7 +8372,7 @@ __global__ void k_pp_clone_template(
     if (threadIdx.x == 0) {
         dst.num_macros = src.num_macros;
         dst.epoch      = src.epoch;
-        dst.err_code   = 0;
+        dst.err_code   = src.err_code;
     }
 }
 
@@ -9372,6 +9384,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     fr.line = end_line_no;
                     if (d_p1_prof) n_dirs_vis++;
 
+                    if (dk == DIR_ERROR) {
+                        rec_ok = false;
+                        if (!lst.err_code) lst.err_code = cur_did + 1;
+                        continue;
+                    }
                     if (dk == DIR_DEFINE) {
                         if (rec_fid < 0 && cont_pbal == 0 && dir.macro_def_id != UINT32_MAX &&
                             cur_did + 3u < fr.dir_end) {
@@ -9420,6 +9437,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 abort_fb = true; fb_reason = 1u; fb_dir = cur_did; fb_st = 0u;
                                 break;
                             }
+                        }
+                        if (target < 0) {
+                            rec_ok = false;
+                            if (!lst.err_code) lst.err_code = cur_did + 1;
                         }
                         if (target >= 0) {
                             bool rec_here = (rec_ok && inc_sp - 1 == rec_sp);
@@ -12112,7 +12133,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 // ============================================================
 // Main Entry Point: run_gpu_preprocessor
 // ============================================================
-inline void run_gpu_preprocessor(
+inline bool run_gpu_preprocessor(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
@@ -12274,6 +12295,45 @@ inline void run_gpu_preprocessor(
             (const uint8_t*)C.file_pure_guard.ptr,
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
             d_p1_prof, p1h, once_words, iffb, d_fb_tus, included);
+    }
+    if (vfs.strict_pp) {
+        // Inspect final states only, after any fast-path retries. A positive
+        // code is a one-based directive index, including forced headers.
+        CUDA_CHECK(cudaMemcpy(h_states.data(), d_states, num_tus * sizeof(PpTuState), cudaMemcpyDeviceToHost));
+        for (uint32_t tu = 0; tu < num_tus; ++tu) {
+            int code = h_states[tu].err_code;
+            if (!code) continue;
+            if (code > 0 && (uint32_t)code <= C.total_dirs) {
+                VfsDirEntry dir{};
+                CUDA_CHECK(cudaMemcpy(&dir, (const VfsDirEntry*)C.dirs.ptr + code - 1, sizeof(dir), cudaMemcpyDeviceToHost));
+                char msg[192] = {};
+                uint32_t n = dir.global_end - dir.global_hash;
+                if (n >= sizeof(msg)) n = sizeof(msg) - 1;
+                CUDA_CHECK(cudaMemcpy(msg, vfs.d_data + dir.global_hash, n, cudaMemcpyDeviceToHost));
+                while (n && (msg[n-1] == '\n' || msg[n-1] == '\r')) msg[--n] = 0;
+                // Ownership indices are temporary in pass 0. Recover the
+                // source file only on the diagnostic path.
+                std::vector<VfsFileEntry> files(vfs.num_files);
+                CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, files.size() * sizeof(VfsFileEntry), cudaMemcpyDeviceToHost));
+                fprintf(stderr, "gpucc: TU %u: ", tu);
+                for (uint32_t fid = 0; fid < files.size(); ++fid) {
+                    const auto& file = files[fid];
+                    if (dir.global_hash - file.data_off >= file.data_len) continue;
+                    std::vector<char> name(file.path_len + 1);
+                    uint32_t base;
+                    CUDA_CHECK(cudaMemcpy(name.data(), vfs.d_paths + file.path_off, file.path_len, cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(&base, (const uint32_t*)C.fbase_nl.ptr + fid, sizeof(base), cudaMemcpyDeviceToHost));
+                    fprintf(stderr, "%s:%u: ", name.data(), dir.global_nl - base + 1);
+                    break;
+                }
+                fprintf(stderr, "%s: %s\n", dir.kind == DIR_ERROR ? "active #error" : "unresolved include", msg);
+            } else fprintf(stderr, "gpucc: TU %u: preprocessor error %d\n", tu, code);
+            if (tr) {
+                if (d_p1_prof) cudaFree(d_p1_prof);
+                cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
+            }
+            return false;
+        }
     }
     if (dependencies) {
         dependencies->resize((size_t)num_tus * once_words);
@@ -12594,6 +12654,7 @@ inline void run_gpu_preprocessor(
         cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
     }
     out_ms = ms;
+    return true;
 }
 
 // Fast Tier-2 PCH macro-state refresh (when .c files changed while PCH headers are unchanged):

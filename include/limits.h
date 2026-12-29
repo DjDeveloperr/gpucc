@@ -1,5 +1,7 @@
 #ifndef _GPUCC_LIMITS_H
 #define _GPUCC_LIMITS_H
+// glibc uses this guard to detect the compiler-provided ISO limits.
+#define _GCC_LIMITS_H_ 1
 
 #define CHAR_BIT    8
 #define MB_LEN_MAX  16

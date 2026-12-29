@@ -105,6 +105,11 @@ class ParityTest(TestCase):
         self.assertEqual(parity.target_flags(args), args[1:6])
         self.assertEqual(parity.unreplayed_flags(args), args[-2:])
 
+    def test_arm_crypto_target(self):
+        args = ['clang', '-march=armv8-a+crypto', '-march=armv8-a', '-march=armv9-a+sve']
+        self.assertEqual(parity.target_flags(args), args[1:3])
+        self.assertEqual(parity.unreplayed_flags(args), args[3:])
+
     def test_assembler_options(self):
         args = ['clang', '-Wa,-march=armv8.5-a', '-Wa,-march=armv8-a',
                 '-Wa,-unknown', '-Xassembler', 'future']
