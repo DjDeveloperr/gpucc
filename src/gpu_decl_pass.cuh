@@ -233,6 +233,14 @@ static __device__ __noinline__ uint32_t decode_literal(TokCursor& cur, unsigned 
     return used;
 }
 
+// A function definition without a storage class has the linkage of
+// the prior visible declaration, including an internal prototype.
+__device__ __forceinline__ bool prior_internal_function(const TuEnv& env, int32_t sid) {
+    return (env.compile_flags & CF_AARCH64) && sid>=0 && (unsigned)sid<env.max_syms &&
+           env.syms[sid].kind==SYM_FUNC && env.syms[sid].linkage==LINK_STATIC &&
+           !env.syms[sid].is_defined;
+}
+
 // Parsed storage class & specifiers flags
 enum SpecFlags : uint16_t {
     SF_NONE     = 0,
@@ -5117,12 +5125,13 @@ __device__ inline void run_tu_decl_pass_dev(
                     }
                 } else if (first_decl && env.types[decl_tid].kind == TY_FUNC && cur.kind() == TK_LBRACE) {
                     // FUNCTION DEFINITION!! (GNU `extern inline` has local inline-only linkage like `static inline`!)
+                    int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
+                    if (prior_internal_function(env,sid)) dflags |= SF_STATIC;
                     bool is_gnu_ext_inl = ((dflags & SF_EXTERN) != 0) && ((dflags & SF_INLINE) != 0);
                     uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                     uint16_t fsec = (dattr.sec_len > 0)
                         ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false, dalign ? dalign : 16)
                         : SEC_TEXT;
-                    int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
                     if (sid < 0) {
                         SymRec sr{};
                         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
@@ -7210,6 +7219,7 @@ __device__ inline void warp_flush_func_batch_inline(
                         }
                         if (io_chunk_rem > 0u) {
                             uint32_t didx = io_chunk_base++; io_chunk_rem--;
+                            if (prior_internal_function(env,s)) qf |= SF_STATIC;
                             bool is_gnu_ext_inl = ((qf & SF_EXTERN) != 0) && ((qf & SF_INLINE) != 0);
                             uint8_t link = ((qf & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                             if (s < 0) {
@@ -7265,6 +7275,7 @@ __device__ inline void warp_flush_func_batch_inline(
     }
     bool need_def  = active && ((end_kind == 1 && sid < 0) || (end_kind == 2 && body_e > end_tok));
     bool need_nsym = need_def && (sid < 0);
+    if (active && end_kind==2 && prior_internal_function(env,sid)) qflags |= SF_STATIC;
     bool is_gnu_ext_inl = ((qflags & SF_EXTERN) != 0) && ((qflags & SF_INLINE) != 0);
     bool is_si = (((qflags & SF_STATIC) || is_gnu_ext_inl) && (qflags & SF_INLINE) && !(qflags & SF_USED));
     bool is_sc = (((qflags & SF_STATIC) || is_gnu_ext_inl) && !(qflags & SF_USED));
@@ -10518,12 +10529,13 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 tu_hot_update_sym(env, nh, nl, ex, SYM_TYPEDEF, decl_tid);
                             }
                         } else if (first_decl && env.types[decl_tid].kind == TY_FUNC && cur.kind() == TK_LBRACE) {
+                            int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
+                            if (prior_internal_function(env,sid)) dflags |= SF_STATIC;
                             bool is_gnu_ext_inl = ((dflags & SF_EXTERN) != 0) && ((dflags & SF_INLINE) != 0);
                             uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                             uint16_t fsec = (dattr.sec_len > 0)
                                 ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false, dalign ? dalign : 16)
                                 : SEC_TEXT;
-                            int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
                             if (sid < 0) {
                                 SymRec sr{};
                                 sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
