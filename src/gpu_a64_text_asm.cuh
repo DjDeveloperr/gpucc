@@ -312,7 +312,7 @@ struct Plan {
     Macro macros[max_macros];
     struct Alias { char name[64]; Reg reg; } aliases[64];
     Expansion frames[max_depth];
-    bool crc, mops, memtag;
+    bool crc, mops, memtag, crypto;
     // This plan has one instruction stream. When it is pushed into a
     // named section, the default .text remains an empty ELF section.
     char rela_name[133];
@@ -820,7 +820,17 @@ struct Parser : Cursor {
         return dest.id!=src.id && dest.id!=count.id && src.id!=count.id &&
                a.emit(bits|(src.id<<16)|(count.id<<5)|dest.id);
     }
+    __device__ __noinline__ bool vector_instruction(Token op);
     __device__ bool instruction(Token op) {
+        spaces();
+        if (op.is("ld1") || op.is("st1") || op.is("umov")) return vector_instruction(op);
+        if (end-p>=2 && (*p=='v' || *p=='d') && is_digit_ch(p[1])) {
+            const char* suffix=p+2;
+            while (suffix<end && is_digit_ch(*suffix)) ++suffix;
+            if ((*p=='v' && suffix<end && *suffix=='.') ||
+                (*p=='d' && (suffix==end || !is_ident_cont_ch(*suffix))))
+                return vector_instruction(op);
+        }
         Reg d,n,m;
         unsigned imm;
         if (a.mops && op.n>=4) {
@@ -1185,7 +1195,9 @@ struct Parser : Cursor {
             return !take(',') || (take('%') && word("progbits"));
         }
         if (op.is(".arch_extension")) {
-            if (word("mops")) a.mops=true;
+            if (word("crypto") || word("aes")) a.crypto=true;
+            else if (word("nocrypto") || word("noaes")) a.crypto=false;
+            else if (word("mops")) a.mops=true;
             else if (word("nomops")) a.mops=false;
             else if (word("memtag")) a.memtag=true;
             else if (word("nomemtag")) a.memtag=false;
@@ -1199,11 +1211,12 @@ struct Parser : Cursor {
                 if ((!v85 && !word("armv8")) || !take('-') || !word("a")) return false;
             } else if (!word("generic")) return false;
             a.crc=v85;
-            a.mops=a.memtag=false;
+            a.mops=a.memtag=a.crypto=false;
             while (take('+')) {
                 if (word("crc")) a.crc=true;
                 else if (word("memtag")) a.memtag=true;
-                else if (!word("crypto")) return false;
+                else if (word("crypto") || word("aes")) a.crypto=true;
+                else return false;
             }
             return true;
         }
@@ -1652,3 +1665,5 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     return length;
 }
 } // namespace a64_text_asm
+
+#include "gpu_a64_vector_asm.cuh"

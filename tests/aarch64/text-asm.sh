@@ -402,6 +402,58 @@ walk:
     path compare, x3
     ret
 SRC
+cat >vectors.S <<'SRC'
+.arch armv8-a+crypto
+ld1 {v3.16b}, [x2]
+ld1 {v2.4s}, [x0],#16
+ld1 {v5.4s,v6.4s}, [x1]
+ld1 {v5.4s-v7.4s}, [x1], x4
+ld1 {v31.8b,v0.8b}, [x1]
+st1 {v0.16b-v3.16b}, [x0]
+st1 {v7.2s}, [x2]
+mov v3.16b,v1.16b
+mov v7.8b,v8.8b
+dup v1.4s,w0
+dup v3.2d,x4
+movi v1.16b,#0
+movi v12.16b,#0xff
+movi v12.2s,#1
+movi v12.4s,#0xff
+movi v12.8h,#0xff
+umov w0,v1.s[0]
+umov x0,v4.d[1]
+mov v4.d[0],x8
+mov v4.d[1],x9
+ins v4.s[2],w9
+uzp1 v16.4s,v16.4s,v16.4s
+uzp2 v1.16b,v2.16b,v3.16b
+zip1 v1.16b,v2.16b,v3.16b
+zip2 v1.16b,v2.16b,v3.16b
+add v0.4s,v0.4s,v1.4s
+add d7, d7, d16
+sub v0.4s,v0.4s,v1.4s
+eor v3.16b,v3.16b,v0.16b
+rev32 v3.8h,v3.8h
+rev64 v3.4s,v3.4s
+shl v1.4s,v17.4s,#12
+sri v1.4s,v17.4s,#20
+ushr v1.4s,v17.4s,#20
+sli v1.4s,v17.4s,#20
+ext v1.16b,v1.16b,v1.16b,#4
+aese v0.16b,v2.16b
+aesd v0.16b,v2.16b
+aesmc v0.16b,v2.16b
+aesimc v0.16b,v2.16b
+ld1 {v2.1d}, [sp]
+st1 {v30.4s-v1.4s}, [x6], #64
+mov v8.h[7], w2
+umov w9, v4.b[15]
+shl v23.2d, v1.2d, #63
+sri v31.8b, v2.8b, #8
+and v4.16b, v2.16b, v1.16b
+orr v1.8b, v3.8b, v4.8b
+bif v7.16b, v4.16b, v2.16b
+SRC
 cat >memtag.S <<'SRC'
 .arch armv8.5-a+memtag
 .global tagged
@@ -546,7 +598,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -690,6 +742,17 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
+for stmt in 'ld1 {v0.16b,v2.16b}, [x1]' 'ld1 {v1.4s-v5.4s}, [x0]' 'ld1 {v0.4s-v3.4s}, [x0], #16' \
+            'ld1 {v1.4s,v2.16b}, [x0]' 'st1 {v1.8h}, [xzr]' 'st1 {v2.4s}, [x0], w1' \
+            'add v32.4s,v0.4s,v0.4s' 'add v0.1d,v0.1d,v0.1d' 'mov v0.d[2], x0' \
+            'mov v1.s[1], x2' 'umov x0,v1.s[1]' 'umov w1,v2.b[16]' 'dup v0.2d,w0' \
+            'movi v1.4s,#256' 'add v1.8h,v2.8h,v3.4s' 'sri v1.4s,v2.4s,#0' \
+            'shl v1.2d,v1.2d,#64' 'ext v1.8b,v2.8b,v3.8b,#8' 'rev32 v1.4s,v2.4s' \
+            'aese v0.16b,v1.16b' '.arch armv8-a+crypto; aesmc v1.8b,v2.8b' \
+            '.arch armv8-a+crypto; .arch armv8-a; aesd v1.16b,v2.16b'; do
+    printf '.text\nnop\n%s\n' "$stmt" >bad.S
+    reject
+done
 for stmt in 'stg xzr,[x1]' 'ldg sp,[x1]' 'ldg x1,[xzr]' 'stgm sp,[x2]' 'ldg x1,[x2],#16' \
             'stgm x1,[x0,#0]' 'ldgm x1,[x2,#16]' 'stg x0,[x1]!' 'ldg x0,[x1,#16]!' \
             'stzg x1,[x2,#4096]' 'stg x0,[x1],#8' 'st2g w0,[x1]' 'dc gzva, sp' \

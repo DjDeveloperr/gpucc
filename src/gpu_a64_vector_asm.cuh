@@ -1,0 +1,144 @@
+#pragma once
+// Included after the common AArch64 assembly parser. Keep register
+// arrangements explicit: a scalar D register is distinct from Vn.1D.
+namespace a64_text_asm {
+struct VectorReg {
+    unsigned id, size, lanes;
+    bool scalar;
+
+    __device__ unsigned bytes() const { return lanes<<size; }
+    __device__ unsigned q() const { return bytes()==16 ? 1u<<30 : 0; }
+    __device__ bool same(VectorReg r) const {
+        return scalar==r.scalar && size==r.size && lanes==r.lanes;
+    }
+    __device__ static bool decimal(const char*& p, const char* end, unsigned& v) {
+        const char* start=p;
+        v=0;
+        while (p<end && is_digit_ch(*p)) {
+            if (p!=start && *start=='0') return false;
+            v=10*v+(*p++-'0');
+            if (v>31) return false;
+        }
+        return p!=start;
+    }
+    __device__ bool parse(Token t) {
+        if (t.n<2 || (*t.s!='v' && *t.s!='d')) return false;
+        const char* p=t.s+1, *end=t.s+t.n;
+        if (!decimal(p,end,id)) return false;
+        scalar=*t.s=='d';
+        if (scalar) {
+            size=3;
+            lanes=1;
+            return p==end;
+        }
+        if (p==end || *p++!='.' || p==end) return false;
+        lanes=0; // A lane operand has a suffix and a separate [index].
+        if (is_digit_ch(*p) && (!decimal(p,end,lanes) || !lanes)) return false;
+        if (end-p!=1) return false;
+        size=*p=='b' ? 0 : *p=='h' ? 1 : *p=='s' ? 2 : *p=='d' ? 3 : 4;
+        return size<4 && (!lanes || bytes()==8 || bytes()==16);
+    }
+    __device__ bool lane(Cursor& c, unsigned& imm5) const {
+        unsigned index;
+        if (scalar || lanes || !c.take('[') || !c.integer(index) ||
+            index>=(16u>>size) || !c.take(']')) return false;
+        imm5=(2*index+1)<<size;
+        return true;
+    }
+};
+
+__device__ __noinline__ bool Parser::vector_instruction(Token op) {
+    VectorReg d,n,m;
+    Reg r;
+    unsigned imm;
+    if (op.is("ld1") || op.is("st1")) {
+        if (!take('{') || !d.parse(token()) || d.scalar || !d.lanes) return false;
+        unsigned count=1;
+        if (take('-')) {
+            if (!n.parse(token()) || !n.same(d)) return false;
+            count=((n.id-d.id)&31)+1;
+            if (count<2 || count>4) return false;
+        } else while (take(',')) {
+            if (count==4 || !n.parse(token()) || !n.same(d) || n.id!=((d.id+count)&31))
+                return false;
+            ++count;
+        }
+        if (!take('}') || !take(',') || !take('[') || !reg(r,64,true) ||
+            r.zero() || !take(']')) return false;
+        unsigned form=count==1 ? 7 : count==2 ? 10 : count==3 ? 6 : 2;
+        unsigned code=0x0c000000|d.q()|(unsigned(op.is("ld1"))<<22)|
+                      (form<<12)|(d.size<<10)|(r.id<<5)|d.id;
+        if (take(',')) {
+            Reg post;
+            unsigned index=31;
+            if (starts_immediate()) {
+                if (!immediate(imm,true) || imm!=count*d.bytes()) return false;
+            } else {
+                if (!reg(post,64)) return false;
+                index=post.id;
+            }
+            code|=0x00800000|(index<<16);
+        }
+        return a.emit(code);
+    }
+    if (op.is("umov")) {
+        if (!reg(r) || !take(',') || !n.parse(token()) || !n.lane(*this,imm) ||
+            r.bits!=(n.size==3 ? 64u : 32u)) return false;
+        return a.emit(0x0e003c00|(n.size==3 ? 1<<30 : 0)|(imm<<16)|(n.id<<5)|r.id);
+    }
+    if (!d.parse(token())) return false;
+    if (!d.lanes) {
+        return (op.is("ins") || op.is("mov")) && d.lane(*this,imm) && take(',') &&
+               reg(r,d.size==3 ? 64 : 32) && a.emit(0x4e001c00|(imm<<16)|(r.id<<5)|d.id);
+    }
+    if (!take(',')) return false;
+    if (d.scalar || d.lanes==1) {
+        if (!d.scalar || (!op.is("add") && !op.is("sub")) || !n.parse(token()) ||
+            !n.same(d) || !take(',') || !m.parse(token()) || !m.same(d)) return false;
+        return a.emit((op.is("add") ? 0x5ee08400 : 0x7ee08400)|(m.id<<16)|(n.id<<5)|d.id);
+    }
+    if (op.is("movi")) {
+        if (d.size==3 || !immediate(imm,true) || imm>255) return false;
+        unsigned cmode=d.size==0 ? 14 : d.size==1 ? 8 : 0;
+        return a.emit(0x0f000400|d.q()|((imm>>5)<<16)|(cmode<<12)|((imm&31)<<5)|d.id);
+    }
+    if (op.is("dup"))
+        return reg(r,d.size==3 ? 64 : 32) &&
+               a.emit(0x0e000c00|d.q()|(1u<<(16+d.size))|(r.id<<5)|d.id);
+    if (!n.parse(token()) || !n.same(d)) return false;
+    unsigned bits=d.q()|(n.id<<5)|d.id;
+    if (op.is("mov")) return !d.size && a.emit(0x0ea01c00|bits|(n.id<<16));
+    if (op.is("rev32") || op.is("rev64"))
+        return d.size<(op.is("rev32") ? 2u : 3u) &&
+               a.emit((op.is("rev32") ? 0x2e200800 : 0x0e200800)|bits|(d.size<<22));
+    if (a.crypto && d.lanes==16) {
+        unsigned kind=op.is("aese") ? 4 : op.is("aesd") ? 5 : op.is("aesmc") ? 6 :
+                      op.is("aesimc") ? 7 : 0;
+        if (kind) return a.emit(0x0e280800|bits|(kind<<12));
+    }
+    if (!take(',')) return false;
+    if (op.is("shl") || op.is("sli") || op.is("sri") || op.is("ushr")) {
+        unsigned width=8u<<d.size;
+        bool left=op.is("shl") || op.is("sli");
+        if (!immediate(imm,true) || (left ? imm>=width : !imm || imm>width)) return false;
+        unsigned code=op.is("shl") ? 0x0f005400 : op.is("sli") ? 0x2f005400 :
+                      op.is("sri") ? 0x2f004400 : 0x2f000400;
+        return a.emit(code|bits|((left ? width+imm : 2*width-imm)<<16));
+    }
+    if (!m.parse(token()) || !m.same(d)) return false;
+    bits|=m.id<<16;
+    if (op.is("ext"))
+        return !d.size && take(',') && immediate(imm,true) && imm<d.lanes &&
+               a.emit(0x2e000000|bits|(imm<<11));
+    if (op.is("eor")) return !d.size && a.emit(0x2e201c00|bits);
+    if (op.is("and")) return !d.size && a.emit(0x0e201c00|bits);
+    if (op.is("orr")) return !d.size && a.emit(0x0ea01c00|bits);
+    if (op.is("bif")) return !d.size && a.emit(0x2ee01c00|bits);
+    bits|=d.size<<22;
+    if (op.is("add") || op.is("sub"))
+        return a.emit((op.is("add") ? 0x0e208400 : 0x2e208400)|bits);
+    unsigned permute=op.is("uzp1") ? 1 : op.is("zip1") ? 3 :
+                     op.is("uzp2") ? 5 : op.is("zip2") ? 7 : 0;
+    return permute && a.emit(0x0e000800|bits|(permute<<12));
+}
+} // namespace a64_text_asm
