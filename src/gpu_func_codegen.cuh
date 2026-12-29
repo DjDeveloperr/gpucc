@@ -8578,8 +8578,13 @@ struct FuncCompilerT {
         uint32_t j_after_body = a.jmp_rel32();
 
         a.patch_branch(j_disp, a.pos);
+        bool exhaustive=false;
         if (switch_depth > 0) {
             SwitchFrame sf = sc->switches[--switch_depth];
+            // A default covers unmatched values. An explicit break still
+            // provides a path from this switch to the enclosing case.
+            exhaustive = (env->compile_flags & CF_AARCH64) && stmt_terminated &&
+                         sf.default_pos>=0 && num_breaks==b_start;
             a.mov_rm64(RAX, RBP, sf.expr_slot);
             for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
                 const SwitchCaseRec& cr = sc->cases[i];
@@ -8603,10 +8608,19 @@ struct FuncCompilerT {
         a.patch_branch(j_after_body, exit_pos);
         for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
         num_breaks = b_start;
-        stmt_terminated = false;
+        stmt_terminated = exhaustive;
     }
 
     // ---- Statement Codegen ----
+    // A nonzero literal has no false edge. Keep explicit breaks in the
+    // graph so -Wreturn-type can still see a reachable exit.
+    __device__ bool take_true_loop_condition(unsigned delimiter) {
+        if (!(env->compile_flags & CF_AARCH64) || cur.kind()!=TK_INT ||
+            cur.kind(1)!=delimiter || !cur.tok_val()) return false;
+        ++cur.pos;
+        return true;
+    }
+
     __device__ __noinline__ void gen_stmt(int depth) {
         stmt_terminated = false;
         if (depth > 128 || cur.pos >= cur.end) return;
@@ -8831,6 +8845,7 @@ struct FuncCompilerT {
             if (is_par_if) par_ifchain_top = false;
 #endif
             uint32_t jmp_base = sc->if_jmp_sp;
+            bool all_terminated = (env->compile_flags & CF_AARCH64) != 0;
             int n_end_jmps = 0;
             while (cur.pos < cur.end) {
                 cur.pos++; // consume 'if'
@@ -8890,6 +8905,9 @@ struct FuncCompilerT {
                                     stmt_terminated = false;
                                 }
                             }
+                            // Earlier runtime branches may still reach the
+                            // statement following a folded else-if.
+                            if (env->compile_flags & CF_AARCH64) stmt_terminated &= all_terminated;
                             break;
                         }
                     }
@@ -8937,6 +8955,7 @@ struct FuncCompilerT {
                 branch_depth++;
                 gen_stmt(depth + 1);
                 if (cur.match(TK_ELSE)) {
+                    all_terminated &= stmt_terminated;
                     uint32_t j_end = a.jmp_rel32();
 #ifdef GPUCC_ARCH_D_ONLY
                     if (is_par_if && par_ifchain_has_more) {
@@ -8959,7 +8978,7 @@ struct FuncCompilerT {
                     }
                     gen_stmt(depth + 1);
                     branch_depth--;
-                    stmt_terminated = false;
+                    stmt_terminated &= all_terminated;
                     break;
                 } else {
 #ifdef GPUCC_ARCH_D_ONLY
@@ -8985,9 +9004,12 @@ struct FuncCompilerT {
             invalidate_mutated_locals(cur.pos, cur.end);
             cur.pos++; cur.match(TK_LPAREN);
             uint32_t loop_top = a.pos;
-            ExprVal cv = gen_expr(depth + 1);
+            uint32_t j_exit = UINT32_MAX;
+            if (!take_true_loop_condition(TK_RPAREN)) {
+                ExprVal cv = gen_expr(depth + 1);
+                j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
+            }
             cur.match(TK_RPAREN);
-            uint32_t j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
 
             uint32_t b_start = num_breaks, c_start = num_conts;
             if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
@@ -8999,7 +9021,7 @@ struct FuncCompilerT {
             uint32_t j_back = a.jmp_rel32();
             a.patch_branch(j_back, loop_top);
             uint32_t exit_pos = a.pos;
-            a.patch_branch(j_exit, exit_pos);
+            if (j_exit != UINT32_MAX) a.patch_branch(j_exit, exit_pos);
             for (uint32_t i = c_start; i < num_conts; i++) a.patch_branch(sc->cont_patches[i], loop_top);
             for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
             num_conts = c_start; num_breaks = b_start;
@@ -9024,9 +9046,13 @@ struct FuncCompilerT {
             num_conts = c_start;
 
             cur.match(TK_WHILE); cur.match(TK_LPAREN);
-            ExprVal cv = gen_expr(depth + 1);
+            uint32_t j_back;
+            if (take_true_loop_condition(TK_RPAREN)) j_back = a.jmp_rel32();
+            else {
+                ExprVal cv = gen_expr(depth + 1);
+                j_back = emit_branch_cond(ty_decay(*env, cv.type_id), false);
+            }
             cur.match(TK_RPAREN); cur.match(TK_SEMI);
-            uint32_t j_back = emit_branch_cond(ty_decay(*env, cv.type_id), false);
             a.patch_branch(j_back, loop_top);
 
             uint32_t exit_pos = a.pos;
@@ -9049,7 +9075,7 @@ struct FuncCompilerT {
 
             uint32_t cond_pos = a.pos;
             uint32_t j_exit = UINT32_MAX;
-            if (cur.kind() != TK_SEMI) {
+            if (cur.kind() != TK_SEMI && !take_true_loop_condition(TK_SEMI)) {
                 ExprVal cv = gen_expr(depth + 1);
                 j_exit = emit_branch_cond(ty_decay(*env, cv.type_id), true);
             }

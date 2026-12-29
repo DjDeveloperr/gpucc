@@ -19,6 +19,51 @@ reject missing-prototypes 'int f(int v) { return v; }'
 reject return-type 'int f(void) { return; }'
 reject return-type 'void f(void) { return 2; }'
 reject return-type 'int f(int x) { if (x) return 1; }'
+reject return-type 'int f(int x) { while (1) { if (x) break; return 1; } }'
+reject return-type 'int f(int x) { for (; 1 ;) { if (x) break; return 1; } }'
+reject return-type 'int f(int x) { do { if (x) break; return 1; } while (1); }'
+reject return-type 'int f(int x) { while (1 && x) return 1; }'
+reject return-type 'int f(void) { while (0) return 1; }'
+cat >"$tmp/loops.c" <<'SRC'
+int a(int n) { while (1) { if (n-- > 0) continue; return n; } }
+int b(int n) { for (int i=0; 1; ++i) { if (i==n) return i+3; } }
+int c(int n) { do { if (!n--) return n; } while (1); }
+int d(int n) { while (1) { if (!n--) break; } return n; }
+int main(void) {
+    return a(9)!=-1 || b(7)!=10 || c(3)!=-1 || d(6)!=-1;
+}
+SRC
+"${target[@]}" -O2 -Werror=return-type -static "$tmp/loops.c" -o "$tmp/loops"
+timeout 10 qemu-aarch64-static "$tmp/loops"
+reject implicit-fallthrough 'int f(int x,int y) { switch(x) { case 1: switch(y) { case 2: return 1; } default: return 2; } }'
+reject implicit-fallthrough 'int f(int x,int y) { switch(x) { case 1: switch(y) { case 2: break; default: return 1; } default: return 2; } }'
+cat >"$tmp/exhaustive.c" <<'SRC'
+int mixed(int x) {
+    if (x) ++x;
+    else if (1) return 9;
+    return x;
+}
+int select_value(int x,int y) {
+    switch (x) {
+    case 1:
+        if (y < 0)
+            switch (y) { case -1: return 1; default: return 2; }
+        else if (y == 0)
+            return 3;
+        else
+            switch (y) { case 1: return 4; default: return 5; }
+    default:
+        return 0;
+    }
+}
+int main(void) {
+    return mixed(3)!=4 || mixed(0)!=9 || select_value(1,-1)!=1 || select_value(1,-2)!=2 || select_value(1,0)!=3 ||
+           select_value(1,1)!=4 || select_value(1,2)!=5 || select_value(0,2)!=0;
+}
+SRC
+"${target[@]}" -O2 -Werror=return-type -Werror=implicit-fallthrough -static \
+    "$tmp/exhaustive.c" -o "$tmp/exhaustive"
+qemu-aarch64-static "$tmp/exhaustive"
 reject vla 'int f(int n) { int data[n]; data[0]=1; return data[0]; }'
 cat >"$tmp/good.c" <<'SRC'
 int choose(int x);
