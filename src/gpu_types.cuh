@@ -535,10 +535,45 @@ __device__ inline unsigned a64_vector_count(const TuEnv& env, const TypeRec& t) 
     return a.array_len;
 }
 
+// HFAs are classified by their scalar leaves. Check one element of
+// each fixed array, since all repetitions have the same layout. Bound
+// nesting as for the integer-member walk below.
+static __device__ __noinline__ bool a64_hfa_members(
+    const TuEnv& env, const TypeRec& t, unsigned width, unsigned depth, bool* separator)
+{
+    if (!depth || !t.is_complete || !t.size || t.align!=width ||
+        t.members_start>=env.max_fields || t.members_count>env.max_fields-t.members_start)
+        return false;
+    unsigned offset=0;
+    for (unsigned i=0; i<t.members_count; ++i) {
+        const FieldRec& f=env.fields[t.members_start+i];
+        // A zero-width bit-field affects layout but contributes no leaf.
+        if (f.pad==2) {
+            if (separator) *separator=true;
+            continue;
+        }
+        if (f.offset!=offset || f.type_id>=env.max_types) return false;
+        const TypeRec* elem=&env.types[f.type_id];
+        if (!elem->size || elem->size>t.size-offset) return false;
+        offset+=elem->size;
+        unsigned remaining=depth;
+        while (elem->kind==TY_ARRAY) {
+            if (remaining<=1 || !elem->is_complete || !elem->array_len ||
+                elem->array_len>4 || elem->base>=env.max_types) return false;
+            --remaining;
+            const TypeRec& base=env.types[elem->base];
+            if (base.size>elem->size || elem->size!=base.size*elem->array_len) return false;
+            elem=&base;
+        }
+        if (elem->kind==TY_STRUCT) {
+            if (!a64_hfa_members(env,*elem,width,remaining-1,separator)) return false;
+        } else if (elem->size!=width || (elem->kind!=TY_F32 && elem->kind!=TY_F64)) return false;
+    }
+    return offset==t.size;
+}
+
 // AAPCS64 passes homogeneous FP aggregates in consecutive SIMD
 // registers, even when the aggregate is larger than sixteen bytes.
-// Require contiguous, equal-width scalar members or arrays. A zero-width
-// bit-field affects layout but contributes no element to the aggregate.
 __device__ inline unsigned a64_simd_count(const TuEnv& env, const TypeRec& t,
                                           bool* separator = nullptr) {
     if (!(env.compile_flags & CF_AARCH64) || t.kind!=TY_STRUCT || !t.is_complete ||
@@ -546,24 +581,9 @@ __device__ inline unsigned a64_simd_count(const TuEnv& env, const TypeRec& t,
         return 0;
     if (unsigned vectors=a64_vector_count(env,t)) return vectors;
     if (a64_vector_d(env,t)) return 1;
-    unsigned count=0, width=0;
-    for (unsigned i=0; i<t.members_count; ++i) {
-        const FieldRec& f=env.fields[t.members_start+i];
-        if (f.pad==2) {
-            if (separator) *separator=true;
-            continue;
-        }
-        const TypeRec& field=env.types[f.type_id];
-        bool array=field.kind==TY_ARRAY;
-        const TypeRec& elem=array ? env.types[field.base] : field;
-        if ((elem.kind!=TY_F32 && elem.kind!=TY_F64) || (width && elem.size!=width) ||
-            f.offset!=count*elem.size) return 0;
-        unsigned n=array ? field.array_len : 1;
-        if (!n || n>4-count) return 0;
-        count+=n;
-        width=elem.size;
-    }
-    return t.size==count*width && t.align==width ? count : 0;
+    unsigned width=t.align;
+    if ((width!=4 && width!=8) || t.size>4*width || t.size%width) return 0;
+    return a64_hfa_members(env,t,width,12,separator) ? t.size/width : 0;
 }
 
 // A nonempty integer or pointer field at any nesting depth excludes
