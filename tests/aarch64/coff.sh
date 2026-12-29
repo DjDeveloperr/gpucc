@@ -8,6 +8,16 @@ trap 'rm -rf "$tmp"' EXIT
 target=--target=aarch64-w64-mingw32
 opts=("$target" -O3 -ffreestanding -fno-addrsig -c)
 clang "${opts[@]}" "$src/fixture.c" -o "$tmp/ref.obj"
+# Exercise both spellings of -D with options before and after the target.
+defs=(-D__BUILD__ -D _API= -DVERSION=0x2a -DVALUE=17)
+cat >"$tmp/defines.c" <<'SRC'
+#if __BUILD__ != 1 || !defined(_API) || VERSION != 42
+#error missing command line definitions
+#endif
+_API int answer(void) { return VERSION; }
+int initialized = VALUE;
+SRC
+clang "${opts[@]}" "${defs[@]}" "$tmp/defines.c" -o "$tmp/defines.obj"
 echo 'int foreign_counter; double scale(double x) { return x; } int callee(void) { return 17; }' |
     clang "${opts[@]}" -x c - -o "$tmp/link.obj"
 "${CXX:-c++}" -std=c++17 -Isrc -I"$src" "$src/writer.cpp" -o "$tmp/writer"
@@ -44,6 +54,10 @@ if (( $# )); then
     "$gpucc" "${opts[@]}" "$src/fixture.c" -o "$tmp/device.obj"
     inspect device >"$tmp/actual"
     diff -u "$tmp/reference" "$tmp/actual"
+    "$gpucc" "${defs[0]}" "${opts[@]}" "${defs[@]:1}" "$tmp/defines.c" -o "$tmp/defined.obj"
+    inspect defines >"$tmp/define-reference"
+    inspect defined >"$tmp/actual"
+    diff -u "$tmp/define-reference" "$tmp/actual"
     "$gpucc" "${opts[@]}" "$src/nonleaf.c" -o "$tmp/nonleaf.obj"
     inspect nonleaf >"$tmp/actual"
     diff -u "$tmp/unwind-reference" "$tmp/actual"
@@ -54,6 +68,12 @@ if (( $# )); then
         fi
     }
     reject --target=arm64ec-pc-windows-msvc -c "$src/fixture.c"
+    reject -DTEST -target arm64ec-windows -c "$src/fixture.c"
+    reject -DTEST "${opts[@]}" -fasync-exceptions "$src/fixture.c"
+    reject -DTEST "${opts[@]}" -UOTHER "$src/fixture.c"
+    reject -DTEST=0x80000000 "${opts[@]}" "$src/fixture.c"
+    reject "${opts[@]}" -D 'TEST(x)=x' "$src/fixture.c"
+    reject "${opts[@]}" "$src/fixture.c" -D
     reject -fPIC "${opts[@]}" "$src/fixture.c"
     reject "${opts[@]}" --elf-layout=llvm "$src/fixture.c"
     reject "${opts[@]}" -mabi=arm64ec "$src/fixture.c"

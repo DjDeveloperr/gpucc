@@ -3,6 +3,7 @@
 #include "host_vfs.hpp"
 #include "rust_cfg.hpp"
 #include "gpu_a64_data_asm.cuh"
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -527,7 +528,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             a!="-nostdinc" && a!="-fshort-wchar" && a!="-fsigned-char" &&
             a!="-std=c11" && a!="-std=c17" && a!="-std=gnu11" && a!="-std=gnu17" &&
             a!="-fno-addrsig" && a!="-march=armv8-a" && a!="-ffixed-x18" &&
-            a!="--no-default-config" && a.rfind("-I",0)!=0)
+            a!="--no-default-config" && a.rfind("-I",0)!=0 && a.rfind("-D",0)!=0)
             unsupported_coff = a;
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
@@ -869,12 +870,24 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         return false;
     }
     if (!(opt.compile_flags & CF_AARCH64)) opt.data_asm = false;
+    const size_t cli_define_count = opt.defines.size();
     if (windows) {
         if (opt.cxx || !unsupported_coff.empty() || targets!=1 || !opt.compile_only || opt.inputs.size()!=1 ||
             !has_suffix(opt.inputs[0], ".c") || !opt.link_inputs.empty()) {
             fprintf(stderr, "gpucc: ARM64 COFF requires one target and -c with one .c input%s%s\n",
                     unsupported_coff.empty() ? "" : ", unsupported argument ", unsupported_coff.c_str());
             return false;
+        }
+        // Leave space for the target builtins in the 2048-entry predefine table.
+        if (cli_define_count > 1024) {
+            fprintf(stderr, "gpucc: ARM64 COFF supports at most 1024 -D options\n");
+            return false;
+        }
+        for (const auto& def : opt.defines) {
+            if (!valid_coff_define(def)) {
+                fprintf(stderr, "gpucc: ARM64 COFF: unsupported definition '-D%s'\n", def.c_str());
+                return false;
+            }
         }
         opt.nostdinc = true; // no Linux or LP64 compiler resource headers
         char_set = true;     // Windows ARM64 defaults to signed char
@@ -998,6 +1011,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             } else opt.compile_flags |= CF_A64_PIC;
         }
         opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
+        // Command-line definitions take precedence over target predefines.
+        if (windows) std::rotate(opt.defines.begin(), opt.defines.begin() + cli_define_count, opt.defines.end());
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
         opt.compile_flags &= ~(CF_A64_V82 | CF_ALIGN_16 | CF_ALIGN_32 | CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |

@@ -2,6 +2,15 @@
 #include <cassert>
 
 int main() {
+    for (auto good : {"FEATURE", "_API=", "__BUILD__", "VERSION=0", "A1=2147483647",
+                      "HEX=0x0700", "HEX=0X7fFFffff"})
+        assert(valid_coff_define(good));
+    for (auto bad : {"", "=1", "3BAD", "A-B", "FUNC(x)=x", "A=1\n#define B", "X=1\r",
+                     "X=\\", "__KERNEL__", "defined", "__LINE__=3", "__FILE__", "__COUNTER__",
+                     "X=+1", "X=-1", "X=01", "X=0x", "X=0x-1", "X=1U", "X=2147483648",
+                     "X=0x80000000", "X=4294967296", "X=1+2", "X=abc", "X=\"abc\""})
+        assert(!valid_coff_define(bad));
+
     InputDefines local;
     assert(resolve_input_defines(2, {"COMMON", "OLD=4", "LATER=3"},
            {{1, "1:SHORT"}, {2, "0:OLD=7"}, {2,"1:LATER=6"}, {3, "0:F="},
