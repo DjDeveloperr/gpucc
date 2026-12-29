@@ -496,6 +496,36 @@ mov dest.b[15], scratch.b[14]
 movi dest.2d, #0xff00ff00ff00ff00
 pmull2 dest.8h, scratch.16b, block.16b
 SRC
+cat >readonly.S <<'SRC'
+.text
+.globl entry
+entry:
+    adrp x0, .Lbytes
+    add x0, x0, :lo12:.Lbytes
+    ldr w9,[x0,:lo12:.Lword]
+    bl work
+    ret
+.section ".rodata", "a"
+.align 6
+.fill 15, 1, 0xff
+.Lbytes:
+.byte 0,1,2,3,4
+.align 2
+.Lword: .word 123,456,789
+.quad 0x123456789abcdef0
+SRC
+cat >replicate.S <<'SRC'
+ld1r {v23.2d},[x8],#8
+ld1r {v16.16b},[x0]
+ld1r {v0.2s},[sp],x4
+ldp s13,s14,[x8]
+stp d4,d6,[x5,#-16]
+ldp q3,q4,[x9,#32]
+    ret
+.section .rodata,"a"
+.byte 7
+.short 0x1234
+SRC
 cat >memtag.S <<'SRC'
 .arch armv8.5-a+memtag
 .global tagged
@@ -640,7 +670,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -784,7 +814,15 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in 'scratch .req v0; add x1,scratch,x2' 'tmp .req v0; tmp .req v1' \
+for stmt in '.quad missing' '.fill 8193,1,0' '.fill 8192,1,0; .byte 0' '.byte 256' \
+            '.align 32' '.short 65536' '.word 0x100000000' '.text; ret' '.Litem: nop' \
+            '.Litem: .quad 0; .Litem: .quad 1' '.fill 1,1,256' '.word 1,'; do
+    printf 'ret\n.section ".rodata","a"\n%s\n' "$stmt" >bad.S
+    reject
+done
+for stmt in 'ldp d1,s2,[x3]' 'stp q1,q2,[x3,8]' 'ldp s1,s1,[sp]' 'ldp d1,d2,[sp,512]' \
+            'ld1r {v0.2d}, [x1], #16' 'ld1r {v0.2d,v1.2d}, [sp]' 'ld1r {v2.4s}, [xzr]' \
+            'b .Ldata; .section ".rodata","a"; .Ldata: .word 7' 'scratch .req v0; add x1,scratch,x2' 'tmp .req v0; tmp .req v1' \
             'tmp .req x0; add tmp.4s,v2.4s,v3.4s' 'tmp .req s0; mov tmp.16b,v1.16b' \
             'ldr s4,[x5, #3]' 'ldr s3,[x4, #16384]' 'ldr q1,[xzr]' 'str d3,[x2,#8]!' \
             'sha1c q0,s1,v2.4s' '.arch armv8-a+aes; sha1m q1,s2,v3.4s' \

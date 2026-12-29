@@ -53,7 +53,8 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
     VectorReg d,n,m;
     Reg r;
     unsigned imm;
-    if (op.is("ld1") || op.is("st1")) {
+    if (op.is("ld1") || op.is("st1") || op.is("ld1r")) {
+        bool replicate=op.is("ld1r");
         if (!take('{') || !d.parse(*this) || d.scalar || !d.lanes) return false;
         unsigned count=1;
         if (take('-')) {
@@ -67,14 +68,15 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
         }
         if (!take('}') || !take(',') || !take('[') || !reg(r,64,true) ||
             r.zero() || !take(']')) return false;
-        unsigned form=count==1 ? 7 : count==2 ? 10 : count==3 ? 6 : 2;
-        unsigned code=0x0c000000|d.q()|(unsigned(op.is("ld1"))<<22)|
+        if (replicate && count!=1) return false;
+        unsigned form=replicate ? 12 : count==1 ? 7 : count==2 ? 10 : count==3 ? 6 : 2;
+        unsigned code=(replicate ? 0x0d400000 : 0x0c000000)|d.q()|(unsigned(op.is("ld1"))<<22)|
                       (form<<12)|(d.size<<10)|(r.id<<5)|d.id;
         if (take(',')) {
             Reg post;
             unsigned index=31;
             if (starts_immediate()) {
-                if (!immediate(imm,true) || imm!=count*d.bytes()) return false;
+                if (!immediate(imm,true) || imm!=(replicate ? 1u<<d.size : count*d.bytes())) return false;
             } else {
                 if (!reg(post,64)) return false;
                 index=post.id;
@@ -99,6 +101,16 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
                a.emit(0x6e000400|(imm<<16)|((src-(1u<<d.size))<<10)|(n.id<<5)|d.id);
     }
     if (!take(',')) return false;
+    if (d.scalar && (op.is("ldp") || op.is("stp"))) {
+        bool load=op.is("ldp");
+        if (!n.parse(*this) || !n.same(d) || (load && n.id==d.id) || !take(',') ||
+            !take('[') || !reg(r,64,true) || r.zero()) return false;
+        int offset=0, scale=int(d.bytes());
+        if (take(',') && !memory_offset(offset)) return false;
+        if (!take(']') || offset%scale || offset/scale < -64 || offset/scale>63) return false;
+        return a.emit(0x2d000000|((d.size-2)<<30)|(unsigned(load)<<22)|
+                      ((unsigned(offset/scale)&127)<<15)|(n.id<<10)|(r.id<<5)|d.id);
+    }
     if (d.scalar && (op.is("ldr") || op.is("str"))) {
         if (!take('[') || !reg(r,64,true) || r.zero()) return false;
         int offset=0;

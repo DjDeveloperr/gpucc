@@ -89,7 +89,7 @@ struct Symbol {
     unsigned value, size, index;
     unsigned alias_of;
     bool global, declared, defined, function, constant, sized, weak, export_label;
-    bool named_label, alias, secondary;
+    bool named_label, alias, secondary, rodata;
 };
 struct Export {
     unsigned label, target, offset, size;
@@ -323,6 +323,9 @@ struct Plan {
     unsigned alt_end[max_alternatives][2];
     unsigned nalt, nexcept, alt_field, except_field, nsecondary;
     bool secondary;
+    uint8_t rodata[8192];
+    unsigned rosize, roalign, rofirst;
+    bool romapped, roreferenced;
     a64_layout::NameTable<max_symbols+14> names;
 
     __device__ bool emit(unsigned op) {
@@ -348,7 +351,7 @@ struct Plan {
         return &s;
     }
     __device__ bool resolve() {
-        if (alt_field || except_field || secondary) return false;
+        if (alt_field || except_field || secondary || (roalign && !rosize)) return false;
         for (unsigned i=0; i<nsecondary/2; ++i) {
             unsigned lo=max_words-nsecondary+i, hi=max_words-1-i;
             unsigned tmp=code[lo];
@@ -383,8 +386,9 @@ struct Plan {
             line=f.line;
             if (s.constant) return false;
             if (f.secondary) f.pc+=count-nsecondary;
-            if (s.global) {
-                if (!f.relocation || f.secondary) return false;
+            if (s.global || s.rodata) {
+                if (!f.relocation || f.secondary || (s.rodata && f.width)) return false;
+                if (s.rodata) roreferenced=true;
                 ++nrel;
             } else {
                 if (!f.width) return false;
@@ -533,14 +537,14 @@ struct Parser : Cursor {
         return a.emit(op);
     }
     // ADRP and low-page operands retain relocations even for globals
-    // defined in the current section. Local section/addend forms need
-    // a different symbol table entry and are rejected here.
+    // defined in the current section. A local reference can instead
+    // resolve to a read-only section and byte addend in the second pass.
     __device__ bool relocated(unsigned op, unsigned type) {
         Token name=token();
-        if (a.secondary || name.numeric() || name.local() || a.nfix==max_fixups) return false;
+        if (a.secondary || name.numeric() || a.nfix==max_fixups) return false;
         auto* s=a.symbol(name,true);
         if (!s || s->constant || (s->defined && !s->global)) return false;
-        s->global=true;
+        if (!name.local()) s->global=true;
         a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type,false};
         return a.emit(op);
     }
@@ -841,7 +845,8 @@ struct Parser : Cursor {
     __device__ __noinline__ bool vector_instruction(Token op);
     __device__ bool instruction(Token op) {
         spaces();
-        if (op.is("ld1") || op.is("st1") || op.is("umov")) return vector_instruction(op);
+        if (op.is("ld1") || op.is("st1") || op.is("ld1r") || op.is("umov"))
+            return vector_instruction(op);
         if (p<end && !(end-p>=2 && (*p=='x' || *p=='w') && is_digit_ch(p[1]))) {
             const char* suffix=p;
             while (suffix<end && is_ident_cont_ch(*suffix)) ++suffix;
@@ -1041,6 +1046,12 @@ struct Parser : Cursor {
         }
         auto* s=a.symbol(name,true);
         if (!s || s->weak || s->defined) return false;
+        if (a.roalign) {
+            if (!name.local()) return false;
+            s->rodata=s->defined=true;
+            s->value=a.rosize;
+            return true;
+        }
         if (!name.local() && !name.numeric()) {
             if (!s->declared && (a.nexport || a.nalt || a.nexcept)) return false;
             s->named_label=true;
@@ -1140,7 +1151,54 @@ struct Parser : Cursor {
         length=last->value-first->value;
         return true;
     }
+    // Only literal data and local labels are permitted in a trailing
+    // read-only section. A fill emits no LLVM mapping symbol by itself.
+    __device__ bool read_only(Token op) {
+        if (op.is(".align") || op.is(".p2align") || op.is(".balign")) {
+            unsigned align;
+            if (!integer(align)) return false;
+            if (!op.is(".balign")) {
+                if (align>12) return false;
+                align=1u<<align;
+            }
+            if (!align || align>4096 || (align&(align-1))) return false;
+            if (a.roalign<align) a.roalign=align;
+            a.rosize=(a.rosize+align-1)&~(align-1);
+            return a.rosize<=sizeof(a.rodata);
+        }
+        if (op.is(".fill")) {
+            unsigned n,byte;
+            if (!integer(n) || n>sizeof(a.rodata)-a.rosize || !take(',') || !word("1") ||
+                !take(',') || !integer(byte) || byte>255) return false;
+            for (unsigned i=0; i<n; ++i) a.rodata[a.rosize++]=uint8_t(byte);
+            return true;
+        }
+        unsigned width=op.is(".byte") ? 1 : op.is(".short") ? 2 :
+                       (op.is(".word") || op.is(".long")) ? 4 : op.is(".quad") ? 8 : 0;
+        if (!width) return false;
+        if (!a.romapped) {
+            a.romapped=true;
+            a.rofirst=a.rosize;
+        }
+        do {
+            uint64_t val;
+            if (width>sizeof(a.rodata)-a.rosize || !expression(val) ||
+                (width<8 && val>>(8*width))) return false;
+            for (unsigned i=0; i<width; ++i) a.rodata[a.rosize++]=uint8_t(val>>(8*i));
+        } while (take(','));
+        return true;
+    }
     __device__ bool directive(Token op) {
+        if (op.is(".section")) {
+            Cursor section=*this;
+            if (section.word(".rodata") || section.literal("\".rodata\"")) {
+                if (!a.count || a.section_flags || a.secondary || a.nexport || a.nalt || a.nexcept ||
+                    !section.take(',') || !section.literal("\"a\"") || !section.done()) return false;
+                p=end;
+                a.roalign=1;
+                return true;
+            }
+        }
         if (op.is(".inst")) {
             unsigned inst;
             return immediate(inst,true) && a.emit(inst);
@@ -1382,6 +1440,7 @@ struct Parser : Cursor {
     }
     __device__ bool simple(Token op) {
         if (!op.n) return false;
+        if (a.roalign) return read_only(op);
         if (a.alt_field) return alternative_field(op);
         if (a.except_field) return exception_field(op);
         if (*op.s=='.') return directive(op);
@@ -1476,7 +1535,7 @@ struct Parser : Cursor {
             if (op.is(".rept")) {
                 // A one-instruction NOP body, sized by an earlier label range.
                 unsigned length, divisor;
-                if (a.alt_field || a.except_field || !difference(length) || !take('/') || !integer(divisor) ||
+                if (a.roalign || a.alt_field || a.except_field || !difference(length) || !take('/') || !integer(divisor) ||
                     !divisor || length%divisor || !done()) return false;
                 Cursor body=frame.body.next(ignored), close=frame.body.next(ignored);
                 Token item=body.token();
@@ -1549,7 +1608,8 @@ struct Parser : Cursor {
             if (!op.n) continue;
             Cursor section=*this;
             if (op.is(".section") && section.literal("\".export_symbol\"")) {
-                if (a.alt_field || a.except_field || a.secondary || a.section_flags || !export_record(src,line)) return false;
+                if (a.roalign || a.alt_field || a.except_field || a.secondary ||
+                    a.section_flags || !export_record(src,line)) return false;
                 continue;
             }
             if (op.is(".macro") || op.is(".irp")) {
@@ -1573,7 +1633,9 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned rela=a.nrel ? names.add(a.section_flags ? a.rela_name : ".rela.text") : 0;
     unsigned altidx=codeidx+(a.nrel ? 2 : 1);
     unsigned exceptidx=altidx+(a.nalt ? 2 : 0);
-    unsigned expidx=exceptidx+(a.nexcept ? 2 : 0), symidx=expidx+(a.nexport ? 2 : 0);
+    unsigned expidx=exceptidx+(a.nexcept ? 2 : 0);
+    unsigned roidx=expidx+(a.nexport ? 2 : 0), symidx=roidx+unsigned(a.rosize!=0);
+    unsigned roname=a.rosize ? names.add(".rodata") : 0;
     unsigned alt=0, altrela=0;
     if (a.nalt) {
         alt=names.add(".altinstructions");
@@ -1585,7 +1647,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         exceptrela=names.add(".rela__ex_table");
     }
     unsigned pairs=a.nalt+a.nexcept;
-    unsigned data_mapping=(pairs || a.nexport) ? names.add("$d") : 0;
+    unsigned data_mapping=(pairs || a.nexport || a.romapped) ? names.add("$d") : 0;
     unsigned exp=0, exprela=0;
     if (a.nexport) {
         exp=names.add(".export_symbol");
@@ -1597,7 +1659,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned first_export=names.count;
     for (unsigned i=0; i<a.nexport; ++i) names.add(a.symbols[a.exports[i].label].name);
     unsigned nlocal=(a.nexport ? 3+a.nexport : 2)+(first_export-first_local)
-                    +unsigned(pairs!=0)+unsigned(a.nalt!=0)+unsigned(a.nexcept!=0);
+                    +unsigned(pairs!=0)+unsigned(a.nalt!=0)+unsigned(a.nexcept!=0)
+                    +unsigned(a.roreferenced)+unsigned(a.romapped);
     unsigned first_global=names.count, nsyms=nlocal;
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
@@ -1609,7 +1672,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned altoff=base+a.count*4, altsize=a.nalt*12;
     unsigned exceptoff=altoff+altsize, exceptsize=a.nexcept*12;
     unsigned expoff=(exceptoff+exceptsize+7)&~7u;
-    unsigned symoff=expoff+a.export_size, symsize=nsyms*sizeof(Elf64_Sym_Dev);
+    unsigned rooff=a.rosize ? (altoff+a.roalign-1)&~(a.roalign-1) : expoff+a.export_size;
+    unsigned symoff=(rooff+a.rosize+7)&~7u, symsize=nsyms*sizeof(Elf64_Sym_Dev);
     unsigned reloff=symoff+symsize, relsize=a.nrel*sizeof(Elf64_Rela_Dev);
     unsigned altreloff=reloff+relsize, altrelsize=a.nalt*2*sizeof(Elf64_Rela_Dev);
     unsigned exceptreloff=altreloff+altrelsize, exceptrelsize=a.nexcept*2*sizeof(Elf64_Rela_Dev);
@@ -1643,6 +1707,10 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         sec[expidx+1]={names.offset[exprela],4,0x40,0,expreloff,exprelsize,
                        symidx,expidx,8,sizeof(Elf64_Rela_Dev)};
     }
+    if (a.rosize) {
+        sec[roidx]={names.offset[roname],1,2,0,rooff,a.rosize,0,0,a.roalign,0};
+        for (unsigned i=0; i<a.rosize; ++i) dst[rooff+i]=a.rodata[i];
+    }
     sec[symidx]={names.offset[sym],2,0,0,symoff,symsize,1,nlocal,8,sizeof(Elf64_Sym_Dev)};
     auto* tab=(Elf64_Sym_Dev*)(dst+symoff);
     // LLVM inserts $x when the first instruction is encountered.
@@ -1659,6 +1727,9 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,codeidx,s.value,s.size};
     }
     if (!mapped) tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
+    unsigned rosym=local;
+    if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
+    if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
     if (a.nalt) tab[local++]={names.offset[data_mapping],0,0,uint16_t(altidx),0,0};
     if (a.nexcept) tab[local++]={names.offset[data_mapping],0,0,uint16_t(exceptidx),0,0};
     // The two tables are contiguous, but relocation offsets restart at zero.
@@ -1693,8 +1764,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     for (unsigned i=0; i<a.nfix; ++i) {
         auto& f=a.fix[i];
         auto& s=a.symbols[f.target];
-        if (!s.global) continue;
-        *rel++={f.pc*4,(uint64_t(s.index)<<32)|f.relocation,0};
+        if (s.rodata) *rel++={f.pc*4,(uint64_t(rosym)<<32)|f.relocation,s.value};
+        else if (s.global) *rel++={f.pc*4,(uint64_t(s.index)<<32)|f.relocation,0};
     }
     for (unsigned i=0; i<a.count; ++i) ((uint32_t*)(dst+base))[i]=a.code[i];
     return length;
