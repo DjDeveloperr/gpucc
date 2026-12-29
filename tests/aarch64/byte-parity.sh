@@ -108,6 +108,12 @@ cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
 float normal(double d) { return convert(d, 0); }
 float alternate(double d) { return convert(d, 1); }
+struct pair { unsigned first, second; };
+extern int observe(unsigned *);
+extern int combine(unsigned *, const void *);
+int forward(struct pair *p) { return observe(&p->first); }
+int forward_null(struct pair *p) { return combine(&p->first, ((void *)0)); }
+int direct(unsigned *p) { return observe(p); }
 SRC
 python3 - "$tmp" <<'PY'
 import json, subprocess, sys

@@ -1018,20 +1018,28 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     if (!keep_bss) env.bss_size = 0;
 }
 
+#include "gpu_a64_forward.cuh"
+
 // A leaf wrapper can reuse its caller's LR when its only effect is a
-// direct call with the same result type. Prove that the incoming scalar
-// FP argument survives every spill/reload and the optional integer
-// argument is a constant. Never discard a memory access through a pointer,
-// a conversion of the return value, or a stack guard.
+// direct call with the same result type. Prove that the original pointer
+// or FP argument survives any spills and that an additional argument is
+// constant. Keep accesses through pointers, conversions and stack guards.
 struct A64SiblingCall {
     const IrOp* call;
     unsigned value;
-    bool has_integer;
+    bool has_integer, null_second;
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                       const IrOp* ops, unsigned n) {
-        if (n > 64 || ft.is_variadic || ft.members_count != 1) return false;
-        unsigned fp = env.types[env.params[ft.members_start].type_id].kind;
+        if (n > 64 || ft.is_variadic || ft.members_count != 1 || ft.members_start >= env.num_params)
+            return false;
+        unsigned tid = env.params[ft.members_start].type_id;
+        if (tid >= env.num_types) return false;
+        unsigned fp = env.types[tid].kind;
+        if (fp==TY_PTR) {
+            call=a64_forward::match(env,ft,ops,n,null_second);
+            return call!=nullptr;
+        }
         if (fp != TY_F32 && fp != TY_F64) return false;
         if (ft.base != TID_F32 && ft.base != TID_F64) return false;
         unsigned width = fp == TY_F64 ? 8 : 4;
@@ -1108,6 +1116,7 @@ struct A64SiblingCall {
     }
 
     __device__ void emit(A64Emitter& a) const {
+        if (null_second) a.emit(0xd2800001); // movz x1,#0
         if (has_integer) a.emit(0x52800000 | value<<5); // movz w0,#imm16
         a.reloc(*call,282); // R_AARCH64_JUMP26
         a.emit(0x14000000);

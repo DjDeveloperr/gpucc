@@ -669,23 +669,47 @@ test ! -e "$tmp/recursive.o"
 } >"$tmp/deep.c"
 "${target[@]}" -E -P "$tmp/deep.c" -o "$tmp/deep.i"
 aarch64-linux-gnu-gcc -fsyntax-only "$tmp/deep.i"
-# Floating wrappers can forward the original FP register, optionally with
-# an extra constant integer argument. Calls with conversions must stay calls.
+# Wrappers can forward a pointer or FP argument, optionally with an extra
+# constant. Conversions, offsets and pointer loads require ordinary calls.
 cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
 float normal(double d) { return convert(d, 0); }
 float alternate(double d) { return convert(d, 1); }
+struct pair { unsigned first, second; };
+extern int observe(unsigned *);
+extern int combine(unsigned *, const void *);
+int forward(struct pair *p) { return observe(&p->first); }
+int forward_null(struct pair *p) { return combine(&p->first, ((void *)0)); }
+int direct(unsigned *p) { return observe(p); }
 SRC
 cat >"$tmp/ordinary.c" <<'SRC'
 extern float convert(double, _Bool);
 float adjust(double d) { return convert(d + 2., 0); }
 double promote(double d) { return convert(d, 1); }
+struct pair { unsigned first, second; };
+extern int observe(unsigned *);
+extern int combine(unsigned *, const void *);
+int next(struct pair *p) { return observe(&p->second); }
+int returning(struct pair *p) { return combine(&p->first, p) + 1; }
+long wider(unsigned *p) { return observe(p); }
+int load(unsigned **p) { return observe(*p); }
 SRC
 cat >"$tmp/caller.c" <<'SRC'
 extern float normal(double), alternate(double), adjust(double);
 extern double promote(double);
+struct pair { unsigned first, second; };
+extern int forward(struct pair *), forward_null(struct pair *), direct(unsigned *);
+extern int next(struct pair *), returning(struct pair *), load(unsigned **);
+extern long wider(unsigned *);
+int observe(unsigned *p) { return -(int)*p; }
+int combine(unsigned *p, const void *q) { return *p + (q ? 17 : 43); }
 float convert(double d, _Bool b) { return (float)(b ? -d : d); }
 int main(void) {
+    struct pair item = {13, 27};
+    unsigned *q = &item.second;
+    if (forward(&item) != -13 || direct(q) != -27 || forward_null(&item) != 56 ||
+        next(&item) != -27 || returning(&item) != 31 || wider(q) != -27 || load(&q) != -27)
+        return 2;
     for (int i = -256; i <= 256; ++i) {
         double x = i * 0.25;
         if (normal(x) != x || alternate(x) != -x || adjust(x) != x + 2 || promote(x) != -x) return 1;
@@ -695,13 +719,12 @@ int main(void) {
 SRC
 opts=(--elf-layout=gnu -O3 -ffunction-sections -fPIC -fvisibility=hidden)
 "${target[@]}" "${opts[@]}" -c "$tmp/sibling.c" -o "$tmp/sibling.o"
-test "$(aarch64-linux-gnu-readelf -Wr "$tmp/sibling.o" | grep -c R_AARCH64_JUMP26)" = 2
+test "$(aarch64-linux-gnu-readelf -Wr "$tmp/sibling.o" | grep -c R_AARCH64_JUMP26)" = 5
 aarch64-linux-gnu-readelf --debug-dump=frames "$tmp/sibling.o" | grep 'FDE.*0000000000000008'
 "${target[@]}" "${opts[@]}" -fno-optimize-sibling-calls -c "$tmp/sibling.c" -o "$tmp/call.o"
 "${target[@]}" "${opts[@]}" -c "$tmp/ordinary.c" -o "$tmp/ordinary.o"
-for obj in call ordinary; do
-    test "$(aarch64-linux-gnu-readelf -Wr "$tmp/$obj.o" | grep -c R_AARCH64_CALL26)" = 2
-done
+test "$(aarch64-linux-gnu-readelf -Wr "$tmp/call.o" | grep -c R_AARCH64_CALL26)" = 5
+test "$(aarch64-linux-gnu-readelf -Wr "$tmp/ordinary.o" | grep -c R_AARCH64_CALL26)" = 6
 for obj in sibling call; do
     aarch64-linux-gnu-gcc -O2 -static "$tmp/caller.c" "$tmp/ordinary.o" "$tmp/$obj.o" -o "$tmp/caller"
     qemu-aarch64-static "$tmp/caller"
