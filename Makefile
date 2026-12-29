@@ -69,3 +69,4 @@ test-aarch64: all
 	./tests/aarch64/generic-call.sh
 	./tests/aarch64/maytrap.sh
 	./tests/aarch64/neon32.sh
+	./tests/aarch64/neon-widen.sh

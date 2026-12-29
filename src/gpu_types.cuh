@@ -489,8 +489,17 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
 }
 
 enum A64VectorOp : uint8_t {
-    VQ_EOR, VQ_ADD_4S, VQ_REV32_8H, VQ_SHL_4S, VQ_SRI_4S, VQ_TRN1_4S, VQ_TRN2_4S
+    VQ_EOR, VQ_ADD_4S, VQ_REV32_8H, VQ_SHL_4S, VQ_SRI_4S, VQ_TRN1_4S, VQ_TRN2_4S,
+    VQ_ADD_2D, VQ_MUL_4S, VQ_UZP1_4S, VQ_UZP2_4S, VQ_USHR_2D, VQ_XTN_2D, VQ_SHRN_2D, VQ_UMLAL_2S
 };
+
+__device__ inline bool a64_vector_narrows(A64VectorOp op) {
+    return op==VQ_XTN_2D || op==VQ_SHRN_2D;
+}
+
+__device__ inline bool a64_vector_unary(A64VectorOp op) {
+    return op==VQ_REV32_8H || op==VQ_SHL_4S || op==VQ_USHR_2D || a64_vector_narrows(op);
+}
 
 // The built-in NEON header uses two reserved fields to describe one
 // 128-bit vector. Other 16-byte structs follow the normal composite ABI.
@@ -501,6 +510,16 @@ __device__ inline bool a64_vector(const TuEnv& env, const TypeRec& t) {
     return f[0].type_id == TID_U64 && f[1].type_id == TID_U64 &&
            f[0].name_hash == fnv1a_hash("__gpucc_neon_lo", 15) &&
            f[1].name_hash == fnv1a_hash("__gpucc_neon_hi", 15);
+}
+
+// A 64-bit short vector travels in a D register. An ordinary struct
+// wrapping a uint64_t or a pair of floats is not a vector operand.
+__device__ inline bool a64_vector_d(const TuEnv& env, const TypeRec& t) {
+    if (!(env.compile_flags & CF_AARCH64) || t.kind!=TY_STRUCT || !t.is_complete ||
+        t.size!=8 || t.align!=8 || t.members_count!=1 || t.members_start>=env.max_fields)
+        return false;
+    const FieldRec& f=env.fields[t.members_start];
+    return !f.offset && f.type_id==TID_U64 && f.name_hash==fnv1a_hash("__gpucc_neon_d",14);
 }
 
 // AAPCS64 homogeneous vector aggregates made from one array of
@@ -526,13 +545,7 @@ __device__ inline unsigned a64_simd_count(const TuEnv& env, const TypeRec& t,
         !t.size || t.members_start>=env.max_fields || t.members_count>env.max_fields-t.members_start)
         return 0;
     if (unsigned vectors=a64_vector_count(env,t)) return vectors;
-    // A single 64-bit short vector travels in a D register, unlike an
-    // ordinary structure wrapping a uint64_t.
-    if (t.size==8 && t.align==8 && t.members_count==1) {
-        const FieldRec& f=env.fields[t.members_start];
-        if (!f.offset && f.type_id==TID_U64 &&
-            f.name_hash==fnv1a_hash("__gpucc_neon_d",14)) return 1;
-    }
+    if (a64_vector_d(env,t)) return 1;
     unsigned count=0, width=0;
     for (unsigned i=0; i<t.members_count; ++i) {
         const FieldRec& f=env.fields[t.members_start+i];

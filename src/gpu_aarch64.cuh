@@ -296,10 +296,14 @@ struct A64Emitter {
             emit(0x0ef1e210); // pmull v16.1q,v16.1d,v17.1d
             emit(0x3d800150); // str q16,[x10]
             break;
-        case IR_A64_VECTOR:
+        case IR_A64_VECTOR: {
+            A64VectorOp op = A64VectorOp(x);
             emit(0x3dc00070); // ldr q16,[x3]
-            if (x!=VQ_REV32_8H && x!=VQ_SHL_4S) emit(0x3dc00111); // ldr q17,[x8]
-            switch (x) {
+            if (op==VQ_UMLAL_2S) {
+                emit(0xfd400171); // ldr d17,[x11]
+                emit(0xfd400112); // ldr d18,[x8]
+            } else if (!a64_vector_unary(op)) emit(0x3dc00111); // ldr q17,[x8]
+            switch (op) {
             case VQ_EOR:      emit(0x6e311e10); break;
             case VQ_ADD_4S:   emit(0x4eb18610); break;
             case VQ_REV32_8H: emit(0x6e600a10); break;
@@ -307,9 +311,18 @@ struct A64Emitter {
             case VQ_SRI_4S:   emit(0x6f204630 | ((32u-unsigned(o.imm))<<16)); break;
             case VQ_TRN1_4S:  emit(0x4e912a10); break;
             case VQ_TRN2_4S:  emit(0x4e916a10); break;
+            case VQ_ADD_2D:   emit(0x4ef18610); break;
+            case VQ_MUL_4S:   emit(0x4eb19e10); break;
+            case VQ_UZP1_4S:  emit(0x4e911a10); break;
+            case VQ_UZP2_4S:  emit(0x4e915a10); break;
+            case VQ_USHR_2D:  emit(0x6f000610 | ((128u-unsigned(o.imm))<<16)); break;
+            case VQ_XTN_2D:   emit(0x0ea12a10); break;
+            case VQ_SHRN_2D:  emit(0x0f008610 | ((64u-unsigned(o.imm))<<16)); break;
+            case VQ_UMLAL_2S: emit(0x2eb28230); break; // umlal v16.2d,v17.2s,v18.2s
             }
-            emit(0x3d800150); // str q16,[x10]
+            emit(a64_vector_narrows(op) ? 0xfd000150 : 0x3d800150); // str d16 or q16,[x10]
             break;
+        }
         case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;
         case IR_A64_RMW:
             A64Rmw::lower(*this,o.r1,o.r2,o.imm);

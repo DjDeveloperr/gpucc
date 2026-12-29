@@ -3203,6 +3203,58 @@ struct FuncCompilerT {
 #endif
 
 #ifdef GPUCC_ARCH_D_ONLY
+    __device__ __noinline__ ExprVal gen_a64_vector(A64VectorOp op, int depth) {
+        cur.pos+=2;
+        ExprVal lhs=gen_assign(depth+1);
+        if ((env->compile_flags & CF_NO_SSE) || !a64_vector(*env,env->types[lhs.type_id]))
+            err_code=-102;
+
+        // x3 addresses the first Q operand. UMLAL additionally takes two
+        // D operands in memory, so preserve both addresses across nested calls.
+        if (a64_vector_unary(op)) {
+            a.mov_rr64(RCX,RAX);
+        } else {
+            a.push(RAX);
+            if (!cur.match(TK_COMMA)) err_code=-102;
+            ExprVal rhs=gen_assign(depth+1);
+            if (op==VQ_UMLAL_2S) {
+                a.push(RAX);
+                if (!cur.match(TK_COMMA)) err_code=-102;
+                ExprVal last=gen_assign(depth+1);
+                if (!a64_vector_d(*env,env->types[rhs.type_id]) ||
+                    !a64_vector_d(*env,env->types[last.type_id])) err_code=-102;
+                a.pop(R11);
+            } else if (!a64_vector(*env,env->types[rhs.type_id])) err_code=-102;
+            a.pop(RCX);
+        }
+        int64_t shift=0;
+        if (op==VQ_SHL_4S || op==VQ_SRI_4S || op==VQ_SHRN_2D || op==VQ_USHR_2D) {
+            if (!cur.match(TK_COMMA)) err_code=-102;
+            uint32_t start=cur.pos;
+            skip_dead_expr(TK_RPAREN,TK_EOF);
+            int lo=op==VQ_SHL_4S ? 0 : 1;
+            int hi=op==VQ_USHR_2D ? 64 : 31+lo;
+            if (try_eval_fast_const(start,cur.pos,shift)!=1 || shift<lo || shift>hi) {
+                err_code=-102;
+                shift=lo;
+            }
+        }
+        if (!cur.match(TK_RPAREN)) err_code=-102;
+        uint32_t result=lhs.type_id;
+        unsigned width=16;
+        if (a64_vector_narrows(op)) {
+            width=8;
+            if (!tu_lookup_typedef_tid(*env,cur.src,decl_fnv1a_cstr("uint32x2_t"),
+                                       "uint32x2_t",sizeof("uint32x2_t")-1,result) ||
+                !a64_vector_d(*env,env->types[result])) err_code=-102;
+        }
+        int32_t slot=alloc_stack(width,width);
+        a.lea(R10,RBP,slot,width);
+        a.a64_vector_op(op,unsigned(shift));
+        a.mov_rr64(RAX,R10);
+        return {result,false,0,0};
+    }
+
     __device__ __noinline__ ExprVal gen_a64_rmw(A64Rmw rmw, int depth) {
         cur.pos += 2;
         ExprVal ptr = gen_assign(depth+1);
@@ -3342,38 +3394,16 @@ struct FuncCompilerT {
                         h==decl_fnv1a_cstr("__builtin_gpucc_shl4s") ? VQ_SHL_4S :
                         h==decl_fnv1a_cstr("__builtin_gpucc_sri4s") ? VQ_SRI_4S :
                         h==decl_fnv1a_cstr("__builtin_gpucc_trn1s") ? VQ_TRN1_4S :
-                        h==decl_fnv1a_cstr("__builtin_gpucc_trn2s") ? VQ_TRN2_4S : VQ_EOR;
-                    if (op!=VQ_EOR) {
-                        cur.pos+=2;
-                        ExprVal lhs=gen_assign(depth+1);
-                        if (!a64_vector(*env,env->types[lhs.type_id])) err_code=-102;
-                        if (op==VQ_REV32_8H || op==VQ_SHL_4S) {
-                            a.mov_rr64(RCX,RAX);
-                        } else {
-                            a.push(RAX);
-                            if (!cur.match(TK_COMMA)) err_code=-102;
-                            ExprVal rhs=gen_assign(depth+1);
-                            if (!a64_vector(*env,env->types[rhs.type_id])) err_code=-102;
-                            a.pop(RCX);
-                        }
-                        int64_t shift=0;
-                        if (op==VQ_SHL_4S || op==VQ_SRI_4S) {
-                            if (!cur.match(TK_COMMA)) err_code=-102;
-                            uint32_t start=cur.pos;
-                            skip_dead_expr(TK_RPAREN,TK_EOF);
-                            int lo=op==VQ_SRI_4S ? 1 : 0;
-                            if (try_eval_fast_const(start,cur.pos,shift)!=1 || shift<lo || shift>31+lo) {
-                                err_code=-102;
-                                shift=lo;
-                            }
-                        }
-                        if (!cur.match(TK_RPAREN)) err_code=-102;
-                        int32_t slot=alloc_stack(16,16);
-                        a.lea(R10,RBP,slot,16);
-                        a.a64_vector_op(op,unsigned(shift));
-                        a.mov_rr64(RAX,R10);
-                        return {lhs.type_id,false,0,0};
-                    }
+                        h==decl_fnv1a_cstr("__builtin_gpucc_trn2s") ? VQ_TRN2_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_add2d") ? VQ_ADD_2D :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_mul4s") ? VQ_MUL_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_uzp1s") ? VQ_UZP1_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_uzp2s") ? VQ_UZP2_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_ushr2d") ? VQ_USHR_2D :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_xtn2d") ? VQ_XTN_2D :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_shrn2d") ? VQ_SHRN_2D :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_umlal2s") ? VQ_UMLAL_2S : VQ_EOR;
+                    if (op!=VQ_EOR) return gen_a64_vector(op,depth);
                 }
                 if (h == decl_fnv1a_cstr("__builtin_gpucc_ld4q_u8") ||
                     h == decl_fnv1a_cstr("__builtin_gpucc_st4q_u8")) {
