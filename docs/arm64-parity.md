@@ -16,7 +16,7 @@ python3 tests/aarch64/test_parity.py
 The capture directory can be moved to a CUDA host. Both it and the report
 path must be new. Use `--socket PATH` with a running gpucc daemon to avoid
 reinitializing CUDA per invocation. The checker passes selected target options
-listed in `target_flags` and compiles each preprocessed C file twice by default.
+listed in `target_flags` and compiles each preprocessed C or C++ file twice by default.
 This isolates the GPU parser, optimizer, backend and ELF writer. It does not
 test gpucc preprocessing, every option in the original command, or final links.
 
@@ -138,7 +138,12 @@ python3 /gpucc/scripts/arm64_parity.py check /tmp/utility-inputs /tmp/utility.js
 
 This uses GNU `ar t` on an absolute archive path and matches full object
 paths to explicit `-c` and `-o` commands. The new database follows archive
-order and retains other languages, including unsupported C++ inputs.
+order and retains other languages. New captures send `.cc`, `.cpp`, `.cxx`
+and `.C` inputs to the [C++17 subset](../README.md). Capture preserves
+the suffix, `-std=c++17` or `-std=gnu++17`, and `-flifetime-dse=1`.
+Unsupported active syntax results in a compiler rejection. Older manifests
+with `unsupported-language` entries require a fresh capture to exercise
+the C++ frontend.
 Selection fails on duplicate paths, missing or ambiguous commands, empty
 archives and ordinary archives that store member contents. The check
 compares individual objects. Archive metadata and the final link require

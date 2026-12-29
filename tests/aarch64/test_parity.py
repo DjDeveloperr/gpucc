@@ -471,6 +471,29 @@ class ParityTest(TestCase):
             with self.assertRaises(ValueError):
                 parity.source_flags(['cc', flag, 'file.c'])
 
+    def test_cxx_capture_and_rejection(self):
+        driver = 'aarch64-linux-gnu-g++'
+        version = driver + ' (GCC) 14.1.0'
+        flags = ['-std=c++17', '-flifetime-dse=1', '-Wno-non-virtual-dtor']
+        args = [driver, *flags, '-c', 'wrapper.cpp', '-o', 'wrapper.o']
+        entry = dict(directory=str(self.root), file='wrapper.cpp', arguments=args)
+        (self.root / 'wrapper.o').write_bytes(self.ref)
+        (self.root / 'wrapper.cpp').write_bytes(b'namespace unsupported {}')
+        pp = subprocess.CompletedProcess([], 0, b'namespace unsupported {}')
+        with mock.patch.object(subprocess, 'run', return_value=pp):
+            row = parity.capture_one((7, entry), self.root, {driver: version})
+        self.assertEqual(row['status'], 'ready')
+        self.assertEqual(row['flags'], flags[:2])
+        self.assertEqual(row['unreplayed_flags'], [])
+        self.assertEqual(parity.elf_profile(row), ('gnu', 'GCC: (GNU) 14.1.0'))
+        failure = subprocess.CompletedProcess([], 1, b'', b'unsupported C++17 syntax')
+        with mock.patch.object(subprocess, 'run', return_value=failure) as run:
+            result = parity.compare_one(row, self.root, ['gpucc'], self.root, 1, entry)
+        self.assertEqual(result['status'], 'rejected')
+        self.assertEqual(result['unreplayed_warnings'], [])
+        self.assertEqual(run.call_args.args[0][2:-2], [*flags, '-c', 'wrapper.cpp'])
+        self.assertEqual(parity.unreplayed_flags([driver, '-std=c++20']), ['-std=c++20'])
+
     def test_reference_control(self):
         args = ['clang', '-MD', '-MF', 'original.d', '-o', 'original.o', '-c', 'unit.c']
         seen = set()

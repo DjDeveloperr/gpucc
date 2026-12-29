@@ -301,6 +301,7 @@ def target_flags(args):
              '-fno-builtin-wcslen', '-fno-builtin', '-fzero-init-padding-bits=unions',
              '-mgeneral-regs-only', '-funsigned-char', '-fsigned-char',
              '-fno-PIE', '-fno-pie', '-std=gnu11', '-std=c11', '-std=gnu17',
+             '-std=c++17', '-std=gnu++17', '-flifetime-dse=1',
              '-std=c17', '-ffunction-sections', '-fno-function-sections', '-fdata-sections',
              '-fno-data-sections', '-fshort-wchar', '-fno-short-wchar',
              '-fstack-protector-strong', '-fno-stack-protector',
@@ -397,7 +398,7 @@ def capture_one(item, root, versions, base=None, verify=False, probe_seed=False)
     row['reference_sha256'] = digest(ref)
     if not is_arm_object(ref):
         return dict(row, status='other-target-or-format')
-    if not name.endswith(('.c', '.S')):
+    if not name.endswith(('.c', '.S', '.cc', '.cpp', '.cxx', '.C')):
         return dict(row, status='unsupported-language')
     try:
         row['captured_source_sha256'] = digest((cwd / name).read_bytes())
@@ -502,7 +503,7 @@ DIAGNOSTICS = {prefix + name for name in ERROR_OPTIONS
 DIAGNOSTICS.update('-W' + name for name in WARNING_OPTIONS)
 DIAGNOSTICS.update(prefix + name + '=' + level for prefix in ('-W', '-Werror=')
                    for name in ('shift-overflow', 'unused-const-variable', 'format') for level in ('1', '2'))
-DIAGNOSTICS.update({'-Wno-error', '-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
+DIAGNOSTICS.update({'-Wno-non-virtual-dtor', '-Wno-error', '-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
 
 
 def is_diagnostic(arg):
@@ -556,7 +557,7 @@ def elf_profile(row):
     if version.startswith('clang version '):
         return 'llvm', version
     driver, _, release = version.partition(' ')
-    if (driver == 'gcc' or driver.endswith('-gcc')) and release.startswith('('):
+    if driver.split('-')[-1] in ('gcc', 'g++') and release.startswith('('):
         # Unbranded GCC reports (GCC) on the command line and (GNU)
         # in .ident. Preserve distribution release strings verbatim.
         if release.startswith('(GCC) '):
