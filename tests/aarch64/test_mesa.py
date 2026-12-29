@@ -31,7 +31,7 @@ class MesaInputsTest(TestCase):
         return mesa.inputs(self.db, [dict(self.row, **changes)], self.root, ['foo'])
 
     def test_sides_are_distinct(self):
-        with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=[], extra=[], changed=[])):
+        with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=[], extra=[], changed=[], changed_tls_imports=[])):
             cwd, flags, pairs = self.load()
         self.assertEqual(cwd, self.root)
         self.assertEqual(flags, ['-Iinc', '-DTEST'])
@@ -45,7 +45,7 @@ class MesaInputsTest(TestCase):
         args = self.db[0]['arguments']
         args[args.index('src/util/foo.c')] = path
         self.row['command_sha256'] = mesa.digest(json.dumps(args).encode())
-        with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=[], extra=[], changed=[])):
+        with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=[], extra=[], changed=[], changed_tls_imports=[])):
             _, _, pairs = mesa.inputs(self.db, [self.row], self.root, ['format/foo'])
         self.assertEqual(pairs['gpu'], [self.root / '0.o'])
         with self.assertRaises(ValueError):
@@ -94,6 +94,12 @@ class MesaInputsTest(TestCase):
                 with self.assertRaises(ValueError):
                     mesa.nir_input(self.db, records, self.root)
             self.assertEqual(validate.call_count, 1)
+
+    def test_incompatible_tls(self):
+        changes = dict(missing=[], extra=[], changed=[], changed_tls_imports=['stats'])
+        with mock.patch.object(mesa, 'symbol_diff', return_value=changes):
+            with self.assertRaisesRegex(ValueError, 'TLS imports'):
+                self.load()
 
     def test_missing_definition(self):
         with mock.patch.object(mesa, 'symbol_diff', return_value=dict(missing=['foo'], extra=[], changed=[])):

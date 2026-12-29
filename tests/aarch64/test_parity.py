@@ -167,7 +167,12 @@ class ParityTest(TestCase):
                    ('extra', 17, 1, 4), ('assertion', 16, 0, 0), ('data', 17, 1, 4)])
         self.assertEqual(parity.symbol_diff(ref, got), dict(
             missing=['table'], extra=['extra'], changed=['data', 'weak'],
-            added_undefined=['assertion', 'table'], removed_undefined=['old']))
+            added_undefined=['assertion', 'table'], removed_undefined=['old'], changed_tls_imports=[]))
+        normal = elf([('stats', 16, 0, 0)])
+        tls = elf([('stats', 22, 0, 0)])
+        for a, b in ((normal, tls), (tls, normal)):
+            self.assertEqual(parity.symbol_diff(a, b)['changed_tls_imports'], ['stats'])
+        self.assertEqual(parity.symbol_diff(tls, tls)['changed_tls_imports'], [])
         self.assertIsNone(parity.symbol_diff(ref, got[:-1]))
         self.assertIsNone(parity.symbol_diff(ref, self.ref))
 

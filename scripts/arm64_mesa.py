@@ -68,6 +68,8 @@ def validated(db, selected, objects):
                 changes = symbol_diff(reference, data)
                 if changes is None or any(changes[k] for k in ('missing', 'extra', 'changed')):
                     raise ValueError(f'different external definitions for {name}')
+                if changes['changed_tls_imports']:
+                    raise ValueError(f'incompatible TLS imports for {name}')
             pairs[kind].append(path)
         print(f'{name}  {row["status"]}  {row["candidate_sha256"]}', flush=True)
     return cwd, flags, pairs

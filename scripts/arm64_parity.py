@@ -121,7 +121,11 @@ def symbol_diff(reference, candidate):
     needed, imports = names(ref, False), names(got, False)
     return dict(missing=sorted(defined - actual), extra=sorted(actual - defined),
                 changed=sorted(key for key in defined & actual if ref[key] != got[key]),
-                added_undefined=sorted(imports - needed), removed_undefined=sorted(needed - imports))
+                added_undefined=sorted(imports - needed), removed_undefined=sorted(needed - imports),
+                # An ordinary undefined symbol and a thread-local one with
+                # the same name use incompatible relocation models.
+                changed_tls_imports=sorted(key for key in needed & imports
+                                           if (ref[key][1] & 15 == 6) != (got[key][1] & 15 == 6)))
 
 
 def command(entry):
