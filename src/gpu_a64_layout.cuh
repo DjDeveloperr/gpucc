@@ -14,7 +14,7 @@ constexpr unsigned extra_bytes = 8192;
 constexpr unsigned max_sec = 2 * MAX_CUSTOM_SECS_TU + 128, max_sym = 16384, max_names = max_sec + max_sym;
 
 // GNU AArch64 pools narrow strings in increasing initializer address
-// order. Only transform a complete anonymous pool with one ABS64
+// order, interspersed with object pointers. Require one ABS64
 // reference to the start of each string. Any interior pointer, embedded
 // NUL, wide string, named object or code reference keeps the native pool.
 struct LiteralPool {
@@ -84,6 +84,7 @@ struct LiteralPool {
         sort(slots,true);
         unsigned end=0;
         for (unsigned i=0; i<count; ++i) {
+            if ((refs[order[i]]->r_info>>32) != 2) continue;
             if (refs[order[i]]->r_addend!=end) return false;
             while (end<in[2].sh_size && data[end]) ++end;
             if (end==in[2].sh_size) return false;
@@ -93,12 +94,25 @@ struct LiteralPool {
     }
 
     __device__ __noinline__ bool plan(const uint8_t* src, const Section* in, unsigned n,
-                                      const TuEnv& env, const Symbol* syms, unsigned ns) {
+                                      const TuEnv& env, const Symbol* syms, unsigned ns,
+                                      const unsigned* sections, unsigned num_sections) {
         count=env.num_data_relocs;
-        if (!count || count>limit || ns<=2 || syms[2].st_info!=3 || syms[2].st_shndx!=2 ||
+        if (!count || count>limit || count>env.max_data_relocs || ns<=2 ||
+            syms[2].st_info!=3 || syms[2].st_shndx!=2 ||
             !in[2].sh_size || !(env.compile_flags & CF_A64_OPT)) return false;
+        unsigned literals=0;
+        for (unsigned i=0; i<count; ++i) {
+            const auto& rec=env.data_relocs[i];
+            if (rec.target_kind!=REL_RODATA) continue;
+            if (rec.addend) return false;
+            ++literals;
+        }
+        if (!literals) return false;
+        // Walk the final section order, which may differ from both the
+        // declaration order and the order of the original relocation list.
         unsigned used=0;
-        for (unsigned i=1; i<n; ++i) {
+        for (unsigned k=1; k<num_sections; ++k) {
+            unsigned i=sections[k];
             if (in[i].sh_size && (in[i].sh_flags & 4)) return false;
             if (in[i].sh_type!=4 || !in[i].sh_size) continue;
             unsigned owner=in[i].sh_info;
@@ -107,16 +121,18 @@ struct LiteralPool {
             begin[i]=used;
             const auto* r=(const Rela*)(src+in[i].sh_offset);
             for (unsigned j=0; j<in[i].sh_size/sizeof(Rela); ++j) {
-                const auto& rec=env.data_relocs[used];
-                if (rec.target_kind!=REL_RODATA || rec.addend || r[j].r_info!=((2ull<<32)|257) ||
-                    (uint64_t)r[j].r_addend>=in[2].sh_size || in[owner].sh_size<8 ||
+                if ((uint32_t)r[j].r_info!=257 || in[owner].sh_size<8 ||
                     r[j].r_offset>in[owner].sh_size-8) return false;
+                if ((r[j].r_info>>32) == 2) {
+                    if (!literals || (uint64_t)r[j].r_addend>=in[2].sh_size) return false;
+                    --literals;
+                }
                 order[used]=used;
-                group[used]=i;
+                group[used]=k;
                 refs[used++]=r+j;
             }
         }
-        if (used!=count) return false;
+        if (used!=count || literals) return false;
         const auto* data=src+in[2].sh_offset;
         if (!complete_strings(data,in)) return false;
         sort(slots,false);
@@ -125,6 +141,7 @@ struct LiteralPool {
             const auto& ref=*refs[order[i]];
             if (i && group[order[i-1]]==group[order[i]] &&
                 ref.r_offset<refs[order[i-1]]->r_offset+8) return false;
+            if ((ref.r_info>>32) != 2) continue;
             const auto* p=data+ref.r_addend;
             unsigned hash=2166136261u, len=0;
             while (p[len]) hash=(hash^p[len++])*16777619u;
@@ -149,7 +166,7 @@ struct LiteralPool {
     __device__ void write(const uint8_t* src, const Section* in, uint8_t* out) const {
         unsigned end=0;
         for (unsigned i=0; i<count; ++i) {
-            if (offset[i]<end) continue;
+            if ((refs[order[i]]->r_info>>32) != 2 || offset[i]<end) continue;
             const auto* p=src+in[2].sh_offset+refs[order[i]]->r_addend;
             while (end<offset[i]) out[end++]=0;
             do { out[end++]=*p; } while (*p++);
@@ -264,7 +281,6 @@ struct Writer {
             first_rela[i] = j;
         }
         bool anonymous = !first_local[2] && !first_global[2] && named(2,".rodata");
-        bool strings_only = !llvm && anonymous && pool.plan(src,in,h.e_shnum,env,syms,ns);
         unsigned owner = llvm && anonymous ? pool.llvm_owner(src,in,h.e_shnum,env,syms,ns) : 0;
         if (owner && (module_asm(owner) || named(owner,".note.GNU-stack"))) owner=0;
         auto append = [&](unsigned i) {
@@ -280,12 +296,11 @@ struct Writer {
                 (first_local[i] || first_global[i]) && !module_asm(i))
                 x.sh_flags |= 1;
             const char* name = strings + x.sh_name;
-            if ((strings_only || owner) && i==2) {
-                name=llvm ? ".rodata.str1.1" : ".rodata.str1.8";
+            if (owner && i==2) {
+                name=".rodata.str1.1";
                 x.sh_flags=0x32; // SHF_ALLOC | SHF_MERGE | SHF_STRINGS
-                x.sh_addralign=llvm ? 1 : 8;
+                x.sh_addralign=1;
                 x.sh_entsize=1;
-                if (!llvm) x.sh_size=pool.size;
             }
             unsigned id = section(name, x, i);
             for (unsigned j = first_rela[i]; j; j = next_rela[j]) {
@@ -343,20 +358,26 @@ struct Writer {
                 needed[1]=true;
             }
         }
-        // GCC emits optimized constant objects in reverse definition
+        // GCC emits optimized data objects in reverse definition
         // order after code. Restrict reordering to separate object sections,
         // leaving pools, custom sections and their relocations intact.
-        bool reverse_constants = !llvm && (env.compile_flags & CF_A64_OPT) &&
-                                 (env.compile_flags & CF_DATA_SECTIONS);
-        auto constant_object = [&](unsigned i) {
-            if (!reverse_constants || i<5 || in[i].sh_type!=1) return false;
+        bool reverse_data = !llvm && (env.compile_flags & CF_A64_OPT) &&
+                            (env.compile_flags & CF_DATA_SECTIONS);
+        auto split_object = [&](unsigned i) {
+            if (!reverse_data || i<5 || in[i].sh_type!=1) return false;
             unsigned object = first_global[i] ? first_global[i] : first_local[i];
             if (!object) return false;
             const Symbol& s = syms[object];
             if ((s.st_info & 15)!=1 || s.st_value || s.st_size!=in[i].sh_size) return false;
             const char* name = strings + in[i].sh_name;
-            return dev_strlen(name)>8 && dev_streq_cstr(name,8,".rodata.") &&
-                   dev_streq_cstr(name+8,dev_strlen(name+8),str+s.st_name);
+            unsigned len=dev_strlen(name), suffix=dev_strlen(str+s.st_name);
+            if (suffix>=len || !dev_streq_cstr(name+len-suffix,suffix,str+s.st_name)) return false;
+            unsigned prefix=len-suffix;
+            return dev_streq_cstr(name,prefix,".rodata.") ||
+                   (first_rela[i] && (dev_streq_cstr(name,prefix,".data.rel.ro.local.") ||
+                                      dev_streq_cstr(name,prefix,".data.rel.ro.") ||
+                                      dev_streq_cstr(name,prefix,".data.rel.local.") ||
+                                      dev_streq_cstr(name,prefix,".data.rel.")));
         };
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
@@ -364,9 +385,9 @@ struct Writer {
             if (owner && i==owner) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
-            if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !constant_object(i)) append(i);
+            if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i)) append(i);
         }
-        if (reverse_constants) {
+        if (reverse_data) {
             // An extern declaration reserves a symbol before its actual
             // definition. Staging offsets preserve the definition order.
             // Name offsets and merge scratch are free until write_names.
@@ -381,7 +402,7 @@ struct Writer {
             }
             unsigned count=0;
             for (unsigned i=h.e_shnum; i-- > 5;) {
-                if (new_sec[i] || !constant_object(i)) continue;
+                if (new_sec[i] || !split_object(i)) continue;
                 unsigned j=count++;
                 while (j && definition[constants[j-1]]<definition[i]) {
                     constants[j]=constants[j-1];
@@ -391,6 +412,21 @@ struct Writer {
             }
             for (unsigned i=0; i<count; ++i) append(constants[i]);
         }
+        bool pooled = !llvm && anonymous && new_sec[2] &&
+                      pool.plan(src,in,h.e_shnum,env,syms,ns,old_sec,nsec);
+        if (pooled) {
+            auto& x=sec[new_sec[2]];
+            names.text[x.sh_name]=".rodata.str1.8";
+            names.len[x.sh_name]=dev_strlen(names.text[x.sh_name]);
+            x.sh_flags=0x32;
+            x.sh_addralign=8;
+            x.sh_entsize=1;
+            x.sh_size=pool.size;
+        }
+        auto relocation = [&](unsigned old, unsigned index) -> const Rela& {
+            if (pooled) return *pool.refs[pool.order[pool.begin[old]+index]];
+            return ((const Rela*)(src+in[old].sh_offset))[index];
+        };
         unsigned comment = section(".comment", {0, 1, 0x30, 0, 0, dev_strlen(opts.ident) + 2u, 0, 0, 1, 1});
         unsigned stack = section(".note.GNU-stack", {0, 1, 0, 0, 0, 0, 0, 0, 1, 0});
         if (unwind) append(unwind);
@@ -553,7 +589,7 @@ struct Writer {
                 // symbol for the string directive itself. A trailing
                 // zero-fill directive starts a data mapping at its offset.
                 unsigned offset=0;
-                if (!llvm && sec[i].sh_addralign==1 && constant_object(old)) {
+                if (!llvm && sec[i].sh_addralign==1 && split_object(old)) {
                     const uint8_t* data=src+in[old].sh_offset;
                     unsigned end=in[old].sh_size;
                     while (end && !data[end-1]) --end;
@@ -566,12 +602,12 @@ struct Writer {
             // GNU as interns the local object name at its first use,
             // even when the referenced array is defined later.
             if (!llvm && sec[i+1].sh_type==4) {
-                auto r = (const Rela*)(src + in[old_sec[i+1]].sh_offset);
                 for (unsigned k=0; k<sec[i+1].sh_size/sizeof(Rela); ++k) {
-                    unsigned j = r[k].r_info >> 32;
-                    if (!j || j>=first_nonlocal || new_sym[j] || (uint32_t)r[k].r_info!=257) continue;
+                    const auto& ref=relocation(old_sec[i+1],k);
+                    unsigned j = ref.r_info >> 32;
+                    if (!j || j>=first_nonlocal || new_sym[j] || (uint32_t)ref.r_info!=257) continue;
                     Symbol s = syms[j];
-                    if (s.st_info!=1 || s.st_shndx>=h.e_shnum || !constant_object(s.st_shndx)) continue;
+                    if (s.st_info!=1 || s.st_shndx>=h.e_shnum || !split_object(s.st_shndx)) continue;
                     s.st_shndx = new_sec[s.st_shndx];
                     symbol(str+s.st_name,s,j);
                 }
@@ -645,16 +681,16 @@ struct Writer {
         // encountered in the defining function, before later definitions.
         if (!llvm) {
             for (unsigned i = 1; i < comment; ++i) {
-                if (!(sec[i].sh_flags & 4) && !constant_object(old_sec[i])) continue;
+                if (!(sec[i].sh_flags & 4) && !split_object(old_sec[i])) continue;
                 for (unsigned j = first_global[old_sec[i]]; j; j = next_sym[j]) {
                     Symbol s = syms[j];
                     s.st_shndx = i;
                     symbol(str + s.st_name, s, j);
                 }
                 if (sec[i+1].sh_type != 4) continue;
-                auto r = (const Rela*)(src + in[old_sec[i+1]].sh_offset);
                 for (unsigned k=0; k<sec[i+1].sh_size/sizeof(Rela); ++k) {
-                    unsigned j = r[k].r_info >> 32;
+                    const auto& ref=relocation(old_sec[i+1],k);
+                    unsigned j = ref.r_info >> 32;
                     if (j>=ns || j<in[table].sh_info || syms[j].st_shndx || new_sym[j]) continue;
                     symbol(str + syms[j].st_name, syms[j], j);
                 }
@@ -693,7 +729,7 @@ struct Writer {
             if (i == comment) {
                 for (unsigned j = 1; j < x.sh_size; ++j)
                     out[j] = opts.ident[j - 1];
-            } else if (strings_only && old_sec[i]==2) {
+            } else if (pooled && old_sec[i]==2) {
                 pool.write(src,in,out);
             } else if (i == attr && !old_sec[i]) {
                 for (unsigned j = 0; j < sizeof(attrs); ++j)
@@ -726,35 +762,27 @@ struct Writer {
                 bool site=patch && i>=patch && i<patch+2*sites;
                 if (site) r+=(i-patch)/2;
                 auto out = (Rela*)(dst + sec[i].sh_offset);
-                if (strings_only) {
-                    if (!new_sym[2]) return 0;
-                    for (unsigned j=0; j<sec[i].sh_size/sizeof(Rela); ++j) {
-                        unsigned index=pool.begin[old_sec[i]]+j;
-                        out[j]=*pool.refs[pool.order[index]];
-                        out[j].r_info=((uint64_t)new_sym[2]<<32)|257;
-                        out[j].r_addend=pool.offset[index];
-                    }
-                    continue;
-                }
                 for (unsigned j = 0; j < sec[i].sh_size / sizeof(Rela); ++j) {
-                    unsigned old = r[j].r_info >> 32;
+                    const auto& ref = pooled ? relocation(old_sec[i],j) : r[j];
+                    unsigned old = ref.r_info >> 32;
                     if (old >= ns || !new_sym[old]) return 0;
-                    out[j] = r[j];
+                    out[j] = ref;
+                    if (pooled && old==2) out[j].r_addend=pool.offset[pool.begin[old_sec[i]]+j];
                     if (site) out[j].r_offset=0;
-                    unsigned page=page_section(r[j]);
+                    unsigned page=page_section(ref);
                     if (page && new_sym[page]) {
                         out[j].r_addend+=syms[old].st_value;
                         old=page;
                     }
                     // Resolve local ABS64 references to single-object
-                    // constant sections through the section symbol. The
+                    // data sections through the section symbol. The
                     // predicate proves zero offset, preserving the addend.
                     unsigned target = syms[old].st_shndx;
-                    if (!llvm && (uint32_t)r[j].r_info==257 && syms[old].st_info==1 &&
-                        !syms[old].st_value && target<table && target<ns && constant_object(target) &&
+                    if (!llvm && (uint32_t)ref.r_info==257 && syms[old].st_info==1 &&
+                        !syms[old].st_value && target<table && target<ns && split_object(target) &&
                         syms[target].st_info==3 && syms[target].st_shndx==target && new_sym[target])
                         old = target;
-                    out[j].r_info = ((uint64_t)new_sym[old] << 32) | (uint32_t)r[j].r_info;
+                    out[j].r_info = ((uint64_t)new_sym[old] << 32) | (uint32_t)ref.r_info;
                 }
             }
         if (sig) {

@@ -970,14 +970,14 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             }
             if (env.num_cdata_items >= env.max_cdata_items) { fail(); return; }
             relro = symbol.read_only && reloc && (env.compile_flags & CF_A64_PIC);
-            writable_reloc = !symbol.read_only && local_relocs && reloc &&
+            writable_reloc = gnu_split && !symbol.read_only && reloc &&
                              (env.compile_flags & CF_A64_PIC);
         }
         const char* prefix = symbol.is_tls ?
                              (bss ? (split ? ".tbss." : ".tbss") : (split ? ".tdata." : ".tdata")) :
                              code ? ".text." : relro && local_relocs ? ".data.rel.ro.local." :
                              relro ? (split ? ".data.rel.ro." : ".data.rel.ro") :
-                             writable_reloc ? ".data.rel.local." :
+                             writable_reloc ? (local_relocs ? ".data.rel.local." : ".data.rel.") :
                              symbol.read_only ? ".rodata." : bss ? ".bss." : ".data.";
         unsigned n = dev_strlen(prefix);
         unsigned len = (relro || symbol.is_tls) && !split ? 0 : (symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len);

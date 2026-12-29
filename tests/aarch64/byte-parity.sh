@@ -104,6 +104,22 @@ const struct entry names[] = {
     [1] = { "beta", "a repeated description", 4 },
 };
 SRC
+# A forward declaration reserves a symbol before its definition. Pool
+# strings by final section and byte offset, retaining external references,
+# local section symbols, and the nonzero pointer-array addend.
+cat >"$tmp/mixed.c" <<'SRC'
+struct entry { const char *label, *key; const unsigned **indices; };
+struct group { const char *name; const struct entry *entries; };
+extern const unsigned last, first;
+extern const struct group upper;
+static const unsigned *indices[] = { &first, &last };
+static const struct entry entries[] = {
+    { "low", "", indices }, { "center", "same", indices + 1 },
+};
+const struct group lower = { "lower", entries };
+static const struct entry extra[] = { { "high", "same", indices } };
+const struct group upper = { "upper", extra };
+SRC
 cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
 float normal(double d) { return convert(d, 0); }
@@ -166,6 +182,7 @@ for stem, command in [
     ('pointers', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('strings', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
+    ('mixed', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden'])
 ]:
     source = stem + '.c'
