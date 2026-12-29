@@ -119,6 +119,7 @@ __device__ __noinline__ Value evaluate(const IrOp* ops, unsigned n, unsigned bit
 
 #include "gpu_a64_digit.cuh"
 #include "gpu_a64_subtract.cuh"
+#include "gpu_a64_predicate.cuh"
 
 namespace a64_count {
 // A warp owns one translation unit. Each round reads only summaries
@@ -129,6 +130,14 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
     const TuDesc& tu=tus[blockIdx.x];
     const TuEnv& env=envs[blockIdx.x];
     unsigned lane=threadIdx.x, count=0;
+    if ((env.compile_flags&CF_A64_OPT3) && !(env.compile_flags&CF_A64_COFF)) {
+        for (unsigned k=lane;k<tu.func_count;k+=32) {
+            unsigned j=tu.func_start+k;
+            if (meta[j].ir_len>=16 && meta[j].ir_len<=48 && !(jobs[j].func_flags&1u))
+                a64_predicate::fold(env,ts,tu,jobs,ir,meta,j);
+        }
+        __syncwarp();
+    }
     bool subtract_helper=false;
     for (unsigned pass=0; pass<3; ++pass) {
         unsigned available=count;
