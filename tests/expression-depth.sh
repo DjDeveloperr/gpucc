@@ -63,6 +63,8 @@ for unit in unary assignment casts constant; do
         echo "accepted excessive nesting in $unit" >&2
         exit 1
     fi
-    grep -F 'expression nesting capacity exceeded' "$tmp/err"
+    cat "$tmp/err" >&2
+    if grep -qiE 'cuda (error|failure)|launch failure|illegal memory access' "$tmp/err"; then exit 1; fi
+    grep -qF 'expression nesting capacity exceeded' "$tmp/err"
     test ! -e "$tmp/$unit.o"
 done

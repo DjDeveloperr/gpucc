@@ -4977,10 +4977,95 @@ struct FuncCompilerT {
         if (postfix) a.lea(RAX,RBP,saved,16);
     }
 
+    __device__ __noinline__ ExprVal apply_prefix(uint8_t k, ExprVal v) {
+        if (k == TK_PLUS) {
+            uint32_t dt = ty_decay(*env, v.type_id);
+            if (env->types[dt].kind==TY_FP16) { emit_cast(dt,TID_F32); dt=TID_F32; }
+            if (ty_is_int(env->types[dt])) { uint32_t pt = ty_int_promote(*env, dt); emit_cast(dt, pt); dt = pt; }
+            return {dt, false, 0, 0};
+        }
+        if (k == TK_MINUS) {
+            uint32_t dt = ty_decay(*env, v.type_id);
+            if (a64_wide_int(*env,env->types[dt])) {
+                a.xor_rr32(RCX,RCX);
+                emit_binary_op(TK_MINUS,TID_I64,dt);
+                return {dt,false,0,0};
+            }
+            if (ty_is_float(env->types[dt])) {
+#ifdef GPUCC_ARCH_D_ONLY
+                // Subtraction from +0 loses the sign of -0 in copysign
+                // arguments and can quiet a signaling NaN.
+                if (env->compile_flags & CF_AARCH64) {
+                    if (env->types[dt].kind==TY_FP16) { emit_cast(dt,TID_F32); dt=TID_F32; }
+                    if (env->types[dt].kind==TY_F16) {
+                        a.movd_rx(RAX,XMM0);
+                        a.xor_ri64(RAX,0x8000);
+                        a.movd_xr(XMM0,RAX);
+                    } else a.a64_fp(A64Fp::Neg,env->types[dt].kind==TY_F32);
+                    return {dt,false,0,0};
+                }
+#endif
+                a.pxor_xx(XMM1, XMM1);
+                if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
+                else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
+            } else {
+                uint32_t pt = ty_int_promote(*env, dt);
+                emit_cast(dt, pt);
+                dt = pt;
+                if (env->types[dt].size <= 4) { a.neg32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
+                else a.neg64(RAX);
+            }
+            return {dt, false, 0, 0};
+        }
+        if (k == TK_TILDE) {
+            uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
+            emit_cast(v.type_id, dt);
+            if (a64_wide_int(*env,env->types[dt])) {
+                a.mov_ri64(RCX,UINT64_MAX);
+                emit_binary_op(TK_CARET,TID_I64,dt);
+                return {dt,false,0,0};
+            }
+            if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
+            else a.not64(RAX);
+            return {dt, false, 0, 0};
+        }
+        if (k == TK_BANG) {
+            uint32_t dt = ty_decay(*env, v.type_id);
+            if (ty_is_half(env->types[dt])) { emit_cast(dt,TID_F32); dt=TID_F32; }
+            if (a64_wide_int(*env,env->types[dt])) emit_cast(dt,TID_BOOL);
+            if (ty_is_float(env->types[dt])) {
+                a.pxor_xx(XMM1, XMM1);
+                if (env->types[dt].kind == TY_F32) a.ucomiss(XMM0, XMM1);
+                else a.ucomisd(XMM0, XMM1);
+                a.setcc(CC_E, RAX);
+                a.setcc(CC_NP, RCX);
+                a.and_rr64(RAX, RCX);
+            } else {
+                a.test_rr64(RAX, RAX);
+                a.setcc(CC_E, RAX);
+            }
+            return {TID_I32, false, 0, 0};
+        }
+        return v; // __extension__ preserves the operand
+    }
+
     __device__ __noinline__ ExprVal gen_unary(int depth) {
         if (expression_too_deep(depth)) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
-        if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
+        // Prefix chains consume a single recursive frame regardless of
+        // length. Use the input tokens as the stack in right-to-left order.
+        uint32_t first=cur.pos;
+        while (k==TK_PLUS || k==TK_MINUS || k==TK_TILDE || k==TK_BANG || k==TK_EXTENSION) {
+            ++cur.pos;
+            k=cur.kind();
+        }
+        if (cur.pos!=first) {
+            uint32_t top=cur.pos;
+            if (expression_too_deep(depth+int(top-first))) return {TID_I32,false,0,0};
+            ExprVal result=gen_unary(depth+1);
+            while (top!=first && err_code!=-117) result=apply_prefix(__ldg(cur.kinds+--top),result);
+            return result;
+        }
 
         // Cast `(Type)unary` vs compound literal `(Type){...}` vs grouped expr `(expr)`
         if (k == TK_LPAREN) {
@@ -5087,82 +5172,6 @@ struct FuncCompilerT {
                 emit_load(elem, RAX, 0, as);
             }
             return {elem, true, 0, 0, as};
-        }
-        if (k == TK_PLUS) {
-            cur.pos++;
-            ExprVal v = gen_unary(depth + 1);
-            uint32_t dt = ty_decay(*env, v.type_id);
-            if (env->types[dt].kind==TY_FP16) { emit_cast(dt,TID_F32); dt=TID_F32; }
-            if (ty_is_int(env->types[dt])) { uint32_t pt = ty_int_promote(*env, dt); emit_cast(dt, pt); dt = pt; }
-            return {dt, false, 0, 0};
-        }
-        if (k == TK_MINUS) {
-            cur.pos++;
-            ExprVal v = gen_unary(depth + 1);
-            uint32_t dt = ty_decay(*env, v.type_id);
-            if (a64_wide_int(*env,env->types[dt])) {
-                a.xor_rr32(RCX,RCX);
-                emit_binary_op(TK_MINUS,TID_I64,dt);
-                return {dt,false,0,0};
-            }
-            if (ty_is_float(env->types[dt])) {
-#ifdef GPUCC_ARCH_D_ONLY
-                // Subtraction from +0 loses the sign of -0 in copysign
-                // arguments and can quiet a signaling NaN.
-                if (env->compile_flags & CF_AARCH64) {
-                    if (env->types[dt].kind==TY_FP16) { emit_cast(dt,TID_F32); dt=TID_F32; }
-                    if (env->types[dt].kind==TY_F16) {
-                        a.movd_rx(RAX,XMM0);
-                        a.xor_ri64(RAX,0x8000);
-                        a.movd_xr(XMM0,RAX);
-                    } else a.a64_fp(A64Fp::Neg,env->types[dt].kind==TY_F32);
-                    return {dt,false,0,0};
-                }
-#endif
-                a.pxor_xx(XMM1, XMM1);
-                if (env->types[dt].kind == TY_F32) { a.subss(XMM1, XMM0); a.movss_rr(XMM0, XMM1); }
-                else { a.subsd(XMM1, XMM0); a.movsd_rr(XMM0, XMM1); }
-            } else {
-                uint32_t pt = ty_int_promote(*env, dt);
-                emit_cast(dt, pt);
-                dt = pt;
-                if (env->types[dt].size <= 4) { a.neg32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
-                else a.neg64(RAX);
-            }
-            return {dt, false, 0, 0};
-        }
-        if (k == TK_TILDE) {
-            cur.pos++;
-            ExprVal v = gen_unary(depth + 1);
-            uint32_t dt = ty_int_promote(*env, ty_decay(*env, v.type_id));
-            emit_cast(v.type_id, dt);
-            if (a64_wide_int(*env,env->types[dt])) {
-                a.mov_ri64(RCX,UINT64_MAX);
-                emit_binary_op(TK_CARET,TID_I64,dt);
-                return {dt,false,0,0};
-            }
-            if (env->types[dt].size <= 4) { a.not32(RAX); if (!env->types[dt].is_unsigned) a.movsxd_rr(RAX, RAX); }
-            else a.not64(RAX);
-            return {dt, false, 0, 0};
-        }
-        if (k == TK_BANG) {
-            cur.pos++;
-            ExprVal v = gen_unary(depth + 1);
-            uint32_t dt = ty_decay(*env, v.type_id);
-            if (ty_is_half(env->types[dt])) { emit_cast(dt,TID_F32); dt=TID_F32; }
-            if (a64_wide_int(*env,env->types[dt])) emit_cast(dt,TID_BOOL);
-            if (ty_is_float(env->types[dt])) {
-                a.pxor_xx(XMM1, XMM1);
-                if (env->types[dt].kind == TY_F32) a.ucomiss(XMM0, XMM1);
-                else a.ucomisd(XMM0, XMM1);
-                a.setcc(CC_E, RAX);
-                a.setcc(CC_NP, RCX);
-                a.and_rr64(RAX, RCX);
-            } else {
-                a.test_rr64(RAX, RAX);
-                a.setcc(CC_E, RAX);
-            }
-            return {TID_I32, false, 0, 0};
         }
         if (k == TK_INC || k == TK_DEC) {
             bool is_inc = (k == TK_INC);

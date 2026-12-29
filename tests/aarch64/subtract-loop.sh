@@ -68,8 +68,8 @@ flags=(--target=aarch64-linux-gnu -O2 -mgeneral-regs-only -fno-PIE
        -fno-asynchronous-unwind-tables -fno-unwind-tables -mbranch-protection=pac-ret
        -fno-optimize-sibling-calls -fstack-protector-strong -fpatchable-function-entry=4,2)
 clang "${flags[@]}" -c "$tmp/groups.c" -o "$tmp/clang.o"
-"${GPUCC:-./build/gpucc}" "${flags[@]}" -c "$tmp/groups.c" -o "$tmp/gpu.o"
-"${GPUCC:-./build/gpucc}" "${flags[@]}" -c "$tmp/adjust.c" -o "$tmp/adjust.o"
+"${GPUCC:-./build/gpucc}" --elf-layout=llvm "${flags[@]}" -c "$tmp/groups.c" -o "$tmp/gpu.o"
+"${GPUCC:-./build/gpucc}" --elf-layout=llvm "${flags[@]}" -c "$tmp/adjust.c" -o "$tmp/adjust.o"
 
 # Ignore addresses, padding between functions and register alias spelling.
 words() {

@@ -4,6 +4,12 @@
 #include "gpu_struct_index.cuh"
 #include "gpu_cxx.cuh"
 #include "gpu_rust.cuh"
+#include "gpu_expression_limits.cuh"
+
+static __global__ void k_expression_limits(const uint8_t* kinds, uint32_t n, uint32_t* failed) {
+    uint32_t i=blockIdx.x*blockDim.x+threadIdx.x;
+    if (i<n && excessive_expression_run(kinds,i,n)) atomicExch(failed,1u);
+}
 
 static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu) {
     __shared__ gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
@@ -72,6 +78,19 @@ bool gpu_run_frontend(
         if (result.error_code) {
             fprintf(stderr, "gpucc: AArch64: unsupported C++17 syntax near '%s'\n",
                     result.error_msg[0] ? result.error_msg : "end of input");
+            return false;
+        }
+    }
+    // Reuse the indexer's counter before its first pass resets it.
+    if (ts.total_tokens>=66) {
+        auto* failed=g_idx_cache.num_eofs.ensure<uint32_t>(2);
+        CUDA_CHECK(cudaMemsetAsync(failed,0,sizeof(uint32_t)));
+        k_expression_limits<<<(ts.total_tokens+255)/256,256>>>(ts.d_kind,ts.total_tokens,failed);
+        CUDA_CHECK(cudaGetLastError());
+        uint32_t exhausted;
+        CUDA_CHECK(cudaMemcpy(&exhausted,failed,sizeof(exhausted),cudaMemcpyDeviceToHost));
+        if (exhausted) {
+            fprintf(stderr,"gpucc: expression nesting capacity exceeded\n");
             return false;
         }
     }

@@ -91,7 +91,7 @@ struct Reader {
             !take(narrow ? IR_MOV_RM32 : IR_MOV_RM64,RAX,RBP,divisor) || !spill(b,RAX) ||
             !take(IR_MOV_RM64,RAX,RBP,output) || !spill(c,RAX) ||
             !take(IR_MOV_RR64,R11,RSP) || !take(IR_SUB_RI64,RSP,0,16) ||
-            !take(IR_AND_RI64,RSP,0,-16) || !take(IR_MOV_MR64,RSP,R11) ||
+            !take(IR_AND_RI64,RSP,0,~uint64_t(15)) || !take(IR_MOV_MR64,RSP,R11) ||
             !take(IR_MOV_RM64,RDI,RBP,a) || !take(IR_MOV_RM64,RSI,RBP,b) ||
             !take(IR_MOV_RM64,RDX,RBP,c) || i>=n) return nullptr;
         const auto* call=ops+i++;
