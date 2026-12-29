@@ -1668,6 +1668,9 @@ struct FuncCompilerT {
                 else if (t.size == 8) { a.mov_rm64(RAX, base_reg, disp); }
                 else { if (t.is_unsigned) a.mov_rm32(RAX, base_reg, disp); else a.movsxd_rm(RAX, base_reg, disp); }
                 break;
+#ifdef GPUCC_ARCH_D_ONLY
+            case TY_FP16: case TY_F16: a.load_h(XMM0,base_reg,disp); break;
+#endif
             case TY_F32:  a.movss_xm(XMM0, base_reg, disp); break;
             case TY_F64:
             case TY_F80:  a.movsd_xm(XMM0, base_reg, disp); break;
@@ -1728,6 +1731,9 @@ struct FuncCompilerT {
                 else if (t.size == 8) a.mov_mr64(base_reg, disp, RAX);
                 else a.mov_mr32(base_reg, disp, RAX);
                 break;
+#ifdef GPUCC_ARCH_D_ONLY
+            case TY_FP16: case TY_F16: a.store_h(base_reg,disp,XMM0); break;
+#endif
             case TY_F32: a.movss_mx(base_reg, disp, XMM0); break;
             case TY_F64: case TY_F80: a.movsd_mx(base_reg, disp, XMM0); break;
             case TY_STRUCT: case TY_UNION: case TY_I128: case TY_U128:
@@ -1925,6 +1931,27 @@ struct FuncCompilerT {
         }
         if (ty_is_agg(t) || t.kind == TY_ARRAY) return;
 
+#ifdef GPUCC_ARCH_D_ONLY
+        // The low 16 bits of v0 hold the storage representation, including
+        // for assignment results. Copies must not quiet signaling NaNs.
+        if (ty_is_half(f)) {
+            if (ty_is_half(t)) return;
+            if (t.kind==TY_F64) a.a64_fp(A64Fp::HalfToDouble,false);
+            else if (t.kind==TY_F32 || ty_is_int(t)) {
+                a.fcvt_sh();
+                if (ty_is_int(t)) emit_cast(TID_F32,to_tid);
+            } else err_code=-101;
+            return;
+        }
+        if (ty_is_half(t)) {
+            // Every integer within the finite binary16 range is exact in
+            // binary32. A double, however, must round directly to half.
+            if (ty_is_int(f)) emit_cast(from_tid,TID_F32);
+            else if (f.kind!=TY_F32 && f.kind!=TY_F64) { err_code=-101; return; }
+            a.a64_fp(A64Fp::ToHalf,f.kind!=TY_F64);
+            return;
+        }
+#endif
         bool ff = ty_is_float(f);
         bool tf = ty_is_float(t);
 
@@ -2046,6 +2073,7 @@ struct FuncCompilerT {
 
     // Emit test against 0 and jump if zero (or non-zero)
     __device__ __noinline__ uint32_t emit_branch_cond_slow(uint32_t tid, bool jump_if_zero) {
+        if (ty_is_half(env->types[tid])) { emit_cast(tid,TID_F32); tid=TID_F32; }
         if (ty_is_float(env->types[tid])) {
             a.pxor_xx(XMM1, XMM1);
             if (env->types[tid].kind == TY_F32) a.ucomiss(XMM0, XMM1);
@@ -2353,7 +2381,7 @@ struct FuncCompilerT {
                     if ((int)i < nargs && arg_s[i] < arg_e[i]) {
                         int64_t cv = 0;
                         uint32_t gsid = 0; int64_t gadd = 0;
-                        if (!ty_is_agg(pt) && is_range_const_bool(arg_s[i], arg_e[i], cv)) {
+                        if (!ty_is_agg(pt) && !ty_is_half(pt) && is_range_const_bool(arg_s[i], arg_e[i], cv)) {
                             // Propagate the parameter's converted value, including
                             // when a wider caller constant wraps on assignment.
                             if ((env->compile_flags & CF_AARCH64) && ty_is_int(pt)) {
@@ -2368,7 +2396,7 @@ struct FuncCompilerT {
                             emit_store(pr.type_id, RBP, pslot[i]);
                             pknown[i] = 1;
                             pcval[i] = cv;
-                        } else if (!ty_is_agg(pt) && try_extract_global_sym_expr(arg_s[i], arg_e[i], false, gsid, gadd)) {
+                        } else if (!ty_is_agg(pt) && !ty_is_half(pt) && try_extract_global_sym_expr(arg_s[i], arg_e[i], false, gsid, gadd)) {
                             emit_sym_addr(RAX, gsid);
                             if (gadd != 0) a.add_ri64(RAX, (int32_t)gadd);
                             emit_store(pr.type_id, RBP, pslot[i]);
@@ -2745,8 +2773,9 @@ struct FuncCompilerT {
                 }
             } else {
                 // Default argument promotions (C99 §6.5.2.2): float -> double, small ints -> int
-                if (env->types[atid].kind == TY_F32) { emit_cast(atid, TID_F64); atid = TID_F64; }
-                else if (ty_is_int(env->types[atid]) && env->types[atid].size < 4) {
+                if (env->types[atid].kind == TY_F32 || env->types[atid].kind == TY_FP16) {
+                    emit_cast(atid, TID_F64); atid = TID_F64;
+                } else if (ty_is_int(env->types[atid]) && env->types[atid].size < 4) {
                     uint32_t p = ty_int_promote(*env, atid);
                     emit_cast(atid, p);
                     atid = p;
@@ -2795,6 +2824,7 @@ struct FuncCompilerT {
                     as.rbp_off = alloc_stack(8, 8);
                     if (ty_is_float(env->types[atid])) {
                         if (env->types[atid].kind == TY_F32) a.movss_mx(RBP, as.rbp_off, XMM0);
+                        else if (ty_is_half(env->types[atid])) emit_store(atid,RBP,as.rbp_off);
                         else a.movsd_mx(RBP, as.rbp_off, XMM0);
                     } else {
                         a.mov_mr64(RBP, as.rbp_off, RAX);
@@ -2886,6 +2916,9 @@ struct FuncCompilerT {
         }
 
         if (env->compile_flags & CF_AARCH64) {
+            // A discarded half result still uses the floating-point PCS,
+            // even when there is no load or conversion in the caller.
+            if ((env->compile_flags & CF_NO_SSE) && ty_is_half(env->types[rtid])) err_code=-105;
             if (!a64_abi_type(*env, rtid)) err_code = -101;
             for (int i = 0; i < nargs; i++)
                 if (!a64_abi_type(*env, args[i].tid)) err_code = -101;
@@ -2945,6 +2978,9 @@ struct FuncCompilerT {
                 }
             } else if (ty_is_float(at)) {
                 if (at.kind == TY_F32) a.movss_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off);
+#ifdef GPUCC_ARCH_D_ONLY
+                else if (ty_is_half(at)) a.load_h((uint8_t)fp_idx++,RBP,args[i].rbp_off);
+#endif
                 else a.movsd_xm((uint8_t)fp_idx++, RBP, args[i].rbp_off);
             } else {
                 a.mov_rm64(GP_REGS[gp_idx++], RBP, args[i].rbp_off);
@@ -3853,6 +3889,7 @@ struct FuncCompilerT {
                 cur.pos += 2;
                 ExprVal v = gen_assign(depth + 1);
                 cur.match(TK_RPAREN);
+                if (ty_is_half(env->types[v.type_id])) { emit_cast(v.type_id,TID_F32); v.type_id=TID_F32; }
                 if (env->types[v.type_id].kind == TY_F32) a.ucomiss(XMM0, XMM0);
                 else a.ucomisd(XMM0, XMM0);
                 a.setcc(CC_P, RAX);
@@ -4889,6 +4926,7 @@ struct FuncCompilerT {
                 }
                 a.push(RAX); // save lvalue address
                 if (ty_is_float(env->types[lv.type_id])) {
+                    if (ty_is_half(env->types[lv.type_id])) err_code=-102;
                     emit_load(lv.type_id, RAX, 0);
                     a.movsd_rr(XMM2, XMM0); // old value
                     emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32); // 1.0 in XMM0
@@ -5054,6 +5092,7 @@ struct FuncCompilerT {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_decay(*env, v.type_id);
+            if (env->types[dt].kind==TY_FP16) { emit_cast(dt,TID_F32); dt=TID_F32; }
             if (ty_is_int(env->types[dt])) { uint32_t pt = ty_int_promote(*env, dt); emit_cast(dt, pt); dt = pt; }
             return {dt, false, 0, 0};
         }
@@ -5071,7 +5110,12 @@ struct FuncCompilerT {
                 // Subtraction from +0 loses the sign of -0 in copysign
                 // arguments and can quiet a signaling NaN.
                 if (env->compile_flags & CF_AARCH64) {
-                    a.a64_fp(A64Fp::Neg,env->types[dt].kind==TY_F32);
+                    if (env->types[dt].kind==TY_FP16) { emit_cast(dt,TID_F32); dt=TID_F32; }
+                    if (env->types[dt].kind==TY_F16) {
+                        a.movd_rx(RAX,XMM0);
+                        a.xor_ri64(RAX,0x8000);
+                        a.movd_xr(XMM0,RAX);
+                    } else a.a64_fp(A64Fp::Neg,env->types[dt].kind==TY_F32);
                     return {dt,false,0,0};
                 }
 #endif
@@ -5105,6 +5149,7 @@ struct FuncCompilerT {
             cur.pos++;
             ExprVal v = gen_unary(depth + 1);
             uint32_t dt = ty_decay(*env, v.type_id);
+            if (ty_is_half(env->types[dt])) { emit_cast(dt,TID_F32); dt=TID_F32; }
             if (a64_wide_int(*env,env->types[dt])) emit_cast(dt,TID_BOOL);
             if (ty_is_float(env->types[dt])) {
                 a.pxor_xx(XMM1, XMM1);
@@ -5158,6 +5203,7 @@ struct FuncCompilerT {
             }
             a.push(RAX);
             if (ty_is_float(env->types[lv.type_id])) {
+                if (ty_is_half(env->types[lv.type_id])) err_code=-102;
                 emit_load(lv.type_id, RAX, 0);
                 a.movsd_rr(XMM2, XMM0);
                 emit_float_imm(0x3FF0000000000000ULL, env->types[lv.type_id].kind == TY_F32);
@@ -5316,6 +5362,12 @@ struct FuncCompilerT {
         // Floating-point arithmetic & comparisons
         if (ty_is_float(lt) || ty_is_float(rt)) {
             uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
+            // Restrict _Float16 operations to conversions and comparisons
+            // until there is a half-precision arithmetic implementation.
+            if (ctid==TID_F16) {
+                if (!ty_is_half(lt) || !ty_is_half(rt) || op<TK_LT || op>TK_NE) err_code=-102;
+                ctid=TID_F32;
+            }
             bool is_f32 = (env->types[ctid].kind == TY_F32);
             // Convert LHS (currently in RCX/XMM1) and RHS (RAX/XMM0) into XMM1 (LHS) and XMM0 (RHS)
             if (!ty_is_float(rt)) {
@@ -10666,6 +10718,9 @@ struct FuncCompilerT {
             } else if (ty_is_float(pt)) {
                 if (fp_idx < 8) {
                     if (pt.kind == TY_F32) a.movss_mx(RBP, slot, (uint8_t)fp_idx++);
+#ifdef GPUCC_ARCH_D_ONLY
+                    else if (ty_is_half(pt)) a.store_h(RBP,slot,(uint8_t)fp_idx++);
+#endif
                     else a.movsd_mx(RBP, slot, (uint8_t)fp_idx++);
                 } else {
                     a.mov_rm64(R10, RBP, caller_stk_off);

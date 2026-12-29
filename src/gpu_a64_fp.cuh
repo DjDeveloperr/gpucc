@@ -1,11 +1,11 @@
 #pragma once
 
-// Scalar operations on binary32/binary64. Earlier arguments are reloaded
-// in reverse order, leaving the final argument (and result) in s0/d0.
+// Scalar operations on binary16/binary32/binary64. Earlier arguments are reloaded
+// in reverse order, leaving the final argument (and result) in h0/s0/d0.
 struct A64Fp {
     enum Op : uint8_t {
         None, Abs, Sqrt, Lrint, Ceil, Floor, Trunc, Rint, Min, Max, CopySign, Fma,
-        Ldexp, Neg, FromSigned, FromUnsigned, ToSigned, ToUnsigned
+        Ldexp, Neg, FromSigned, FromUnsigned, ToSigned, ToUnsigned, ToHalf, HalfToDouble
     };
     Op op;
     bool single, builtin;
@@ -63,6 +63,10 @@ struct A64Fp {
             a.emit(single ? 0x3300792c : 0xb340f92c); // bfxil w12,w9,0,31 (or 63)
             a.emit(single ? 0x1e270180 : 0x9e670180); // fmov s0,w12
             break;
+        // Baseline AArch64 FCVT supports half conversions without FP16
+        // arithmetic. Never route a double through single precision.
+        case ToHalf: a.emit(0x1e23c000 | fp); break; // fcvt h0,s0/d0
+        case HalfToDouble: a.emit(0x1ee2c000); break; // fcvt d0,h0
         case FromSigned:   a.emit(0x1e220100 | fp | integer); break; // scvtf s0,w8
         case FromUnsigned: a.emit(0x1e230100 | fp | integer); break; // ucvtf s0,w8
         case ToSigned:     a.emit(0x1e380008 | fp | integer); break; // fcvtzs w8,s0

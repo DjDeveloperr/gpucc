@@ -27,10 +27,12 @@ enum TypeKind : uint8_t {
     TY_ENUM,
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_FP16,    // __fp16 promotes to float in arithmetic
+    TY_F16      // _Float16
 };
 
-// Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
+// Builtin fixed type IDs in every TU's type pool
 enum BuiltinTypeId : uint32_t {
     TID_VOID    = 0,
     TID_BOOL    = 1,
@@ -50,7 +52,9 @@ enum BuiltinTypeId : uint32_t {
     TID_VA_LIST = 15,
     TID_I128    = 16,
     TID_U128    = 17,
-    TID_FIRST_CUSTOM = 18
+    TID_FP16    = 18,
+    TID_F16     = 19,
+    TID_FIRST_CUSTOM = 20
 };
 
 struct TypeRec {
@@ -327,6 +331,8 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     else set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8);
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
+    set(TID_FP16,    TY_FP16,    0, 2, 2);
+    set(TID_F16,     TY_F16,     0, 2, 2);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
@@ -395,8 +401,11 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
 __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
     return (t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM;
 }
+__device__ __forceinline__ bool ty_is_half(const TypeRec& t) {
+    return t.kind == TY_FP16 || t.kind == TY_F16;
+}
 __device__ __forceinline__ bool ty_is_float(const TypeRec& t) {
-    return t.kind == TY_F32 || t.kind == TY_F64 || t.kind == TY_F80;
+    return t.kind == TY_F32 || t.kind == TY_F64 || t.kind == TY_F80 || ty_is_half(t);
 }
 __device__ __forceinline__ bool ty_is_arith(const TypeRec& t) {
     return ty_is_int(t) || ty_is_float(t);
@@ -424,7 +433,8 @@ __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1
     uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
-    if (k1 == TY_F32 || k2 == TY_F32) return TID_F32;
+    if (k1 == TY_F32 || k2 == TY_F32 || k1 == TY_FP16 || k2 == TY_FP16) return TID_F32;
+    if (k1 == TY_F16 || k2 == TY_F16) return TID_F16;
     t1 = ty_int_promote(env, t1);
     t2 = ty_int_promote(env, t2);
     k1 = env.types[t1].kind; k2 = env.types[t2].kind;
@@ -476,7 +486,7 @@ __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t
         }
         return;
     }
-    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;
+    uint8_t c = ty_is_float(t) ? SYSV_SSE : SYSV_INT;
     if (t.kind == TY_F80) c = SYSV_MEM;
     uint32_t eb = base_off / 8;
     if (eb < 2) {
@@ -777,6 +787,12 @@ __device__ inline int32_t tu_find_sym(
 __device__ __forceinline__ bool tu_lookup_typedef_tid(
     const TuEnv& env, const char* src, uint64_t h, const char* name, uint32_t len, uint32_t& out_tid)
 {
+    // Use the shared type-name lookup for declarations, casts and sizeof,
+    // keeping these spellings ordinary identifiers on other targets.
+    if (env.compile_flags & CF_AARCH64) {
+        if (len==6 && h==fnv1a_hash("__fp16",6)) { out_tid=TID_FP16; return true; }
+        if (len==8 && h==fnv1a_hash("_Float16",8)) { out_tid=TID_F16; return true; }
+    }
     if (env.single_threaded) {
         DeclHotCache* hc = env.hot_cache;
         if (hc && len > 0) {

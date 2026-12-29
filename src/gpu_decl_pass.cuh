@@ -4022,6 +4022,7 @@ struct GlobalInitVal {
     int64_t  ival;
     double   fval;
     bool     is_float;
+    bool     single;
     bool     has_reloc;
     uint32_t reloc_target;
     uint8_t  reloc_tkind;
@@ -4269,6 +4270,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         if (cur.kind() == TK_MINUS) { neg = true; cur.pos++; }
         else if (cur.kind() == TK_PLUS) { cur.pos++; }
         uint64_t bits = cur.tok_val();
+        res.single = cur.tok_flags() & TF_FLOAT32;
         cur.pos++;
         int rem_p = outer_parens;
         while (rem_p > 0 && cur.match(TK_RPAREN)) rem_p--;
@@ -4293,6 +4295,7 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         if (cur.kind() == TK_MINUS) { neg = true; cur.pos++; }
         else if (cur.kind() == TK_PLUS) { cur.pos++; }
         uint64_t bits = cur.tok_val();
+        res.single = cur.tok_flags() & TF_FLOAT32;
         double dv = 0; memcpy(&dv, &bits, 8);
         if (neg) dv = -dv;
         cur.pos++;
@@ -4304,6 +4307,28 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
 
     res.ival = parse_const_expr(cur, env, depth + 1);
     return res;
+}
+
+// Round the parsed literal directly to binary16, ties to even. The leading
+// bit becomes part of the biased exponent for normals. For subnormals
+// the unit in the last place stays fixed at 2^-24.
+static __device__ __noinline__ uint16_t binary16_bits(double value, bool single) {
+    if (single) value = (double)(float)value;
+    uint64_t raw;
+    memcpy(&raw, &value, 8);
+    unsigned sign = (raw >> 48) & 0x8000;
+    int exp = int((raw >> 52) & 2047) - 1023;
+    uint64_t frac = raw & ((1ull << 52) - 1);
+    if (exp == 1024 && frac) return sign | 0x7e00 | (frac >> 42);
+    if (exp > 15) return sign | 0x7c00;
+    if (exp < -25) return sign;
+    unsigned shift = exp < -14 ? 28 - exp : 42;
+    uint64_t sig = (1ull << 52) | frac;
+    unsigned n = sig >> shift;
+    uint64_t rem = sig & ((1ull << shift) - 1);
+    uint64_t mid = 1ull << (shift - 1);
+    if (rem > mid || (rem == mid && (n & 1))) ++n;
+    return sign | ((exp < -14 ? 0 : (exp + 14) << 10) + n);
 }
 
 __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t tid, const GlobalInitVal& v, uint16_t target_sec = SEC_DATA) {
@@ -4320,7 +4345,10 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
         for (uint32_t i = 0; i < t.size; i++) dst[i] = 0;
         return;
     }
-    if (t.kind == TY_F32) {
+    if (ty_is_half(t)) {
+        uint16_t bits = binary16_bits(v.is_float ? v.fval : (double)v.ival, v.is_float && v.single);
+        memcpy(dst, &bits, 2);
+    } else if (t.kind == TY_F32) {
         float fv = v.is_float ? (float)v.fval : (float)v.ival;
         uint32_t bits; memcpy(&bits, &fv, 4);
         memcpy(dst, &bits, 4);
@@ -4339,7 +4367,7 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
 // Recognize a complete floating initializer before the integer constant
 // parser can truncate a quotient or leave the cursor at the slash.
 static __device__ __noinline__ bool try_gnu_fp_init(TokCursor& cur, uint32_t size, uint64_t& bits) {
-    if (size != 4 && size != 8) return false;
+    if (size != 2 && size != 4 && size != 8) return false;
     TokCursor p = cur;
     auto minus = [&]() {
         if (p.match(TK_MINUS)) return true;
@@ -4364,7 +4392,8 @@ static __device__ __noinline__ bool try_gnu_fp_init(TokCursor& cur, uint32_t siz
         if (!p.match(TK_RPAREN)) return false;
         // Encode at destination precision to preserve the NaN sign across
         // device conversions. Only the empty payload is handled here.
-        bits = size == 4 ? (nan ? 0x7fc00000u : 0x7f800000u)
+        bits = size == 2 ? (nan ? 0x7e00u : 0x7c00u)
+             : size == 4 ? (nan ? 0x7fc00000u : 0x7f800000u)
                          : (nan ? 0x7ff8000000000000ULL : 0x7ff0000000000000ULL);
         if (negative != first_minus) bits |= 1ULL << (size * 8 - 1);
     } else {
@@ -4392,7 +4421,8 @@ static __device__ __noinline__ bool try_gnu_fp_init(TokCursor& cur, uint32_t siz
         if (!operand(b, minus()) || !floating || b == 0.0) return false;
         double q = wide ? a / b : (float)a / (float)b;
         if (negative) q = -q;
-        if (size == 4) {
+        if (size == 2) bits = binary16_bits(q, false);
+        else if (size == 4) {
             float f = (float)q;
             memcpy(&bits, &f, 4);
         } else memcpy(&bits, &q, 8);
@@ -4448,10 +4478,11 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
 
     auto emit_scalar = [&]() {
         uint64_t bits = 0;
-        if ((env.compile_flags & CF_A64_GNU) && (t.kind == TY_F32 || t.kind == TY_F64) &&
-            try_gnu_fp_init(cur, t.size, bits)) {
+        bool gnu_fp = (env.compile_flags & CF_A64_GNU) && (t.kind == TY_F32 || t.kind == TY_F64);
+        if ((ty_is_half(t) || gnu_fp) && try_gnu_fp_init(cur, t.size, bits)) {
             if (data_off <= env.data_cap && t.size <= env.data_cap - data_off) {
-                if (t.size == 4) memcpy(env.data + data_off, &bits, 4);
+                if (t.size == 2) memcpy(env.data + data_off, &bits, 2);
+                else if (t.size == 4) memcpy(env.data + data_off, &bits, 4);
                 else memcpy(env.data + data_off, &bits, 8);
             }
             return;
@@ -5562,10 +5593,16 @@ struct WarpDeclSmem {
 
 __device__ __forceinline__ void warp_store_numeric_val(
     uint8_t* dbase, uint32_t dcap, uint32_t eoff, uint8_t kind, uint32_t esz,
-    bool is_float_tok, uint64_t raw_val, bool neg)
+    bool is_float_tok, uint64_t raw_val, bool neg, const uint16_t* flags = nullptr)
 {
     if (eoff + esz > dcap) return;
-    if (kind == TY_F32) {
+    if (kind == TY_F16 || kind == TY_FP16) {
+        double dv;
+        if (is_float_tok) memcpy(&dv, &raw_val, 8);
+        else dv = (double)(int64_t)raw_val;
+        uint16_t bits = binary16_bits(neg ? -dv : dv, is_float_tok && flags && (*flags & TF_FLOAT32));
+        memcpy(dbase + eoff, &bits, 2);
+    } else if (kind == TY_F32) {
         double dv;
         if (is_float_tok) memcpy(&dv, &raw_val, 8);
         else dv = (double)(int64_t)raw_val;
@@ -5648,7 +5685,7 @@ static __device__ __noinline__ void warp_exec_flat_numeric(
             uint32_t my_idx = idx + __popc(num_mask & below);
             if (my_idx < alen) {
                 warp_store_numeric_val(dbase, dcap, doff + my_idx * esz, ekind, esz,
-                                       k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS);
+                                       k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS, ts.d_flags + pos);
             }
         }
         idx += __popc(num_mask);
@@ -5746,7 +5783,7 @@ static __device__ __noinline__ void warp_exec_flat_struct_or_2d(
                 if (i0 < alen && i1 < d1_len && f_idx < nfields) {
                     uint32_t eoff = doff + i0 * esz + (i1 * nfields + f_idx) * ssz;
                     warp_store_numeric_val(dbase, dcap, eoff, skind, ssz,
-                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS);
+                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS, ts.d_flags + pos);
                 }
             } else {
                 if (i0 < alen && f_idx < nfields) {
@@ -5755,7 +5792,7 @@ static __device__ __noinline__ void warp_exec_flat_struct_or_2d(
                     uint8_t  fk   = (mode == 1u) ? skind : ws.fkind[f_idx];
                     uint32_t fz   = (mode == 1u) ? ssz   : (uint32_t)ws.fsz[f_idx];
                     warp_store_numeric_val(dbase, dcap, eoff, fk, fz,
-                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS);
+                                           k0 == TK_FLOAT, __ldg(tvals + pos), kp == TK_MINUS, ts.d_flags + pos);
                 }
             }
         }

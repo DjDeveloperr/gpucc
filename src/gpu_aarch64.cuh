@@ -529,6 +529,8 @@ struct A64Emitter {
             break;
         case IR_MOVSD_RR: case IR_MOVSS_RR:
             emit((k==IR_MOVSD_RR ? 0x1e604000 : 0x1e204000) | y<<5 | x); break;
+        case IR_A64_LDR_H: mem(0x7c400000,x,s,v); break;
+        case IR_A64_STR_H: mem(0x7c000000,y,d,v); break;
         case IR_MOVSD_XM: case IR_MOVSS_XM:
             mem(k==IR_MOVSD_XM ? 0xfc400000 : 0xbc400000,x,s,v); break;
         case IR_MOVSD_MX: case IR_MOVSS_MX:
@@ -1233,6 +1235,7 @@ static __global__ void k_arch_d_lower_a64(
     a.env = &env;
     a.error = job.error_code;
     if (!a64_abi_type(env, ft.base)) a.error=-101;
+    if ((env.compile_flags & CF_NO_SSE) && ty_is_half(env.types[ft.base])) a.error=-105;
     for (unsigned i=0; i<ft.members_count; ++i) {
         unsigned tid=env.params[ft.members_start+i].type_id;
         if (!a64_abi_type(env,tid)) a.error=-101;

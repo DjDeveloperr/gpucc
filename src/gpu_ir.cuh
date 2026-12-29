@@ -58,9 +58,10 @@ enum IrOpcode : uint8_t {
     IR_REP_MOVSB,
     IR_REP_STOSB,
     IR_BSWAP32, IR_BSWAP64, IR_BSR32, IR_BSR64, IR_BSF32, IR_BSF64, IR_POPCNT32, IR_POPCNT64,
-    // SSE2 scalar FP
+    // Scalar FP (also checked as a range for -mgeneral-regs-only)
     IR_MOVSD_RR, IR_MOVSS_RR,
     IR_MOVSD_XM, IR_MOVSD_MX, IR_MOVSS_XM, IR_MOVSS_MX,
+    IR_A64_LDR_H, IR_A64_STR_H,
     IR_MOVQ_XR,  IR_MOVQ_RX,  IR_MOVD_XR,  IR_MOVD_RX,
     IR_ADDSD, IR_SUBSD, IR_MULSD, IR_DIVSD,
     IR_ADDSS, IR_SUBSS, IR_MULSS, IR_DIVSS,
@@ -148,7 +149,7 @@ struct X64IrRec {
             if (((o.op == IR_MOV_RM64 || o.op == IR_MOV_RM32 || o.op == IR_MOVSXD_RM ||
                   o.op == IR_MOVSX_RM8 || o.op == IR_MOVZX_RM8 || o.op == IR_MOVSX_RM16 || o.op == IR_MOVZX_RM16) &&
                  o.r1 == RAX && o.r2 == RAX && o.imm == 0) ||
-                ((o.op == IR_MOVSD_XM || o.op == IR_MOVSS_XM) &&
+                ((o.op == IR_MOVSD_XM || o.op == IR_MOVSS_XM || o.op == IR_A64_LDR_H) &&
                  o.r1 == XMM0 && o.r2 == RAX && o.imm == 0)) {
                 pos--;
                 return true;
@@ -245,6 +246,8 @@ struct X64IrRec {
         emit_ir(IR_A64_GUARD_CHECK, 0, REL_SYM, fail_sym, source);
     }
     __device__ __forceinline__ void checked_arithmetic(uint32_t spec) { emit_ir(IR_A64_OVERFLOW, RAX, R11, spec); }
+    __device__ void load_h(uint8_t d, uint8_t base, int32_t disp) { emit_ir(IR_A64_LDR_H,d,base,disp); }
+    __device__ void store_h(uint8_t base, int32_t disp, uint8_t s) { emit_ir(IR_A64_STR_H,base,s,disp); }
     __device__ __forceinline__ void fcvt_sh() { emit_ir(IR_A64_FCVT_SH); }
     __device__ __forceinline__ void asm_barrier(uint8_t saves = 0) { emit_ir(IR_ASM_BARRIER, saves); }
     __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len) {
@@ -735,8 +738,8 @@ __device__ inline void opt_regalloc_warp(
         else if (op == IR_MOV_RM32 && o.r2 == RBP) req_k = 3;
         else if (op == IR_MOV_MR32 && o.r1 == RBP) req_k = 4;
         else if ((op == IR_MOVSX_RM8 || op == IR_MOVZX_RM8 || op == IR_MOVSX_RM16 || op == IR_MOVZX_RM16 ||
-                  op == IR_MOVSD_XM || op == IR_MOVSS_XM) && o.r2 == RBP) req_k = 255;
-        else if ((op == IR_MOV_MR8 || op == IR_MOV_MR16 || op == IR_MOVSD_MX || op == IR_MOVSS_MX) &&
+                  op == IR_MOVSD_XM || op == IR_MOVSS_XM || op == IR_A64_LDR_H) && o.r2 == RBP) req_k = 255;
+        else if ((op == IR_MOV_MR8 || op == IR_MOV_MR16 || op == IR_MOVSD_MX || op == IR_MOVSS_MX || op == IR_A64_STR_H) &&
                  o.r1 == RBP) req_k = 255;
         else continue;
 
