@@ -52,7 +52,7 @@ struct Symbol {
     uint32_t inline_callee[2];
     Scalar type, first, trailing[2];
     uint16_t scope_id; // one-based index of the namespace, zero for global
-    uint8_t arity, tag_id;
+    uint8_t arity, tag_id, visibility;
     Role role;
     bool cxx, nothrow, internal;
     bool records, prototype_only, variadic;
@@ -71,7 +71,8 @@ constexpr unsigned name_bytes = scope_bytes + 3 + 3 + a64_mangle::detail::MaxId 
 // signatures are limited to three arguments each.
 constexpr unsigned paired_bytes = 4 * (scope_bytes + 3 + 3 + a64_mangle::detail::MaxId +
                                        3 * (a64_mangle::MaxLayers + 4) + 1);
-constexpr unsigned source_tail = (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes);
+constexpr unsigned source_tail = (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
+                                 3 * sizeof("__attribute__((visibility(\"protected\")))");
 
 struct Parser {
     TokenStreamSoA& ts;
@@ -80,6 +81,9 @@ struct Parser {
     uint32_t next_name = ts.src_size;
     bool short_wchar = false;
     uint32_t wide = 0, narrow = 0;
+    uint8_t visibility = 0;
+    uint32_t attributes = 0;
+    uint32_t visibility_off[4] = {};
     // Retain explicit tag spellings for the C declaration pass. A tag may
     // appear in several forward declarations but have only one definition.
     uint32_t tag_names[64] = {};
@@ -283,15 +287,79 @@ struct Parser {
         return true;
     }
 
+    // A pragma is one physical line. Never consume a declaration on that
+    // line or combine two lines into one valid-looking directive.
+    __device__ bool pragma_visibility(uint8_t* stack, unsigned& depth) {
+        uint32_t start = pos++;
+        if (!spelling("pragma") || !take(TK_IDENT) || !spelling("GCC") || !take(TK_IDENT) ||
+            !spelling("visibility") || !take(TK_IDENT)) return false;
+        if (spelling("push")) {
+            if (depth == 32 || !take(TK_IDENT) || !take(TK_LPAREN)) return false;
+            stack[depth++] = visibility;
+            if (spelling("default")) visibility = 1;
+            else if (spelling("hidden")) visibility = 2;
+            else if (spelling("protected")) visibility = 3;
+            else return false;
+            ++pos;
+            if (!take(TK_RPAREN)) return false;
+        } else if (spelling("pop") && take(TK_IDENT) && depth) {
+            visibility = stack[--depth];
+        } else return false;
+        uint32_t eol = ts.d_off[start];
+        while (eol < ts.src_size && ts.d_src[eol] && ts.d_src[eol] != '\n') ++eol;
+        if (ts.d_off[pos-1] >= eol || pos >= ts.total_tokens || ts.d_off[pos] < eol) return false;
+        for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+        return true;
+    }
+
+    // The existing declaration pass handles GNU visibility attributes for
+    // both definitions and undefined references. Mark the first type token
+    // until we can insert the attribute in the same backward pass as wchar_t.
+    __device__ void mark_visibility(uint32_t start, uint8_t value) {
+        if (!value) return;
+        ts.d_flags[start] |= uint16_t(value) << 8;
+        ++attributes;
+    }
+
+    __device__ bool emit_visibility(uint32_t dst, unsigned value) {
+        const char* text = value == 1 ? "__attribute__((visibility(\"default\")))" :
+                           value == 2 ? "__attribute__((visibility(\"hidden\")))" :
+                                        "__attribute__((visibility(\"protected\")))";
+        uint32_t quoted = value == 1 ? 9 : value == 2 ? 8 : 11;
+        if (!visibility_off[value]) {
+            uint32_t size = 26 + quoted + 3 + 1;
+            if (next_name >= ts.src_cap || ts.src_cap - next_name < size) return false;
+            visibility_off[value] = next_name;
+            for (uint32_t i = 0; i < size; ++i) ts.d_src[next_name++] = text[i];
+        }
+        const uint8_t kinds[] = { TK_ATTRIBUTE, TK_LPAREN, TK_LPAREN, TK_IDENT, TK_LPAREN,
+                                  TK_STR, TK_RPAREN, TK_RPAREN, TK_RPAREN };
+        uint32_t off = visibility_off[value];
+        for (unsigned i = 0; i < 9; ++i) {
+            uint32_t len = i == 0 ? 13 : i == 3 ? 10 : i == 5 ? quoted : 1;
+            ts.d_kind[dst] = kinds[i];
+            ts.d_flags[dst] = 0;
+            ts.d_off[dst] = off;
+            ts.d_len[dst] = len;
+            ts.d_val[dst] = i == 3 ? fnv1a_hash(ts.d_src + off, len) : 0;
+            off += len;
+            ++dst;
+        }
+        return true;
+    }
+
     // AAPCS64 wchar_t and char32_t are unsigned int. The short-wchar ABI
     // and char16_t need two C specifiers. Expand backwards before indexing
     // so the lexer spans stay valid and all token arrays move together.
-    __device__ bool lower_wide_types() {
-        if (!wide) return true;
-        if (ts.total_tokens > ts.cap_tokens || narrow > ts.cap_tokens - ts.total_tokens) return false;
-        uint32_t dst = ts.total_tokens + narrow;
+    __device__ bool expand_types() {
+        if (!wide && !attributes) return true;
+        if (ts.total_tokens > ts.cap_tokens || narrow > ts.cap_tokens - ts.total_tokens ||
+            attributes > (ts.cap_tokens - ts.total_tokens - narrow) / 9) return false;
+        uint32_t dst = ts.total_tokens + narrow + attributes * 9;
         for (uint32_t src = ts.total_tokens; src;) {
             --src;
+            unsigned vis = ts.d_flags[src] >> 8;
+            ts.d_flags[src] &= 0xff;
             bool mark = ts.d_kind[src] == TK_IDENT && (ts.d_flags[src] & TF_WIDE);
             bool half = mark && (ts.d_flags[src] & TF_UNSIGNED);
             if (mark) {
@@ -321,9 +389,15 @@ struct Parser {
                 ts.d_flags[dst] = 0;
                 ++ts.total_tokens;
             }
+            if (vis) {
+                if (vis > 3 || !attributes || dst < 9 || !emit_visibility(dst-9, vis)) return false;
+                --attributes;
+                dst -= 9;
+                ts.total_tokens += 9;
+            }
         }
         pos = ts.total_tokens - 1;
-        return !dst && !wide && !narrow;
+        return !dst && !wide && !narrow && !attributes;
     }
 
     __device__ void use_name(uint32_t token, uint32_t canonical) {
@@ -860,6 +934,7 @@ struct Parser {
     // Only definitions with static initialization. Imported C++ thread
     // locals can require initialization wrappers, even for scalar types.
     __device__ bool thread_definition() {
+        mark_visibility(pos, visibility);
         ts.d_kind[pos++] = TK_THREAD;
         Scalar result;
         if (!type(result) || result.kind == Kind::NullPtr) return false;
@@ -1084,6 +1159,7 @@ struct Parser {
             if (scope_id || inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
                 result.kind == Kind::Void || result.kind == Kind::NullPtr ||
                 result.is_const || !add(Value, result)) return false;
+            mark_visibility(start, visibility);
             if (take(TK_ASSIGN)) {
                 if (!integer()) return false;
             } else if (single) ts.d_kind[start-1] = TK_EXTERN;
@@ -1106,6 +1182,12 @@ struct Parser {
         }
         if (inlined && (fn.cxx ? !always || !fn.alternate :
                         always || !prior || fn.called || fn.inline_callee[0] || fn.label)) return false;
+        if (inlined && visibility && fn.visibility != visibility) return false;
+        if (!inlined && !fn.internal) {
+            if (fn.visibility && visibility && fn.visibility != visibility) return false;
+            if (visibility) fn.visibility = visibility;
+            mark_visibility(start, fn.visibility);
+        }
         if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const)) return false;
         if (fn.cxx && (result.restricted ||
                        (result.pointers && result.base == Kind::Invalid))) return false;
@@ -1225,9 +1307,14 @@ struct Parser {
         // The top two bits of backend name offsets identify PCH/synthetic strings.
         if (ts.src_size > 0x40000000u - source_tail) return false;
         Linkage scopes[32];
-        unsigned blocks = 0;
+        unsigned blocks = 0, visibility_depth = 0;
+        uint8_t visibility_stack[32];
         while (kind() != TK_EOF) {
             if (take(TK_SEMI)) continue;
+            if (kind() == TK_HASH) {
+                if (!pragma_visibility(visibility_stack, visibility_depth)) return false;
+                continue;
+            }
             if (kind() == TK_RBRACE && blocks) {
                 --blocks;
                 ts.d_kind[pos++] = TK_SEMI;
@@ -1317,7 +1404,7 @@ struct Parser {
             if (internal) take(TK_INLINE);
             if (!declaration(single, linkage, external && !single, internal)) return false;
         }
-        return !blocks && !scope_id && pos + 1 == ts.total_tokens && lower_wide_types();
+        return !blocks && !scope_id && !visibility_depth && pos + 1 == ts.total_tokens && expand_types();
     }
 };
 } // namespace gpu_cxx

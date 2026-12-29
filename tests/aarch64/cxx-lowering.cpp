@@ -15,7 +15,7 @@ void __threadfence() { abort(); }
 
 static bool lower(const std::string& source, const std::string& expected = "",
                   unsigned tail = gpu_cxx::source_tail, bool short_wchar = false,
-                  bool no_spare_tokens = false) {
+                  bool no_spare_tokens = false, const std::string& expected_visibility = "") {
     const unsigned n = source.size() + 1;
     std::vector<char> bytes(n + tail);
     memcpy(bytes.data(), source.c_str(), n);
@@ -47,8 +47,20 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
     assert(ts.total_tokens <= ts.cap_tokens);
     assert(kinds[ts.total_tokens-1] == TK_EOF);
+    std::string visibility;
     for (unsigned i = 0; i+1 < ts.total_tokens; ++i) {
         auto text = std::string(bytes.data()+offsets[i], lengths[i]);
+        assert(!(flags[i] >> 8));
+        if (kinds[i] == TK_ATTRIBUTE && offsets[i] >= n) {
+            const uint8_t expect[] = { TK_ATTRIBUTE, TK_LPAREN, TK_LPAREN, TK_IDENT, TK_LPAREN,
+                                       TK_STR, TK_RPAREN, TK_RPAREN, TK_RPAREN };
+            assert(i + 9 < ts.total_tokens && !memcmp(kinds.data()+i, expect, sizeof(expect)));
+            assert(values[i+3] == fnv1a_hash("visibility", 10));
+            const std::string value(bytes.data()+offsets[i+5], lengths[i+5]);
+            assert(std::string(bytes.data()+offsets[i], offsets[i+8]+1-offsets[i]) ==
+                   "__attribute__((visibility(" + value + ")))");
+            visibility += value;
+        }
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
         if (text == "char16_t" || text == "wchar_t" || text == "char32_t") {
             assert(kinds[i] == TK_UNSIGNED);
@@ -60,6 +72,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
         }
     }
 
+    assert(visibility == expected_visibility);
     // Index the first occurrence and resolve subsequent prototypes, calls
     // and definitions through the backend's exact string + FNV lookup.
     TuEnv env{};
@@ -100,6 +113,55 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    auto preserved = [](const std::string& input, bool cxx) {
+        char text[128];
+        uint32_t n = 0, k = 0, first = 0;
+        pp_strip_comments_and_splice(input.data(), input.size(), text, sizeof(text), n, true);
+        while (k < n && text[k] == ' ') ++k;
+        while (k+first < n && is_ident_cont_ch(text[k+first])) ++first;
+        return pp_raw_pragma(text+k, n-k, first, cxx);
+    };
+    assert(preserved("pack(push, 1)", false) && preserved("pack(pop)", true));
+    assert(preserved("  GCC /* header */ visibility push(default)", true));
+    assert(preserved("GCC\tvisibility pop", true));
+    assert(!preserved("GCC visibility pop", false));
+    assert(!preserved("GCC visibility_alias", true) && !preserved("GCC diagnostic pop", true));
+    assert(lower(R"cpp(namespace example {
+#pragma GCC visibility push(default)
+    char16_t exported(char16_t);
+    static int local() { return 1; }
+#pragma GCC visibility push(hidden)
+    int nested() { return local(); }
+#pragma GCC visibility pop
+    int outer() { return nested(); }
+#pragma GCC visibility pop
+    char16_t exported(char16_t x) { return x; }
+    int normal() { return 2; }
+}
+#pragma GCC visibility push(protected)
+thread_local int tls;
+extern "C" { int number = 3; }
+#pragma GCC visibility pop
+)cpp",
+                 "_ZN7example8exportedEDs _ZN7exampleL5localEv _ZN7example6nestedEv _ZN7exampleL5localEv "
+                 "_ZN7example5outerEv _ZN7example6nestedEv _ZN7example8exportedEDs _ZN7example6normalEv",
+                 gpu_cxx::source_tail, false, false,
+                 "\"default\"\"hidden\"\"default\"\"default\"\"protected\"\"protected\""));
+    const std::string push = "#pragma GCC visibility push(default)\n";
+    const std::string pop = "#pragma GCC visibility pop\n";
+    assert(!lower(push + "int f();\n" + pop, "", gpu_cxx::source_tail, false, true));
+    assert(!lower(push + "int f();\n" + pop, "", 10));
+    assert(!lower(push + "int f();\n#pragma GCC visibility push(hidden)\nint f();\n" + pop + pop));
+    assert(!lower(push + "int f();") && !lower(pop));
+    assert(!lower(push + "#pragma GCC visibility pop int hidden();\n"));
+    for (const char* bad : {"push", "push()", "push(private)", "push(internal)", "push(\"hidden\")",
+                            "push(\ndefault)", "push(default) extra", "pop()", "ignored"})
+        assert(!lower(std::string("#pragma GCC visibility ") + bad + "\n" + pop));
+    std::string levels;
+    for (unsigned i = 0; i < 32; ++i) levels += push;
+    std::string close;
+    for (unsigned i = 0; i < 32; ++i) close += pop;
+    assert(lower(levels + close) && !lower(push + levels + close + pop));
     assert(lower(R"cpp(int shift(int x) { return x + 1; }
 namespace alpha {
     typedef unsigned long Size;

@@ -88,6 +88,42 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/visibility.cc" <<'SRC'
+#if 0
+#pragma GCC visibility push(unsupported)
+#endif
+namespace names {
+#pragma GCC visibility push(default)
+    int declared();
+#pragma GCC visibility push(hidden)
+    int nested() { return 1; }
+#pragma GCC visibility pop
+    int outer() { return nested(); }
+#pragma GCC visibility pop
+    int declared() { return 3; }
+    int normal() { return 4; }
+}
+#pragma GCC visibility push(protected)
+extern "C" int api() { return names::outer(); }
+#pragma GCC visibility pop
+SRC
+"${cc[@]}" -E -P "$tmp/visibility.cc" -o "$tmp/visibility.ii"
+grep -Fq '#pragma GCC visibility push(default)' "$tmp/visibility.ii"
+test "$(grep -Fc '#pragma GCC visibility pop' "$tmp/visibility.ii")" = 3
+if grep -q unsupported "$tmp/visibility.ii"; then exit 1; fi
+for mode in default hidden; do
+    flags=()
+    if [[ $mode == hidden ]]; then flags+=(-fvisibility=hidden); fi
+    "${cc[@]}" "${flags[@]}" -c "$tmp/visibility.cc" -o "$tmp/visibility.o"
+    aarch64-linux-gnu-g++ "${flags[@]}" -c "$tmp/visibility.cc" -o "$tmp/reference.o"
+    for obj in visibility reference; do
+        aarch64-linux-gnu-readelf -Ws "$tmp/$obj.o" |
+            awk '$4=="FUNC" && $5=="GLOBAL" { print $8, $6 }' | sort >"$tmp/$obj.symbols"
+    done
+    test "$(wc -l < "$tmp/reference.symbols")" = 5
+    cmp "$tmp/visibility.symbols" "$tmp/reference.symbols"
+done
+
 cat >"$tmp/scopes.cc" <<'SRC'
 int shift(int x) { return x + 1; }
 namespace alpha {
@@ -422,6 +458,9 @@ reject() {
 }
 reject 'char *f(char *) asm("a"); const char *f(const char *) asm("b");'
 reject 'int f() asm("bad-label");'
+reject $'#pragma GCC visibility push(default)\nint missing_pop();'
+reject $'#pragma GCC visibility pop\nint missing_push();'
+reject $'#pragma GCC visibility push(unsupported)\nint bad();\n#pragma GCC visibility pop'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'

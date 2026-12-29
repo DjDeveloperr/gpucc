@@ -58,7 +58,7 @@ enum DirKind : uint8_t {
     DIR_PRAGMA_ONCE  = 13,
     DIR_ELIF_0       = 14,
     DIR_ELIF_1       = 15,
-    DIR_PRAGMA_PACK  = 16,
+    DIR_PRAGMA_RAW   = 16, // pack and C++ GCC visibility
     DIR_ERROR        = 17,
     DIR_UNKNOWN_PRAGMA = 18
 };
@@ -297,7 +297,7 @@ enum PpP1ActKind : uint8_t {
     P1ACT_UNDEF       = 1,
     P1ACT_INC         = 2,
     P1ACT_CHUNK       = 3,
-    P1ACT_PRAGMA_PACK = 4,
+    P1ACT_PRAGMA_RAW  = 4,
 };
 
 struct alignas(16) PpP1Act {
@@ -5720,6 +5720,17 @@ __device__ __noinline__ void pp_strip_comments_and_splice(
     out_len = o;
 }
 
+// Keep the original directive for both preprocessing output and lowering.
+// Pass 1 records this raw chunk on both the scalar and warp replay paths.
+__device__ inline bool pp_raw_pragma(const char* s, uint32_t n, uint32_t end, bool cxx) {
+    if (dev_streq_cstr(s,end,"pack")) return true;
+    if (!cxx || !dev_streq_cstr(s,end,"GCC")) return false;
+    while (end < n && s[end] == ' ') ++end;
+    uint32_t start = end;
+    while (end < n && is_ident_cont_ch((unsigned char)s[end])) ++end;
+    return dev_streq_cstr(s+start,end-start,"visibility");
+}
+
 // ============================================================
 // Pass 0 Kernels (Run ONCE per invocation across entire VFS!)
 // ============================================================
@@ -6304,13 +6315,13 @@ __global__ void k_vfs_predecode_dirs(
         }
     } else if (kw_l == 6 && dev_streq_cstr(data + kw_s, 6, "pragma")) {
         char cl[128]; uint32_t cln = 0;
-        pp_strip_comments_and_splice(data + rest_s, rlen, cl, sizeof(cl), cln);
+        pp_strip_comments_and_splice(data + rest_s, rlen, cl, sizeof(cl), cln, vfs.cxx);
         uint32_t k = 0; while (k < cln && (cl[k] == ' ' || cl[k] == '\t')) k++;
         uint32_t end = k;
         while (end < cln && is_ident_cont_ch((unsigned char)cl[end])) ++end;
         uint32_t len = end-k;
         if (dev_streq_cstr(cl+k,len,"once")) d.kind = DIR_PRAGMA_ONCE;
-        else if (dev_streq_cstr(cl+k,len,"pack")) d.kind = DIR_PRAGMA_PACK;
+        else if (pp_raw_pragma(cl+k,cln-k,len,vfs.cxx)) d.kind = DIR_PRAGMA_RAW;
         else if (len && !dev_streq_cstr(cl+k,len,"GCC") && !dev_streq_cstr(cl+k,len,"clang") &&
                  !dev_streq_cstr(cl+k,len,"STDC") && !dev_streq_cstr(cl+k,len,"message") &&
                  !dev_streq_cstr(cl+k,len,"push_macro") && !dev_streq_cstr(cl+k,len,"pop_macro") &&
@@ -7026,7 +7037,7 @@ __global__ void k_vfs_link_if_and_guards(
 
     for (uint32_t i = ds; i < de; i++) {
         uint8_t k = d_dirs[i].kind;
-        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_PACK || k == DIR_UNKNOWN_PRAGMA) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
+        if (k < DIR_IFDEF || k == DIR_PRAGMA_ONCE || k == DIR_PRAGMA_RAW || k == DIR_UNKNOWN_PRAGMA) continue; // Skip #define/#undef/#include/#pragma (~80% of dirs!)
         d_dirs[i].alt_dir_idx   = de;
         d_dirs[i].endif_dir_idx = de;
         if (k == DIR_IF || k == DIR_IF_0 || k == DIR_IF_1 || k == DIR_IFDEF || k == DIR_IFNDEF) {
@@ -7679,7 +7690,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
                     pp_undef_macro(st, sh, vfs.d_data + act.w1, act.w2 & 0xFFFFFFu, act.w0);
                     if (d_p1_prof) t_def += clock64() - td0;
-                } else if (ak == P1ACT_PRAGMA_PACK) {
+                } else if (ak == P1ACT_PRAGMA_RAW) {
                     uint32_t src_off = (uint32_t)(act.w0 & 0xFFFFFFFFULL);
                     uint32_t src_len = (uint32_t)(act.w0 >> 32);
                     emit_chunk(rfid, src_off, src_len, act.w2 & 0xFFFFFFu, CHK_RAW_COPY_SAFE, UINT32_MAX);
@@ -7819,13 +7830,13 @@ __device__ __noinline__ void run_pp_skeleton_one(
             st.pragma_once[word] |= bit;
             continue;
         }
-        if (dk == DIR_PRAGMA_PACK) {
+        if (dk == DIR_PRAGMA_RAW) {
             uint32_t plen = dir.global_end - dir.global_start;
             emit_chunk(fr.file_id, dir.global_start, plen, line_start_no, CHK_RAW_COPY_SAFE, UINT32_MAX);
             if (rec_ok && inc_sp - 1 == rec_sp) {
                 if (line_start_no < 0x1000000u) {
                     rec_push_act(((uint64_t)plen << 32) | (uint64_t)dir.global_start, 0u,
-                                 (line_start_no & 0xFFFFFFu) | ((uint32_t)P1ACT_PRAGMA_PACK << 28));
+                                 (line_start_no & 0xFFFFFFu) | ((uint32_t)P1ACT_PRAGMA_RAW << 28));
                 } else rec_ok = false;
             }
             continue;
@@ -9445,7 +9456,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         }
                     }
 
-                    // Scalar fallback for 1 action at `aidx` (P1ACT_INC, P1ACT_UNDEF, P1ACT_PRAGMA_PACK, or colliding DEF)
+                    // Scalar fallback for 1 action at `aidx` (P1ACT_INC, P1ACT_UNDEF, P1ACT_PRAGMA_RAW, or colliding DEF)
                     uint8_t ak0 = (uint8_t)(__shfl_sync(0xFFFFFFFFu, (uint32_t)ak, 0));
                     if (ak0 == P1ACT_INC) {
                         int32_t target = (int32_t)(uint32_t)__shfl_sync(0xFFFFFFFFu, (uint32_t)act.w0, 0);
@@ -9523,7 +9534,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 uint64_t td0 = d_p1_prof ? clock64() : 0ULL;
                                 pp_undef_macro(lst, sh, vfs.d_data + act.w1, act.w2 & 0xFFFFFFu, act.w0);
                                 if (d_p1_prof) t_def += clock64() - td0;
-                            } else if (ak0 == P1ACT_PRAGMA_PACK) {
+                            } else if (ak0 == P1ACT_PRAGMA_RAW) {
                                 emit_chunk(rfid, (uint32_t)(act.w0 & 0xFFFFFFFFULL), (uint32_t)(act.w0 >> 32),
                                            act.w2 & 0xFFFFFFu, CHK_RAW_COPY_SAFE, UINT32_MAX);
                             }
@@ -9742,13 +9753,13 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                         lst.pragma_once[word] |= (1u << ((uint32_t)fr.file_id & 31));
                         continue;
                     }
-                    if (dk == DIR_PRAGMA_PACK) {
+                    if (dk == DIR_PRAGMA_RAW) {
                         uint32_t plen = dir.global_end - dir.global_start;
                         emit_chunk(fr.file_id, dir.global_start, plen, line_start_no, CHK_RAW_COPY_SAFE, UINT32_MAX);
                         if (rec_ok && inc_sp - 1 == rec_sp) {
                             if (line_start_no < 0x1000000u) {
                                 rec_push_act(((uint64_t)plen << 32) | (uint64_t)dir.global_start, 0u,
-                                             (line_start_no & 0xFFFFFFu) | ((uint32_t)P1ACT_PRAGMA_PACK << 28));
+                                             (line_start_no & 0xFFFFFFu) | ((uint32_t)P1ACT_PRAGMA_RAW << 28));
                             } else rec_ok = false;
                         }
                         continue;
@@ -11874,6 +11885,7 @@ struct GpuPpCache {
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
     uint32_t    cached_predefs_len = 0;
+    bool        cached_cxx = false;
     bool        cached_undef = false;
     uint32_t    cached_input_defs_base = 0;
 
@@ -11975,7 +11987,7 @@ inline void pp_release_cache() {
 inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_hdrs) {
     GpuPpCache& C = g_pp_cache;
     uint32_t want_hash_cap = linux_hdrs ? 8192u : 4096u;
-    if (C.cached_vfs_data == vfs.d_data && C.cached_num_files == vfs.num_files &&
+    if (C.cached_cxx == vfs.cxx && C.cached_vfs_data == vfs.d_data && C.cached_num_files == vfs.num_files &&
         C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap &&
         C.cached_input_defs_base == vfs.input_defs_base && C.cached_undef == bool(vfs.undef_severity)) {
         return; // Pass 0 + Template ALREADY CACHED!
@@ -12405,6 +12417,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     C.cached_vfs_data    = vfs.d_data;
     C.cached_num_files   = vfs.num_files;
     C.cached_predefs_len = vfs.predefs_len;
+    C.cached_cxx = vfs.cxx;
     C.cached_undef = bool(vfs.undef_severity);
     C.cached_input_defs_base = vfs.input_defs_base;
 }
