@@ -80,6 +80,8 @@ The [CUDA emitter](src/gpu_aarch64.cuh) supports the scalar part of AAPCS64, inc
 
 The ARM64 driver supports the kernel options `-falign-functions=8`, `-mbranch-protection=pac-ret` and `-fpatchable-function-entry=4,2`. It emits PAC metadata, signs non-leaf return addresses and creates a linked patch table per code section. Checked addition, subtraction and multiplication support independently signed integer inputs and destinations up to 64 bits. See the [object comparison guide](docs/arm64-parity.md) for testing with compiler databases.
 
+The kernel stack protector supports `-fstack-protector-strong` with `-mstack-protector-guard=sysreg`, `-mstack-protector-guard-reg=sp_el0` and an aligned `-mstack-protector-guard-offset=N` from 0 to 32760. It conservatively guards functions with local arrays, aggregates, address-taking or dynamic stack allocation. The `no_stack_protector` attribute and `-fno-stack-protector` disable instrumentation. When `qemu-system-aarch64` is installed, the test suite exercises both normal returns and a changed guard at EL1.
+
 Aggregate and 128-bit call ABIs, variadic function definitions, vector arithmetic, TLS, and general inline assembly are outside the supported subset. The emitter recognizes empty barriers and a constrained scalar `fcvt %s0, %h1` template. System header vector types are opaque declarations. The driver reports errors for detected unsupported operations and does not automatically recompile with GCC. Some unsupported C can still be accepted by the experimental frontend. Validate generated code against a reference before using it.
 
 ## How It Works

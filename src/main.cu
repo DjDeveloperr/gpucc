@@ -134,6 +134,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool char_set = false;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false;
+    bool stack_strong = false, sysreg = false, sp_el0 = false;
+    long guard_offset = -1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-fsigned-char" || a == "-funsigned-char") char_set = true;
@@ -172,6 +174,19 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; opt.compile_flags &= ~CF_A64_PIC; }
         else if (a == "-mno-sse" || a == "-mno-sse2" || a == "-mgeneral-regs-only") { opt.compile_flags |= CF_NO_SSE; }
+        else if (a == "-fstack-protector-strong") stack_strong = true;
+        else if (a == "-fno-stack-protector") stack_strong = false;
+        else if (a == "-mstack-protector-guard=sysreg") sysreg = true;
+        else if (a == "-mstack-protector-guard-reg=sp_el0") sp_el0 = true;
+        else if (a.rfind("-mstack-protector-guard-offset=", 0) == 0) {
+            const char* begin = a.c_str() + sizeof("-mstack-protector-guard-offset=") - 1;
+            char* end;
+            guard_offset = strtol(begin, &end, 0);
+            if (end == begin || *end || guard_offset < 0 || guard_offset > 32760 || guard_offset % 8)
+                unsupported_arm = a;
+        }
+        else if (a.rfind("-mstack-protector-", 0) == 0 || a.rfind("-fstack-protector", 0) == 0)
+            unsupported_arm = a;
         else if (a == "-ftrivial-auto-var-init=zero") opt.compile_flags |= CF_AUTO_ZERO;
         else if (a == "-ftrivial-auto-var-init=uninitialized") opt.compile_flags &= ~CF_AUTO_ZERO;
         else if (a.rfind("-ftrivial-auto-var-init=", 0) == 0) unsupported_arm = a;
@@ -222,6 +237,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
     }
     if (opt.compile_flags & CF_AARCH64) {
+        if (stack_strong) {
+            if (!sysreg || !sp_el0 || guard_offset < 0)
+                unsupported_arm = "stack protector requires sysreg, sp_el0 and an aligned kernel guard offset";
+            else opt.compile_flags |= CF_STACK_STRONG | (uint32_t(guard_offset) << 16);
+        }
         if (lto || fat_lto) unsupported_arm = lto ? "-flto" : "-ffat-lto-objects";
         for (const auto& path : opt.inputs)
             if (has_suffix(path, ".cc") || has_suffix(path, ".cpp") || has_suffix(path, ".cxx") ||

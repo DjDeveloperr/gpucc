@@ -162,6 +162,23 @@ struct A64Emitter {
         }
         switch (k) {
         case IR_NOP: case IR_ASM_BARRIER: case IR_CLABEL: break;
+        case IR_A64_GUARD_SAVE:
+            emit(0xd5384109); // mrs x9,sp_el0
+            emit(0xf9400129 | ((unsigned)o.imm >> 3) << 10);
+            emit(0xf81f83a9); // stur x9,[x29,#-8]
+            break;
+        case IR_A64_GUARD_CHECK: {
+            emit(0xd5384109);
+            emit(0xf9400129 | (o.aux >> 3) << 10);
+            emit(0xf85f83ac); // ldur x12,[x29,#-8]
+            emit(0xeb09019f); // cmp x12,x9
+            emit(0x54000040); // b.eq past the noreturn call
+            IrOp call = o;
+            call.aux = 0;
+            reloc(call,283);
+            emit(0x94000000);
+            break;
+        }
         case IR_A64_OVERFLOW: checked_arithmetic(o.imm); break;
         case IR_UD2: emit(0xd4200000); break; // brk #0
         case IR_PUSH:
@@ -392,7 +409,7 @@ static __global__ void k_arch_d_lower_a64(
     bool nonleaf = false;
     if (!a.error && (env.compile_flags & CF_A64_PAC_RET)) {
         for (unsigned i=0; i<fm.ir_len; ++i)
-            if (ops[i].op == IR_CALL_SYM || ops[i].op == IR_CALL_R64) { nonleaf = true; break; }
+            if (ops[i].op == IR_CALL_SYM || ops[i].op == IR_CALL_R64 || ops[i].op == IR_A64_GUARD_CHECK) { nonleaf = true; break; }
     }
     a.entry(env.compile_flags, nonleaf);
     for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {

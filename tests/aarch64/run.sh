@@ -110,3 +110,22 @@ qemu-aarch64-static -L "$(aarch64-linux-gnu-gcc -print-sysroot)" "$tmp/interpose
     -c tests/aarch64/auto-zero.c -o "$tmp/auto-zero.o"
 aarch64-linux-gnu-gcc -static tests/aarch64/auto-zero-check.c "$tmp/auto-zero.o" -o "$tmp/auto-zero"
 qemu-aarch64-static "$tmp/auto-zero"
+guard=(-fstack-protector-strong -mstack-protector-guard=sysreg
+       -mstack-protector-guard-reg=sp_el0 -mstack-protector-guard-offset=1360)
+"${target[@]}" "${guard[@]}" -mgeneral-regs-only -fno-pie -mbranch-protection=pac-ret \
+    -c tests/aarch64/guard.c -o "$tmp/guard.o"
+aarch64-linux-gnu-objdump -dr "$tmp/guard.o" >"$tmp/guard.asm"
+test "$(grep -ic 'mrs.*sp_el0' "$tmp/guard.asm")" = 2
+test "$(grep -c 'R_AARCH64_CALL26.*__stack_chk_fail' "$tmp/guard.asm")" = 1
+test "$(grep -Ec 'ldr.*\[x9, #(1360|0x550)\]' "$tmp/guard.asm")" = 2
+"${target[@]}" "${guard[@]}" -fno-stack-protector -c tests/aarch64/guard.c -o "$tmp/unguarded.o"
+aarch64-linux-gnu-nm "$tmp/unguarded.o" >"$tmp/nm"
+if grep __stack_chk_fail "$tmp/nm"; then exit 1; fi
+if command -v qemu-system-aarch64 >/dev/null; then
+    aarch64-linux-gnu-gcc -nostdlib -static -Wl,-Ttext=0x40080000 -Wl,--build-id=none \
+        tests/aarch64/guard-boot.S "$tmp/guard.o" -o "$tmp/guard.elf"
+    timeout 10 qemu-system-aarch64 -machine virt -cpu cortex-a72 -nographic -nodefaults \
+        -no-reboot -semihosting-config enable=on,target=native -kernel "$tmp/guard.elf" \
+        >"$tmp/boot.log" 2>&1
+    grep GUARD_OK "$tmp/boot.log"
+fi

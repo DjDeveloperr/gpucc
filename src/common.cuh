@@ -69,6 +69,7 @@ enum CompileFlags : uint32_t {
     CF_DATA_SECTIONS = 1u << 9,
     CF_A64_PIC       = 1u << 10,
     CF_AUTO_ZERO     = 1u << 11,
+    CF_STACK_STRONG  = 1u << 12, // A64 kernel sysreg guard, offset in bits 16..30
     CF_AARCH64       = 1u << 3, // ELF64 little-endian Linux AAPCS64
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
 };

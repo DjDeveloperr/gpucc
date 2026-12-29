@@ -285,6 +285,7 @@ struct FuncCompilerT {
     int32_t      va_overflow_off;
 
     int32_t      frame_used;     // positive bytes allocated below rbp
+    bool         needs_guard;
     int32_t      max_frame_used; // peak frame_used across scope/call slot reuse
     uint32_t     num_locals;
     uint32_t     num_ltypedefs;
@@ -3310,6 +3311,7 @@ struct FuncCompilerT {
             return {TID_VOIDPTR, false, 0, 0};
         }
         if (k == TK_BUILTIN_ALLOCA) {
+            needs_guard = true;
             cur.pos++; cur.match(TK_LPAREN);
             ExprVal szv = gen_assign(depth + 1);
             cur.match(TK_RPAREN);
@@ -3697,6 +3699,7 @@ struct FuncCompilerT {
         }
 
         if (k == TK_AMP) {
+            needs_guard = true;
             cur.pos++;
             ExprVal lv = gen_addr(depth + 1);
             uint32_t ptid = lv.addr_space ? tu_make_ptr(*env, tu_make_addr_space(*env, lv.type_id, lv.addr_space))
@@ -6009,6 +6012,7 @@ struct FuncCompilerT {
             }
 
             if (is_vla) {
+                needs_guard = true;
                 name_tok = cur.pos++;
                 cur.match(TK_LBRACK);
                 gen_expr(depth + 1); // count in RAX
@@ -6180,6 +6184,7 @@ struct FuncCompilerT {
                     }
                     const TypeRec& vt = env->types[decl_tid];
                     uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 8);
+                    if (vt.kind == TY_ARRAY || ty_is_agg(vt)) needs_guard = true;
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, al);
                     if (dflags & SF_VOLATILE) {
                         // Mark volatile slot as address-taken so GPU RegAlloc NEVER promotes it!
@@ -8313,6 +8318,17 @@ struct FuncCompilerT {
         uint32_t frame_imm_at = a.pos;
         a.emit32(0);
 
+        needs_guard = false;
+#ifdef GPUCC_ARCH_D_ONLY
+        const bool protect = (env->compile_flags & CF_STACK_STRONG) &&
+                             !env->syms[func_sym_id].no_stack_protector;
+        uint32_t guard_at = a.pos;
+        if (protect) {
+            alloc_stack(8,8); // reserve fp-8 before parameter spills or local storage
+            a.nop();          // patched only for functions requiring a guard
+        }
+#endif
+
         // Save Register Save Area (176 bytes) for variadic functions
         if (ft.is_variadic) {
             rsa_rbp_off = alloc_stack(176, 16);
@@ -8418,6 +8434,13 @@ struct FuncCompilerT {
         // Epilogue (all return statements jump here!)
         uint32_t epi_pos = a.pos;
         for (uint32_t r = 0; r < num_rets; r++) a.patch_branch(sc->ret_patches[r], epi_pos);
+#ifdef GPUCC_ARCH_D_ONLY
+        if (protect && needs_guard) {
+            int32_t fail = find_or_add_extern_func("__stack_chk_fail", 16, TID_VOID);
+            if (fail < 0) err_code = -99;
+            else a.stack_guard(guard_at, env->compile_flags >> 16, (uint32_t)fail);
+        }
+#endif
         a.leave();
         a.ret();
 

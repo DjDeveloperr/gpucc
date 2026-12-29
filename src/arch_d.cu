@@ -4526,7 +4526,7 @@ __global__ void k_post_ir_scan(
         for (uint32_t k = lane; k < fm.ir_len; k += 32u) {
             const IrOp o = ops[k];
             if (o.op == IR_INLINE_ASM) my_asm = 1u;
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+            if (o.op == IR_CALL_SYM || o.op == IR_A64_GUARD_CHECK || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 uint32_t tsid = (uint32_t)o.imm;
                 if (need_remap && tsid >= pch_ns) {

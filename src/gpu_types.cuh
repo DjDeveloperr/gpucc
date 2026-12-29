@@ -111,11 +111,11 @@ enum SymSection : uint8_t {
     SEC_RODATA = 2,
     SEC_DATA   = 3,
     SEC_BSS    = 4,
-    SEC_FIRST_CUSTOM = 5, // 5..68 map to env.custom_secs[sec - 5]
+    SEC_FIRST_CUSTOM = 5, // 5..254 map to env.custom_secs[sec - 5]
     SEC_REGVAR = 255      // global register variable (`register T x asm("rsp")`), no storage!
 };
 
-static constexpr uint32_t MAX_CUSTOM_SECS_TU = 64;
+static constexpr uint32_t MAX_CUSTOM_SECS_TU = SEC_REGVAR - SEC_FIRST_CUSTOM;
 static constexpr uint32_t MAX_CDATA_ITEMS_TU = 512;
 
 struct CustomSecRec {
@@ -155,7 +155,8 @@ struct SymRec {
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     uint8_t  elf_visibility; // zero inherits -fvisibility, nonzero is ELF st_other + 1
-    uint8_t  read_only;
+    uint8_t  read_only : 1;
+    uint8_t  no_stack_protector : 1;
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)

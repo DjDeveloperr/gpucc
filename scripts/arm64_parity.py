@@ -51,8 +51,9 @@ def target_flags(args):
     exact = {'-mgeneral-regs-only', '-funsigned-char', '-fsigned-char',
              '-fno-PIE', '-fno-pie', '-std=gnu11', '-std=c11', '-std=gnu17',
              '-std=c17', '-ffunction-sections', '-fno-function-sections', '-fdata-sections',
-             '-fno-data-sections', '-fPIC', '-fno-PIC', '-fno-pic', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
-    prefixes = ('-ftrivial-auto-var-init=', '-mbranch-protection=', '-falign-functions=', '-fvisibility=',
+             '-fno-data-sections', '-fstack-protector-strong', '-fno-stack-protector',
+             '-fPIC', '-fno-PIC', '-fno-pic', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
+    prefixes = ('-mstack-protector-', '-ftrivial-auto-var-init=', '-mbranch-protection=', '-falign-functions=', '-fvisibility=',
                 '-fpatchable-function-entry=', '-flto=')
     return [a for a in args if a in exact or a.startswith(prefixes)]
 
@@ -133,7 +134,7 @@ def compare_one(row, root, compiler, work, repeat):
                     or (result.returncode and not log.strip()) or 'cannot connect to daemon' in log):
                 raise RuntimeError(f"GPU failure on {source}: {log[-1024:]}")
             return dict(row, status='rejected' if first is None else 'unstable',
-                        exit=result.returncode, error=log[-1024:])
+                        exit=result.returncode, error=log[:1024])
         data = output.read_bytes()
         output.unlink()
         if not is_arm_object(data):
