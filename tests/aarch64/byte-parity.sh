@@ -98,6 +98,13 @@ const struct entry items[] = {
     { (const unsigned short []){61,67} },
 };
 SRC
+cp "$tmp/anonymous.c" "$tmp/groups.c"
+cat >>"$tmp/groups.c" <<'SRC'
+static const unsigned short middle[] = {3,5};
+const struct entry more[] = {
+    { (const unsigned short []){6,8} }, { middle }, { (const unsigned short []){1,2} },
+};
+SRC
 cat >"$tmp/strings.c" <<'SRC'
 struct entry { const char *name, *description; unsigned id; };
 const struct entry names[] = {
@@ -184,6 +191,7 @@ for stem, command in [
     ('dense', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden',
                '-ffunction-sections', '-fdata-sections']),
     ('anonymous', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fdata-sections', '-fvisibility=hidden']),
+    ('groups', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fdata-sections', '-fvisibility=hidden']),
     ('ratios', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('pointers', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),

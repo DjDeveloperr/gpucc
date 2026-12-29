@@ -427,7 +427,36 @@ struct Writer {
                 }
                 constants[j]=i;
             }
-            for (unsigned i=0; i<count; ++i) append(constants[i]);
+            // A compound literal is defined before its enclosing initializer
+            // finishes, although its staging allocation follows the owner's.
+            // In GCC's reversed order the owner must precede those children.
+            // Reuse the now-dead sort keys for parent edges and a bounded path.
+            if (env.num_compound_literals) {
+                static_assert(2 * max_sec <= max_names);
+                unsigned* parent=definition;
+                unsigned* path=definition+max_sec;
+                for (unsigned i=0; i<h.e_shnum; ++i) parent[i]=0;
+                if (env.num_data_relocs>env.max_data_relocs) return 0;
+                for (unsigned i=0; i<env.num_data_relocs; ++i) {
+                    const auto& r=env.data_relocs[i];
+                    if (r.target_kind!=REL_SYM || r.target_id>=env.num_syms ||
+                        r.src_sec>=h.e_shnum || new_sec[r.src_sec]) continue;
+                    const auto& sym=env.syms[r.target_id];
+                    unsigned child=sym.section;
+                    if (sym.compound_literal && child>=SEC_FIRST_CUSTOM && child<h.e_shnum &&
+                        split_object(r.src_sec)) parent[child]=r.src_sec;
+                }
+                for (unsigned i=0; i<count; ++i) {
+                    unsigned depth=0;
+                    for (unsigned j=constants[i]; j && !new_sec[j]; j=parent[j]) {
+                        if (depth==count) return 0;
+                        path[depth++]=j;
+                    }
+                    while (depth) append(path[--depth]);
+                }
+            } else {
+                for (unsigned i=0; i<count; ++i) append(constants[i]);
+            }
         }
         bool pooled = !llvm && anonymous && new_sec[2] &&
                       pool.plan(src,in,h.e_shnum,env,syms,ns,old_sec,nsec);
