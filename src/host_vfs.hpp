@@ -1731,6 +1731,7 @@ struct HostVfsBuilder {
         pd +=
             "#define __GPUCC__ 1\n";
         if (compile_flags & CF_AARCH64) {
+            if (compile_flags & CF_A64_PIC) pd += "#define __PIC__ 2\n#define __pic__ 2\n";
             pd += "#define __aarch64__ 1\n#define __AARCH64EL__ 1\n"
                   "#define __ARM_ARCH 8\n#define __ARM_ARCH_ISA_A64 1\n"
                   "#define __ARM_64BIT_STATE 1\n#define __ARM_PCS_AAPCS64 1\n"

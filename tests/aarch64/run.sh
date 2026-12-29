@@ -84,3 +84,29 @@ for opt in -flto=6 -ffat-lto-objects -mbranch-protection=invalid -mbig-endian; d
     grep 'unsupported option' "$tmp/err"
     test ! -e "$tmp/reject.o"
 done
+# The executable must be able to interpose a default-visibility definition
+# inside the DSO, even with hidden visibility for the other symbols.
+cat >"$tmp/pic.c" <<'SRC'
+#if __PIC__ == 2 && __pic__ == 2
+__attribute__((visibility("default"))) int replaceable = 3;
+int private_value = 11;
+__attribute__((visibility("default"))) int sum(void) {
+    return replaceable + private_value;
+}
+#endif
+SRC
+cat >"$tmp/interpose.c" <<'SRC'
+extern int sum(void);
+int replaceable = 8;
+int main(void) { return sum() != 19; }
+SRC
+"${target[@]}" -fPIC -fvisibility=hidden -ffunction-sections -fdata-sections \
+    -c "$tmp/pic.c" -o "$tmp/pic.o"
+aarch64-linux-gnu-readelf -Wr "$tmp/pic.o" | grep 'R_AARCH64_ADR_GOT_PAGE.*replaceable'
+aarch64-linux-gnu-gcc -shared -Wl,-z,defs "$tmp/pic.o" -o "$tmp/libpic.so"
+aarch64-linux-gnu-gcc "$tmp/interpose.c" -L"$tmp" -lpic -Wl,-rpath,"$tmp" -o "$tmp/interpose"
+qemu-aarch64-static -L "$(aarch64-linux-gnu-gcc -print-sysroot)" "$tmp/interpose"
+"${target[@]}" -ftrivial-auto-var-init=zero -mgeneral-regs-only \
+    -c tests/aarch64/auto-zero.c -o "$tmp/auto-zero.o"
+aarch64-linux-gnu-gcc -static tests/aarch64/auto-zero-check.c "$tmp/auto-zero.o" -o "$tmp/auto-zero"
+qemu-aarch64-static "$tmp/auto-zero"

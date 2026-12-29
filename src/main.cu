@@ -170,8 +170,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
-        else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; }
+        else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; opt.compile_flags &= ~CF_A64_PIC; }
         else if (a == "-mno-sse" || a == "-mno-sse2" || a == "-mgeneral-regs-only") { opt.compile_flags |= CF_NO_SSE; }
+        else if (a == "-ftrivial-auto-var-init=zero") opt.compile_flags |= CF_AUTO_ZERO;
+        else if (a == "-ftrivial-auto-var-init=uninitialized") opt.compile_flags &= ~CF_AUTO_ZERO;
+        else if (a.rfind("-ftrivial-auto-var-init=", 0) == 0) unsupported_arm = a;
+        else if (a == "-fPIC") opt.compile_flags |= CF_A64_PIC;
+        else if (a == "-fno-PIC" || a == "-fno-pic") opt.compile_flags &= ~CF_A64_PIC;
         else if (a == "-mbranch-protection=pac-ret") opt.compile_flags |= CF_A64_PAC_RET;
         else if (a == "-mbranch-protection=none") opt.compile_flags &= ~CF_A64_PAC_RET;
         else if (a == "-fpatchable-function-entry=4,2") opt.compile_flags |= CF_A64_PATCH_4_2;
@@ -230,9 +235,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
+        if (opt.compile_flags & CF_A64_PIC) opt.compile_flags &= ~CF_KERNEL_MODEL;
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS);
+        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO);
     }
     return !opt.inputs.empty();
 }

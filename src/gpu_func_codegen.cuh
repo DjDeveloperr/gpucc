@@ -1875,6 +1875,11 @@ struct FuncCompilerT {
             // -mcmodel=kernel: sign-extended 32-bit absolute virtual address (`movq $sym, %dst`, R_X86_64_32S)!
             // Required by early boot (.head.text __startup_64) where RIP is physical while _text/_end are virtual!
             a.mov_sym_32s(dst_reg, sid);
+        } else if ((env->compile_flags & CF_A64_PIC) && s.linkage != LINK_STATIC &&
+                   (s.elf_visibility == 1 || (!s.elf_visibility &&
+                    (!s.is_defined || !(env->compile_flags & CF_VIS_HIDDEN))))) {
+            // A default-visibility definition in a shared library is preemptible.
+            a.mov_rip_got(dst_reg, sid);
         } else if (s.linkage == LINK_STATIC || (s.is_defined && s.section != SEC_UNDEF)) {
             // Local/defined symbol in this TU -> direct RIP-relative LEA (R_X86_64_PC32)!
             a.lea_rip_reloc(dst_reg, sid, 0, REL_SYM);
@@ -5916,6 +5921,7 @@ struct FuncCompilerT {
                 if (fk_after == TK_SEMI) {
                     const TypeRec& vt = env->types[ftid];
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
+                    if (env->compile_flags & CF_AUTO_ZERO) emit_zero_stack(slot, vt.size);
                     add_local(__ldg(cur.vals + fp), __ldg(cur.offs + fp), __ldg(cur.lens + fp), ftid, slot, 0, 0, 0, -1);
                     cur.pos = fp + 2u;
                     return;
@@ -6014,6 +6020,14 @@ struct FuncCompilerT {
                 a.sub_rr64(RSP, RAX);
                 int32_t ptr_slot = alloc_stack(8, 8);
                 a.mov_mr64(RBP, ptr_slot, RSP);
+                if (env->compile_flags & CF_AUTO_ZERO) {
+                    // The rounded allocation size is still in RAX. Initialize
+                    // on every entry into the scope, including loop iterations.
+                    a.mov_rr64(RCX, RAX);
+                    a.mov_rr64(RDI, RSP);
+                    a.xor_rr32(RAX, RAX);
+                    a.rep_stosb();
+                }
                 add_local(cur.ts->d_val[name_tok], cur.ts->d_off[name_tok], cur.ts->d_len[name_tok],
                           tu_make_ptr(*env, base_tid), ptr_slot, 4);
                 if (!cur.match(TK_COMMA)) break;
@@ -6280,6 +6294,8 @@ struct FuncCompilerT {
                             }
                         }
                         if (!fast_init_done) gen_local_init(decl_tid, slot, false, depth + 1);
+                    } else if (env->compile_flags & CF_AUTO_ZERO) {
+                        emit_zero_stack(slot, vt.size);
                     }
                 }
             }
