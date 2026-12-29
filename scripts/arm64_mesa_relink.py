@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Relink one AArch64 test against complete C archives from trusted Mesa source reports."""
+"""Relink one AArch64 test against C and C++ archives from trusted Mesa source reports."""
 import argparse
 import json
 import os
@@ -22,7 +22,7 @@ def check_row(cwd, entry, row):
             or row['command_sha256'] != parity.digest(json.dumps(args).encode())):
         raise ValueError(f'inconsistent compile command for {name}')
     ref = cwd / row['output']
-    if not name.endswith('.c'):
+    if not mesa.archive_source(row, True):
         data = ref.read_bytes()
         if (row['status'] != 'unsupported-language' or not parity.is_arm_object(data)
                 or parity.digest(data) != row['reference_sha256']):
@@ -60,7 +60,7 @@ def prepare(opt, cwd, out, spec, drivers):
     rows.sort(key=lambda r: r['id'])
     if not db or [r['id'] for r in rows] != list(range(len(db))):
         raise ValueError('expected one row per archive member')
-    members = [r for r in rows if r['file'].endswith('.c')]
+    members = [r for r in rows if mesa.archive_source(r, True)]
     for row in members:
         driver = row.get('driver_sha256')
         valid = isinstance(driver, str) and re.fullmatch('[0-9a-f]{64}', driver)
@@ -76,7 +76,7 @@ def prepare(opt, cwd, out, spec, drivers):
     # Reconstruct from the live build database, independent of the reported subset.
     out.mkdir()
     build = argparse.Namespace(database=cwd / 'compile_commands.json', ar=opt.ar, objects=objects)
-    archives = mesa.build_archives(build, cwd, out, db, rows, original)
+    archives = mesa.build_archives(build, cwd, out, db, rows, original, include_cxx=True)
     for entry, row in zip(db, rows):
         check_row(cwd, entry, row)
     # Verify the bytes actually packed, including members never used by ld.
@@ -114,7 +114,7 @@ def check_cpu_inputs(cwd, libraries, common, support, ar):
         for row in lib['rows']:
             sha, defined = definitions(cwd / row['output'])
             hashes.add(sha)
-            if row['file'].endswith('.c'):
+            if mesa.archive_source(row, True):
                 reserved.update(defined)
 
     def check(path):
@@ -252,7 +252,7 @@ def main():
         summary['archives'].append(dict(
             original=str(lib['original']), report_sha256=lib['report_sha256'],
             members=[dict({k: r[k] for k in keys}, daemon=r.get('daemon')) for r in lib['members']],
-            excluded=[r['file'] for r in lib['rows'] if not r['file'].endswith('.c')]))
+            excluded=[r['file'] for r in lib['rows'] if not mesa.archive_source(r, True)]))
     for kind in ('reference', 'gpu'):
         mapping = out / (kind + '.map')
         archives = [lib['archives'][kind] for lib in libraries]

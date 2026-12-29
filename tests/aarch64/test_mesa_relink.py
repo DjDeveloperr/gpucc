@@ -97,12 +97,24 @@ class RelinkTest(unittest.TestCase):
         else:
             self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_legacy_cpp_exclusion(self):
+        report = self.root / 'second/report.jsonl'
+        rows = [json.loads(line) for line in report.read_text().splitlines()]
+        for row in rows:
+            if row['file'] == 'other.cpp':
+                row['status'] = 'unsupported-language'
+        report.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        self.invoke('--link-only')
+        links = json.loads((self.root / 'result/links.json').read_text())
+        self.assertEqual(links['archives'][1]['excluded'], ['other.cpp'])
+
     def test_link_and_selection(self):
         run = shutil.which('qemu-aarch64-static')
         self.invoke(*([] if run else ['--link-only']))
         out = self.root / 'result'
         links = json.loads((out / 'links.json').read_text())
-        self.assertEqual(links['archives'][1]['excluded'], ['other.cpp'])
+        self.assertEqual(links['archives'][1]['excluded'], [])
+        self.assertEqual([r['file'] for r in links['archives'][1]['members']], ['g.c', 'other.cpp'])
         for kind in ('reference', 'gpu'):
             link = links['links'][kind]
             self.assertEqual(list(link['selected'].values()), [[0], [0]])

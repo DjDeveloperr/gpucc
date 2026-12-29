@@ -75,7 +75,14 @@ def validated(db, selected, objects):
     return cwd, flags, pairs
 
 
-def c_members(db, records):
+def archive_source(row, include_cxx=False):
+    if row['file'].endswith('.c'):
+        return True
+    return (include_cxx and row['file'].endswith(('.cc', '.cpp', '.cxx', '.C'))
+            and row['status'] != 'unsupported-language')
+
+
+def c_members(db, records, include_cxx=False):
     if len(records) != len(db) or {r['id'] for r in records} != set(range(len(db))):
         raise ValueError('expected one report row per archive member')
     members = []
@@ -83,7 +90,7 @@ def c_members(db, records):
         name = db[row['id']]['file']
         if name != row['file']:
             raise ValueError('archive member changed')
-        if Path(name).suffix != '.c':
+        if not archive_source(row, include_cxx):
             print(f'Excluding non-C member {name}', flush=True)
             continue
         if row['status'] not in ('exact', 'different'):
@@ -96,7 +103,7 @@ def c_members(db, records):
     return members
 
 
-def build_archives(opt, cwd, out, db, records, archive_path='src/util/libmesa_util.a'):
+def build_archives(opt, cwd, out, db, records, archive_path='src/util/libmesa_util.a', *, include_cxx=False):
     # Require the actual ordered membership of the selected thin archive.
     # A filtered compilation database could conceal missing C objects.
     manifest = out / 'archive.json'
@@ -104,7 +111,7 @@ def build_archives(opt, cwd, out, db, records, archive_path='src/util/libmesa_ut
                                         archive=cwd / archive_path))
     if json.loads(manifest.read_text()) != db:
         raise ValueError(f'use the complete ordered archive-db output for {archive_path}')
-    _, _, pairs = validated(db, c_members(db, records), opt.objects.resolve())
+    _, _, pairs = validated(db, c_members(db, records, include_cxx), opt.objects.resolve())
     archives = {}
     for kind, members in pairs.items():
         names = [path.name for path in members]

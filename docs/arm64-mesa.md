@@ -130,8 +130,10 @@ identical combined output. Use `--link-only` to skip execution.
 
 The tool verifies archive order, complete reports, command and source
 hashes, replay flags, reference controls, external definitions, TLS
-imports and packed object bytes. Only C members enter the rebuilt
-archives. Unsupported non-C members are listed and excluded from both.
+imports and packed object bytes. The rebuilt archives include C and
+captured C++ members. A C++ rejection fails the relink. Older captures
+that recorded C++ as an unsupported language list these exclusions for
+both archives.
 All C rows must identify the same gpucc driver. A daemon run identifies
 the client executable only. For older reports that **all** lack a driver
 hash, `--allow-legacy-driver` explicitly records unknown identity. Mixed
