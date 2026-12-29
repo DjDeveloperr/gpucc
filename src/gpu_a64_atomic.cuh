@@ -4,15 +4,19 @@
 // operation so spilling and scheduling cannot split the reservation.
 struct A64Rmw {
     enum Op : uint8_t { None, Add, Sub, And, Or, Xor, Nand, Swap, CasVal, CasBool, Compare };
+    enum Family : uint8_t { Gnu, Legacy, C11 };
     Op op;
-    bool after, legacy;
+    bool after;
+    Family family;
 
     __device__ static A64Rmw find(uint64_t h) {
+        if (h == decl_fnv1a_cstr("__c11_atomic_fetch_add")) return {Add,false,C11};
+        if (h == decl_fnv1a_cstr("__c11_atomic_fetch_sub")) return {Sub,false,C11};
 #define GPUCC_RMW(name, kind) \
-        if (h == decl_fnv1a_cstr("__atomic_fetch_" name)) return {kind,false,false}; \
-        if (h == decl_fnv1a_cstr("__atomic_" name "_fetch")) return {kind,true,false}; \
-        if (h == decl_fnv1a_cstr("__sync_fetch_and_" name)) return {kind,false,true}; \
-        if (h == decl_fnv1a_cstr("__sync_" name "_and_fetch")) return {kind,true,true};
+        if (h == decl_fnv1a_cstr("__atomic_fetch_" name)) return {kind,false,Gnu}; \
+        if (h == decl_fnv1a_cstr("__atomic_" name "_fetch")) return {kind,true,Gnu}; \
+        if (h == decl_fnv1a_cstr("__sync_fetch_and_" name)) return {kind,false,Legacy}; \
+        if (h == decl_fnv1a_cstr("__sync_" name "_and_fetch")) return {kind,true,Legacy};
         GPUCC_RMW("add",Add)
         GPUCC_RMW("sub",Sub)
         GPUCC_RMW("and",And)
@@ -20,11 +24,11 @@ struct A64Rmw {
         GPUCC_RMW("xor",Xor)
         GPUCC_RMW("nand",Nand)
 #undef GPUCC_RMW
-        if (h == decl_fnv1a_cstr("__atomic_exchange_n")) return {Swap,false,false};
-        if (h == decl_fnv1a_cstr("__atomic_compare_exchange_n")) return {Compare,false,false};
-        if (h == decl_fnv1a_cstr("__sync_lock_test_and_set")) return {Swap,false,true};
-        if (h == decl_fnv1a_cstr("__sync_val_compare_and_swap")) return {CasVal,false,true};
-        if (h == decl_fnv1a_cstr("__sync_bool_compare_and_swap")) return {CasBool,false,true};
+        if (h == decl_fnv1a_cstr("__atomic_exchange_n")) return {Swap,false,Gnu};
+        if (h == decl_fnv1a_cstr("__atomic_compare_exchange_n")) return {Compare,false,Gnu};
+        if (h == decl_fnv1a_cstr("__sync_lock_test_and_set")) return {Swap,false,Legacy};
+        if (h == decl_fnv1a_cstr("__sync_val_compare_and_swap")) return {CasVal,false,Legacy};
+        if (h == decl_fnv1a_cstr("__sync_bool_compare_and_swap")) return {CasBool,false,Legacy};
         return {};
     }
 

@@ -70,7 +70,7 @@ done
 for expr in '__atomic_load_n(p, 3)' '__atomic_store_n(p, 1, 2)' \
             '__atomic_fetch_nand(p, 1, 6)' '__atomic_compare_exchange_n(p, q, 1, 0, 5, 4)' \
             '__atomic_clear(p, 2)' '__atomic_fetch_nand((__int128 *)p, 1, 0)' \
-            '__atomic_fetch_add((_Atomic(int *) *)p, 1, 0)'; do
+            '__atomic_fetch_add((_Atomic(int *) *)p, 1, 6)'; do
     echo "void bad(int *p, int *q) { $expr; }" >"$tmp/bad.c"
     if "${target[@]}" -c "$tmp/bad.c" -o "$tmp/bad.o" 2>"$tmp/error"; then
         echo "unexpected success for $expr" >&2

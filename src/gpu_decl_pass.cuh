@@ -2201,6 +2201,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
         }
         if (enum_tid >= TID_FIRST_CUSTOM) {
             TypeRec& et = env.types[enum_tid];
+            et.definition_end = pos;
             if (is_packed) {
                 if (!has_neg) {
                     et.is_unsigned = 1;
@@ -3140,6 +3141,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                         is_union ? (uint8_t)1 : (uint8_t)0, 0, 0, env.pack_align
                     };
                     env.types[tid].base = ds_idx + 1u;
+                    env.types[tid].definition_end = rb + 1u;
                     return tid;
                 }
             }
@@ -3388,6 +3390,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
         if (cur.pos == f_before) cur.pos++; // progress guarantee!
     }
     cur.match(TK_RBRACE);
+    env.types[tid].definition_end = cur.pos;
     {
         uint8_t ak = cur.kind();
         if (ak == TK_ATTRIBUTE || ak == TK_EXTENSION || ak == TK_NORETURN || ak == TK_THREAD || ak == TK_ALIGNAS || ak == TK_ASM) {
@@ -3634,12 +3637,7 @@ done_specs:
         }
         res_tid = tu_make_addr_space(env, res_tid, (fl & SF_SEG_GS) ? 1 : 2);
     }
-    if (atomic_type && !env.types[res_tid].is_atomic) {
-        TypeRec tr=env.types[res_tid];
-        tr.is_atomic=1;
-        res_tid=tu_alloc_type(env,tr);
-    }
-    return res_tid;
+    return atomic_type ? tu_make_atomic(env, res_tid) : res_tid;
 }
 
 // ============================================================
@@ -3680,6 +3678,11 @@ static __device__ __noinline__ uint32_t parse_declarator(
             if (pk == TK_CONST) { rf |= SF_PTR_CONST; cur.pos++; }
             else if (pk == TK_VOLATILE) { rf |= SF_VOLATILE; cur.pos++; }
             else if (pk == TK_RESTRICT) cur.pos++;
+            else if (pk == TK_IDENT && (env.compile_flags & CF_AARCH64) &&
+                     cur.tok_val() == decl_fnv1a_cstr("_Atomic")) {
+                cur_tid = tu_make_atomic(env, cur_tid);
+                cur.pos++;
+            }
             else if (pk == TK_ATTRIBUTE || pk == TK_EXTENSION || pk == TK_NORETURN || pk == TK_ALIGNAS) {
                 skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
             }
@@ -8187,6 +8190,7 @@ __device__ inline void exec_fast_enum_warp_dev(
         }
     }
     if (lane == 0 && enum_tid >= TID_FIRST_CUSTOM) {
+        env.types[enum_tid].definition_end = rb + 1u;
         bool need_64 = (max_pos > 0xFFFFFFFFULL) || (min_val < -2147483648LL);
         if (need_64) { env.types[enum_tid].size = 8; env.types[enum_tid].align = 8; }
         if (!has_neg && ((env.compile_flags & CF_AARCH64) || max_pos > 0x7FFFFFFFULL))
@@ -8345,6 +8349,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                                                 (tf1 == TK_UNION) ? (uint8_t)1 : (uint8_t)0, 0, 0, env.pack_align
                                             };
                                             env.types[tid].base = ds_idx + 1u;
+                                            env.types[tid].definition_end = rb + 1u;
                                             uint64_t nh = __ldg(tvals + name_p);
                                             uint32_t no = __ldg(ts.d_off + name_p);
                                             uint32_t nl = __ldg(ts.d_len + name_p);
@@ -8507,6 +8512,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                             (fk == TK_UNION) ? (uint8_t)1 : (uint8_t)0, 0, 0, env.pack_align
                         };
                         env.types[tid].base = ds_idx + 1u;
+                        env.types[tid].definition_end = rb + 1u;
                         did_def = 1u;
                     }
                 }
@@ -10051,6 +10057,7 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                                 is_u ? (uint8_t)1 : (uint8_t)0, 0, 0, env.pack_align
                             };
                             env.types[tid].base = ds_idx + 1u;
+                            env.types[tid].definition_end = it.aux0 + 1u;
                             did_def = true;
                         }
                     }

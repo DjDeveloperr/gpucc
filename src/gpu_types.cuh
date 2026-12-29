@@ -65,7 +65,10 @@ struct TypeRec {
     uint16_t align;
     uint32_t size;
     uint32_t base;           // pointee / element / return type
-    uint32_t array_len;      // for TY_ARRAY
+    union {
+        uint32_t array_len;       // TY_ARRAY
+        uint32_t definition_end = 0;  // token after a struct/union/enum body, zero for a forward tag
+    };
     uint32_t members_start;  // start in FieldRec[] (structs/unions) or ParamRec[] (funcs)
     uint32_t members_count;
     uint32_t ptr_tid;        // cached pointer-to-this type ID (UINT32_MAX if none) for O(1) tu_make_ptr dedup!
@@ -336,6 +339,13 @@ __device__ __forceinline__ uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {
         return id;
     }
     return TID_I32;
+}
+
+__device__ __forceinline__ uint32_t tu_make_atomic(TuEnv& env, uint32_t tid) {
+    if (env.types[tid].is_atomic) return tid;
+    TypeRec tr = env.types[tid];
+    tr.is_atomic = 1;
+    return tu_alloc_type(env, tr);
 }
 
 __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {

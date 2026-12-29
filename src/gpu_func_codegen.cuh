@@ -3448,8 +3448,40 @@ struct FuncCompilerT {
         a.asm_barrier();
         if (op==A64Rmw::Compare || op==A64Rmw::CasBool)
             return {TID_BOOL,false,0,0};
+        if (env->types[tid].kind==TY_PTR) tid=tu_make_ptr(*env,env->types[tid].base);
         emit_cast(TID_U64,tid);
         return {tid,false,0,0};
+    }
+
+    // Function bodies are compiled after the entire declaration pass. A
+    // later tag definition cannot make pointer arithmetic valid here.
+    __device__ unsigned atomic_stride(const TypeRec& ptr) {
+        const TypeRec& elem=env->types[ptr.base];
+        // Forward enums have a provisional integer ABI even before their
+        // definition. Builtin records such as va_list have no source tag.
+        bool tag=ptr.base>=TID_FIRST_CUSTOM &&
+                 (elem.kind==TY_STRUCT || elem.kind==TY_UNION || elem.kind==TY_ENUM);
+        if (!elem.is_complete || !elem.size || elem.is_vla || elem.kind==TY_FUNC ||
+            (tag && (!elem.definition_end || elem.definition_end>cur.pos))) {
+            err_code=-102;
+            return 0;
+        }
+        return elem.size;
+    }
+
+    // Scale ptrdiff_t once, before the exclusive loop. The address is still
+    // saved on the stack, so RCX is available for strides above INT32_MAX.
+    __device__ void emit_atomic_offset(const TypeRec& ptr, unsigned rhs) {
+        if (!ty_is_int(env->types[rhs]) && !a64_wide_int(*env,env->types[rhs])) {
+            err_code=-102;
+            return;
+        }
+        unsigned stride=atomic_stride(ptr);
+        emit_cast(rhs,TID_I64);
+        if (stride>INT32_MAX) {
+            a.mov_ri64(RCX,stride);
+            a.imul_rr64(RAX,RCX);
+        } else if (stride>1) a.imul_rri64(RAX,RAX,stride);
     }
 
     // For ++/-- the address arrives in RAX. For compound assignments
@@ -3464,14 +3496,15 @@ struct FuncCompilerT {
             case TK_OR_ASSIGN: op=A64Rmw::Or; break;
             case TK_XOR_ASSIGN: op=A64Rmw::Xor; break;
         }
-        if (token==TK_INC || token==TK_DEC) {
-            a.mov_rr64(RCX,RAX);
-            a.mov_ri64(RAX,1);
-        } else a.pop(RCX);
-        if (!op || !a64_atomic_scalar(t) || t.kind==TY_PTR || t.kind==TY_BOOL) {
+        if (!op || !a64_atomic_scalar(t) || t.kind==TY_BOOL ||
+            (t.kind==TY_PTR && op!=A64Rmw::Add && op!=A64Rmw::Sub)) {
             err_code=-102;
             return {TID_VOID,false,0,0};
         }
+        if (token==TK_INC || token==TK_DEC) {
+            a.mov_rr64(RCX,RAX);
+            a.mov_ri64(RAX,t.kind==TY_PTR ? atomic_stride(t) : 1);
+        } else a.pop(RCX);
         unsigned flags=A64Rmw::ordering(A64Rmw::SeqCst);
         if (!post) flags|=A64Rmw::ReturnNew;
         return emit_a64_rmw(tid,op,flags);
@@ -3504,10 +3537,10 @@ struct FuncCompilerT {
         unsigned pt = ty_decay(*env,ptr.type_id);
         unsigned tid = env->types[pt].kind==TY_PTR ? env->types[pt].base : TID_VOID;
         const TypeRec& t = env->types[tid];
-        // The GNU pointer operations use byte offsets. C11 atomic pointer
-        // arithmetic would need element scaling before using those operations.
         bool arithmetic = rmw.op<A64Rmw::Swap;
-        if (!a64_atomic_scalar(t) || (arithmetic && (t.kind==TY_BOOL || (t.is_atomic && t.kind==TY_PTR))) ||
+        bool offset = t.kind==TY_PTR && (rmw.op==A64Rmw::Add || rmw.op==A64Rmw::Sub);
+        if (!a64_atomic_scalar(t) || (rmw.family==A64Rmw::C11 && !t.is_atomic) ||
+            (arithmetic && (t.kind==TY_BOOL || (t.is_atomic && t.kind==TY_PTR && !offset))) ||
             !cur.match(TK_COMMA)) {
             err_code = -102;
             return {TID_VOID,false,0,0};
@@ -3524,13 +3557,15 @@ struct FuncCompilerT {
             if (!cur.match(TK_COMMA)) err_code = -102;
         }
         ExprVal operand = gen_assign(depth+1);
-        emit_cast(ty_decay(*env,operand.type_id),tid);
+        // GNU __atomic and __sync count bytes even for an _Atomic pointer.
+        if (offset && rmw.family==A64Rmw::C11) emit_atomic_offset(t,operand.type_id);
+        else emit_cast(ty_decay(*env,operand.type_id),tid);
         // Runtime orders use acquire/release. A strong CAS is also a
         // conforming implementation of a weak request. Evaluate every
         // argument once, including the weak flag and failure order.
         unsigned order = rmw.op==A64Rmw::Swap ? A64Rmw::Acquire : A64Rmw::SeqCst;
         unsigned failure = A64Rmw::Relaxed;
-        if (!rmw.legacy) {
+        if (rmw.family!=A64Rmw::Legacy) {
             if (!cur.match(TK_COMMA)) err_code = -102;
             if (rmw.op==A64Rmw::Compare) {
                 a.push(RAX);
@@ -3606,7 +3641,7 @@ struct FuncCompilerT {
             uint32_t nl = cur.tok_len();
 #ifdef GPUCC_ARCH_D_ONLY
             if ((env->compile_flags & CF_AARCH64) && cur.kind(1) == TK_LPAREN) {
-                if (nl>=13 && nm[0]=='_' && nm[1]=='_' && (nm[2]=='a' || nm[2]=='s')) {
+                if (nl>=13 && nm[0]=='_' && nm[1]=='_' && (nm[2]=='a' || nm[2]=='s' || nm[2]=='c')) {
                     auto rmw = A64Rmw::find(h);
                     if (rmw.op) return gen_a64_rmw(rmw,depth);
                     if (h==decl_fnv1a_cstr("__atomic_test_and_set")) return gen_a64_flag(false,depth);
@@ -6741,8 +6776,12 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
         if (env->types[lv.type_id].is_atomic) {
             ExprVal rhs=gen_assign(depth+1);
-            if (!ty_is_int(env->types[rhs.type_id])) err_code=-102;
-            emit_cast(rhs.type_id,lv.type_id);
+            const TypeRec& t=env->types[lv.type_id];
+            if (t.kind==TY_PTR) emit_atomic_offset(t,rhs.type_id);
+            else {
+                if (!ty_is_int(env->types[rhs.type_id])) err_code=-102;
+                emit_cast(rhs.type_id,lv.type_id);
+            }
             return emit_atomic_update(lv.type_id,op);
         }
 #endif
