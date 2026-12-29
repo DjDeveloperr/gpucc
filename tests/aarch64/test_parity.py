@@ -1,6 +1,7 @@
 """Exercise the parity gate without requiring CUDA or a cross compiler."""
 from pathlib import Path
 import json
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,21 @@ class ParityTest(TestCase):
             self.assertEqual(parity.check(self.options), int(expected != 'exact'))
         self.assertEqual(json.loads(self.options.report.read_text())['status'], expected)
 
+    def test_section_diagnostics(self):
+        names = b'\0.text\0.bss\0'
+        headers = b''.join(struct.pack('<IIQQQQ24x', index, kind, flags, 0, offset, length)
+                           for index, kind, flags, offset, length in [
+                               (0, 0, 0, 0, 0), (0, 3, 0, 64, len(names)),
+                               (1, 1, 6, 80, 4), (1, 1, 6, 84, 4), (7, 8, 3, 88, 64)])
+        data = bytearray((self.ref + names).ljust(80, b'\0') + b'aaaaBBBB' + headers)
+        struct.pack_into('<Q', data, 40, 88)
+        struct.pack_into('<HHH', data, 58, 64, 5, 1)
+        self.assertEqual(parity.payload_diff(bytes(data), bytes(data)), {'code': 'same', 'bss': 'same'})
+        data = bytes(data)
+        changed = data[:80] + b'cccc' + data[84:]
+        self.assertEqual(parity.payload_diff(data, changed), {'code': 'different', 'bss': 'same'})
+        self.assertIsNone(parity.payload_diff(data, data[:-1]))
+
     def test_exact(self):
         self.run_gate('exact', self.ref, self.ref)
 
@@ -72,6 +88,26 @@ class ParityTest(TestCase):
         (self.root / 'count').write_text('2')
         with self.assertRaises(ValueError):
             parity.check(self.options)
+
+    def test_flag_order_and_omissions(self):
+        args = ['clang', '-O2', '-fno-PIE', '-fpie', '-Os', '-fshort-wchar',
+                '-fmacro-prefix-map=/src/=', '-ffuture-feature', '-mfuture-feature']
+        self.assertEqual(parity.target_flags(args), args[1:6])
+        self.assertEqual(parity.unreplayed_flags(args), args[-2:])
+
+    def test_paired_options(self):
+        args = ['clang', '-mllvm', '-max-store-memset=4294967294',
+                '-mllvm', '-future-llvm-option']
+        self.assertEqual(parity.target_flags(args), args[1:3])
+        self.assertEqual(parity.unreplayed_flags(args), args[3:])
+
+    def test_unreplayed_flag_blocks_acceptance(self):
+        manifest = self.root / 'manifest.jsonl'
+        row = json.loads(manifest.read_text())
+        row['unreplayed_flags'] = ['-mfuture-feature']
+        manifest.write_text(json.dumps(row))
+        with mock.patch.object(parity, 'compare_one', return_value=dict(row, status='exact')):
+            self.assertEqual(parity.check(self.options), 1)
 
     def test_commands(self):
         entry = dict(command="/usr/bin/ccache clang -Wp,-MMD,.k.d -c -o k.o '-DVALUE=1 2' k.c")

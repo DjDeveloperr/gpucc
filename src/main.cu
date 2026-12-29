@@ -133,7 +133,8 @@ static bool has_suffix(const std::string& s, const char* suf) {
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool char_set = false;
-    bool freestanding = false;
+    bool freestanding = false, no_trapping_math = false, no_builtin = false;
+    bool optimize_size = false;
     std::string pic_mode;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false;
@@ -184,11 +185,45 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.macro_maps.push_back(map);
         }
         else if (a == "-ffreestanding" || a == "-fhosted") freestanding = a == "-ffreestanding";
+        else if (a == "-fno-builtin" || a == "-fbuiltin") no_builtin = a == "-fno-builtin";
+        else if (a == "-fno-math-errno") opt.compile_flags |= CF_NO_MATH_ERRNO;
+        else if (a == "-fmath-errno") opt.compile_flags &= ~CF_NO_MATH_ERRNO;
+        else if (a == "-fno-trapping-math" || a == "-ftrapping-math") no_trapping_math = a == "-fno-trapping-math";
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") {
             opt.compile_flags |= CF_KERNEL_MODEL;
             pic_mode.clear();
         }
+        else if (a == "-mllvm") {
+            // This vDSO policy requests inline memset even for large objects.
+            // ARM64 already expands __builtin_memset at every size.
+            if (i + 1 < argc && std::string(argv[i+1]) == "-max-store-memset=4294967294") ++i;
+            else unsupported_arm = a;
+        }
+        else if (a == "-mstrict-align") opt.compile_flags |= CF_STRICT_ALIGN;
+        else if (a == "-mno-strict-align") opt.compile_flags &= ~CF_STRICT_ALIGN;
+        else if (a == "-mcmodel=tiny") opt.compile_flags |= CF_A64_TINY;
+        else if (a == "-mcmodel=small") opt.compile_flags &= ~CF_A64_TINY;
+        else if (a.rfind("-mcmodel=", 0) == 0) unsupported_arm = a;
+        else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-O") {
+            opt.compile_flags &= ~(CF_A64_OPT | CF_A64_OPT3);
+            if (a != "-O0") opt.compile_flags |= CF_A64_OPT;
+            if (a == "-O3") opt.compile_flags |= CF_A64_OPT3;
+            optimize_size = a == "-Os";
+        }
         else if (a == "-mno-sse" || a == "-mno-sse2" || a == "-mgeneral-regs-only") { opt.compile_flags |= CF_NO_SSE; }
+        // These options request the existing Arch D behavior. In particular
+        // x18 is never allocated, all frames use x29, and aggregate brace
+        // initializers zero the entire storage before writing members.
+        else if (a == "-ffixed-x18" || a == "-mlittle-endian" || a == "-fno-common" ||
+                 a == "-fno-omit-frame-pointer" || a == "-fno-optimize-sibling-calls" ||
+                 a == "-fno-asynchronous-unwind-tables" || a == "-fno-unwind-tables" ||
+                 a == "-fno-strict-aliasing" || a == "-fno-strict-overflow" ||
+                 a == "-fno-delete-null-pointer-checks" || a == "-fno-stack-check" ||
+                 a == "-fno-stack-clash-protection" || a == "-fno-addrsig" ||
+                 a == "-fno-builtin-wcslen" || a == "-fms-anonymous-structs" || a == "-fintegrated-as" ||
+                 a == "-fzero-init-padding-bits=unions") {}
+        else if (a.rfind("-fzero-init-padding-bits=", 0) == 0 ||
+                 a.rfind("-ffixed-", 0) == 0) unsupported_arm = a;
         else if (a == "-fshort-wchar") opt.compile_flags |= CF_SHORT_WCHAR;
         else if (a == "-fno-short-wchar") opt.compile_flags &= ~CF_SHORT_WCHAR;
         else if (a == "-fstack-protector-strong") stack_strong = true;
@@ -272,6 +307,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
+        if (freestanding || no_builtin) opt.compile_flags |= CF_NO_BUILTIN;
+        if (no_trapping_math) opt.defines.emplace_back("__NO_TRAPPING_MATH__=1");
+        if (opt.compile_flags & CF_NO_MATH_ERRNO) opt.defines.emplace_back("__NO_MATH_ERRNO__=1");
+        if (opt.compile_flags & CF_A64_OPT) opt.defines.emplace_back("__OPTIMIZE__=1");
+        if (!(opt.compile_flags & CF_STRICT_ALIGN)) opt.defines.emplace_back("__ARM_FEATURE_UNALIGNED=1");
+        if (optimize_size) opt.defines.emplace_back("__OPTIMIZE_SIZE__=1");
         if (!pic_mode.empty()) {
             opt.compile_flags &= ~CF_KERNEL_MODEL;
             const char* level = (pic_mode[2] == 'P') ? "=2" : "=1";
@@ -285,7 +326,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO);
+        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
+                               CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO);
     }
     return !opt.inputs.empty();
 }

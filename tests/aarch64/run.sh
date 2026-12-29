@@ -15,7 +15,7 @@ qemu-aarch64-static "$tmp/link"
 for code in 'int f(int x, ...) { return x; }' \
             '__asm__("nop");' \
             'void f(void) { __asm__ volatile("nop"); }' \
-            'struct S { int i; }; int f(struct S s) { return s.i; }' \
+            'struct S { float i; }; int f(struct S s) { return s.i; }' \
             'long double f(long double d) { return d; }'; do
     echo "$code" > "$tmp/bad.c"
     if "${target[@]}" -c "$tmp/bad.c" -o "$tmp/bad.o" 2>"$tmp/err"; then
@@ -112,7 +112,7 @@ aarch64-linux-gnu-gcc -static tests/aarch64/auto-zero-check.c "$tmp/auto-zero.o"
 qemu-aarch64-static "$tmp/auto-zero"
 guard=(-fstack-protector-strong -mstack-protector-guard=sysreg
        -mstack-protector-guard-reg=sp_el0 -mstack-protector-guard-offset=1360)
-"${target[@]}" "${guard[@]}" -mgeneral-regs-only -fno-pie -mbranch-protection=pac-ret \
+"${target[@]}" "${guard[@]}" -O3 -mgeneral-regs-only -fno-pie -mbranch-protection=pac-ret \
     -c tests/aarch64/guard.c -o "$tmp/guard.o"
 aarch64-linux-gnu-objdump -dr "$tmp/guard.o" >"$tmp/guard.asm"
 test "$(grep -ic 'mrs.*sp_el0' "$tmp/guard.asm")" = 2
@@ -169,3 +169,83 @@ grep 'R_AARCH64_ADR_PREL_PG_HI21.*local_value' "$tmp/pi.reloc"
 grep 'R_AARCH64_ADR_GOT_PAGE.*other_value' "$tmp/pi.reloc"
 aarch64-linux-gnu-gcc -fpie -pie "$tmp/pi-check.c" "$tmp/pi.o" -o "$tmp/pi"
 qemu-aarch64-static -L "$(aarch64-linux-gnu-gcc -print-sysroot)" "$tmp/pi"
+"${target[@]}" -O2 -Os -fpie -mcmodel=tiny -ffreestanding "-fmacro-prefix-map=$tmp/source/=" \
+    -c "$tmp/source/pi.c" -o "$tmp/tiny.o"
+aarch64-linux-gnu-readelf -Wr "$tmp/tiny.o" >"$tmp/tiny.reloc"
+grep 'R_AARCH64_ADR_PREL_LO21.*local_value' "$tmp/tiny.reloc"
+grep 'R_AARCH64_GOT_LD_PREL19.*other_value' "$tmp/tiny.reloc"
+aarch64-linux-gnu-gcc -fpie -pie "$tmp/pi-check.c" "$tmp/tiny.o" -o "$tmp/tiny"
+qemu-aarch64-static -L "$(aarch64-linux-gnu-gcc -print-sysroot)" "$tmp/tiny"
+for opt in -O2 -O3 -Os; do
+    "${target[@]}" "$opt" -c tests/aarch64/scalar.c -o "$tmp/optimized.o"
+    aarch64-linux-gnu-gcc -O2 -static tests/aarch64/check.c "$tmp/optimized.o" -o "$tmp/optimized"
+    qemu-aarch64-static "$tmp/optimized"
+done
+cat >"$tmp/padding.c" <<'SRC'
+union word { unsigned char b; unsigned long w; };
+union word global_pad = { .b = 19 };
+unsigned long get_word(unsigned char x) {
+    union word u = { .b = x };
+    return u.w + global_pad.w;
+}
+SRC
+cat >"$tmp/padding-check.c" <<'SRC'
+unsigned long get_word(unsigned char);
+int main(void) {
+    for (int i = 0; i < 256; ++i)
+        if (get_word(i) != i + 19ul) return 1;
+    return 0;
+}
+SRC
+"${target[@]}" -O3 -fzero-init-padding-bits=unions -fPIC -ffixed-x18 -fno-common \
+    -fno-omit-frame-pointer -fno-asynchronous-unwind-tables -fno-unwind-tables \
+    -c "$tmp/padding.c" -o "$tmp/padding.o"
+aarch64-linux-gnu-gcc -static "$tmp/padding-check.c" "$tmp/padding.o" -o "$tmp/padding"
+qemu-aarch64-static "$tmp/padding"
+aarch64-linux-gnu-objdump -d "$tmp/padding.o" >"$tmp/padding.asm"
+if grep -E '\b[wx]18\b' "$tmp/padding.asm"; then exit 1; fi
+for mode in -fno-math-errno -fmath-errno; do
+    "${target[@]}" -O3 -fno-math-errno -fno-trapping-math "$mode" -fms-anonymous-structs \
+        -c tests/aarch64/math.c -o "$tmp/math.o"
+    extra=()
+    if [[ "$mode" == -fno-math-errno ]]; then
+        extra=(-DNO_ERRNO)
+        aarch64-linux-gnu-objdump -dr "$tmp/math.o" >"$tmp/math.asm"
+        grep 'fsqrt.*s0' "$tmp/math.asm"
+        grep 'fsqrt.*d0' "$tmp/math.asm"
+        if grep 'R_AARCH64_CALL26.*sqrt' "$tmp/math.asm"; then exit 1; fi
+    fi
+    aarch64-linux-gnu-gcc -O2 -static "${extra[@]}" tests/aarch64/math-check.c "$tmp/math.o" \
+        -lm -o "$tmp/math"
+    qemu-aarch64-static "$tmp/math"
+done
+"${target[@]}" -O2 -mstrict-align -c tests/aarch64/unaligned.c -o "$tmp/unaligned.o"
+aarch64-linux-gnu-objdump -dr "$tmp/unaligned.o" >"$tmp/unaligned.asm"
+grep -q 'ldrb' "$tmp/unaligned.asm"
+grep -q 'strb' "$tmp/unaligned.asm"
+aarch64-linux-gnu-gcc -O2 -static tests/aarch64/unaligned-check.c "$tmp/unaligned.o" -o "$tmp/unaligned"
+qemu-aarch64-static "$tmp/unaligned"
+"${target[@]}" -O3 -fPIC -c tests/aarch64/aggregate.c -o "$tmp/aggregate.o"
+aarch64-linux-gnu-gcc -O2 -static tests/aarch64/aggregate-check.c "$tmp/aggregate.o" -o "$tmp/aggregate"
+qemu-aarch64-static "$tmp/aggregate"
+cat >"$tmp/fill.c" <<'SRC'
+void *fill(void *dst, int value, unsigned long n) {
+    return __builtin_memset(dst, value, n);
+}
+SRC
+cat >"$tmp/fill-check.c" <<'SRC'
+extern void *fill(void *, int, unsigned long);
+int main(void) {
+    unsigned char buf[514] = {0};
+    for (int n = 0; n <= 512; ++n) {
+        if (fill(buf + 1, 0x1ff, n) != buf + 1 || buf[0] || buf[n+1]) return 1;
+        for (int j = 1; j <= n; ++j) if (buf[j] != 255) return 2;
+    }
+}
+SRC
+"${target[@]}" -Os -fpie -ffreestanding -mllvm -max-store-memset=4294967294 \
+    -c "$tmp/fill.c" -o "$tmp/fill.o"
+aarch64-linux-gnu-nm -u "$tmp/fill.o" >"$tmp/fill.undefined"
+test ! -s "$tmp/fill.undefined"
+aarch64-linux-gnu-gcc -static "$tmp/fill-check.c" "$tmp/fill.o" -o "$tmp/fill"
+qemu-aarch64-static "$tmp/fill"

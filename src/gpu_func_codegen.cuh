@@ -436,6 +436,25 @@ struct FuncCompilerT {
         }
     }
 
+    __device__ uint8_t second_result_reg() const {
+        return (env->compile_flags & CF_AARCH64) ? RSI : RDX; // x1 versus %rdx
+    }
+
+    // Never read beyond a short result object, which can end at a page boundary.
+    __device__ void return_word(uint8_t dst, int off, unsigned size) {
+        if (!(env->compile_flags & CF_AARCH64) || size >= 8) a.mov_rm64(dst, R10, off);
+        else if (size == 4) a.mov_rm32(dst, R10, off);
+        else if (size == 2) a.movzx_rm16(dst, R10, off);
+        else {
+            a.movzx_rm8(dst, R10, off + size - 1);
+            while (--size) {
+                a.shl_i64(dst, 8);
+                a.movzx_rm8(R11, R10, off + size - 1);
+                a.or_rr64(dst, R11);
+            }
+        }
+    }
+
     __device__ inline int32_t alloc_stack(uint32_t size, uint32_t align) {
         if (align < 8) align = 8;
         if (size == 0) size = 8;
@@ -2197,10 +2216,10 @@ struct FuncCompilerT {
                 if (inl_is_agg) {
                     if (inl_rc.n_eightbytes > 0) {
                         int gp_r = 0, fp_r = 0;
-                        if (inl_rc.lo == SYSV_INT) { a.mov_mr64(RBP, inl_ret_slot, gp_r == 0 ? RAX : RDX); gp_r++; }
+                        if (inl_rc.lo == SYSV_INT) { a.mov_mr64(RBP, inl_ret_slot, gp_r == 0 ? RAX : second_result_reg()); gp_r++; }
                         else if (inl_rc.lo == SYSV_SSE) { a.movsd_mx(RBP, inl_ret_slot, (uint8_t)fp_r++); }
                         if (inl_rc.n_eightbytes == 2) {
-                            if (inl_rc.hi == SYSV_INT) { a.mov_mr64(RBP, inl_ret_slot + 8, gp_r == 0 ? RAX : RDX); gp_r++; }
+                            if (inl_rc.hi == SYSV_INT) { a.mov_mr64(RBP, inl_ret_slot + 8, gp_r == 0 ? RAX : second_result_reg()); gp_r++; }
                             else if (inl_rc.hi == SYSV_SSE) { a.movsd_mx(RBP, inl_ret_slot + 8, (uint8_t)fp_r++); }
                         }
                     }
@@ -2225,7 +2244,7 @@ struct FuncCompilerT {
     // ---- Expression Parser & Codegen (Precedence Climbing!) ----
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
     // If `direct_sym >= 0`, emit direct `call sym@PLT`, else callee addr is pushed on stack!
-    __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth) {
+    __device__ __noinline__ ExprVal gen_call(uint32_t fn_tid, int32_t direct_sym, int depth, uint32_t unary_param = TID_VOID) {
         // Skip calls to empty `[static inline] void foo(...) {}` (`is_inline_asm == 3`) when args have no side effects!
         // Prevents references to undefined linker symbols like `__retpoline_sites` / `__cfi_sites` passed to disabled stubs!
         if (direct_sym >= 0 && (uint32_t)direct_sym < env->num_syms &&
@@ -2270,7 +2289,7 @@ struct FuncCompilerT {
         const TypeRec& ft = env->types[fn_tid];
         uint32_t rtid = (ft.kind == TY_FUNC) ? ft.base : TID_I32;
         bool is_var = (ft.kind == TY_FUNC && ft.is_variadic != 0);
-        uint32_t nparams = (ft.kind == TY_FUNC) ? ft.members_count : 0;
+        uint32_t nparams = unary_param != TID_VOID ? 1 : (ft.kind == TY_FUNC) ? ft.members_count : 0;
 
         bool ret_mem = (ty_is_agg(env->types[rtid]) && classify_sysv_agg(*env, rtid).n_eightbytes == 0 && env->types[rtid].size > 0);
         int32_t ret_slot = 0;
@@ -2343,7 +2362,7 @@ struct FuncCompilerT {
 
             // Convert argument to parameter type (or default argument promotions for variadics!)
             if (nargs < (int)nparams) {
-                uint32_t ptid = env->params[ft.members_start + nargs].type_id;
+                uint32_t ptid = unary_param != TID_VOID ? unary_param : env->params[ft.members_start + nargs].type_id;
                 if (!ty_is_agg(env->types[ptid]) || env->types[ptid].kind == TY_I128 || env->types[ptid].kind == TY_U128) {
                     emit_cast(atid, ptid);
                     atid = ptid;
@@ -2368,6 +2387,13 @@ struct FuncCompilerT {
                     uint32_t sz = env->types[atid].size;
                     as.rbp_off = alloc_stack(sz ? sz : 8, 8);
                     emit_store(atid, RBP, as.rbp_off);
+                    if ((env->compile_flags & CF_AARCH64) && a64_indirect_struct(*env, env->types[atid])) {
+                        // B.4 replaces a caller-owned copy with a pointer.
+                        a.lea(RAX, RBP, as.rbp_off, sz);
+                        as.rbp_off = alloc_stack(8, 8);
+                        a.mov_mr64(RBP, as.rbp_off, RAX);
+                        as.tid = TID_VOIDPTR;
+                    }
                     SysvClass sc_cls = classify_sysv_agg(*env, atid);
                     as.cls_lo = sc_cls.lo; as.cls_hi = sc_cls.hi; as.n_eb = sc_cls.n_eightbytes;
                     as.is_agg_mem = (sc_cls.n_eightbytes == 0 && sz > 0);
@@ -2398,7 +2424,7 @@ struct FuncCompilerT {
         // Virtual registers 16 and 17 carry AAPCS64 arguments x6 and x7.
         static const uint8_t GP_REGS[8] = {RDI, RSI, RDX, RCX, R8, R9, 16, 17};
         const int gp_limit = (env->compile_flags & CF_AARCH64) ? 8 : 6;
-        int gp_idx = ret_mem ? 1 : 0;
+        int gp_idx = ret_mem && !(env->compile_flags & CF_AARCH64) ? 1 : 0;
         int fp_idx = 0;
         int stack_qwords = 0;
         bool on_stack[MAX_CALL_ARGS];
@@ -2413,10 +2439,13 @@ struct FuncCompilerT {
                 } else {
                     int need_gp = (args[i].cls_lo == SYSV_INT ? 1 : 0) + (args[i].n_eb == 2 && args[i].cls_hi == SYSV_INT ? 1 : 0);
                     int need_fp = (args[i].cls_lo == SYSV_SSE ? 1 : 0) + (args[i].n_eb == 2 && args[i].cls_hi == SYSV_SSE ? 1 : 0);
-                    if (gp_idx + need_gp <= 6 && fp_idx + need_fp <= 8) {
+                    if (gp_idx + need_gp <= gp_limit && fp_idx + need_fp <= 8) {
                         gp_idx += need_gp;
                         fp_idx += need_fp;
                     } else {
+                        // AAPCS64 C.13 exhausts general registers if the
+                        // whole composite cannot fit, even for later scalars.
+                        if (env->compile_flags & CF_AARCH64) gp_idx = gp_limit;
                         on_stack[i] = true;
                         stack_qwords += (int)((at.size + 7) / 8);
                     }
@@ -2431,12 +2460,9 @@ struct FuncCompilerT {
         }
 
         if (env->compile_flags & CF_AARCH64) {
-            // SysV aggregate classification is not valid for AAPCS64.
-            if (ty_is_agg(env->types[rtid]) || env->types[rtid].size > 8) err_code = -101;
-            for (int i = 0; i < nargs; i++) {
-                const auto& t = env->types[args[i].tid];
-                if (ty_is_agg(t) || t.kind == TY_F80 || t.size > 8) err_code = -101;
-            }
+            if (!a64_abi_type(*env, rtid)) err_code = -101;
+            for (int i = 0; i < nargs; i++)
+                if (!a64_abi_type(*env, args[i].tid)) err_code = -101;
         }
         // Dynamic 16-byte stack alignment + stack arg space!
         int32_t stack_bytes = ((stack_qwords * 8 + 15) & ~15);
@@ -2468,7 +2494,7 @@ struct FuncCompilerT {
         // Populate register arguments
         gp_idx = 0;
         fp_idx = 0;
-        if (ret_mem) {
+        if (ret_mem && !(env->compile_flags & CF_AARCH64)) {
             a.lea(GP_REGS[gp_idx++], RBP, ret_slot, env->types[rtid].size ? env->types[rtid].size : 8);
         }
         for (int i = 0; i < nargs; i++) {
@@ -2494,6 +2520,8 @@ struct FuncCompilerT {
             a.mov_ri32(RAX, (uint32_t)fp_idx);
         }
 
+        if (ret_mem && (env->compile_flags & CF_AARCH64))
+            a.lea(RAX, RBP, ret_slot, env->types[rtid].size); // x8, separate from argument registers
         if (direct_sym >= 0) {
             a.call_sym((uint32_t)direct_sym);
         } else {
@@ -2512,10 +2540,10 @@ struct FuncCompilerT {
             if (!ret_mem) {
                 SysvClass rc = classify_sysv_agg(*env, rtid);
                 int gp_r = 0, fp_r = 0;
-                if (rc.lo == SYSV_INT) { a.mov_mr64(RBP, ret_slot, gp_r == 0 ? RAX : RDX); gp_r++; }
+                if (rc.lo == SYSV_INT) { a.mov_mr64(RBP, ret_slot, gp_r == 0 ? RAX : second_result_reg()); gp_r++; }
                 else if (rc.lo == SYSV_SSE) { a.movsd_mx(RBP, ret_slot, (uint8_t)fp_r++); }
                 if (rc.n_eightbytes == 2) {
-                    if (rc.hi == SYSV_INT) { a.mov_mr64(RBP, ret_slot + 8, gp_r == 0 ? RAX : RDX); gp_r++; }
+                    if (rc.hi == SYSV_INT) { a.mov_mr64(RBP, ret_slot + 8, gp_r == 0 ? RAX : second_result_reg()); gp_r++; }
                     else if (rc.hi == SYSV_SSE) { a.movsd_mx(RBP, ret_slot + 8, (uint8_t)fp_r++); }
                 }
             }
@@ -2767,6 +2795,37 @@ struct FuncCompilerT {
             const char* nm = cur.tok_str();
             uint32_t nl = cur.tok_len();
 #ifdef GPUCC_ARCH_D_ONLY
+            if ((env->compile_flags & CF_AARCH64) && cur.kind(1) == TK_LPAREN) {
+                bool builtin = h == decl_fnv1a_cstr("__builtin_sqrt") || h == decl_fnv1a_cstr("__builtin_sqrtf") ||
+                               h == decl_fnv1a_cstr("__builtin_fabs") || h == decl_fnv1a_cstr("__builtin_fabsf");
+                bool library = h == decl_fnv1a_cstr("sqrt") || h == decl_fnv1a_cstr("sqrtf") ||
+                               h == decl_fnv1a_cstr("fabs") || h == decl_fnv1a_cstr("fabsf");
+                if (library && !(env->compile_flags & CF_NO_BUILTIN) && find_local(h, nm, nl) < 0) {
+                    int32_t id = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
+                    library = id >= 0 && env->syms[id].kind == SYM_FUNC && !env->syms[id].is_defined &&
+                              env->syms[id].linkage != LINK_STATIC && !env->syms[id].asm_name_len;
+                } else library = false;
+                if (builtin || library) {
+                    bool root = nm[builtin ? 10 : 0] == 's';
+                    bool single = nm[nl-1] == 'f';
+                    uint32_t tid = single ? TID_F32 : TID_F64;
+                    if (!root || (env->compile_flags & CF_NO_MATH_ERRNO)) {
+                        cur.pos += 2;
+                        ExprVal v = gen_assign(depth + 1);
+                        if (!cur.match(TK_RPAREN)) err_code = -102;
+                        emit_cast(v.type_id, tid);
+                        a.a64_fp_unary(root, single);
+                        return {tid, false, 0, 0};
+                    }
+                    // With errno enabled even explicit builtins may need libm.
+                    if (builtin) {
+                        int32_t id = find_or_add_extern_func(single ? "sqrtf" : "sqrt", single ? 5 : 4, tid);
+                        if (id < 0) { err_code = -99; return {tid, false, 0, 0}; }
+                        cur.pos++;
+                        return gen_call(env->syms[id].type_id, id, depth + 1, tid);
+                    }
+                }
+            }
             if ((env->compile_flags & CF_AARCH64) && cur.kind(1) == TK_LPAREN &&
                 (h == decl_fnv1a_cstr("__atomic_load_n") || h == decl_fnv1a_cstr("__atomic_store_n"))) {
                 const bool store = h == decl_fnv1a_cstr("__atomic_store_n");
@@ -3364,6 +3423,29 @@ struct FuncCompilerT {
             a.and_ri64(RAX, -16);
             a.sub_rr64(RSP, RAX);
             a.mov_rr64(RAX, RSP);
+            return {TID_VOIDPTR, false, 0, 0};
+        }
+        // Keep ARM builtins self-contained even in the vDSO. The byte loop
+        // supports arbitrary alignment, runtime sizes, and a zero byte count.
+        if (k == TK_BUILTIN_MEMSET && (env->compile_flags & CF_AARCH64)) {
+            cur.pos++;
+            if (!cur.match(TK_LPAREN)) err_code = -102;
+            gen_assign(depth + 1);
+            a.push(RAX);
+            if (!cur.match(TK_COMMA)) err_code = -102;
+            ExprVal fill = gen_assign(depth + 1);
+            emit_cast(ty_decay(*env, fill.type_id), TID_I32);
+            a.push(RAX);
+            if (!cur.match(TK_COMMA)) err_code = -102;
+            ExprVal size = gen_assign(depth + 1);
+            emit_cast(ty_decay(*env, size.type_id), TID_U64);
+            if (!cur.match(TK_RPAREN)) err_code = -102;
+            a.mov_rr64(RCX, RAX);
+            a.pop(RAX);
+            a.pop(RDI);
+            a.push(RDI);
+            a.rep_stosb();
+            a.pop(RAX);
             return {TID_VOIDPTR, false, 0, 0};
         }
         if (k == TK_BUILTIN_MEMCPY || k == TK_BUILTIN_MEMSET || k == TK_BUILTIN_MEMMOVE ||
@@ -4759,7 +4841,12 @@ struct FuncCompilerT {
                         uint64_t fh = cur.tok_val();
                         const char* fnm = cur.tok_str();
                         uint32_t fnl = cur.tok_len();
-                        if (find_local(fh, fnm, fnl) < 0) {
+                        // These calls need the target's builtin policy, including
+                        // errno, local definitions and explicit symbol aliases.
+                        bool math = (env->compile_flags & CF_AARCH64) &&
+                                    (fh == decl_fnv1a_cstr("sqrt") || fh == decl_fnv1a_cstr("sqrtf") ||
+                                     fh == decl_fnv1a_cstr("fabs") || fh == decl_fnv1a_cstr("fabsf"));
+                        if (!math && find_local(fh, fnm, fnl) < 0) {
                             int32_t fsid = find_global_sym_cached(fh, fnm, fnl);
                             if (fsid >= 0 && env->syms[fsid].kind == SYM_FUNC) {
                                 cur.pos++;
@@ -8281,10 +8368,10 @@ struct FuncCompilerT {
                             SysvClass rc = classify_sysv_agg(*env, ret_tid);
                             a.mov_rr64(R10, RAX);
                             int gp_r = 0, fp_r = 0;
-                            if (rc.lo == SYSV_INT) { a.mov_rm64(gp_r == 0 ? RAX : RDX, R10, 0); gp_r++; }
+                            if (rc.lo == SYSV_INT) { return_word(gp_r == 0 ? RAX : second_result_reg(), 0, env->types[ret_tid].size); gp_r++; }
                             else if (rc.lo == SYSV_SSE) { a.movsd_xm((uint8_t)fp_r++, R10, 0); }
                             if (rc.n_eightbytes == 2) {
-                                if (rc.hi == SYSV_INT) { a.mov_rm64(gp_r == 0 ? RAX : RDX, R10, 8); gp_r++; }
+                                if (rc.hi == SYSV_INT) { return_word(gp_r == 0 ? RAX : second_result_reg(), 8, env->types[ret_tid].size - 8); gp_r++; }
                                 else if (rc.hi == SYSV_SSE) { a.movsd_xm((uint8_t)fp_r++, R10, 8); }
                             }
                         }
@@ -8300,10 +8387,10 @@ struct FuncCompilerT {
                     int32_t s1 = alloc_stack(8, 8);
                     int32_t s2 = alloc_stack(8, 8);
                     if (rf) { a.movsd_mx(RBP, s1, XMM0); a.movsd_mx(RBP, s2, XMM1); }
-                    else { a.mov_mr64(RBP, s1, RAX); a.mov_mr64(RBP, s2, RDX); }
+                    else { a.mov_mr64(RBP, s1, RAX); a.mov_mr64(RBP, s2, second_result_reg()); }
                     emit_cleanups_down_to(fn_local_base);
                     if (rf) { a.movsd_xm(XMM0, RBP, s1); a.movsd_xm(XMM1, RBP, s2); }
-                    else { a.mov_rm64(RAX, RBP, s1); a.mov_rm64(RDX, RBP, s2); }
+                    else { a.mov_rm64(RAX, RBP, s1); a.mov_rm64(second_result_reg(), RBP, s2); }
                 } else {
                     emit_cleanups_down_to(fn_local_base);
                 }
@@ -8435,7 +8522,7 @@ struct FuncCompilerT {
         if (ty_is_agg(env->types[ret_tid]) && env->types[ret_tid].size > 0 &&
             classify_sysv_agg(*env, ret_tid).n_eightbytes == 0) {
             sret_rbp_off = alloc_stack(8, 8);
-            a.mov_mr64(RBP, sret_rbp_off, GP_REGS[gp_idx++]);
+            a.mov_mr64(RBP, sret_rbp_off, (env->compile_flags & CF_AARCH64) ? RAX : GP_REGS[gp_idx++]);
         }
 
         // Bind named function parameters to local stack slots!
@@ -8447,11 +8534,22 @@ struct FuncCompilerT {
             int32_t slot = wide_spill ? alloc_stack(8, 8) :
                            alloc_stack(pt.size ? pt.size : 8, pt.align ? pt.align : 8);
 
+#ifdef GPUCC_ARCH_D_ONLY
+            if ((env->compile_flags & CF_AARCH64) && a64_indirect_struct(*env, pt)) {
+                if (gp_idx < gp_limit) a.mov_rr64(R10, GP_REGS[gp_idx++]);
+                else {
+                    a.mov_rm64(R10, RBP, caller_stk_off);
+                    caller_stk_off += 8;
+                }
+                a.lea(R11, RBP, slot, pt.size);
+                a.a64_copy_param(pt.size);
+            } else
+#endif
             if (ty_is_agg(pt)) {
                 SysvClass pc = classify_sysv_agg(*env, pr.type_id);
                 int need_gp = (pc.lo == SYSV_INT ? 1 : 0) + (pc.n_eightbytes == 2 && pc.hi == SYSV_INT ? 1 : 0);
                 int need_fp = (pc.lo == SYSV_SSE ? 1 : 0) + (pc.n_eightbytes == 2 && pc.hi == SYSV_SSE ? 1 : 0);
-                if (pc.n_eightbytes > 0 && gp_idx + need_gp <= 6 && fp_idx + need_fp <= 8) {
+                if (pc.n_eightbytes > 0 && gp_idx + need_gp <= gp_limit && fp_idx + need_fp <= 8) {
                     if (pc.lo == SYSV_INT) a.mov_mr64(RBP, slot, GP_REGS[gp_idx++]);
                     else if (pc.lo == SYSV_SSE) a.movsd_mx(RBP, slot, (uint8_t)fp_idx++);
                     if (pc.n_eightbytes == 2) {
@@ -8459,6 +8557,7 @@ struct FuncCompilerT {
                         else if (pc.hi == SYSV_SSE) a.movsd_mx(RBP, slot + 8, (uint8_t)fp_idx++);
                     }
                 } else {
+                    if (env->compile_flags & CF_AARCH64) gp_idx = gp_limit;
                     int nq = (int)((pt.size + 7) / 8);
                     for (int q = 0; q < nq; q++) {
                         a.mov_rm64(R10, RBP, caller_stk_off + q * 8);
@@ -8520,7 +8619,7 @@ struct FuncCompilerT {
         if (protect && needs_guard) {
             int32_t fail = find_or_add_extern_func("__stack_chk_fail", 16, TID_VOID);
             if (fail < 0) err_code = -99;
-            else a.stack_guard(guard_at, env->compile_flags >> 16, (uint32_t)fail);
+            else a.stack_guard(guard_at, (env->compile_flags >> 16) & 0x7ff8u, (uint32_t)fail);
         }
 #endif
         a.leave();

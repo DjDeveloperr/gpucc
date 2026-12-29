@@ -457,6 +457,29 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
     return {cls[0], cls[1], n};
 }
 
+// Large non-homogeneous structs use an indirect argument or result.
+// Requiring a nonempty integer or pointer member excludes FP aggregates.
+__device__ inline bool a64_indirect_struct(const TuEnv& env, const TypeRec& t) {
+    if (t.kind != TY_STRUCT || t.size <= 16 || t.align > 8) return false;
+    for (unsigned i=0; i<t.members_count && t.members_start+i<env.max_fields; ++i) {
+        const FieldRec& f = env.fields[t.members_start+i];
+        const TypeRec& m = env.types[f.type_id];
+        if (m.kind == TY_PTR || (ty_is_int(m) && f.name_len)) return true;
+    }
+    return false;
+}
+
+// For small integer composites AAPCS64 assigns one or two consecutive
+// general registers. Keep rejecting FP classes and over-aligned parameters.
+__device__ inline bool a64_abi_type(const TuEnv& env, uint32_t tid) {
+    const TypeRec& t = env.types[tid];
+    if (!ty_is_agg(t)) return t.kind != TY_F80 && t.size <= 8;
+    if (t.size > 16) return a64_indirect_struct(env,t);
+    if (t.kind == TY_I128 || t.kind == TY_U128 || !t.size || t.align > 8) return false;
+    SysvClass c = classify_sysv_agg(env, tid);
+    return c.lo == SYSV_INT && (c.n_eightbytes == 1 || (c.n_eightbytes == 2 && c.hi == SYSV_INT));
+}
+
 // ============================================================
 // Struct / Union Field Lookup (including recursive anonymous structs/unions!)
 // ============================================================

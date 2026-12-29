@@ -7,6 +7,7 @@ import hashlib
 import json
 from pathlib import Path
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,46 @@ def digest(data):
 def is_arm_object(data):
     # ELF64, little-endian, current version, ET_REL, EM_AARCH64.
     return len(data) >= 64 and data[:7] == b'\x7fELF\x02\x01\x01' and data[16:20] == b'\x01\x00\xb7\x00'
+
+
+def payloads(data):
+    """Group nonempty allocated sections, retaining repeated names in order."""
+    if len(data) < 64:
+        return None
+    offset, = struct.unpack_from('<Q', data, 40)
+    stride, count, names = struct.unpack_from('<HHH', data, 58)
+    if stride != 64 or not 0 < names < count or offset + stride * count > len(data):
+        return None  # no section table or extended numbering
+
+    def header(i):
+        return struct.unpack_from('<IIQQQQ', data, offset + i * stride)
+
+    _, kind, _, _, start, length = header(names)
+    if kind != 3 or start + length > len(data):
+        return None
+    strings = data[start:start + length]
+    groups = {'code': {}, 'readonly': {}, 'writable': {}, 'bss': {}}
+    for i in range(1, count):
+        index, kind, flags, _, start, length = header(i)
+        if not length or not flags & 2 or kind not in (1, 8):
+            continue
+        end = strings.find(b'\0', index)
+        if end < 0 or (kind != 8 and start + length > len(data)):
+            return None
+        group = 'bss' if kind == 8 else 'code' if flags & 4 else 'writable' if flags & 1 else 'readonly'
+        payload = length if kind == 8 else data[start:start + length]
+        groups[group].setdefault(bytes(strings[index:end]), []).append(payload)
+    return groups
+
+
+def payload_diff(reference, candidate):
+    # Diagnostic only. Relocations, symbol bindings and section metadata
+    # still participate in the separate, strict whole-object comparison.
+    ref, got = payloads(reference), payloads(candidate)
+    if ref is None or got is None:
+        return None
+    return {kind: 'same' if ref[kind] == got[kind] else 'different'
+            for kind in ref if ref[kind] or got[kind]}
 
 
 def command(entry):
@@ -48,7 +89,15 @@ def preprocess_args(args):
 def target_flags(args):
     # Pass LTO through too: producing machine code alone cannot satisfy a
     # request for LTO objects. Unsupported values must be visible in the report.
-    exact = {'-mgeneral-regs-only', '-funsigned-char', '-fsigned-char',
+    exact = {'-O0', '-O1', '-O2', '-O3', '-Os', '-mcmodel=tiny', '-mcmodel=small',
+             '-fno-math-errno', '-fmath-errno', '-fno-trapping-math', '-ftrapping-math',
+             '-fintegrated-as', '-mstrict-align', '-mno-strict-align', '-fms-anonymous-structs',
+             '-ffixed-x18', '-mlittle-endian', '-fno-common', '-fno-omit-frame-pointer',
+             '-fno-optimize-sibling-calls', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
+             '-fno-strict-aliasing', '-fno-strict-overflow', '-fno-delete-null-pointer-checks',
+             '-fno-stack-check', '-fno-stack-clash-protection', '-fno-addrsig',
+             '-fno-builtin-wcslen', '-fno-builtin', '-fzero-init-padding-bits=unions',
+             '-mgeneral-regs-only', '-funsigned-char', '-fsigned-char',
              '-fno-PIE', '-fno-pie', '-std=gnu11', '-std=c11', '-std=gnu17',
              '-std=c17', '-ffunction-sections', '-fno-function-sections', '-fdata-sections',
              '-fno-data-sections', '-fshort-wchar', '-fno-short-wchar',
@@ -57,7 +106,31 @@ def target_flags(args):
              '-fno-PIC', '-fno-pic', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
     prefixes = ('-mstack-protector-', '-ftrivial-auto-var-init=', '-mbranch-protection=', '-falign-functions=', '-fvisibility=',
                 '-fpatchable-function-entry=', '-flto=')
-    return [a for a in args if a in exact or a.startswith(prefixes)]
+    result = []
+    it = iter(args)
+    for a in it:
+        if a == '-mllvm':
+            value = next(it, None)
+            if value == '-max-store-memset=4294967294':
+                result.extend((a, value))
+        elif a in exact or a.startswith(prefixes):
+            result.append(a)
+    return result
+
+
+def unreplayed_flags(args):
+    """Identify code generation and language flags missing from the GPU invocation."""
+    replayed = Counter(target_flags(args))
+    # File macros were expanded during preprocessing. Diagnostics do not
+    # participate in object generation.
+    excluded = ('-fmacro-prefix-map=', '-ffile-prefix-map=', '-fdiagnostics-')
+    missing = []
+    for a in args:
+        if replayed[a]:
+            replayed[a] -= 1
+        elif a.startswith(('-O', '-f', '-m', '-std=', '-g')) and not a.startswith(excluded):
+            missing.append(a)
+    return missing
 
 
 def capture_one(item, root, versions):
@@ -92,6 +165,7 @@ def capture_one(item, root, versions):
     (folder / Path(name).name).write_bytes(pp.stdout)
     flags = target_flags(args)
     return dict(row, status='ready', size=len(pp.stdout), flags=flags,
+                unreplayed_flags=unreplayed_flags(args),
                 input_sha256=digest(pp.stdout))
 
 
@@ -147,7 +221,8 @@ def compare_one(row, root, compiler, work, repeat):
             return dict(row, status='unstable', first=digest(first), second=digest(data))
     return dict(row, status='exact' if first == ref else 'different',
                 candidate_sha256=digest(first), reference_bytes=len(ref),
-                candidate_bytes=len(first), runs=repeat)
+                candidate_bytes=len(first), runs=repeat,
+                payloads=payload_diff(ref, first))
 
 
 def check(options):
@@ -158,6 +233,7 @@ def check(options):
     if options.repeat < 1:
         raise ValueError('repeat must be positive')
     counts = Counter()
+    omitted = Counter()
     compiler = [str(options.gpucc.resolve())]
     if options.socket:
         if not options.socket.is_socket():
@@ -176,9 +252,12 @@ def check(options):
                     row = compare_one(row, root, compiler, Path(tmp), options.repeat)
             print(json.dumps(row), file=out, flush=True)
             counts[row['compiler'], row['status']] += 1
+            omitted.update((row['compiler'], flag) for flag in set(row.get('unreplayed_flags', [])))
+    for (compiler, flag), count in sorted(omitted.items()):
+        print(compiler, 'unreplayed', flag, count)
     for (compiler, status), count in sorted(counts.items()):
         print(compiler, status, count)
-    return int(any(status != 'exact' for _, status in counts))
+    return int(bool(omitted) or any(status != 'exact' for _, status in counts))
 
 
 if __name__ == '__main__':

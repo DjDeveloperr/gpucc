@@ -72,7 +72,7 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
-    IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR,
+    IR_A64_COPY_PARAM, IR_A64_FP_UNARY, IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR,
     IR_A64_GUARD_SAVE, IR_A64_GUARD_CHECK,
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
@@ -151,6 +151,12 @@ struct X64IrRec {
 
     __device__ __forceinline__ void nop()   { emit_ir(IR_NOP); }
     __device__ __forceinline__ void ud2()   { emit_ir(IR_UD2); }
+    __device__ void a64_copy_param(unsigned size) {
+        emit_ir(IR_A64_COPY_PARAM, R10, R11, size);
+    }
+    __device__ void a64_fp_unary(bool sqrt, bool single) {
+        emit_ir(IR_A64_FP_UNARY, sqrt, single);
+    }
     __device__ void a64_system(uint32_t word) { emit_ir(IR_A64_SYSTEM, 0, 0, word); }
     __device__ void a64_atomic(bool store, unsigned width) {
         emit_ir(store ? IR_A64_STLR : IR_A64_LDAR, RAX, store ? RCX : RAX, width);

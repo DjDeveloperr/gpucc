@@ -34,3 +34,24 @@ assembly, Rust, generated shaders and modules. Verify the reference build's
 own repeatability before attributing discrepancies to gpucc. For a separate
 reproducibility control, GCC LTO builds can use a fixed, unique per-object
 `-frandom-seed` for both runs. Keep the unmodified baseline for comparison.
+
+## Interpreting compiler options
+
+The GPU invocation preserves the order of the recorded options it replays.
+For example, some ARM64 startup code sets `-fno-PIE` and then overrides it
+with `-fpie`. The comparison includes that override. Macro path mappings
+are already reflected in the preprocessed source.
+
+New captures record `unreplayed_flags` for language, optimization, target
+and code-generation options omitted from the GPU invocation. The checker
+summarizes them by compiler and fails the overall check if any are present,
+even if an individual object matches. It does not audit dependency or
+diagnostic output. Re-capture after changing the supported options. Matching
+a command-line spelling does not imply identical optimization passes.
+
+The `payloads` field compares nonempty allocated program sections by name
+and content, preserving repeated section names. It groups executable code,
+read-only data, writable data and zero-fill storage (BSS sizes). An absent
+group has no sections in either object. A null result means the section
+tables could not be compared. These diagnostics omit symbols, relocations
+and layout metadata. Only a complete file comparison can yield `exact`.
