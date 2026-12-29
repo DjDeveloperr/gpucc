@@ -341,7 +341,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
     const LocalTypedefTable* ltabs = nullptr,
     uint16_t* io_flags = nullptr, uint16_t* io_align = nullptr, DeclAttrInfo* io_attr = nullptr);
 static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
-    const LocalTypedefTable* ltabs = nullptr);
+    const LocalTypedefTable* ltabs = nullptr, uint16_t* flags = nullptr);
 static __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth);
 static __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
 static __device__ __noinline__ void emit_global_init(
@@ -3901,11 +3901,13 @@ static __device__ __noinline__ uint32_t parse_declarator(
 }
 
 static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
-    const LocalTypedefTable* ltabs) {
+    const LocalTypedefTable* ltabs, uint16_t* flags) {
     uint16_t fl = 0, al = 0;
     uint32_t base = parse_type_specifiers(cur, env, fl, al, depth + 1, ltabs);
     uint32_t dummy = UINT32_MAX;
-    return parse_declarator(cur, env, base, dummy, true, depth + 1, ltabs);
+    uint32_t tid = parse_declarator(cur, env, base, dummy, true, depth + 1, ltabs, flags ? &fl : nullptr);
+    if (flags) *flags = fl;
+    return tid;
 }
 
 // ============================================================
@@ -3929,6 +3931,77 @@ __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uin
     return off;
 }
 
+// A file-scope array compound literal decays to its first element even
+// without an explicit '&'. Allocate the complete object before emitting
+// its initializer, which can itself refer to more anonymous objects.
+static __device__ __noinline__ GlobalInitVal emit_compound_address(
+    TokCursor& cur, TuEnv& env, uint32_t tid, uint16_t flags, int depth,
+    const LocalTypedefTable* ltabs, int parens, bool address_of)
+{
+    GlobalInitVal res{};
+    if (env.types[tid].kind == TY_ARRAY && !env.types[tid].is_complete) {
+        uint32_t base = env.types[tid].base;
+        ensure_type_complete(env, cur.ts, base, cur.dscr, 0);
+        uint32_t count = count_init_array_len(cur, env);
+        tid = tu_make_array(env, base, count, true);
+    }
+    ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
+    const TypeRec& t = env.types[tid];
+    uint32_t off = tu_alloc_data(env, t.size ? t.size : 8, t.align ? t.align : 8);
+    if (env.storage_exhausted) {
+        cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+        return res;
+    }
+    res.has_reloc = true;
+    res.reloc_target = off;
+    res.reloc_tkind = REL_DATA;
+    if ((env.compile_flags & CF_AARCH64) && !ltabs) {
+        // Give the section splitter a distinct object, including its own
+        // outgoing relocations. It has no name in the C lookup tables.
+        unsigned id = env.single_threaded ? env.num_syms++ : atomicAdd(&env.num_syms, 1u);
+        unsigned n = env.single_threaded ? env.num_compound_literals++
+                                         : atomicAdd(&env.num_compound_literals, 1u);
+        const char prefix[] = "__compound_literal.";
+        unsigned digits = 1;
+        for (unsigned v=n; v>=10; v/=10) ++digits;
+        unsigned len = sizeof(prefix)-1 + digits;
+        unsigned name = tu_alloc_synth(env, len+1);
+        if (id >= env.max_syms || name == UINT32_MAX) {
+            atomicExch(&env.storage_exhausted, 1u);
+            cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+            return {};
+        }
+        char* dst = env.synth_names + name;
+        for (unsigned i=0; i<sizeof(prefix)-1; ++i) dst[i] = prefix[i];
+        dst[len] = 0;
+        for (unsigned i=0; i<digits; ++i) { dst[len-1-i] = '0'+n%10; n/=10; }
+        SymRec sym{};
+        sym.name_off = name | 0x80000000u;
+        sym.name_len = len;
+        sym.name_hash = fnv1a_hash(dst, len);
+        sym.type_id = tid;
+        sym.kind = SYM_VAR;
+        sym.linkage = LINK_STATIC;
+        sym.section = SEC_DATA;
+        sym.is_defined = 1;
+        sym.compound_literal = 1;
+        sym.read_only = (flags & SF_PTR_DECL) ? (flags & SF_PTR_CONST) != 0 : (flags & SF_CONST) != 0;
+        sym.val = off;
+        env.syms[id] = sym;
+        res.reloc_target = id;
+        res.reloc_tkind = REL_SYM;
+    }
+    emit_global_init(cur, env, off, tid, depth + 1, SEC_DATA, ltabs);
+    while (parens > 0 && cur.match(TK_RPAREN)) --parens;
+    if (cur.kind() == TK_PLUS || cur.kind() == TK_MINUS) {
+        bool neg = cur.kind() == TK_MINUS;
+        ++cur.pos;
+        int64_t scale = address_of ? t.size : env.types[t.base].size;
+        res.ival = parse_const_expr(cur, env, depth + 1) * (neg ? -scale : scale);
+    }
+    return res;
+}
+
 static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& cur, TuEnv& env, int depth, const LocalTypedefTable* ltabs = nullptr) {
     GlobalInitVal res{};
     if (depth > 20) return res;
@@ -3940,8 +4013,11 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
         TokCursor probe{cur.ts, cur.pos + 1, cur.end};
         if (is_type_start(probe, env, ltabs)) {
             cur.pos++;
-            parse_type_name(cur, env, depth + 1, ltabs);
+            uint16_t flags = 0;
+            uint32_t tid = parse_type_name(cur, env, depth + 1, ltabs, &flags);
             cur.match(TK_RPAREN);
+            if (cur.kind() == TK_LBRACE && env.types[tid].kind == TY_ARRAY)
+                return emit_compound_address(cur, env, tid, flags, depth, ltabs, outer_parens, false);
             continue;
         }
         cur.pos++;
@@ -3969,28 +4045,14 @@ static __device__ __noinline__ GlobalInitVal eval_global_scalar_init(TokCursor& 
                 TokCursor tp{cur.ts, cur.pos + 1, cur.end, cur.dscr};
                 if (is_type_start(tp, env, ltabs)) {
                     TokCursor pr = tp;
-                    uint32_t clit_tid = parse_type_name(pr, env, depth + 1, ltabs);
+                    uint16_t flags = 0;
+                    uint32_t clit_tid = parse_type_name(pr, env, depth + 1, ltabs, &flags);
                     if (pr.match(TK_RPAREN)) {
                         if (pr.kind() == TK_LBRACE) {
                             // File-scope compound literal address: `&(struct T){ ... }`!
                             cur.pos = pr.pos;
-                            if (env.types[clit_tid].kind == TY_ARRAY && !env.types[clit_tid].is_complete) {
-                                uint32_t cnt = count_init_array_len(cur, env);
-                                clit_tid = tu_make_array(env, env.types[clit_tid].base, cnt, true);
-                            }
-                            ensure_type_complete(env, cur.ts, clit_tid, cur.dscr, 0);
-                            const TypeRec& ct = env.types[clit_tid];
-                            uint32_t csz = ct.size ? ct.size : 8;
-                            uint32_t cal = ct.align ? ct.align : 8;
-                            uint32_t anon_off = tu_alloc_data(env, csz, cal);
-                            emit_global_init(cur, env, anon_off, clit_tid, depth + 1, SEC_DATA, ltabs);
-                            while (inner_parens > 0 && cur.match(TK_RPAREN)) inner_parens--;
-                            while (outer_parens > 0 && cur.match(TK_RPAREN)) outer_parens--;
-                            res.has_reloc = true;
-                            res.reloc_target = anon_off;
-                            res.reloc_tkind = REL_DATA;
-                            res.ival = 0;
-                            return res;
+                            return emit_compound_address(cur, env, clit_tid, flags, depth, ltabs,
+                                                         inner_parens + outer_parens, true);
                         }
                         if (env.types[clit_tid].kind == TY_PTR) {
                             // Classic C offsetof idiom in global initializers: `&((struct T *)0)->field[idx]`!
@@ -5755,6 +5817,19 @@ static __device__ __noinline__ void warp_exec_general_braced_array(
     uint16_t  vsec   = ws.st_vsec;
     uint32_t al     = ws.st_al;
     const uint8_t* kinds = ts.d_kind;
+
+    // Nested compound literals allocate storage and local symbols. Keep
+    // their numbering in source order even across divergent warp lanes.
+    if (env.compile_flags & CF_AARCH64) {
+        for (uint32_t p=lbrace+1; p<rbrace; p+=32) {
+            uint32_t i = p+lane;
+            bool literal = i<rbrace && kinds[i]==TK_LBRACE && kinds[i-1]==TK_RPAREN;
+            if (__any_sync(0xFFFFFFFFu, literal)) {
+                if (!lane) { ws.out_ok = 0; ws.out_count = 0; }
+                return;
+            }
+        }
+    }
 
     // Step 0: 32-lane parallel scan to pre-complete any deferred struct referenced by offsetof/sizeof/alignof!
     if (!keep_mt) {

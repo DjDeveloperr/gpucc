@@ -167,6 +167,7 @@ struct SymRec {
     uint8_t  retain_object : 1; // used or volatile on any file-scope declaration
     uint8_t  prior_declaration : 1; // function prototype seen before its definition
     uint8_t  explicit_align : 1; // suppress target-specific array overalignment
+    uint8_t  compound_literal : 1;
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
@@ -235,6 +236,7 @@ struct TuEnv {
 
     uint32_t      bss_size;
     uint32_t      field_scratch_exhausted;
+    uint32_t      num_compound_literals;
     uint32_t      storage_exhausted; // sticky failure across parallel initializer allocations
 
     RelocRec*     data_relocs;

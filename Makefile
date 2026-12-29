@@ -54,6 +54,7 @@ test-aarch64: all
 	./tests/aarch64/large-switch.sh
 	./tests/aarch64/ratio.sh
 	./tests/aarch64/literals.sh
+	./tests/aarch64/compound.sh
 	./tests/aarch64/generic-call.sh
 	./tests/aarch64/maytrap.sh
 	./tests/aarch64/neon32.sh

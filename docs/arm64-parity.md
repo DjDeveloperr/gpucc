@@ -221,6 +221,12 @@ references to individual constant arrays through their section symbols.
 The relocation addends remain intact for these array references.
 Writable PIC tables with local references use `.data.rel.local.*`.
 
+File-scope array compound literals used as pointers get separate local
+objects. Each object keeps its own initializer and relocations. In the
+optimized GNU layout an anonymous scalar array gets word alignment even
+when a named array of the same type would get vector alignment. Run
+`tests/aarch64/compound.sh` for nested, writable and offset references.
+
 In optimized GNU layout, a data-only object with up to 4,096 absolute
 pointers to anonymous narrow string literals can use `.rodata.str1.8`.
 The writer checks that each input string is referenced at its beginning
@@ -260,7 +266,7 @@ Run `GPUCC=./build/gpucc tests/aarch64/byte-parity.sh` on a CUDA host
 with Clang and `aarch64-linux-gnu-gcc` on the path. The test compiles a
 bit-field expression, leading and trailing zero counts through inline
 helpers, two patchable functions, two floating-point wrappers, aligned arrays, pointers to static
-tables, a table of duplicate string literals and a generated source with 9,001 enumerators and two arrays
+tables, anonymous arrays, a table of duplicate string literals and a generated source with 9,001 enumerators and two arrays
 of records containing strings. It captures two
 additional reference builds and compares three GPU builds of each input
 from source. It prints the JSON records, including both compiler versions

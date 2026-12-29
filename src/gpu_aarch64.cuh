@@ -824,14 +824,14 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             align = symbol.object_align ? symbol.object_align : (type.align ? type.align : 1u);
             size = symbol.elf_size ? symbol.elf_size : type.size;
             // GNU AArch64 promotes standalone arrays to word alignment.
-            // Only arrays of scalars get the larger vector alignment.
+            // Only named arrays of scalars get the larger vector alignment.
             if (split && (env.compile_flags & CF_A64_GNU) && (env.compile_flags & CF_A64_OPT) &&
                 type.kind == TY_ARRAY && !symbol.explicit_align && align < 16) {
                 unsigned base = type.base;
                 while (base < env.num_types && env.types[base].kind == TY_ARRAY &&
                        env.types[base].base < base)
                     base = env.types[base].base;
-                unsigned preferred = size >= 16 && base < env.num_types &&
+                unsigned preferred = !symbol.compound_literal && size >= 16 && base < env.num_types &&
                                      ty_is_scalar(env.types[base]) ? 16 : 8;
                 if (align < preferred) align = preferred;
             }

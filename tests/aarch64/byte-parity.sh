@@ -32,6 +32,15 @@ static const unsigned offsets[4] = { 3, 6, 9, 12 };
 static const unsigned char tags[5] = { 2, 3, 5, 7, 11 };
 const struct index entries = { tags, points, offsets };
 SRC
+cat >"$tmp/anonymous.c" <<'SRC'
+struct entry { const unsigned short *values; };
+const struct entry items[] = {
+    { (const unsigned short []){2,3} },
+    { (const unsigned short []){7,11,13,17,19,23,29,31,37} },
+    { (const unsigned short []){43} },
+    { (const unsigned short []){61,67} },
+};
+SRC
 cat >"$tmp/strings.c" <<'SRC'
 struct entry { const char *name, *description; unsigned id; };
 const struct entry names[] = {
@@ -79,6 +88,7 @@ for stem, command in [
                '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('dense', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden',
                '-ffunction-sections', '-fdata-sections']),
+    ('anonymous', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fdata-sections', '-fvisibility=hidden']),
     ('pointers', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('strings', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
