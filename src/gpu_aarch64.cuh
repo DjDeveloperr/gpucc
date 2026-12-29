@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu_a64_spills.cuh"
 
 // Arch D's recorder uses AMD64 register names. Translate those virtual
 // registers here. x0..7 carry scalar arguments, x8 is the accumulator,
@@ -8,6 +9,7 @@ struct A64Emitter {
     RelocRec* rel;
     uint32_t pos, nr;
     bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic;
+    A64ExpressionSpills spills;
     A64FrameInfo* unwind;
     const TuEnv* env;
     __device__ void entry(uint64_t flags, bool nonleaf) {
@@ -204,7 +206,7 @@ struct A64Emitter {
         }
     }
 
-    __device__ __noinline__ void lower(const IrOp& o, const IrFuncMeta& fm, const uint32_t* offsets) {
+    __device__ __noinline__ void lower(const IrOp& o, unsigned remaining, const IrFuncMeta& fm, const uint32_t* offsets) {
         unsigned k=o.op, x=o.r1, y=o.r2, d=reg(x), s=reg(y);
         int32_t v=(int32_t)o.imm;
         if (o.flags & 0x30) { error=-102; return; }
@@ -369,7 +371,9 @@ struct A64Emitter {
         case IR_A64_OVERFLOW: checked_arithmetic(o.imm); break;
         case IR_UD2: emit(0xd4200000); break; // brk #0
         case IR_PUSH:
-            if (x==RBP) {
+            if (spills.depth || (speed && x==RAX && A64ExpressionSpills::eligible(&o,remaining))) {
+                emit(spills.save());
+            } else if (x==RBP) {
                 emit(0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
                 emit(0x910003ef); // mov x15,sp
             } else {
@@ -379,6 +383,7 @@ struct A64Emitter {
             }
             break;
         case IR_POP:
+            if (spills.depth) { emit(spills.restore()); break; }
             emit(0xf84085e0 | d); // ldr xD,[x15],#8
             sync_sp();
             break;
@@ -1342,7 +1347,7 @@ static __global__ void k_arch_d_lower_a64(
         }
         off[i]=a.pos;
         if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
-        a.lower(ops[i],fm,off);
+        a.lower(ops[i],fm.ir_len-i,fm,off);
     }
     if (!a.error && a.pos >= (1u<<18) && !sibling && !simple && !guarded)
         a.relax(ops,fm.ir_len,off);
@@ -1388,7 +1393,7 @@ static __global__ void k_arch_d_lower_a64(
                     next_site = &site.next;
                 }
                 if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
-                a.lower(ops[i],fm,off);
+                a.lower(ops[i],fm.ir_len-i,fm,off);
             }
             job.code_off=co; job.code_len=bytes;
             job.reloc_off=ro; job.reloc_count=nr;
