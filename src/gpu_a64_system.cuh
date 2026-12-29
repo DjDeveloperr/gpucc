@@ -158,6 +158,7 @@ struct A64SysReg {
         if (reg("pmccfiltr_el0")) return 0xdf7f;
         if (reg("pmovsclr_el0")) return 0xdce3;
         if (reg("pmuserenr_el0")) return 0xdcf0;
+        if (!write && reg("isr_el1")) return 0xc608;
         if (!write && reg("ctr_el0")) return 0xd801;
         if (!write && reg("clidr_el1")) return 0xc801;
         if (!write && reg("ccsidr_el1")) return 0xc800;

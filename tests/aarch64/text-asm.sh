@@ -328,6 +328,28 @@ printf 'recover 1b, 2b\n%.0s' {1..125} >>max-exceptions.S
 # Both 12-byte record formats use section-relative relocation offsets.
 sed '/^\.global service/i .macro trap pc, fix; .pushsection __ex_table, "a"; .align 2; .long ((\\pc) - .); .long ((\\fix) - .); .short (4); .short (1); .popsection; .endm
      /^\.Ldone:/a 9: ldtr x1, [x2]; trap 9b, 8f; 8:' alternatives.S >combined.S
+# KVM uses an aligned pair of PREL32 fields without the typed trailer.
+sed '/^\.Ldone:/,$d' alternatives.S >kvm.S
+cat >>kvm.S <<'SRC'
+.macro fixup source, target
+    .pushsection __kvm_ex_table, "a"
+    .align 3
+    .long (\source - .), (\target - .)
+    .popsection
+.endm
+.Ldone:
+    .set .Lmode, 1
+    msr daifclr, #4
+before:
+    mrs x1, isr_el1
+after:
+    msr daifset, #0xf
+    fixup before, 99f
+    fixup after, 99f
+99:
+    mov x3, #.Lmode
+    ret
+SRC
 cat >expressions.S <<'SRC'
 .macro high dst, val
     .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
@@ -715,7 +737,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -733,6 +755,13 @@ reject() {
 }
 for gap in ' ' '/**/'; do
     printf '#define DEST v4\nmov DEST%s.d[0], x8\n' "$gap" >bad.S
+    reject
+done
+for change in 's/\.align 3/.align 2/' 's/fixup before, 99f/fixup missing, 99f/' \
+              's/), (/), 4 + (/' 's/mrs x1, isr_el1/msr isr_el1, x1/' \
+              's/daifclr, #4/daifclr, #16/' 's/daifset, #0xf/daifset, x0/' \
+              's/\.set \.Lmode, 1/.set .Ldone, 1/'; do
+    sed "$change" kvm.S >bad.S
     reject
 done
 cp max-exceptions.S bad.S
