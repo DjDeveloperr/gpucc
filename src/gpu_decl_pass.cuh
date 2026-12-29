@@ -3607,7 +3607,8 @@ static __device__ __noinline__ uint32_t parse_declarator(
         while (true) {
             uint8_t pk = cur.kind();
             if (pk == TK_CONST) { rf |= SF_PTR_CONST; cur.pos++; }
-            else if (pk == TK_VOLATILE || pk == TK_RESTRICT) cur.pos++;
+            else if (pk == TK_VOLATILE) { rf |= SF_VOLATILE; cur.pos++; }
+            else if (pk == TK_RESTRICT) cur.pos++;
             else if (pk == TK_ATTRIBUTE || pk == TK_EXTENSION || pk == TK_NORETURN || pk == TK_ALIGNAS) {
                 skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
             }
@@ -5141,6 +5142,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                     }
 
+                    if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
                     if (has_init && sid >= 0) {
                         const TypeRec& vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
@@ -10511,6 +10513,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                             }
 
+                            if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
                             if (has_init && sid >= 0) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];

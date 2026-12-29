@@ -28,7 +28,7 @@
 
 static constexpr uint32_t PP_MAX_PARAMS     = 64;
 static constexpr uint32_t PP_MAX_HIDESET    = 16;
-static constexpr uint32_t PP_MAX_INC_DEPTH  = 32;
+static constexpr uint32_t PP_MAX_INC_DEPTH  = 64;
 static constexpr uint32_t PP_MAX_IF_DEPTH   = 128;
 static constexpr uint32_t PP_CHUNK_TARGET   = 4096;
 static constexpr uint32_t PP_BLOOM_WORDS    = 4096;  // 16 KB = 131,072 bits per TU
@@ -7302,7 +7302,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
     };
 
     auto push_file = [&](int32_t fid) {
-        if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
+        if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < (vfs.strict_pp ? 32768u : 8192u)) {
             int same_cnt = 0;
             for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
             if (same_cnt >= 2 && !vfs.strict_pp) return;
@@ -8992,7 +8992,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             }
         };
         auto push_file_scalar = [&](int32_t fid, bool warp_checked_hit = false) {
-            if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
+            if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < (vfs.strict_pp ? 32768u : 8192u)) {
                 int same_cnt = 0;
                 for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
                 if (same_cnt >= 2 && !vfs.strict_pp) return;

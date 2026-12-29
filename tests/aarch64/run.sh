@@ -437,6 +437,14 @@ grep "'.rela.data.ptr1049'" "$tmp/many.reloc"
 echo 'extern int last(void); int main(void) { return last() != 126; }' >"$tmp/last.c"
 aarch64-linux-gnu-gcc -static -Wl,--gc-sections "$tmp/last.c" "$tmp/many.o" -o "$tmp/last"
 qemu-aarch64-static "$tmp/last"
+for layout in llvm gnu; do
+    "${target[@]}" --elf-layout="$layout" -fPIC -ffunction-sections -fdata-sections \
+        -c "$tmp/many.c" -o "$tmp/$layout.o"
+    aarch64-linux-gnu-readelf -Wr "$tmp/$layout.o" >"$tmp/$layout.reloc"
+    test "$(grep -c 'R_AARCH64_ABS64.*value ' "$tmp/$layout.reloc")" = 1050
+    aarch64-linux-gnu-gcc -static -Wl,--gc-sections "$tmp/last.c" "$tmp/$layout.o" -o "$tmp/last"
+    qemu-aarch64-static "$tmp/last"
+done
 "${target[@]}" -O3 -fPIC -c tests/aarch64/pairs.c -o "$tmp/pairs.o"
 aarch64-linux-gnu-gcc -static tests/aarch64/pairs-check.c "$tmp/pairs.o" -o "$tmp/pairs"
 timeout 10 qemu-aarch64-static "$tmp/pairs"
@@ -654,3 +662,127 @@ for obj in sibling call; do
     aarch64-linux-gnu-gcc -O2 -static "$tmp/caller.c" "$tmp/ordinary.o" "$tmp/$obj.o" -o "$tmp/caller"
     qemu-aarch64-static "$tmp/caller"
 done
+# Preserve externally observable constants, including data-only TUs
+# where no function reachability pass runs.
+cat >"$tmp/retain.c" <<'SRC'
+static const int unwanted = 33;
+static const int explicitly_used __attribute__((used)) = 34;
+static const volatile int device_status = 35;
+static int *const volatile device_address;
+static const int address_taken = 36;
+const int *saved_address = &address_taken;
+const char *message = "saved";
+SRC
+cat >"$tmp/retain-fn.c" <<'SRC'
+static const int unused_table[] = { 9, 10 };
+static const int lookup[] = { 11, 12 };
+int read_value(unsigned i) { return lookup[i]; }
+const char *label(void) { return "active"; }
+SRC
+cat >"$tmp/retain-main.c" <<'SRC'
+#include <string.h>
+extern const int *saved_address;
+extern const char *message;
+extern int read_value(unsigned);
+extern const char *label(void);
+int main(void) {
+    return *saved_address != 36 || strcmp(message, "saved") ||
+           read_value(1) != 12 || strcmp(label(), "active");
+}
+SRC
+for opt in -fdata-sections -fno-data-sections; do
+    for src in retain retain-fn; do
+        "${target[@]}" -O2 "$opt" -c "$tmp/$src.c" -o "$tmp/$src.o"
+    done
+    aarch64-linux-gnu-nm "$tmp/retain.o" "$tmp/retain-fn.o" >"$tmp/objects"
+    if grep -E ' (unwanted|unused_table)$' "$tmp/objects"; then exit 1; fi
+    for symbol in explicitly_used device_status device_address address_taken lookup; do
+        grep " $symbol$" "$tmp/objects"
+    done
+    aarch64-linux-gnu-gcc -static "$tmp/retain-main.c" "$tmp/retain.o" "$tmp/retain-fn.o" -o "$tmp/retain"
+    qemu-aarch64-static "$tmp/retain"
+done
+cat >"$tmp/volatile.c" <<'SRC'
+extern float convert(double, _Bool);
+float observe(volatile double x) { return convert(x, 0); }
+float copy(double x) { volatile double v = x; return convert(v, 1); }
+SRC
+"${target[@]}" -O3 -c "$tmp/volatile.c" -o "$tmp/volatile.o"
+test "$(aarch64-linux-gnu-readelf -Wr "$tmp/volatile.o" | grep -c R_AARCH64_CALL26)" = 2
+for i in {0..40}; do
+    echo "#include \"nested$((i+1)).h\"" >"$tmp/nested$i.h"
+done
+echo 'int deep_include = 17;' >"$tmp/nested41.h"
+echo '#include "nested0.h"' >"$tmp/include.c"
+"${target[@]}" -c "$tmp/include.c" -o "$tmp/include.o"
+aarch64-linux-gnu-nm "$tmp/include.o" | grep ' D deep_include$'
+"${target[@]}" -O2 -falign-functions=8 -funwind-tables -c tests/aarch64/leaf.c -o "$tmp/leaf.o"
+aarch64-linux-gnu-objdump -d "$tmp/leaf.o" >"$tmp/leaf.s"
+test "$(grep -c 'madd' "$tmp/leaf.s")" -ge 4
+aarch64-linux-gnu-gcc -static -O2 tests/aarch64/leaf-check.c "$tmp/leaf.o" -o "$tmp/leaf"
+qemu-aarch64-static "$tmp/leaf"
+"${target[@]}" -O3 -fPIC -pthread -c tests/aarch64/rmw.c -o "$tmp/rmw.o"
+aarch64-linux-gnu-objdump -dr "$tmp/rmw.o" >"$tmp/rmw.s"
+for op in ldaxrb ldaxrh ldaxr ldxr stlxrb stlxrh stlxr stxr clrex dmb; do
+    grep -qw "$op" "$tmp/rmw.s"
+done
+test -z "$(aarch64-linux-gnu-nm -u "$tmp/rmw.o")"
+aarch64-linux-gnu-gcc -static -O2 -pthread tests/aarch64/rmw-check.c "$tmp/rmw.o" -o "$tmp/rmw"
+timeout 30 qemu-aarch64-static -cpu cortex-a53 "$tmp/rmw"
+for opt in -fmath-errno -fno-math-errno; do
+    "${target[@]}" -O3 "$opt" -c tests/aarch64/round.c -o "$tmp/round.o"
+    aarch64-linux-gnu-objdump -dr "$tmp/round.o" >"$tmp/round.s"
+    if [[ $opt == -fno-math-errno ]]; then
+        test "$(grep -c frintx "$tmp/round.s")" = 3
+        test -z "$(aarch64-linux-gnu-nm -u "$tmp/round.o")"
+    else
+        grep -q 'R_AARCH64_CALL26.*lrintf' "$tmp/round.s"
+    fi
+    aarch64-linux-gnu-gcc -static -O2 -fno-builtin tests/aarch64/round-check.c "$tmp/round.o" -lm -o "$tmp/round"
+    qemu-aarch64-static "$tmp/round"
+done
+"${target[@]}" -O2 -march=armv8.2-a -mtune=cortex-x3 -c tests/aarch64/rmw.c -o "$tmp/lse.o"
+aarch64-linux-gnu-objdump -dr "$tmp/lse.o" >"$tmp/lse.s"
+for op in casalb casalh casal ldadd ldsetal ldclrl ldeora swpl; do
+    grep -qw "$op" "$tmp/lse.s"
+done
+if grep -Eq 'ldaxr|stlxr' "$tmp/lse.s"; then exit 1; fi
+aarch64-linux-gnu-readelf -WS "$tmp/lse.o" | grep -E ' \.text +PROGBITS .* 32$'
+aarch64-linux-gnu-gcc -static -O2 -pthread tests/aarch64/rmw-check.c "$tmp/lse.o" -o "$tmp/lse"
+timeout 30 qemu-aarch64-static -cpu max "$tmp/lse"
+"${target[@]}" -O2 -march=armv8.2-a -falign-functions=16 -mtune=cortex-x3 \
+    -c tests/aarch64/crc32.c -o "$tmp/crc32.o"
+aarch64-linux-gnu-readelf -WS "$tmp/crc32.o" | grep -E ' \.text +PROGBITS .* 16$'
+aarch64-linux-gnu-gcc -static -O2 tests/aarch64/crc32-check.c "$tmp/crc32.o" -o "$tmp/crc32"
+qemu-aarch64-static -cpu max "$tmp/crc32"
+echo 'unsigned f(unsigned x) { return __builtin_aarch64_crc32w(123,x); }' >"$tmp/need-crc.c"
+if "${target[@]}" -march=armv8.2-a -march=armv8-a -c "$tmp/need-crc.c" -o "$tmp/need-crc.o" 2>"$tmp/err"; then
+    exit 1
+fi
+test ! -e "$tmp/need-crc.o"
+# Ordinary strict-alignment loads can be expanded into bytes. Relaxed
+# atomic loads and stores still require one naturally aligned access.
+cat >"$tmp/relaxed.c" <<'SRC'
+long fetch_long(long *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+void put_long(long *p, long v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+long fetch_short(short *p) { return __atomic_load_n(p, __ATOMIC_RELAXED); }
+void put_short(short *p, long v) { __atomic_store_n(p, v, __ATOMIC_RELAXED); }
+SRC
+"${target[@]}" -O2 -mstrict-align -c "$tmp/relaxed.c" -o "$tmp/relaxed.o"
+aarch64-linux-gnu-objdump -d "$tmp/relaxed.o" >"$tmp/relaxed.s"
+for op in 'ldr.*x8, \[x8\]' 'str.*x8, \[x3\]' 'ldrh.*w8, \[x8\]' 'strh.*w8, \[x3\]'; do
+    grep -E "$op" "$tmp/relaxed.s"
+done
+cat >"$tmp/relaxed-main.c" <<'SRC'
+extern long fetch_long(long *), fetch_short(short *);
+extern void put_long(long *,long), put_short(short *,long);
+int main(void) {
+    long x = 0;
+    short s = 0;
+    put_long(&x, -1234567890123L);
+    put_short(&s, -1031);
+    return fetch_long(&x) != -1234567890123L || fetch_short(&s) != -1031;
+}
+SRC
+aarch64-linux-gnu-gcc -static "$tmp/relaxed-main.c" "$tmp/relaxed.o" -o "$tmp/relaxed"
+qemu-aarch64-static "$tmp/relaxed"

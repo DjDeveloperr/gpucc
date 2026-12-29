@@ -1,7 +1,7 @@
 #pragma once
 #include "gpu_elf.cuh"
 
-// An opt-in, compact ELF writer for comparing small AArch64 objects with
+// An opt-in ELF writer for comparing AArch64 objects with
 // LLVM MC and GNU as. Input is the GPU's own ELF and symbol metadata. No
 // reference object or assembler is involved in producing the output.
 namespace a64_layout {
@@ -10,11 +10,11 @@ using Section = Elf64_Shdr_Dev;
 using Symbol = Elf64_Sym_Dev;
 using Rela = Elf64_Rela_Dev;
 constexpr unsigned extra_bytes = 8192;
-constexpr unsigned max_sec = 64, max_sym = 192, max_names = max_sec + max_sym;
+constexpr unsigned max_sec = 3200, max_sym = 16384, max_names = max_sec + max_sym;
 
 struct Names {
     const char* text[max_names];
-    unsigned len[max_names], offset[max_names], order[max_names], count;
+    unsigned len[max_names], offset[max_names], order[max_names], temp[max_names], count;
 
     __device__ unsigned add(const char* name) {
         unsigned id = count++;
@@ -43,50 +43,53 @@ struct Names {
         if (!cap) return 0;
         dst[0] = 0;
         unsigned pos = 1;
-        if (llvm) {
-            for (unsigned i = begin + 1; i < end; ++i) {
-                unsigned j = i;
-                while (j > begin && before(i, order[j - 1])) {
-                    order[j] = order[j - 1];
-                    --j;
-                }
-                order[j] = i;
+        // Stable bottom-up merge sort by reversed name. Equal names
+        // preserve their original indices for GNU string interning.
+        for (unsigned width=1; width<end-begin; width*=2) {
+            for (unsigned lo=begin; lo<end; lo+=width*2) {
+                unsigned mid = lo+width < end ? lo+width : end;
+                unsigned hi = mid+width < end ? mid+width : end;
+                unsigned a=lo, b=mid;
+                for (unsigned k=lo; k<hi; ++k)
+                    temp[k] = b==hi || (a<mid && !before(order[b],order[a])) ? order[a++] : order[b++];
             }
+            for (unsigned k=begin; k<end; ++k) order[k]=temp[k];
         }
-        for (unsigned i = begin; i < end; ++i) {
-            unsigned id = order[i];
-            if (llvm && i > begin && common_suffix(id, order[i - 1]) == len[id]) {
-                unsigned prev = order[i - 1];
-                offset[id] = offset[prev] + len[prev] - len[id];
-                continue;
-            }
-            if (!llvm) {
-                bool shared = false;
-                for (unsigned j = begin; j < end; ++j) {
-                    if ((len[j] > len[id] || (len[j] == len[id] && j < id)) && common_suffix(id, j) == len[id]) {
-                        shared = true;
-                        break;
+
+        // The preceding entry is either a longer owner, a duplicate,
+        // or unrelated. LLVM uses the immediately preceding owner. For
+        // BFD prefer the earliest owner in insertion order, including
+        // an already resolved suffix of a longer string.
+        for (unsigned i=begin; i<end; ++i) {
+            unsigned id = order[i], owner = id, earliest = id;
+            if (i>begin && common_suffix(id,order[i-1])==len[id]) {
+                owner = temp[order[i-1]];
+                if (!llvm && len[id]==len[order[i-1]]) earliest=order[i-1];
+                if (!llvm && len[id]!=len[order[i-1]]) {
+                    for (unsigned j=i; j>begin && common_suffix(id,order[j-1])==len[id]; --j) {
+                        unsigned k = order[j-1];
+                        if (k < earliest) earliest = k;
+                        if (temp[k] < owner) owner = temp[k];
                     }
                 }
-                if (shared) {
-                    offset[id] = 0;
-                    continue;
-                }
             }
-            if (pos + len[id] + 1 > cap) return 0;
-            offset[id] = pos;
-            for (unsigned k = 0; k <= len[id]; ++k)
-                dst[pos++] = text[id][k];
+            temp[id] = owner;
+            if (earliest<id && (earliest<owner || len[earliest]==len[id])) offset[id]=earliest+1;
+            else offset[id]=0;
         }
-        if (!llvm)
-            for (unsigned i = begin; i < end; ++i)
-                if (!offset[i]) {
-                    for (unsigned j = begin; j < end; ++j)
-                        if (offset[j] && common_suffix(i, j) == len[i]) {
-                            offset[i] = offset[j] + len[j] - len[i];
-                            break;
-                        }
-                }
+        for (unsigned i=begin; i<end; ++i) {
+            unsigned id = llvm ? order[i] : i;
+            if (temp[id] != id) continue;
+            if (len[id] >= cap-pos) return 0;
+            offset[id] = pos;
+            for (unsigned k=0; k<=len[id]; ++k) dst[pos++] = text[id][k];
+        }
+        for (unsigned id=begin; id<end; ++id) {
+            unsigned owner = temp[id];
+            if (owner==id) continue;
+            if (offset[id]) owner=offset[id]-1;
+            offset[id] = offset[owner] + len[owner] - len[id];
+        }
         return pos;
     }
 };
@@ -163,7 +166,7 @@ struct Writer {
             Section x = in[i];
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
             if (!llvm && x.sh_size && (x.sh_flags & 4) && (env.compile_flags & CF_A64_OPT3) &&
-                !(env.compile_flags & CF_ALIGN_8) && x.sh_addralign < 32)
+                !(env.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)) && x.sh_addralign < 32)
                 x.sh_addralign = 32;
             unsigned id = section(strings + x.sh_name, x, i);
             for (unsigned j = 1; j < h.e_shnum; ++j) {
@@ -225,12 +228,21 @@ struct Writer {
         }
         unsigned section_names = names.count;
         symbol(file, {0, 4, 0, 0xfff1, 0, 0});
+        // LLVM emits module assembly and its mapping symbols before
+        // function bodies. Section numbering still starts with .text.
+        for (unsigned pass = 0; pass < (llvm ? 3u : 1u); ++pass)
         for (unsigned i = llvm ? 2 : 1; i < comment; ++i) {
             unsigned old = old_sec[i];
+            if (llvm) {
+                unsigned phase = (sec[i].sh_type == 7 || named(old,".export_symbol")) ? 0 :
+                                 (sec[i].sh_flags & 4) ? 1 : 2;
+                if (pass != phase) continue;
+            }
             if (sec[i].sh_type == 4) continue;
             bool section_sym = old < table && syms[old].st_info == 3;
             if (!llvm || (section_sym && needed[old]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym ? old : 0);
+            bool mapped = false;
             for (unsigned j = 1; j < in[table].sh_info; ++j) {
                 Symbol s = syms[j];
                 if (s.st_shndx != old || s.st_info == 3) continue;
@@ -241,8 +253,12 @@ struct Writer {
                 }
                 if (named(old, ".discard.addressable")) significant[j] = true;
                 symbol(str + s.st_name, s, j);
+                if (llvm && !mapped && sec[i].sh_size && !s.st_value) {
+                    symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, 0, 0});
+                    mapped = true;
+                }
             }
-            if (sec[i].sh_size) symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, 0, 0});
+            if (sec[i].sh_size && !mapped) symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, 0, 0});
         }
         if (llvm) {
             symbol("$d", {0, 0, 0, (uint16_t)comment, 0, 0});
@@ -380,19 +396,24 @@ struct Writer {
     }
 };
 
+// Keep the bounded per-worker tables in the GPU scan scratch arena.
+// Reuse them across TUs so memory usage is independent of batch size.
 __global__ void k_write(A64LayoutOptions opts, const TuDesc* tus, const TuEnv* envs, ElfOutputDesc* desc,
-                        const uint8_t* src, uint8_t* dst) {
-    __shared__ Writer writer;
-    for (unsigned i = threadIdx.x; i < sizeof(Writer); i += blockDim.x)
-        ((uint8_t*)&writer)[i] = 0;
-    __syncthreads();
-    if (threadIdx.x) return;
-    unsigned t = blockIdx.x;
-    auto& d = desc[t];
-    const auto& f = opts.files[tus[t].vfs_file_id];
-    unsigned off = d.out_off + t * extra_bytes;
-    d.out_size = writer.emit(src + d.out_off, dst + off, d.out_size + extra_bytes, envs[t],
-                             opts.paths + f.path_off, f.path_len, opts);
-    d.out_off = off;
+                        const uint8_t* src, uint8_t* dst, Writer* workers, unsigned count) {
+    Writer& writer = workers[blockIdx.x];
+    for (unsigned t=blockIdx.x; t<count; t+=gridDim.x) {
+        for (unsigned i=threadIdx.x; i<sizeof(Writer)/4; i+=blockDim.x)
+            ((uint32_t*)&writer)[i] = 0;
+        __syncthreads();
+        if (!threadIdx.x) {
+            auto& d = desc[t];
+            const auto& f = opts.files[tus[t].vfs_file_id];
+            unsigned off = 2*d.out_off + t*extra_bytes;
+            d.out_size = writer.emit(src+d.out_off, dst+off, 2*d.out_size + extra_bytes, envs[t],
+                                     opts.paths + f.path_off, f.path_len, opts);
+            d.out_off = off;
+        }
+        __syncthreads();
+    }
 }
 } // namespace a64_layout

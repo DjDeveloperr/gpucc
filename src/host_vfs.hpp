@@ -1808,6 +1808,11 @@ struct HostVfsBuilder {
             "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
+        if (compile_flags & CF_AARCH64) {
+            pd += "#define __ATOMIC_RELAXED 0\n#define __ATOMIC_CONSUME 1\n"
+                  "#define __ATOMIC_ACQUIRE 2\n#define __ATOMIC_RELEASE 3\n"
+                  "#define __ATOMIC_ACQ_REL 4\n#define __ATOMIC_SEQ_CST 5\n";
+        }
         if (compile_flags & CF_SHORT_WCHAR) {
             pd += "#define __SIZEOF_WCHAR_T__ 2\n#define __WCHAR_WIDTH__ 16\n"
                   "#define __WCHAR_TYPE__ unsigned short\n#define __WCHAR_MAX__ 65535\n"

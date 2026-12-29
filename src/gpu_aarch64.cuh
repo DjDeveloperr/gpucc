@@ -240,6 +240,12 @@ struct A64Emitter {
             emit(0x54ffffa1); // b.ne -12
             break;
         case IR_A64_FP_UNARY:
+            if (x==2) {
+                // lrint rounds according to FPCR and raises inexact.
+                emit(y ? 0x1e274000 : 0x1e674000); // frintx
+                emit(y ? 0x9e380008 : 0x9e780008); // fcvtzs x8,s0/d0
+                break;
+            }
             emit((x ? 0x1e21c000 : 0x1e20c000) | (y ? 0 : 0x400000)); // fsqrt/fabs s0 or d0
             break;
         case IR_A64_LDR_Q: case IR_A64_STR_Q:
@@ -258,10 +264,17 @@ struct A64Emitter {
             emit(0x3d800150); // str q16,[x10]
             break;
         case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;
+        case IR_A64_RMW:
+            A64Rmw::lower(*this,o.r1,o.r2,o.imm);
+            break;
         case IR_A64_LDAR: case IR_A64_STLR: {
             // Acquire into x8 from [x8], or release x8 to [x3].
             unsigned size = o.imm == 8 ? 3 : o.imm == 4 ? 2 : o.imm == 2 ? 1 : 0;
-            emit((k == IR_A64_LDAR ? 0x08dffd08u : 0x089ffc68u) | (size << 30));
+            // Even under -mstrict-align, naturally aligned relaxed atomics
+            // need one LDR/STR. Ordinary memory can be split into bytes.
+            unsigned load = o.aux ? 0x39400108u : 0x08dffd08u;
+            unsigned store = o.aux ? 0x39000068u : 0x089ffc68u;
+            emit((k == IR_A64_LDAR ? load : store) | (size << 30));
             break;
         }
         case IR_A64_GUARD_SAVE: case IR_A64_GUARD_CHECK: {
@@ -456,9 +469,12 @@ struct A64Emitter {
     }
 };
 
+#include "gpu_a64_leaf.cuh"
+
 // Assign final, live symbols to individual sections after the declaration
 // and function parsers have finished allocating their TU-local storage.
-static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed) {
+static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed,
+    const TuDesc* tus, const FuncJob* jobs, const RelocRec* relocs) {
     TuEnv& env = envs[blockIdx.x];
     if (threadIdx.x) return;
     auto fail = [&]() { atomicMin(failed, blockIdx.x); };
@@ -466,6 +482,34 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         env.num_custom_secs > env.max_custom_secs) { fail(); return; }
     bool keep_data = false, keep_bss = false;
     const bool split = env.compile_flags & CF_DATA_SECTIONS;
+    bool prune = (env.compile_flags & CF_A64_OPT) && !env.num_top_asms && !env.has_real_asm;
+    if (prune) {
+        // Consult final code and initializer relocations, including TUs
+        // with no functions (which skip post-IR reachability). Section
+        // offsets and assembler names can bypass symbol-level references.
+        bool literals = false;
+        auto mark = [&](const RelocRec& r) {
+            if (r.target_kind == REL_RODATA) literals = true;
+            if (r.target_kind == REL_DATA || r.target_kind == REL_BSS) prune = false;
+            if (r.target_kind == REL_SYM && r.target_id < env.num_syms)
+                env.syms[r.target_id].is_referenced |= 4u;
+        };
+        const TuDesc& td = tus[blockIdx.x];
+        for (unsigned i=0; i<td.func_count; ++i) {
+            const FuncJob& job = jobs[td.func_start+i];
+            if (job.bug_head) literals = true;
+            for (unsigned j=0; j<job.reloc_count; ++j) mark(relocs[job.reloc_off+j]);
+        }
+        for (unsigned i=0; i<env.num_data_relocs; ++i) mark(env.data_relocs[i]);
+        for (unsigned i=0; i<env.num_syms; ++i) {
+            const SymRec& s = env.syms[i];
+            if (s.is_alias || (s.asm_name_len && (s.is_defined || s.is_referenced))) prune = false;
+            if (s.is_defined && s.section == SEC_RODATA) literals = true;
+        }
+        // Before splitting, ordinary .rodata contains pooled literals
+        // from live and dead functions. Only drop an entirely unused pool.
+        if (prune && !literals) env.rodata_size = 0;
+    }
     for (unsigned id = 0; id < env.num_syms; ++id) {
         SymRec& symbol = env.syms[id];
         if (!symbol.is_defined || symbol.is_alias || symbol.linkage == LINK_LOCAL) continue;
@@ -473,7 +517,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         bool bss = symbol.section == SEC_BSS;
         unsigned size = 0, begin = UINT32_MAX;
         bool relro = false;
-        unsigned align = env.compile_flags & CF_ALIGN_8 ? 8u : 16u;
+        unsigned align = function_alignment(env.compile_flags);
         if (code) {
             if (!(env.compile_flags & CF_FUNC_SECTIONS) || symbol.section != SEC_TEXT) continue;
         } else {
@@ -498,6 +542,12 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
                         break;
                     }
                 }
+            }
+            if (prune && !reloc && symbol.linkage == LINK_STATIC && symbol.read_only &&
+                !symbol.is_weak && !symbol.is_referenced && !symbol.retain_object) {
+                symbol.is_defined = 0;
+                symbol.linkage = LINK_LOCAL;
+                continue;
             }
             // The fixed .rodata section is 16-byte aligned and has no
             // relocation table. Use custom sections for the other cases.
@@ -574,6 +624,7 @@ struct A64SiblingCall {
             unsigned a=op.r1, b=op.r2;
             if ((op.flags & 0x30) || a>=32 || b>=32) return false;
             if (op.op == IR_NOP) continue;
+            if (test && op.op != IR_SETCC) return false;
             if (op.op == IR_JMP && op.imm>i && op.imm<n) {
                 i=op.imm-1;
                 continue;
@@ -648,7 +699,7 @@ struct A64SiblingCall {
 static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
-    uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap)
+    uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap, const uint8_t* kinds)
 {
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j>=count) return;
@@ -669,13 +720,29 @@ static __global__ void k_arch_d_lower_a64(
     A64SiblingCall tail{};
     bool sibling = !a.error && (env.compile_flags & CF_A64_OPT3) &&
         !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);
+    A64Leaf leaf{};
+    bool simple = !a.error && (env.compile_flags & CF_A64_OPT) && !sibling &&
+        leaf.match(env,ft,ops,fm.ir_len);
+    // The shared IR does not track volatile qualifiers on stack spills.
+    // Retain the ordinary frame if any explicit access might be volatile.
+    if (sibling || simple) {
+        if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
+        else {
+            if (kinds[job.body_start+1] != TK_RETURN) sibling=false;
+            unsigned start = job.body_start;
+            while (start && kinds[start-1] != TK_SEMI && kinds[start-1] != TK_RBRACE) --start;
+            for (unsigned i=start; i<job.body_end; ++i)
+                if (kinds[i] == TK_VOLATILE || kinds[i] == TK_ASM) simple=sibling=false;
+        }
+    }
     bool nonleaf = false;
-    if (!a.error && !sibling && (env.compile_flags & CF_A64_PAC_RET)) {
+    if (!a.error && !sibling && !simple && (env.compile_flags & CF_A64_PAC_RET)) {
         for (unsigned i=0; i<fm.ir_len; ++i)
             if (ops[i].op == IR_CALL_SYM || ops[i].op == IR_CALL_R64 || ops[i].op == IR_A64_GUARD_CHECK) { nonleaf = true; break; }
     }
     a.entry(env.compile_flags, nonleaf);
     if (sibling) tail.emit(a);
+    else if (simple) leaf.emit(a);
     else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
         if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP_UNARY ||
             (ops[i].op>=IR_A64_PMULL && ops[i].op<=IR_A64_STR_Q))) {
@@ -698,12 +765,13 @@ static __global__ void k_arch_d_lower_a64(
             if (env.compile_flags & CF_A64_UNWIND) {
                 job.frame = {};
                 job.frame.pac = a.sign_return;
-                job.frame.frameless = sibling;
+                job.frame.frameless = sibling || simple;
                 job.frame.save_base = fm.callee_save_base;
                 a.unwind = &job.frame;
             }
             uint32_t* next_site = &job.bug_head;
             if (sibling) tail.emit(a);
+            else if (simple) leaf.emit(a);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
                 if (ops[i].op == IR_A64_SYSTEM && ops[i].aux) {
                     *next_site = ops[i].aux;

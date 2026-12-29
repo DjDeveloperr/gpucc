@@ -6,6 +6,7 @@
 #ifdef GPUCC_ARCH_D_ONLY
 #include "gpu_a64_bug.cuh"
 #include "gpu_a64_pairs.cuh"
+#include "gpu_a64_atomic.cuh"
 #endif
 
 // ============================================================
@@ -2668,6 +2669,14 @@ struct FuncCompilerT {
         return gen_postfix_addr(base, depth + 1);
     }
 
+    // The direct-call shortcut must defer every library candidate to
+    // gen_primary, where declarations and errno policy are checked.
+    __device__ static bool a64_math_library(uint64_t h) {
+        return h == decl_fnv1a_cstr("sqrt") || h == decl_fnv1a_cstr("sqrtf") ||
+               h == decl_fnv1a_cstr("fabs") || h == decl_fnv1a_cstr("fabsf") ||
+               h == decl_fnv1a_cstr("lrint") || h == decl_fnv1a_cstr("lrintf");
+    }
+
     __device__ __noinline__ ExprVal gen_primary_addr(int depth) {
         if (cur.kind() == TK_IDENT) {
             uint64_t h = cur.tok_val();
@@ -2846,6 +2855,66 @@ struct FuncCompilerT {
     }
 #endif
 
+#ifdef GPUCC_ARCH_D_ONLY
+    __device__ __noinline__ ExprVal gen_a64_rmw(A64Rmw rmw, int depth) {
+        cur.pos += 2;
+        ExprVal ptr = gen_assign(depth+1);
+        unsigned pt = ty_decay(*env,ptr.type_id);
+        unsigned tid = env->types[pt].kind==TY_PTR ? env->types[pt].base : TID_VOID;
+        const TypeRec& t = env->types[tid];
+        if ((!ty_is_int(t) && t.kind!=TY_PTR) || (t.kind==TY_BOOL && rmw.op<A64Rmw::Swap) ||
+            (t.size!=1 && t.size!=2 && t.size!=4 && t.size!=8) || !cur.match(TK_COMMA)) {
+            err_code = -102;
+            return {TID_VOID,false,0,0};
+        }
+        a.push(RAX);
+        if (rmw.op>=A64Rmw::CasVal) {
+            ExprVal expected = gen_assign(depth+1);
+            unsigned et = ty_decay(*env,expected.type_id);
+            if (rmw.op==A64Rmw::Compare) {
+                if (env->types[et].kind!=TY_PTR || env->types[env->types[et].base].size!=t.size)
+                    err_code = -102;
+            } else emit_cast(et,tid);
+            a.push(RAX);
+            if (!cur.match(TK_COMMA)) err_code = -102;
+        }
+        ExprVal operand = gen_assign(depth+1);
+        emit_cast(ty_decay(*env,operand.type_id),tid);
+        // Runtime orders use acquire/release. A strong CAS is also a
+        // conforming implementation of a weak request. Evaluate every
+        // argument once, including the weak flag and failure order.
+        unsigned order = 5;
+        if (!rmw.legacy) {
+            if (!cur.match(TK_COMMA)) err_code = -102;
+            if (rmw.op!=A64Rmw::Compare && cur.kind()==TK_INT && cur.kind(1)==TK_RPAREN) {
+                if (cur.tok_val()<=5) order = cur.tok_val();
+                ++cur.pos;
+            } else {
+                a.push(RAX);
+                gen_assign(depth+1);
+                if (rmw.op==A64Rmw::Compare) {
+                    if (!cur.match(TK_COMMA)) err_code = -102;
+                    gen_assign(depth+1);
+                    if (!cur.match(TK_COMMA)) err_code = -102;
+                    gen_assign(depth+1);
+                }
+                a.pop(RAX);
+            }
+        }
+        if (!cur.match(TK_RPAREN)) err_code = -102;
+        if (rmw.op>=A64Rmw::CasVal) a.pop(R10);
+        a.pop(RCX);
+        unsigned flags = (order && order!=3 ? 1 : 0) | (order>=3 ? 2 : 0) | (rmw.after ? 4 : 0);
+        a.asm_barrier();
+        a.a64_rmw(rmw.op,t.size,flags | ((env->compile_flags & CF_A64_V82) ? 8 : 0));
+        a.asm_barrier();
+        if (rmw.op==A64Rmw::Compare || rmw.op==A64Rmw::CasBool)
+            return {TID_BOOL,false,0,0};
+        emit_cast(TID_U64,tid);
+        return {tid,false,0,0};
+    }
+#endif
+
     __device__ __noinline__ ExprVal gen_primary(int depth) {
         if (depth > 128) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
@@ -2891,6 +2960,25 @@ struct FuncCompilerT {
             uint32_t nl = cur.tok_len();
 #ifdef GPUCC_ARCH_D_ONLY
             if ((env->compile_flags & CF_AARCH64) && cur.kind(1) == TK_LPAREN) {
+                if (nl>=13 && nm[0]=='_' && nm[1]=='_' && (nm[2]=='a' || nm[2]=='s')) {
+                    auto rmw = A64Rmw::find(h);
+                    if (rmw.op) return gen_a64_rmw(rmw,depth);
+                    if (h==decl_fnv1a_cstr("__sync_synchronize") ||
+                        h==decl_fnv1a_cstr("__atomic_thread_fence") ||
+                        h==decl_fnv1a_cstr("__atomic_signal_fence")) {
+                        cur.pos+=2;
+                        bool hardware = h!=decl_fnv1a_cstr("__atomic_signal_fence");
+                        if (h!=decl_fnv1a_cstr("__sync_synchronize")) {
+                            if (cur.kind()==TK_INT && !cur.tok_val() && cur.kind(1)==TK_RPAREN)
+                                hardware=false;
+                            gen_assign(depth+1);
+                        }
+                        if (!cur.match(TK_RPAREN)) err_code=-102;
+                        a.asm_barrier();
+                        if (hardware) a.a64_system(0xd5033bbf); // dmb ish
+                        return {TID_VOID,false,0,0};
+                    }
+                }
                 if (h == decl_fnv1a_cstr("__builtin_gpucc_pmull64")) {
                     cur.pos += 2;
                     ExprVal left = gen_assign(depth + 1);
@@ -2919,10 +3007,50 @@ struct FuncCompilerT {
                     cur.match(TK_RPAREN);
                     return {tid, false, 0, 0};
                 }
+                if (nl>=24 && nm[0]=='_' && nm[1]=='_' && nm[2]=='b') {
+                    int crc = h==decl_fnv1a_cstr("__builtin_aarch64_crc32b") ? 0 :
+                              h==decl_fnv1a_cstr("__builtin_aarch64_crc32h") ? 1 :
+                              h==decl_fnv1a_cstr("__builtin_aarch64_crc32w") ? 2 :
+                              h==decl_fnv1a_cstr("__builtin_aarch64_crc32x") ? 3 :
+                              h==decl_fnv1a_cstr("__builtin_aarch64_crc32cb") ? 4 :
+                              h==decl_fnv1a_cstr("__builtin_aarch64_crc32ch") ? 5 :
+                              h==decl_fnv1a_cstr("__builtin_aarch64_crc32cw") ? 6 :
+                              h==decl_fnv1a_cstr("__builtin_aarch64_crc32cx") ? 7 : -1;
+                    if (crc>=0) {
+                        if (!(env->compile_flags & CF_A64_V82)) err_code=-102;
+                        cur.pos+=2;
+                        ExprVal seed=gen_assign(depth+1);
+                        emit_cast(seed.type_id,TID_U32);
+                        a.push(RAX);
+                        if (!cur.match(TK_COMMA)) err_code=-102;
+                        ExprVal v=gen_assign(depth+1);
+                        unsigned size=crc&3;
+                        emit_cast(v.type_id,size==3 ? TID_U64 : size==2 ? TID_U32 : size==1 ? TID_U16 : TID_U8);
+                        if (!cur.match(TK_RPAREN)) err_code=-102;
+                        a.pop(RCX);
+                        a.a64_system(0x1ac84068 | crc<<10 | (size==3 ? 0x80000000u : 0u));
+                        return {TID_U32,false,0,0};
+                    }
+                }
+                if (h == decl_fnv1a_cstr("__builtin_aarch64_get_fpcr") ||
+                    h == decl_fnv1a_cstr("__builtin_aarch64_set_fpcr")) {
+                    bool get = h == decl_fnv1a_cstr("__builtin_aarch64_get_fpcr");
+                    if (env->compile_flags & CF_NO_SSE) err_code = -105;
+                    cur.pos += 2;
+                    if (!get) {
+                        ExprVal v = gen_assign(depth+1);
+                        emit_cast(v.type_id,TID_U32);
+                    }
+                    if (!cur.match(TK_RPAREN)) err_code = -102;
+                    a.asm_barrier();
+                    a.a64_system(get ? 0xd53b4408 : 0xd51b4408); // mrs/msr FPCR,x8
+                    a.asm_barrier();
+                    return {get ? TID_U32 : TID_VOID, false, 0, 0};
+                }
                 bool builtin = h == decl_fnv1a_cstr("__builtin_sqrt") || h == decl_fnv1a_cstr("__builtin_sqrtf") ||
-                               h == decl_fnv1a_cstr("__builtin_fabs") || h == decl_fnv1a_cstr("__builtin_fabsf");
-                bool library = h == decl_fnv1a_cstr("sqrt") || h == decl_fnv1a_cstr("sqrtf") ||
-                               h == decl_fnv1a_cstr("fabs") || h == decl_fnv1a_cstr("fabsf");
+                               h == decl_fnv1a_cstr("__builtin_fabs") || h == decl_fnv1a_cstr("__builtin_fabsf") ||
+                               h == decl_fnv1a_cstr("__builtin_lrint") || h == decl_fnv1a_cstr("__builtin_lrintf");
+                bool library = a64_math_library(h);
                 if (library && !(env->compile_flags & CF_NO_BUILTIN) && find_local(h, nm, nl) < 0) {
                     int32_t id = tu_find_sym(*env, cur.src, env->sym_hash, h, nm, nl);
                     library = id >= 0 && env->syms[id].kind == SYM_FUNC && !env->syms[id].is_defined &&
@@ -2930,19 +3058,21 @@ struct FuncCompilerT {
                 } else library = false;
                 if (builtin || library) {
                     bool root = nm[builtin ? 10 : 0] == 's';
+                    bool round = nm[builtin ? 10 : 0] == 'l';
                     bool single = nm[nl-1] == 'f';
                     uint32_t tid = single ? TID_F32 : TID_F64;
-                    if (!root || (env->compile_flags & CF_NO_MATH_ERRNO)) {
+                    if ((!root && !round) || (env->compile_flags & CF_NO_MATH_ERRNO)) {
                         cur.pos += 2;
                         ExprVal v = gen_assign(depth + 1);
                         if (!cur.match(TK_RPAREN)) err_code = -102;
                         emit_cast(v.type_id, tid);
-                        a.a64_fp_unary(root, single);
-                        return {tid, false, 0, 0};
+                        a.a64_fp_unary(round ? 2 : root, single);
+                        return {round ? TID_I64 : tid, false, 0, 0};
                     }
                     // With errno enabled even explicit builtins may need libm.
                     if (builtin) {
-                        int32_t id = find_or_add_extern_func(single ? "sqrtf" : "sqrt", single ? 5 : 4, tid);
+                        const char* fn = round ? (single ? "lrintf" : "lrint") : (single ? "sqrtf" : "sqrt");
+                        int32_t id = find_or_add_extern_func(fn, dev_strlen(fn), round ? TID_I64 : tid);
                         if (id < 0) { err_code = -99; return {tid, false, 0, 0}; }
                         cur.pos++;
                         return gen_call(env->syms[id].type_id, id, depth + 1, tid);
@@ -2979,11 +3109,8 @@ struct FuncCompilerT {
                 if (!cur.match(TK_RPAREN)) err_code = -102;
                 a.asm_barrier();
                 if (store) a.pop(RCX);
-                if (!relaxed) {
-                    a.a64_atomic(store, t.size);
-                    if (!store && !t.is_unsigned && t.kind != TY_PTR) emit_cast(TID_U64, tid);
-                } else if (store) emit_store(tid, RCX, 0);
-                else emit_load(tid, RAX, 0);
+                a.a64_atomic(store, t.size, relaxed);
+                if (!store && !t.is_unsigned && t.kind != TY_PTR) emit_cast(TID_U64, tid);
                 a.asm_barrier();
                 return {store ? TID_VOID : tid, false, 0, 0};
             }
@@ -5071,9 +5198,7 @@ struct FuncCompilerT {
                         uint32_t fnl = cur.tok_len();
                         // These calls need the target's builtin policy, including
                         // errno, local definitions and explicit symbol aliases.
-                        bool math = (env->compile_flags & CF_AARCH64) &&
-                                    (fh == decl_fnv1a_cstr("sqrt") || fh == decl_fnv1a_cstr("sqrtf") ||
-                                     fh == decl_fnv1a_cstr("fabs") || fh == decl_fnv1a_cstr("fabsf"));
+                        bool math = (env->compile_flags & CF_AARCH64) && a64_math_library(fh);
                         if (!math && find_local(fh, fnm, fnl) < 0) {
                             int32_t fsid = find_global_sym_cached(fh, fnm, fnl);
                             if (fsid >= 0 && env->syms[fsid].kind == SYM_FUNC) {

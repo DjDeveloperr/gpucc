@@ -167,10 +167,11 @@ def target_flags(args):
     exact = {'-pthread', '-O0', '-O1', '-O2', '-O3', '-Os', '-mcmodel=tiny', '-mcmodel=small',
              '-fno-math-errno', '-fmath-errno', '-fno-trapping-math', '-ftrapping-math',
              '-fexperimental-late-parse-attributes', '-fstrict-flex-arrays=3',
-             '-march=armv8-a+crypto', '-march=armv8-a',
+             '-march=armv8-a+crypto', '-march=armv8-a', '-march=armv8.2-a', '-march=armv8.2-a+crypto',
+             '-mtune=cortex-x3', '-mtune=generic',
              '-Wa,-march=armv8.5-a', '-Wa,-march=armv8-a', '-fintegrated-as', '-mstrict-align', '-mno-strict-align', '-fms-anonymous-structs',
              '-ffixed-x18', '-mlittle-endian', '-fno-common', '-fno-omit-frame-pointer',
-             '-fno-optimize-sibling-calls', '-fasynchronous-unwind-tables', '-funwind-tables',
+             '-foptimize-sibling-calls', '-fno-optimize-sibling-calls', '-fasynchronous-unwind-tables', '-funwind-tables',
              '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
              '-fno-strict-aliasing', '-fno-strict-overflow', '-fno-delete-null-pointer-checks',
              '-fno-stack-check', '-fno-stack-clash-protection', '-fno-addrsig',
@@ -349,6 +350,10 @@ def elf_profile(row):
         return 'llvm', version
     driver, _, release = version.partition(' ')
     if (driver == 'gcc' or driver.endswith('-gcc')) and release.startswith('('):
+        # Unbranded GCC reports (GCC) on the command line and (GNU)
+        # in .ident. Preserve distribution release strings verbatim.
+        if release.startswith('(GCC) '):
+            release = '(GNU) ' + release[6:]
         return 'gnu', 'GCC: ' + release
     raise ValueError(f'unknown ELF producer format: {version!r}')
 

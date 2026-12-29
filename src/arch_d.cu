@@ -6287,7 +6287,7 @@ void gpu_run_backend_arch_d(
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
         k_arch_d_lower_a64<<<(total_funcs+63)/64,64>>>(
             d_jobs, total_funcs, d_envs, d_ir_arena, d_meta, d_ir_to_byte,
-            d_code_arena, d_bumps, CODE_ARENA_CAP, d_reloc_arena, RELOC_ARENA_CAP);
+            d_code_arena, d_bumps, CODE_ARENA_CAP, d_reloc_arena, RELOC_ARENA_CAP, ts.d_kind);
         uint32_t bad;
         CUDA_CHECK(cudaMemcpy(&bad, d_bumps + 40, sizeof(bad), cudaMemcpyDeviceToHost));
         if (bad < total_funcs) {
@@ -6503,7 +6503,7 @@ void gpu_run_backend_arch_d(
     // ========================================================
     if (arm64) {
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
-        k_a64_split_sections<<<num_tus, 1>>>(d_envs,ts.d_src,d_bumps+40);
+        k_a64_split_sections<<<num_tus, 1>>>(d_envs,ts.d_src,d_bumps+40,d_tus,d_jobs,d_reloc_arena);
         uint32_t bad;
         CUDA_CHECK(cudaMemcpy(&bad, d_bumps + 40, sizeof(bad), cudaMemcpyDeviceToHost));
         if (bad < num_tus) {
@@ -6547,15 +6547,17 @@ void gpu_run_backend_arch_d(
     if (layout.kind) {
         // Keep TU slices independent, including each slice's extra headers,
         // symbols and names. Only the exact file length is sent to the sink.
-        if (num_tus > (UINT32_MAX-total_elf_bytes)/a64_layout::extra_bytes) {
+        if (2ull*total_elf_bytes + (uint64_t)num_tus*a64_layout::extra_bytes > UINT32_MAX) {
             fprintf(stderr, "gpucc: AArch64 ELF layout exceeds 4 GiB\n");
             out.failed = true;
             return;
         }
-        total_elf_bytes += num_tus*a64_layout::extra_bytes;
+        total_elf_bytes = 2*total_elf_bytes + num_tus*a64_layout::extra_bytes;
         auto* formatted = P.elf_layout.ensure<uint8_t>(total_elf_bytes);
         CUDA_CHECK(cudaMemsetAsync(formatted, 0, total_elf_bytes));
-        a64_layout::k_write<<<num_tus, 128>>>(layout,d_tus,d_envs,d_elf_out,d_elf_buf,formatted);
+        unsigned slots = num_tus < 16 ? num_tus : 16;
+        auto* writers = P.cub_tmp.ensure<a64_layout::Writer>(slots);
+        a64_layout::k_write<<<slots,128>>>(layout,d_tus,d_envs,d_elf_out,d_elf_buf,formatted,writers,num_tus);
         d_elf_buf = formatted;
     }
     if (tr) CUDA_CHECK(cudaEventRecord(ee_4));

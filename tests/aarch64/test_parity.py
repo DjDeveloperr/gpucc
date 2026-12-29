@@ -95,6 +95,8 @@ class ParityTest(TestCase):
                          ('llvm', 'clang version 23.1.5'))
         self.assertEqual(parity.elf_profile({'version': 'aarch64-linux-gnu-gcc (Debian 16.2.0-3) 16.2.0'}),
                          ('gnu', 'GCC: (Debian 16.2.0-3) 16.2.0'))
+        self.assertEqual(parity.elf_profile({'version': 'aarch64-linux-gnu-gcc (GCC) 16.2.0'}),
+                         ('gnu', 'GCC: (GNU) 16.2.0'))
         with self.assertRaises(ValueError):
             parity.elf_profile({'version': 'unknown'})
 
@@ -153,6 +155,13 @@ class ParityTest(TestCase):
         args = ['clang', '-march=armv8-a+crypto', '-march=armv8-a', '-march=armv9-a+sve']
         self.assertEqual(parity.target_flags(args), args[1:3])
         self.assertEqual(parity.unreplayed_flags(args), args[3:])
+
+    def test_arm_architecture_and_tuning_order(self):
+        args = ['gcc', '-march=armv8.2-a', '-mtune=cortex-x3', '-falign-functions=16',
+                '-fno-optimize-sibling-calls', '-foptimize-sibling-calls',
+                '-march=armv8.2-a+crypto', '-mtune=generic', '-marm64x']
+        self.assertEqual(parity.target_flags(args), args[1:-1])
+        self.assertEqual(parity.unreplayed_flags(args), ['-marm64x'])
 
     def test_assembler_options(self):
         args = ['clang', '-Wa,-march=armv8.5-a', '-Wa,-march=armv8-a',

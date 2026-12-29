@@ -79,6 +79,9 @@ enum CompileFlags : uint64_t {
     CF_STRICT_ANSI   = 1ull << 37,
     CF_A64_NO_TAIL   = 1ull << 38,
     CF_A64_GNU       = 1ull << 39,
+    CF_A64_V82       = 1ull << 40,
+    CF_ALIGN_32      = 1ull << 41,
+    CF_ALIGN_16      = 1ull << 42,
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
@@ -89,6 +92,10 @@ enum CompileFlags : uint64_t {
     CF_AARCH64       = 1u << 3, // ELF64 little-endian Linux AAPCS64
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
 };
+
+__host__ __device__ constexpr unsigned function_alignment(uint64_t flags) {
+    return flags & CF_ALIGN_8 ? 8 : flags & CF_ALIGN_32 ? 32 : 16;
+}
 
 // ============================================================
 // Device utility functions

@@ -124,7 +124,7 @@ or byte parity. The original file comparison determines the result.
 
 ## Comparing ELF layout
 
-For small objects, add `--match-elf` to `check` to exercise the experimental
+Add `--match-elf` to `check` to exercise the experimental
 GPU ELF writer. This selects `--elf-layout=llvm` for Clang or
 `--elf-layout=gnu` for GCC. It sets `--elf-ident` from the recorded compiler
 version string. For example, a Clang capture uses its version line as the
@@ -145,9 +145,24 @@ direct tail branch. Use `GPUCC_DUMP_A64_IR=0` to print the first job's
 post-allocation IR to stderr. Job indices are zero-based.
 
 The writer supports a bounded set of sections and symbols. It rejects
-inputs with more than 60 incoming sections or with a symbol count plus
-twice the input section count above 184. The layout stage reserves up to
-8 KiB of additional space per input. It does not reproduce optimization,
+inputs with more than 3,196 incoming sections or with a symbol count plus
+twice the input section count above 16,376. The layout stage reuses
+up to 16 GPU workspaces across a batch. Each output has room for twice
+the original object size plus 8 KiB. It does not reproduce optimization,
 instruction scheduling, compiler-specific unwind choices or LTO. LLVM
 address significance is currently based on relocations and retained
 kernel address records. Use `-fno-addrsig` to omit that table.
+
+## Executable smoke test
+
+Run `GPUCC=./build/gpucc tests/aarch64/byte-parity.sh` on a CUDA host
+with Clang and `aarch64-linux-gnu-gcc` on the path. The test compiles a
+bit-field expression and two floating-point wrappers. It captures two
+additional reference builds and compares three GPU builds of each input
+from source. It prints the JSON records, including both compiler versions
+and requested producer comments. Unbranded GCC's `(GCC)` version prefix
+maps to the `(GNU)` prefix used in its object files.
+
+This check is separate from the ABI tests because results depend on the
+installed compiler and assembler versions. It intentionally fails on a
+single changed byte.

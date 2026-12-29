@@ -1,0 +1,189 @@
+#pragma once
+
+// Select short, frameless integer expressions after register allocation.
+// Value IDs describe the low 32 bits. Track zero-extension separately:
+// a 64-bit right shift can see the high half, even for a 32-bit result.
+struct A64Leaf {
+    uint32_t code[8];
+    unsigned count;
+
+    __device__ void emit(A64Emitter& a) const {
+        for (unsigned i=0; i<count; ++i) a.emit(code[i]);
+        a.emit(0xd65f03c0);
+    }
+    __device__ bool mov(unsigned reg, unsigned value) {
+        if (value <= 65535) code[count++] = 0x52800000 | value<<5 | reg;
+        else if (~value <= 65535) code[count++] = 0x12800000 | (~value)<<5 | reg;
+        else return false;
+        return true;
+    }
+
+    enum Kind : uint8_t { Unknown, Input, Constant, Mask, Mul, Left, Right, Add, Sub, Or };
+    struct Node {
+        Kind kind;
+        uint8_t x, y;
+        unsigned imm;
+    };
+    struct Value {
+        uint8_t id;
+        bool zero_high;
+    };
+
+    __device__ bool select(const Node* nodes, unsigned root, unsigned bits) {
+        unsigned mask = UINT32_MAX >> (32-bits);
+        while (nodes[root].kind == Mask && (nodes[root].imm & mask) == mask)
+            root = nodes[root].x;
+        const Node& expr = nodes[root];
+        const Node& l = nodes[expr.x];
+        const Node& r = nodes[expr.y];
+        if (expr.kind == Constant) return mov(0,expr.imm & mask);
+        if (expr.kind == Input) {
+            if (bits < 32) code[count++] = 0x53000000 | (bits-1)<<10; // uxtb/uxth
+            return true;
+        }
+        if (expr.kind == Mask && l.kind == Input) {
+            unsigned m = mask & expr.imm;
+            if (!m) return mov(0,0);
+            if (m & (m+1)) return false;
+            if (m != UINT32_MAX) code[count++] = 0x12000000 | (31-__clz(m))<<10;
+            return true;
+        }
+        if ((expr.kind == Add || expr.kind == Sub) && l.kind == Input && r.kind == Mul &&
+            nodes[r.x].kind == Input) {
+            unsigned factor = (expr.kind == Add ? r.imm : 0u-r.imm) & mask;
+            if (!mov(8,factor)) return false;
+            code[count++] = 0x1b080000; // madd w0,w0,w8,w0
+            return true;
+        }
+        if (expr.kind == Add) {
+            // (x & (2^s-1)) + (x >> s)*k = x + (x >> s)*(k-2^s).
+            const Node& low = l.kind == Mul ? r : l;
+            const Node& mul = l.kind == Mul ? l : r;
+            const Node& high = nodes[mul.x];
+            const Node& x = nodes[high.x];
+            if (low.kind != Mask || mul.kind != Mul || high.kind != Right ||
+                high.x != low.x || low.imm != (1u<<high.imm)-1) return false;
+            unsigned m = x.kind == Input ? UINT32_MAX : x.imm;
+            if (x.kind != Input && (x.kind != Mask || nodes[x.x].kind != Input ||
+                (m & (m+1)) || m <= low.imm)) return false;
+            unsigned last = 31-__clz(m);
+            code[count++] = 0x53000008 | high.imm<<16 | last<<10; // ubfx
+            if (!mov(9,(mul.imm - (1u<<high.imm)) & mask)) return false;
+            unsigned base = 0;
+            if (last < 31) {
+                code[count++] = 0x1200000a | last<<10;
+                base = 10;
+            }
+            code[count++] = 0x1b090100 | base<<10;
+            return true;
+        }
+        if (expr.kind == Or) {
+            // Pack a scaled quotient and a multiply-add residual. Both
+            // operands share the same shift result. A narrow return only
+            // observes the low bits, so the multiplier can be reduced too.
+            const Node& shift = l.kind == Left ? l : r;
+            const Node& sum = l.kind == Left ? r : l;
+            const Node& scaled = nodes[sum.y];
+            const Node& q = nodes[shift.x];
+            const Node& prod = nodes[q.x];
+            if (shift.kind != Left || (sum.kind != Sub && sum.kind != Add) ||
+                nodes[sum.x].kind != Input || scaled.kind != Mul || scaled.x != shift.x ||
+                q.kind != Right || prod.kind != Mul || nodes[prod.x].kind != Input) return false;
+            if (!mov(8,prod.imm) || !mov(9,(sum.kind == Sub ? 0u-scaled.imm : scaled.imm) & mask))
+                return false;
+            code[count++] = 0x1b087c08; // mul w8,w0,w8
+            code[count++] = 0x53007d08 | q.imm<<16;
+            code[count++] = 0x1b090109; // madd w9,w8,w9,w0
+            code[count++] = 0x2a080120 | shift.imm<<10;
+            return true;
+        }
+        return false;
+    }
+
+    __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
+                                       const IrOp* ops, unsigned n) {
+        if (n>64 || ft.is_variadic || ft.members_count>1) return false;
+        unsigned ret = env.types[ft.base].kind;
+        if (ret<TY_I8 || ret>TY_U32) return false;
+        unsigned bits = env.types[ft.base].size * 8u;
+        if (bits!=8 && bits!=16 && bits!=32) return false;
+        Node nodes[16]{};
+        Value regs[16]{}, stack[8]{};
+        unsigned sp=0, spill=0, used=2;
+        nodes[1].kind = Input;
+        if (ft.members_count) {
+            unsigned k = env.types[env.params[ft.members_start].type_id].kind;
+            if (k<TY_I8 || k>TY_U32) return false;
+            regs[RDI] = {1,false};
+        }
+        for (unsigned i=0; i<n; ++i) {
+            const IrOp& op = ops[i];
+            unsigned a=op.r1, b=op.r2, v=op.imm;
+            if (op.flags & 0x30) return false;
+            if (op.op==IR_NOP) continue;
+            if (op.op==IR_JMP && op.imm>i && op.imm<n) { i=op.imm-1; continue; }
+            if (op.op==IR_PUSH && i==0 && a==RBP) continue;
+            if (op.op==IR_MOV_RR64 && a==RBP && b==RSP && i==1) continue;
+            if (op.op==IR_PROLOGUE_SUB_RSP) continue;
+            if (op.op==IR_LEAVE)
+                return !sp && i+1<n && ops[i+1].op==IR_RET && select(nodes,regs[RAX].id,bits);
+            if (op.op==IR_MOV_MR64 && a==RBP && b==RDI && !spill && (int)v<0 && regs[b].id==1) {
+                spill=v;
+                continue;
+            }
+            if (a>=16 || a==RBP || a==RSP || used>=16) return false;
+            Value& dst = regs[a];
+            if (op.op==IR_PUSH && sp<8) { stack[sp++]=dst; continue; }
+            if (op.op==IR_POP && sp) { dst=stack[--sp]; continue; }
+            if (op.op==IR_MOV_RI32 || op.op==IR_MOV_RI64) {
+                nodes[used] = {Constant,0,0,v};
+                dst = {(uint8_t)used++,op.op==IR_MOV_RI32 || op.imm==v};
+                continue;
+            }
+            if (op.op==IR_SHL_I64 || op.op==IR_SHR_I64 || op.op==IR_SAR_I64) {
+                if (!b || b>=32 || !dst.id || (op.op!=IR_SHL_I64 && !dst.zero_high)) return false;
+                nodes[used] = {op.op==IR_SHL_I64 ? Left : Right,dst.id,0,b};
+                dst = {(uint8_t)used++,op.op!=IR_SHL_I64};
+                continue;
+            }
+            if (b>=16) return false;
+            Value src = regs[b];
+            if (op.op==IR_MOVZX_RM8 || op.op==IR_MOVZX_RM16) {
+                if (!spill || b!=RBP || v!=spill) return false;
+                unsigned m = op.op==IR_MOVZX_RM8 ? 255 : 65535;
+                // Reuse a single ID for repeated loads of the same width.
+                if (nodes[2].kind==Unknown) { nodes[2]={Mask,1,0,m}; ++used; }
+                if (nodes[2].kind!=Mask || nodes[2].x!=1 || nodes[2].imm!=m) return false;
+                dst={2,true};
+                continue;
+            }
+            if (op.op==IR_MOV_RR32 || op.op==IR_MOV_RR64 || op.op==IR_MOVSXD_RR) {
+                dst=src;
+                if (op.op==IR_MOV_RR32) dst.zero_high=true;
+                if (op.op==IR_MOVSXD_RR)
+                    dst.zero_high=nodes[src.id].kind==Mask && nodes[src.id].imm<=INT32_MAX;
+                continue;
+            }
+            if (op.op==IR_MOVZX_RR8 || op.op==IR_MOVZX_RR16 || op.op==IR_AND_RI32) {
+                unsigned m = op.op==IR_MOVZX_RR8 ? 255 : op.op==IR_MOVZX_RR16 ? 65535 : v;
+                if (op.op==IR_AND_RI32) src=dst;
+                if (!src.id) return false;
+                nodes[used]={Mask,src.id,0,m};
+                dst={(uint8_t)used++,true};
+                continue;
+            }
+            if (op.op==IR_IMUL_RRI64 && src.id) {
+                nodes[used]={Mul,src.id,0,v};
+                dst={(uint8_t)used++,false};
+                continue;
+            }
+            if (!dst.id || !src.id) return false;
+            Kind kind = op.op==IR_ADD_RR32 ? Add : op.op==IR_SUB_RR32 ? Sub :
+                        op.op==IR_OR_RR32 ? Or : Unknown;
+            if (kind==Unknown) return false;
+            nodes[used]={kind,dst.id,src.id,0};
+            dst={(uint8_t)used++,true};
+        }
+        return false;
+    }
+};

@@ -530,7 +530,7 @@ static __global__ void k_elf_layout_tus(
         }
         __syncthreads();
     }
-    const unsigned func_align = (env.compile_flags & CF_ALIGN_8) ? 8u : 16u;
+    const unsigned func_align = function_alignment(env.compile_flags);
     const unsigned prefix = (env.compile_flags & CF_A64_PATCH_4_2) ? 8u : 0u;
     // 1. Assign aligned code offsets and exact relocation offsets.
     uint32_t fc = td.func_count;
@@ -999,7 +999,7 @@ static __global__ void k_elf_emit_tus(
             A64Sections writer{extra_start,base_names,11u+nc+n_crelas,out,(char*)out+s_shstr_off,sh};
             writer.add(env,td,d_jobs,nc,sec_symtab);
         }
-        sh[1] = {1,  1, 6, 0, s_text_off, text_sz, 0, 0, (env.compile_flags & CF_ALIGN_8) ? 8u : 16u, 0};
+        sh[1] = {1,  1, 6, 0, s_text_off, text_sz, 0, 0, function_alignment(env.compile_flags), 0};
         sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
         sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, 16, 0};
         sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, 16, 0};
@@ -1033,6 +1033,13 @@ static __global__ void k_elf_emit_tus(
         }
     }
     __syncthreads();
+
+    // Initialize instruction alignment gaps with architectural NOPs.
+    // Both code-copy paths execute after the symbol pass barrier below.
+    if (env.compile_flags & CF_AARCH64) {
+        for (unsigned i=tid; i<eo.text_size/4; i+=blockDim.x)
+            ((uint32_t*)(out+s_text_off))[i] = 0xd503201f;
+    }
 
     // 2. 256-Thread Parallel .symtab + .strtab + sym_map Construction (100% BIT-EXACT!)
     Elf64_Sym_Dev* esyms = (Elf64_Sym_Dev*)(out + s_symtab_off);

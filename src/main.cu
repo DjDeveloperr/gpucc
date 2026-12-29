@@ -209,6 +209,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::string pic_mode;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false, unwind_explicit = false;
+    bool tune_x3 = false;
     bool stack_strong = false, sysreg = false, sp_el0 = false;
     long guard_offset = -1;
     for (int i = 1; i < argc; i++) {
@@ -289,8 +290,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             if (i + 1 < argc && std::string(argv[i+1]) == "-max-store-memset=4294967294") ++i;
             else unsupported_arm = a;
         }
-        else if (a == "-march=armv8-a+crypto") opt.compile_flags |= CF_A64_CRYPTO;
-        else if (a == "-march=armv8-a") opt.compile_flags &= ~CF_A64_CRYPTO;
+        else if (a == "-march=armv8-a" || a == "-march=armv8-a+crypto" ||
+                 a == "-march=armv8.2-a" || a == "-march=armv8.2-a+crypto") {
+            opt.compile_flags &= ~(CF_A64_CRYPTO | CF_A64_V82);
+            if (a.find("+crypto") != std::string::npos) opt.compile_flags |= CF_A64_CRYPTO;
+            if (a.find("v8.2") != std::string::npos) opt.compile_flags |= CF_A64_V82;
+        }
+        else if (a == "-mtune=cortex-x3" || a == "-mtune=generic") tune_x3 = a == "-mtune=cortex-x3";
         else if (a == "-Wa,-march=armv8.5-a") opt.compile_flags |= CF_A64_AS_V85;
         else if (a == "-Wa,-march=armv8-a") opt.compile_flags &= ~CF_A64_AS_V85;
         else if (a.rfind("-Wa,", 0) == 0 || a == "-Xassembler") unsupported_arm = a;
@@ -366,8 +372,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-data-sections") opt.compile_flags &= ~CF_DATA_SECTIONS;
         else if (a == "-fvisibility=hidden") opt.compile_flags |= CF_VIS_HIDDEN;
         else if (a == "-fvisibility=default") opt.compile_flags &= ~CF_VIS_HIDDEN;
-        else if (a == "-falign-functions=8") opt.compile_flags |= CF_ALIGN_8;
-        else if (a == "-falign-functions=16") opt.compile_flags &= ~CF_ALIGN_8;
+        else if (a == "-falign-functions=8" || a == "-falign-functions=16" || a == "-falign-functions=32") {
+            opt.compile_flags &= ~(CF_ALIGN_8 | CF_ALIGN_16 | CF_ALIGN_32);
+            opt.compile_flags |= a == "-falign-functions=8" ? CF_ALIGN_8 :
+                                 a == "-falign-functions=16" ? CF_ALIGN_16 : CF_ALIGN_32;
+        }
         else if (a == "-flto" || a.rfind("-flto=", 0) == 0) lto = true;
         else if (a == "-fno-lto") lto = false;
         else if (a == "-ffat-lto-objects") fat_lto = true;
@@ -454,15 +463,26 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
+        if (tune_x3 && !optimize_size && (opt.compile_flags & CF_A64_OPT) &&
+            !(opt.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)))
+            opt.compile_flags |= CF_ALIGN_32;
+        if (opt.compile_flags & CF_A64_V82) {
+            opt.defines.emplace_back("__ARM_FEATURE_ATOMICS=1");
+            opt.defines.emplace_back("__ARM_FEATURE_CRC32=1");
+            if (!(opt.compile_flags & CF_NO_SSE)) opt.defines.emplace_back("__ARM_FEATURE_QRDMX=1");
+        }
         if ((opt.compile_flags & CF_A64_CRYPTO) && !(opt.compile_flags & CF_NO_SSE)) {
             for (const char* feature : {"__ARM_NEON=1", "__ARM_NEON_FP=0xE", "__ARM_FEATURE_CRYPTO=1",
                                         "__ARM_FEATURE_AES=1", "__ARM_FEATURE_SHA2=1"})
                 opt.defines.emplace_back(feature);
+        }
+        if (opt.compile_flags & (CF_A64_CRYPTO | CF_A64_V82)) {
             // Use gpucc's intrinsic definitions ahead of foreign compiler
             // resource headers, preserving explicit -I overrides and -nostdinc.
             bool resource = !opt.nostdinc;
             for (const auto& dir : opt.system_dirs)
-                if (access((dir + "/arm_neon.h").c_str(), R_OK) == 0) resource = true;
+                if (access((dir + "/arm_neon.h").c_str(), R_OK) == 0 ||
+                    access((dir + "/arm_acle.h").c_str(), R_OK) == 0) resource = true;
             if (resource) opt.system_dirs.insert(opt.system_dirs.begin(), opt.builtin_inc + "/aarch64");
         }
         if (freestanding || no_builtin) opt.compile_flags |= CF_NO_BUILTIN;
@@ -484,7 +504,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
+        opt.compile_flags &= ~(CF_A64_V82 | CF_ALIGN_16 | CF_ALIGN_32 | CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO);
     }
     opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());
