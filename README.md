@@ -99,6 +99,21 @@ The GPU accepts empty units, `extern "C"` wrappers and non-overloaded global C++
 
 Bodies support calls to declared functions, simple return expressions, integer and decimal floating-point constants, and fixed local arrays. Limits are 256 simultaneously visible names, 64 parameters and 32 nested expression parentheses. C++ pointer signatures, references, overloads, templates, namespaces, classes and C++ libraries are outside this subset. Unsupported active syntax fails before object emission. The pass shares the experimental C backend and does not implement full C++ type checking. Run `tests/aarch64/cxx-lowering.sh` for CPU-only lowering tests and `tests/aarch64/cxx.sh` for ABI and rejection tests.
 
+The experimental [Rust frontend](src/gpu_rust.cuh) accepts one standalone `.rs` file or an input selected with `-x rust`. Use `./build/gpucc --target=aarch64-linux-gnu -O2 -c api.rs -o api.o` to produce an ARM64 ELF object. The GPU lexer reads the source without C preprocessing. A single device thread validates the entire token stream and lowers it in place before structural indexing and the existing Arch D backend.
+
+```rust
+#![no_std]
+#[no_mangle]
+pub extern "C" fn mix(x: u64, mask: u64) -> u64 {
+    (!x ^ mask) * 3
+}
+```
+
+- Require `#![no_std]` followed by 1–32 exported definitions as above. `#[unsafe(no_mangle)]` also works. Each function takes 0–8 named parameters. Use one type per function for all parameters and the result, chosen from `i32`, `u32`, `i64` and `u64`.
+- Use a tail expression or `return expr;`. Operands are parameter names or in-range decimal and `0x` literals with optional matching type suffixes. Use binary `+ - * & ^ |`, parentheses, and a single unary `!` or signed `-` directly on an operand. Arithmetic wraps at the scalar width. Signed values use the same register bits as unsigned values. There are no overflow traps or Rust lint checks.
+- Limits are 16 KiB of ASCII source, 63 bytes per identifier, 64 tokens per expression and eight nested parentheses. Ordinary `//` comments are supported. Reserved names, C lexer keywords, double-underscore names, block and doc comments, other attributes, calls, local bindings, generics, imports and macros are excluded. This mode produces objects only and cannot compile Rust crates or Linux Rust modules.
+- Run `tests/aarch64/rust.sh` for a CPU harness that compares the device pass output with lexed C tokens. Pass `./build/gpucc` as its argument to also test driver rejection and the C ABI on a CUDA host with the ARM64 test toolchain.
+
 The ARM64 driver supports the kernel options `-falign-functions=8`, `-mbranch-protection=pac-ret` and `-fpatchable-function-entry=4,2`. It emits PAC metadata, signs non-leaf return addresses and creates a linked patch table per code section. Checked addition, subtraction and multiplication support independently signed integer inputs and destinations up to 64 bits. The GNU `__builtin_add_overflow_p`, `__builtin_sub_overflow_p` and `__builtin_mul_overflow_p` forms evaluate the third expression for its side effects and use its integer type or bit-field width to test the range. These predicates support runtime expressions. Constant-expression evaluation is outside this subset. See the [object comparison guide](docs/arm64-parity.md) for testing with compiler databases.
 
 `-fstack-protector-strong` defaults to the global runtime guard `__stack_chk_guard`. Select the per-task kernel guard with `-mstack-protector-guard=sysreg`, `-mstack-protector-guard-reg=sp_el0` and an aligned `-mstack-protector-guard-offset=N` from 0 to 32760. It conservatively guards functions with local arrays, aggregates, address-taking or dynamic stack allocation. The `no_stack_protector` attribute and `-fno-stack-protector` disable instrumentation. When `qemu-system-aarch64` is installed, the test suite exercises both normal returns and a changed guard at EL1.

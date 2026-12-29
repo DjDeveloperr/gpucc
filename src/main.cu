@@ -73,6 +73,7 @@ struct CliOpts {
     bool nostdinc = false;
     bool is_c11 = false;
     bool cxx = false;
+    bool rust = false;
     bool show_help = false;
     uint64_t compile_flags = CF_NONE;
 };
@@ -135,7 +136,7 @@ static void print_usage(FILE* fp) {
         "\n"
         "Advanced & daemon options:\n"
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
-        "  -x c|c++|none           Input language (ARM64 C++17 subset, one input)\n"
+        "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
         "  --target=aarch64-w64-mingw32  Experimental ARM64 COFF (-c, one small C input)\n"
         "  --elf-layout=llvm|gnu  Experimental AArch64 ELF layout for small objects\n"
         "  --elf-ident=<text>     Set .comment in an explicit ELF layout (default gpucc)\n"
@@ -452,7 +453,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
     bool optimize_size = false, no_markers = false, explicit_addrsig = false;
     std::string pic_mode;
-    std::string unsupported_arm, unsupported_coff;
+    std::string unsupported_arm, unsupported_coff, unsupported_rust;
     bool windows = false, mingw = false;
     unsigned targets = 0;
     bool lto = false, fat_lto = false, unwind_explicit = false;
@@ -469,7 +470,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool cxx_std = false, lifetime_dse = false;
     auto add_input = [&](const std::string& path) {
         opt.inputs.push_back(path);
-        if (language == "c++" || (language == "none" &&
+        if (language == "rust" || has_suffix(path, ".rs")) {
+            opt.rust = true;
+            if (language != "none" && language != "rust") unsupported_rust = "-x " + language;
+        } else if (language == "c++" || (language == "none" &&
             (has_suffix(path, ".cc") || has_suffix(path, ".cpp") ||
              has_suffix(path, ".cxx") || has_suffix(path, ".C"))))
             opt.cxx = true;
@@ -519,6 +523,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
+        if (unsupported_rust.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
+            a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" &&
+            a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" &&
+            a!="-x" && a!="-xrust" && a!="-xnone")
+            unsupported_rust = a;
         if (a == "-c") { opt.compile_only = true; }
         else if (a == "-E") opt.preprocess_only = true;
         else if (a == "-P") no_markers = true;
@@ -760,7 +769,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         else if (a.rfind("-x", 0) == 0) {
             language = a.size() > 2 ? a.substr(2) : (i + 1 < argc ? argv[++i] : "");
-            if (language != "c" && language != "c++" && language != "none")
+            if (language != "c" && language != "c++" && language != "rust" && language != "none")
                 unsupported_arm = "-x " + language;
         }
         else if (a == "-MD" || a == "-MMD") { opt.deps = true; opt.dep_system = a == "-MD"; }
@@ -800,6 +809,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else {
             add_input(a);
         }
+    }
+    if (opt.rust) {
+        if (!(opt.compile_flags & CF_AARCH64) || windows || targets != 1 || !opt.compile_only ||
+            opt.inputs.size() != 1 || !opt.link_inputs.empty() || !unsupported_rust.empty()) {
+            fprintf(stderr, "gpucc: Rust requires one AArch64 Linux input and -c%s%s\n",
+                    unsupported_rust.empty() ? "" : ", unsupported argument ", unsupported_rust.c_str());
+            return false;
+        }
+        opt.nostdinc = true;
+        freestanding = true;
     }
     if (opt.cxx && (!(opt.compile_flags & CF_AARCH64) || opt.inputs.size() != 1 || opt.is_c11)) {
         fprintf(stderr, "gpucc: C++ requires one AArch64 input and a C++17 dialect\n");
@@ -1181,6 +1200,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     // GpuVfs + Pass0 + Template + HeaderCache + Multi-PCH in VRAM in ~2ms (ZERO H2D, ZERO Pass0, ZERO PCH!)
     auto t0 = std::chrono::high_resolution_clock::now();
     HostVfsBuilder vfs_b;
+    if (opt.rust) vfs_b.raw_source_limit = rust_source_limit;
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
     bool enable_pch = !opt.deps && !(opt.compile_flags & CF_AARCH64) && (opt.arch == ARCH_D_IR_PIPELINE && opt.inputs.size() >= 16 && getenv("GPUCC_NO_PCH") == nullptr);
@@ -1206,7 +1226,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.append(cwd); env_key.push_back('\0');
         env_key.append(std::to_string(opt.compile_flags)); env_key.push_back('\0');
         env_key.push_back(opt.is_c11 ? '1' : '0');
-        env_key.push_back(opt.cxx ? '1' : '0');
+        env_key.push_back(opt.rust ? 'R' : opt.cxx ? '1' : '0');
         env_key.push_back(opt.nostdinc ? '1' : '0');
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
@@ -1563,10 +1583,12 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             ? ((opt.warnings.errors & AW_TRIGRAPHS) ? 2 : 1) : 0;
         vfs.pragma_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNKNOWN_PRAGMA)
             ? ((opt.warnings.errors & AW_UNKNOWN_PRAGMA) ? 2 : 1) : 0;
-        bool check_pch = vfs.strict_pp && (opt.warnings.enabled & AW_INVALID_PCH);
+        bool check_pch = !opt.rust && vfs.strict_pp && (opt.warnings.enabled & AW_INVALID_PCH);
         bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id,
                                             (opt.deps || check_pch) ? &dependencies : nullptr,
-                                            opt.preprocess_only || opt.data_asm, opt.cxx);
+                                            opt.preprocess_only || opt.data_asm,
+                                            opt.rust ? FrontendLanguage::Rust :
+                                            opt.cxx ? FrontendLanguage::Cxx : FrontendLanguage::C);
         if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }

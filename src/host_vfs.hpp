@@ -363,6 +363,8 @@ struct DaemonVfsSnapshot {
 };
 
 struct HostVfsBuilder {
+    // Bounded raw inputs bypass C include discovery and CR rewriting.
+    size_t raw_source_limit = 0;
     bool macro_end_line = false;
     bool error_date_time = false;
     std::vector<std::string> inc_dirs;
@@ -833,6 +835,11 @@ struct HostVfsBuilder {
         struct stat st{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) { ::close(fd); return rf; }
         size_t sz = (size_t)st.st_size;
+        if (raw_source_limit && sz > raw_source_limit) {
+            fprintf(stderr, "gpucc: raw source exceeds %zu bytes\n", raw_source_limit);
+            ::close(fd);
+            return rf;
+        }
 
         RawByteVec buf;
         buf.alloc_uninit(sz + 2);
@@ -843,12 +850,13 @@ struct HostVfsBuilder {
             rd += (size_t)n;
         }
         ::close(fd);
+        if (raw_source_limit && rd != sz) return rf;
         buf.sz = rd + 2;
         buf.data()[rd] = '\n';
         buf.data()[rd + 1] = '\0';
 
         std::vector<VfsIncReq> incs;
-        scan_cr_and_includes_avx2(buf.data(), rd, incs);
+        if (!raw_source_limit) scan_cr_and_includes_avx2(buf.data(), rd, incs);
 
         uint64_t g_hash = 0;
         std::string g_name;
@@ -1708,7 +1716,7 @@ struct HostVfsBuilder {
         const std::vector<std::string>& macro_maps = {},
         bool cxx = false)
     {
-        daemon_cache = dcache;
+        daemon_cache = raw_source_limit ? nullptr : dcache; // cached C files have normalized bytes
         close_inc_dir_fds();
         cur_data_off = 0;
         payloads.clear();

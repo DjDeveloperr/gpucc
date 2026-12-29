@@ -3,6 +3,7 @@
 #include "gpu_lexer.cuh"
 #include "gpu_struct_index.cuh"
 #include "gpu_cxx.cuh"
+#include "gpu_rust.cuh"
 
 static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu) {
     __shared__ gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
@@ -24,18 +25,46 @@ bool gpu_run_frontend(
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id,
-    std::vector<uint32_t>* dependencies, bool preprocess_only, bool cxx)
+    std::vector<uint32_t>* dependencies, bool preprocess_only, FrontendLanguage language)
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
-    if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
-    if (!run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id,
-                              dependencies, cxx && !preprocess_only ? gpu_cxx::source_tail : 0)) return false;
+    bool rust = language == FrontendLanguage::Rust;
+    if (rust) {
+        // Raw VFS mode packs exactly one source plus newline and NUL.
+        // Keep the reusable stream independent of the daemon's VFS slab.
+        if (num_tus != 1 || vfs.num_files != 1 || vfs.data_size < 2 ||
+            vfs.data_size > rust_source_limit + 2 || preprocess_only || dependencies || d_tu_pch_id)
+            return false;
+        ts.pp_chunks = nullptr;
+        ts.pp_offsets = nullptr;
+        ts.pp_count = 0;
+        ts.src_size = vfs.data_size;
+        if (ts.src_cap < ts.src_size + 64) {
+            if (ts.d_src) CUDA_CHECK(cudaFree(ts.d_src));
+            ts.src_cap = ts.src_size + 64;
+            CUDA_CHECK(cudaMalloc(&ts.d_src, ts.src_cap));
+        }
+        CUDA_CHECK(cudaMemcpy(ts.d_src, vfs.d_data, ts.src_size, cudaMemcpyDeviceToDevice));
+    } else {
+        if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
+        if (!run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id, dependencies,
+                                  language == FrontendLanguage::Cxx && !preprocess_only ? gpu_cxx::source_tail : 0)) return false;
+        if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
+    }
     prof.total_pp_bytes = ts.src_size;
     if (preprocess_only) return true;
-    if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
-    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms);
+    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, !rust);
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
-    if (cxx) {
+    if (rust) {
+        gpu_rust::k_lower<<<1,1>>>(ts, d_tus);
+        TuDesc result;
+        CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
+        if (result.error_code) {
+            fprintf(stderr, "gpucc: AArch64: unsupported Rust syntax or type at line %u\n", result.error_line);
+            return false;
+        }
+        ts.total_tokens = result.tok_count;
+    } else if (language == FrontendLanguage::Cxx) {
         if (num_tus != 1) return false;
         k_cxx_lower<<<1,1>>>(ts, d_tus);
         TuDesc result;

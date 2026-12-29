@@ -154,6 +154,8 @@ void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
 // frontend.cu
+enum class FrontendLanguage { C, Cxx, Rust };
+constexpr uint32_t rust_source_limit = 16384;
 bool gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
@@ -161,7 +163,7 @@ bool gpu_run_frontend(
     CompileProfile& prof,
     const int8_t* d_tu_pch_id = nullptr,
     std::vector<uint32_t>* dependencies = nullptr, bool preprocess_only = false,
-    bool cxx = false);
+    FrontendLanguage language = FrontendLanguage::C);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
