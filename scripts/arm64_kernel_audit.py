@@ -77,9 +77,19 @@ def reports(runs, selected):
                 and all(type(r['id']) is int and r['id'] == i
                         for records in (manifest, rows) for i, r in enumerate(records)),
                 'incomplete or duplicate capture/report IDs')
-        require(all(r['driver_sha256'] == driver and r['daemon'] is False for r in rows),
-                'driver mismatch or unpinned daemon')
         run = digest(report)
+        resident = rows[0]['daemon']
+        require(type(resident) is bool and all(r['driver_sha256'] == driver and r['daemon'] is resident
+                                               for r in rows), 'driver mismatch or mixed daemon modes')
+        if resident:
+            receipt = json.loads(local(root, 'report.jsonl.resident.json').read_bytes())
+            pid = receipt.get('pid')
+            require(type(pid) is int and pid > 0 and receipt.get('driver_sha256') == driver
+                    and receipt.get('report_sha256') == run
+                    and all(type(r.get('resident_pid')) is int and r['resident_pid'] == pid for r in rows),
+                    'invalid resident daemon receipt')
+        else:
+            require(all('resident_pid' not in r for r in rows), 'unexpected resident PID')
         used = 0
         require(len({os.path.normpath(r['output']) for r in rows}) == len(rows),
                 'duplicate report target')

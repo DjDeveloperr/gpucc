@@ -935,6 +935,11 @@ def resident_check(options):
     """One private driver instance for the entire database, including repeats."""
     driver = options.gpucc.resolve()
     fingerprint = digest(driver.read_bytes())
+    pin = getattr(options, 'pin_resident', False)
+    if pin:
+        receipt = Path(str(options.report) + '.resident.json')
+        if receipt.exists():
+            raise FileExistsError(receipt)
     started = time.monotonic()
     with tempfile.TemporaryDirectory() as tmp:
         sock = Path(tmp) / 'gpucc.sock'
@@ -950,12 +955,27 @@ def resident_check(options):
             client = argparse.Namespace(**vars(options))
             client.socket = sock
             client.resident = False
+            if pin:
+                executable = Path(f'/proc/{server.pid}/exe')
+                if digest(executable.read_bytes()) != fingerprint:
+                    raise RuntimeError('resident executable differs from driver')
+                client.expected_pid = server.pid
             result = check(client)
             if server.poll() is not None:
                 raise RuntimeError('gpucc daemon stopped during replay')
-            subprocess.run([driver, '--daemon-stop', '--daemon-sock', sock], check=True, timeout=10)
+            stop = [driver, '--daemon-stop', '--daemon-sock', sock]
+            if pin:
+                if digest(executable.read_bytes()) != fingerprint or digest(driver.read_bytes()) != fingerprint:
+                    raise RuntimeError('resident executable changed during replay')
+                stop.append(f'--daemon-pid={server.pid}')
+            subprocess.run(stop, check=True, timeout=10)
             if server.wait(timeout=10):
                 raise RuntimeError('gpucc daemon failed at shutdown')
+            if pin:
+                record = dict(driver_sha256=fingerprint, pid=server.pid,
+                              report_sha256=digest(options.report.read_bytes()))
+                with receipt.open('x') as stream:
+                    print(json.dumps(record), file=stream)
             print(f'gpucc resident replay {time.monotonic() - started:.3f}s including startup and shutdown')
             return result
         finally:
@@ -971,6 +991,8 @@ def resident_check(options):
 def check(options):
     if getattr(options, 'resident', False):
         return resident_check(options)
+    if getattr(options, 'pin_resident', False) and not getattr(options, 'expected_pid', None):
+        raise ValueError('--pin-resident requires --resident')
     root = options.root.resolve()
     rows = [json.loads(line) for line in (root / 'manifest.jsonl').read_text().splitlines()]
     if not rows or [r['id'] for r in rows] != list(range(int((root / 'count').read_text()))):
@@ -987,6 +1009,8 @@ def check(options):
         if not options.socket.is_socket():
             raise ValueError('expected an existing daemon socket')
         compiler += ['--client', '--daemon-sock', str(options.socket.resolve())]
+        if getattr(options, 'expected_pid', None):
+            compiler.append(f'--daemon-pid={options.expected_pid}')
     if any(r['status'] not in {'ready', 'unsupported-command', 'missing-reference',
                                'other-target-or-format', 'unsupported-language',
                                'preprocessing-failed'} for r in rows):
@@ -1012,6 +1036,8 @@ def check(options):
                                 batch_size, wave_size):
             row['driver_sha256'] = driver_hash
             row['daemon'] = bool(options.socket)
+            if getattr(options, 'expected_pid', None):
+                row['resident_pid'] = options.expected_pid
             print(json.dumps(row), file=out, flush=True)
             counts[row['compiler'], row['status']] += 1
             if 'reference_control' in row:
@@ -1053,6 +1079,8 @@ if __name__ == '__main__':
     run.add_argument('report', type=Path)
     run.add_argument('--gpucc', type=Path, required=True)
     mode = run.add_mutually_exclusive_group()
+    run.add_argument('--pin-resident', action='store_true',
+                     help='verify private daemon executable and PID and save a kernel audit receipt')
     mode.add_argument('--resident', action='store_true', help='start a private gpucc daemon for this replay')
     mode.add_argument('--socket', type=Path, help='connect to a running gpucc daemon')
     run.add_argument('--match-elf', action='store_true', help='use experimental ELF layout and .comment from compiler version')

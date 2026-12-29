@@ -55,3 +55,17 @@ else:
         self.driver.write_text('#!/bin/sh\nexit 1\n')
         with self.assertRaisesRegex(RuntimeError, 'did not start'):
             parity.resident_check(self.options)
+
+    def test_pin_rejects_external_socket(self):
+        self.options.resident = False
+        self.options.pin_resident = True
+        self.options.socket = Path('/unused')
+        with self.assertRaisesRegex(ValueError, 'requires --resident'):
+            parity.check(self.options)
+
+    def test_pin_rejects_script_wrapper(self):
+        self.options.pin_resident = True
+        self.options.report = self.driver.with_name('report.jsonl')
+        with self.assertRaisesRegex(RuntimeError, 'executable differs'):
+            parity.resident_check(self.options)
+        self.assertFalse(self.driver.with_name('report.jsonl.resident.json').exists())

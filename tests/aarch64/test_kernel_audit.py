@@ -186,6 +186,29 @@ class KernelAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'incomplete'):
             kernel.audit(self.opt)
 
+    def test_resident_report_requires_completed_matching_receipt(self):
+        rows = self.run_files('run', self.names)
+        report = self.root / 'run/report.jsonl'
+        receipt = report.with_name('report.jsonl.resident.json')
+        for row in rows:
+            row.update(daemon=True, resident_pid=123)
+        jsonl(report, rows)
+        stamp = dict(pid=123, report_sha256=kernel.digest(report.read_bytes()), driver_sha256=self.driver)
+        with self.assertRaises(ValueError):
+            kernel.audit(self.opt)
+        for change in (dict(pid=0), dict(pid=456), dict(driver_sha256='a'*64), dict(report_sha256='b'*64)):
+            receipt.write_text(json.dumps(dict(stamp, **change)))
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                kernel.audit(self.opt)
+        receipt.write_text(json.dumps(stamp))
+        self.assertEqual(kernel.audit(self.opt)['coverage']['counts']['all']['gpu'], 2)
+        rows[1]['resident_pid'] = 456
+        jsonl(report, rows)
+        stamp['report_sha256'] = kernel.digest(report.read_bytes())
+        receipt.write_text(json.dumps(stamp))
+        with self.assertRaises(ValueError):
+            kernel.audit(self.opt)
+
     def test_tampered_files(self):
         self.run_files('run', self.names)
         for path in ['run/input/0/reference.o', 'run/input/0/item.c', 'run/objects/0.o',

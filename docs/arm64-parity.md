@@ -504,6 +504,14 @@ keep a private CUDA process alive across requests and repeats, or `--socket`
 to select an existing daemon. For a cold-process stability check omit both
 options and unset `GPUCC_DAEMON`.
 
+For a kernel audit on Linux, add `--pin-resident` to `--resident`. The checker
+hashes the running executable through procfs and pins every client request to
+the private daemon PID. The driver checks the socket peer before sending a
+request. A lost daemon aborts the run. Successful shutdown writes a
+`report.jsonl.resident.json` receipt beside `report.jsonl`, binding the PID,
+driver hash and report hash. Keep both files for `arm64_kernel_audit.py`.
+Existing external sockets lack this evidence and remain ineligible.
+
 `--source-batch-size N` groups up to N compatible C inputs with a common
 working directory, toolchain, layout, include search and target options.
 It defaults to one. Memory use increases with the number and size of

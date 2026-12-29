@@ -153,6 +153,7 @@ static void print_usage(FILE* fp) {
         "  --daemon               Run persistent GPU compiler daemon\n"
         "  --client               Compile via resident daemon (or set GPUCC_DAEMON=1)\n"
         "  --daemon-stop          Stop running daemon\n"
+        "  --daemon-pid=<pid>     Require this running daemon for --client or --daemon-stop\n"
         "  --daemon-sock <path>   Custom Unix socket path for daemon\n"
     );
 }
@@ -531,7 +532,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             a!="--no-default-config" && a.rfind("-I",0)!=0 && a.rfind("-D",0)!=0)
             unsupported_coff = a;
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
-        if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
+        if (a == "--client" || a == "--daemon" || a == "--daemon-stop" ||
+            a.rfind("--daemon-pid=", 0) == 0) continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "--cfg" || a.rfind("--cfg=", 0) == 0) {
             std::string value = a == "--cfg" ? (i+1 < argc ? argv[++i] : "") : a.substr(6);
@@ -1978,8 +1980,20 @@ static int connect_daemon_sock(const std::string& sock_path) {
     return fd;
 }
 
-static int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool stop_cmd) {
+static int run_daemon_client(int argc, char** argv, const std::string& sock_path, bool stop_cmd,
+                             const std::string& expected_pid) {
     int fd = connect_daemon_sock(sock_path);
+    if (!expected_pid.empty()) {
+        // An audited client must never auto-start a replacement on a lost socket.
+        struct ucred peer{};
+        socklen_t size = sizeof(peer);
+        if (fd < 0 || ::getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &peer, &size) ||
+            size != sizeof(peer) || peer.pid <= 0 || std::to_string(peer.pid) != expected_pid) {
+            if (fd >= 0) ::close(fd);
+            fprintf(stderr, "gpucc --client: cannot connect to daemon with expected PID\n");
+            return 1;
+        }
+    }
     if (fd < 0 && !stop_cmd) {
         // Auto-spawn detached resident daemon in background!
         char exe_path[4096];
@@ -2256,12 +2270,19 @@ static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
 int main(int argc, char** argv) {
     // Check daemon / client / stop mode BEFORE any CUDA initialization (client takes <0.5ms!)
     bool is_daemon = false, is_client = false, is_stop = false;
-    std::string sock_path = default_daemon_sock();
+    std::string sock_path = default_daemon_sock(), expected_pid;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "--daemon") is_daemon = true;
         else if (a == "--client") is_client = true;
         else if (a == "--daemon-stop") is_stop = true;
+        else if (a.rfind("--daemon-pid=", 0) == 0) {
+            if (!expected_pid.empty() || a.size() == 13 || a.find_first_not_of("0123456789", 13) != std::string::npos) {
+                fprintf(stderr, "gpucc: expected one numeric daemon PID\n");
+                return 1;
+            }
+            expected_pid = a.substr(13);
+        }
         else if (a == "--daemon-sock" && i + 1 < argc) sock_path = argv[++i];
     }
     if (!is_daemon && !is_stop && !is_client) {
@@ -2269,8 +2290,12 @@ int main(int argc, char** argv) {
         if (env_d && env_d[0] && env_d[0] != '0') is_client = true;
     }
 
-    if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
-    if (is_client) return run_daemon_client(argc, argv, sock_path, false);
+    if (!expected_pid.empty() && !is_stop && !is_client) {
+        fprintf(stderr, "gpucc: --daemon-pid requires --client or --daemon-stop\n");
+        return 1;
+    }
+    if (is_stop)   return run_daemon_client(argc, argv, sock_path, true, expected_pid);
+    if (is_client) return run_daemon_client(argc, argv, sock_path, false, expected_pid);
     if (is_daemon) return run_daemon_server(sock_path);
 
     // Enable lazy CUDA module loading BEFORE first CUDA runtime call!
