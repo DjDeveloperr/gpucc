@@ -6479,6 +6479,17 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D4: Parallel GPU ELF64 `.o` Construction
     // ========================================================
+    if (arm64 && (compile_flags & (CF_FUNC_SECTIONS | CF_DATA_SECTIONS))) {
+        CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
+        k_a64_split_sections<<<num_tus, 1>>>(d_envs,ts.d_src,d_bumps+40);
+        uint32_t bad;
+        CUDA_CHECK(cudaMemcpy(&bad, d_bumps + 40, sizeof(bad), cudaMemcpyDeviceToHost));
+        if (bad < num_tus) {
+            fprintf(stderr,"gpucc: AArch64: cannot split sections in TU %u (capacity or invalid symbol)\n",bad);
+            out.failed = true;
+            return;
+        }
+    }
     ElfOutputDesc* d_elf_out  = P.elf_out.ensure<ElfOutputDesc>(num_tus);
     uint32_t*      d_elf_szs  = P.elf_szs.ensure<uint32_t>(num_tus + 1);
     uint32_t*      d_elf_offs = P.elf_offs.ensure<uint32_t>(num_tus + 1);

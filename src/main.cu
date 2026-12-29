@@ -176,6 +176,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mbranch-protection=none") opt.compile_flags &= ~CF_A64_PAC_RET;
         else if (a == "-fpatchable-function-entry=4,2") opt.compile_flags |= CF_A64_PATCH_4_2;
         else if (a == "-fpatchable-function-entry=0") opt.compile_flags &= ~CF_A64_PATCH_4_2;
+        else if (a == "-ffunction-sections") opt.compile_flags |= CF_FUNC_SECTIONS;
+        else if (a == "-fno-function-sections") opt.compile_flags &= ~CF_FUNC_SECTIONS;
+        else if (a == "-fdata-sections") opt.compile_flags |= CF_DATA_SECTIONS;
+        else if (a == "-fno-data-sections") opt.compile_flags &= ~CF_DATA_SECTIONS;
         else if (a == "-fvisibility=hidden") opt.compile_flags |= CF_VIS_HIDDEN;
         else if (a == "-fvisibility=default") opt.compile_flags &= ~CF_VIS_HIDDEN;
         else if (a == "-falign-functions=8") opt.compile_flags |= CF_ALIGN_8;
@@ -228,7 +232,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8);
+        opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS);
     }
     return !opt.inputs.empty();
 }

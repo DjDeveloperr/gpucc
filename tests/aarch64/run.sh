@@ -66,3 +66,21 @@ test "$(grep -c 'paciasp' "$tmp/asm")" = 1
 test "$(grep -c 'autiasp' "$tmp/asm")" = 1
 aarch64-linux-gnu-gcc -static tests/aarch64/flags-check.c "$tmp/flags.o" -o "$tmp/flags"
 qemu-aarch64-static -cpu max "$tmp/flags"
+"${target[@]}" -fvisibility=hidden -ffunction-sections -fdata-sections -c \
+    tests/aarch64/sections.c -o "$tmp/sections.o"
+aarch64-linux-gnu-readelf -WS "$tmp/sections.o" >"$tmp/section-names"
+for name in .text.exported .text.unused .data.value .data.pointer .rela.data.pointer .rodata.lookup .bss.zero .init.text; do
+    grep -F " $name " "$tmp/section-names"
+done
+aarch64-linux-gnu-readelf -Ws "$tmp/sections.o" | grep 'GLOBAL.*DEFAULT.*exported$'
+aarch64-linux-gnu-gcc -Wl,--gc-sections -static tests/aarch64/sections-check.c "$tmp/sections.o" -o "$tmp/sections"
+qemu-aarch64-static "$tmp/sections"
+aarch64-linux-gnu-nm "$tmp/sections" >"$tmp/nm"
+! grep -E ' [tT] unused$' "$tmp/nm"
+for opt in -flto=6 -ffat-lto-objects -mbranch-protection=invalid -mbig-endian; do
+    if "${target[@]}" "$opt" -c tests/aarch64/sections.c -o "$tmp/reject.o" 2>"$tmp/err"; then
+        exit 1
+    fi
+    grep 'unsupported option' "$tmp/err"
+    test ! -e "$tmp/reject.o"
+done

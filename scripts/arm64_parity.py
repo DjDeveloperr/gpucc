@@ -50,7 +50,8 @@ def target_flags(args):
     # request for LTO objects. Unsupported values must be visible in the report.
     exact = {'-mgeneral-regs-only', '-funsigned-char', '-fsigned-char',
              '-fno-PIE', '-fno-pie', '-std=gnu11', '-std=c11', '-std=gnu17',
-             '-std=c17', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
+             '-std=c17', '-ffunction-sections', '-fno-function-sections', '-fdata-sections',
+             '-fno-data-sections', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
     prefixes = ('-mbranch-protection=', '-falign-functions=', '-fvisibility=',
                 '-fpatchable-function-entry=', '-flto=')
     return [a for a in args if a in exact or a.startswith(prefixes)]

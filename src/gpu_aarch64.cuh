@@ -313,6 +313,58 @@ struct A64Emitter {
     }
 };
 
+// Assign final, live symbols to individual sections after the declaration
+// and function parsers have finished allocating their TU-local storage.
+static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed) {
+    TuEnv& env = envs[blockIdx.x];
+    if (threadIdx.x) return;
+    auto fail = [&]() { atomicMin(failed, blockIdx.x); };
+    if (env.num_syms > env.max_syms || env.num_data_relocs > env.max_data_relocs ||
+        env.num_custom_secs > env.max_custom_secs) { fail(); return; }
+    for (unsigned id = 0; id < env.num_syms; ++id) {
+        SymRec& symbol = env.syms[id];
+        if (!symbol.is_defined || symbol.is_alias || symbol.linkage == LINK_LOCAL) continue;
+        bool code = symbol.kind == SYM_FUNC;
+        bool bss = symbol.section == SEC_BSS;
+        if (code) {
+            if (!(env.compile_flags & CF_FUNC_SECTIONS) || symbol.section != SEC_TEXT) continue;
+        } else {
+            if (!(env.compile_flags & CF_DATA_SECTIONS) || symbol.kind != SYM_VAR ||
+                (!bss && symbol.section != SEC_DATA)) continue;
+            if (env.num_cdata_items >= env.max_cdata_items || symbol.type_id >= env.num_types) {
+                fail(); return;
+            }
+        }
+        const char* prefix = code ? ".text." : bss ? ".bss." : symbol.read_only ? ".rodata." : ".data.";
+        unsigned n = dev_strlen(prefix);
+        unsigned len = symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len;
+        const char* nm = tu_str_ptr(env,src,symbol.asm_name_len ? symbol.asm_name_off : symbol.name_off);
+        unsigned off = tu_alloc_synth(env, n + len + 1);
+        if (off == UINT32_MAX) { fail(); return; }
+        char* dst = env.synth_names + off;
+        for (unsigned i=0; i<n; ++i) dst[i] = prefix[i];
+        for (unsigned i=0; i<len; ++i) dst[n+i] = nm[i];
+        dst[n+len] = 0;
+        unsigned align = code ? (env.compile_flags & CF_ALIGN_8 ? 8u : 16u) :
+                         symbol.object_align ? symbol.object_align : env.types[symbol.type_id].align;
+        unsigned sec = tu_get_or_add_custom_sec(env,src,off|0x80000000u,n+len,code,symbol.read_only,bss,align);
+        if (sec < SEC_FIRST_CUSTOM) { fail(); return; }
+        symbol.section = sec;
+        if (code) continue;
+        unsigned size = env.types[symbol.type_id].size;
+        unsigned begin = bss ? UINT32_MAX : (unsigned)symbol.val;
+        if (!bss) {
+            if (begin > env.data_size || size > env.data_size-begin) { fail(); return; }
+            for (unsigned r=0; r<env.num_data_relocs; ++r) {
+                RelocRec& rr = env.data_relocs[r];
+                if (rr.src_sec < SEC_FIRST_CUSTOM && rr.offset >= begin && rr.offset-begin < size)
+                    rr.src_sec = sec;
+            }
+        }
+        tu_upsert_cdata_item(env,id,begin,size,align,sec,true);
+    }
+}
+
 static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,

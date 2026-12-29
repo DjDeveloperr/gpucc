@@ -6089,6 +6089,8 @@ struct FuncCompilerT {
                     sr.kind      = SYM_VAR;
                     sr.linkage   = LINK_STATIC;
                     sr.is_defined = 1;
+                    sr.object_align = al;
+                    sr.read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
 
                     if (has_init) {
                         uint32_t sec_off_t = tag_cur_off(dattr.sec_off);

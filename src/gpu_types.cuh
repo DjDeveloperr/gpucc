@@ -154,6 +154,9 @@ struct SymRec {
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  elf_visibility; // zero inherits -fvisibility, nonzero is ELF st_other + 1
+    uint8_t  read_only;
+    uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
@@ -162,6 +165,7 @@ struct SymRec {
     uint32_t alias_len;
     uint32_t body_start;    // token range for small `static inline` asm helpers
     uint32_t body_end;
+    uint32_t elf_function_size;
 };
 
 // ============================================================

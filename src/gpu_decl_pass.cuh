@@ -214,6 +214,7 @@ struct DeclAttrInfo {
     uint64_t cleanup_hash;
     uint32_t cleanup_off;
     uint32_t cleanup_len;
+    uint8_t  visibility;
     uint8_t  mode_bytes; // 0 = none, 1=QI, 2=HI, 4=SI, 8=DI, 16=TI
 };
 
@@ -321,6 +322,10 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
     return h;
 }
 
+__device__ __forceinline__ bool is_visibility_attr(uint64_t h) {
+    return h == decl_fnv1a_cstr("visibility") || h == decl_fnv1a_cstr("__visibility__");
+}
+
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
 __device__ inline void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
@@ -368,6 +373,14 @@ __device__ inline void skip_gnu_attrs(
                             flags |= SF_USED;
                         } else if (h == H_WEAK || h == H_PWEAK) {
                             flags |= SF_WEAK;
+                        } else if (is_visibility_attr(h) && attr && i+2 < cur.pos &&
+                                   cur.ts->d_kind[i+1] == TK_LPAREN && cur.ts->d_kind[i+2] == TK_STR) {
+                            const char* value = cur.ts->d_src + cur.ts->d_off[i+2];
+                            unsigned n = cur.ts->d_len[i+2];
+                            if (dev_streq_cstr(value,n,"\"default\"")) attr->visibility = 1;
+                            if (dev_streq_cstr(value,n,"\"internal\"")) attr->visibility = 2;
+                            if (dev_streq_cstr(value,n,"\"hidden\"")) attr->visibility = 3;
+                            if (dev_streq_cstr(value,n,"\"protected\"")) attr->visibility = 4;
                         } else if ((h == H_SECTION || h == H_PSECTION) && attr &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN && cur.ts->d_kind[i+2] == TK_STR) {
                             if (i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_STR && env.synth_names) {
@@ -4966,6 +4979,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link;
                         sr.section = fsec; sr.is_defined = 1;
                         sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                        sr.elf_visibility = dattr.visibility;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
@@ -4974,6 +4988,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         env.syms[sid].section = fsec;
                         env.syms[sid].is_defined = 1;
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                        if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                         if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                     }
 
@@ -5024,12 +5039,14 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN);
                         sr.section = SEC_UNDEF; sr.is_defined = (dattr.alias_len > 0) ? 1 : 0;
                         sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                        sr.elf_visibility = dattr.visibility;
                         sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                         sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                        if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                         if (dattr.alias_len > 0) {
                             env.syms[sid].is_alias = 1;
                             env.syms[sid].alias_off = dattr.alias_off;
@@ -5060,6 +5077,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.type_id = decl_tid; sr.kind = SYM_VAR;
                         sr.linkage = link;
                         sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                        sr.elf_visibility = dattr.visibility;
                         sr.is_alias = is_alias ? 1 : 0;
                         sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -5069,6 +5087,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     } else {
                         if (env.types[decl_tid].is_complete) env.syms[sid].type_id = decl_tid;
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                        if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                         if (is_reg) { env.syms[sid].section = SEC_REGVAR; env.syms[sid].linkage = LINK_LOCAL; env.syms[sid].is_defined = 0; }
                         if (is_alias) {
                             env.syms[sid].is_alias = 1;
@@ -5085,6 +5104,8 @@ __device__ inline void run_tu_decl_pass_dev(
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                         uint32_t sz = vt.size ? vt.size : 8;
                         if (vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, env, decl_tid);
+                        env.syms[sid].object_align = al;
+                        env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
                         uint8_t vsec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                             : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
@@ -5115,6 +5136,8 @@ __device__ inline void run_tu_decl_pass_dev(
                         const TypeRec& vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                         uint32_t sz = vt.size ? vt.size : 8;
+                        env.syms[sid].object_align = al;
+                        env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
                         uint8_t vsec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
                             : SEC_BSS;
@@ -7546,7 +7569,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
                 for (uint32_t i = as; i < ae; i++) {
                     if (__ldg(kinds + i) == TK_IDENT) {
                         uint64_t h = __ldg(tvals + i);
-                        if (h == H_WEAK || h == H_PWEAK || h == H_ALIAS || h == H_PALIAS ||
+                        if (is_visibility_attr(h) || h == H_WEAK || h == H_PWEAK || h == H_ALIAS || h == H_PALIAS ||
                             h == H_MODE || h == H_PMODE || h == H_CLEANUP || h == H_PCLEANUP) return false;
                     }
                 }
@@ -8310,7 +8333,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                     if (k0 == TK_LBRACE || k0 == TK_RBRACE) reject = true;
                     else if (pd_before >= 2 && k0 == TK_IDENT) {
                         uint64_t ah = __ldg(tvals + pos);
-                        if (ah == H_ALIAS || ah == H_PALIAS ||
+                        if (is_visibility_attr(ah) || ah == H_ALIAS || ah == H_PALIAS ||
                             ah == H_MODE || ah == H_PMODE || ah == H_CLEANUP || ah == H_PCLEANUP) {
                             reject = true;
                         }
@@ -9393,7 +9416,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                         if (k0 == TK_LBRACE || k0 == TK_RBRACE) reject = true;
                         else if (pd_before >= 2 && k0 == TK_IDENT) {
                             uint64_t ah = __ldg(tvals + pos);
-                            if (ah == H_ALIAS || ah == H_PALIAS ||
+                            if (is_visibility_attr(ah) || ah == H_ALIAS || ah == H_PALIAS ||
                                 ah == H_MODE || ah == H_PMODE || ah == H_CLEANUP || ah == H_PCLEANUP) {
                                 reject = true;
                             }
@@ -10318,6 +10341,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link;
                                 sr.section = fsec; sr.is_defined = 1;
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                                sr.elf_visibility = dattr.visibility;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                                 sid = tu_add_sym(env, env.sym_hash, sr);
                             } else {
@@ -10330,6 +10354,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.syms[sid].section = fsec;
                                 env.syms[sid].is_defined = 1;
                                 if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                                if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                                 if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                                 tu_hot_update_sym(env, nh, nl, sid, SYM_FUNC, decl_tid);
                             }
@@ -10367,12 +10392,14 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN);
                                 sr.section = SEC_UNDEF; sr.is_defined = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                                sr.elf_visibility = dattr.visibility;
                                 sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                                 tu_add_sym(env, env.sym_hash, sr);
                             } else {
                                 if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                                if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                                 if (dattr.alias_len > 0) {
                                     env.syms[sid].is_alias = 1;
                                     env.syms[sid].alias_off = dattr.alias_off;
@@ -10409,6 +10436,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.type_id = decl_tid; sr.kind = SYM_VAR;
                                 sr.linkage = link;
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
+                                sr.elf_visibility = dattr.visibility;
                                 sr.is_alias = is_alias ? 1 : 0;
                                 sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -10421,6 +10449,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     tu_hot_update_sym(env, nh, nl, sid, SYM_VAR, decl_tid);
                                 }
                                 if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
+                                if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                                 if (is_reg) { env.syms[sid].section = SEC_REGVAR; env.syms[sid].linkage = LINK_LOCAL; env.syms[sid].is_defined = 0; }
                                 if (is_alias) {
                                     env.syms[sid].is_alias = 1;
@@ -10436,6 +10465,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];
                                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
+                                env.syms[sid].object_align = al;
+                                env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
                                 uint8_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                                     : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
@@ -10759,6 +10790,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 const TypeRec& vt = env.types[decl_tid];
                                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                                 uint32_t sz = vt.size ? vt.size : 8;
+                                env.syms[sid].object_align = al;
+                                env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
                                 uint8_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
                                     : SEC_BSS;

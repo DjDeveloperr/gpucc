@@ -397,6 +397,23 @@ static __global__ void k_elf_layout_tus(
     }
     __syncthreads();
 
+    // Data-only TUs skip the function reachability pass. Keep externs
+    // referenced by initializers, without importing every header prototype.
+    if ((env.compile_flags & CF_AARCH64) && !td.func_count) {
+        unsigned ns = env.num_syms < env.max_syms ? env.num_syms : env.max_syms;
+        for (unsigned i = tid; i < env.num_data_relocs; i += blockDim.x) {
+            const RelocRec& r = env.data_relocs[i];
+            if (r.target_kind == REL_SYM && r.target_id < ns)
+                atomicOr((uint32_t*)&env.syms[r.target_id].is_referenced, 4u);
+        }
+        __syncthreads();
+        for (unsigned i = tid; i < ns; i += blockDim.x) {
+            SymRec& s = env.syms[i];
+            if (!s.is_defined && !s.is_alias && !s.is_referenced && s.linkage == LINK_EXTERN)
+                s.linkage = LINK_LOCAL;
+        }
+        __syncthreads();
+    }
     const unsigned func_align = (env.compile_flags & CF_ALIGN_8) ? 8u : 16u;
     const unsigned prefix = (env.compile_flags & CF_A64_PATCH_4_2) ? 8u : 0u;
     // 1. Assign aligned code offsets and exact relocation offsets.
@@ -453,6 +470,7 @@ static __global__ void k_elf_layout_tus(
                 fj.error_code   = (int32_t)(trelocs_base + ex_r); // exact .rela.text start slot!
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off + prefix;
+                if (env.compile_flags & CF_AARCH64) fs.elf_function_size = clen - prefix;
                 fs.section    = SEC_TEXT;
                 fs.is_defined = 1;
             }
@@ -504,6 +522,7 @@ static __global__ void k_elf_layout_tus(
                 fj.error_code   = (int32_t)s_fn_roff[tid];
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off + prefix;
+                if (env.compile_flags & CF_AARCH64) fs.elf_function_size = clen - prefix;
                 fs.section    = fsec;
                 fs.is_defined = 1;
             }
@@ -972,6 +991,10 @@ static __global__ void k_elf_emit_tus(
                                   ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
 
                 uint8_t visibility = is_def && !is_local && (env.compile_flags & CF_VIS_HIDDEN) ? 2u : 0u;
+                if (env.compile_flags & CF_AARCH64) {
+                    if (!is_local && s.elf_visibility) visibility = s.elf_visibility - 1;
+                    if (is_def && kind == SYM_FUNC) st_sz = s.elf_function_size;
+                }
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt),
                                  visibility, shndx, st_val, st_sz);
             }
