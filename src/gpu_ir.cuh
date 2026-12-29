@@ -76,6 +76,7 @@ enum IrOpcode : uint8_t {
     IR_A64_GUARD_SAVE, IR_A64_GUARD_CHECK,
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
     IR_A64_PMULL, IR_A64_EOR_Q, IR_A64_LD4, IR_A64_ST4, IR_A64_LDR_Q, IR_A64_STR_Q,
+    IR_A64_JUMP_LABEL, // imm = alternate IR edge, aux = A64JumpSite, r1 = initially B
     IR_A64_FALLTHROUGH,
     IR_A64_COUNT, // whole-function bit count: r1 width, r2 trailing, aux input width
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
@@ -163,6 +164,19 @@ struct X64IrRec {
     __device__ void a64_vector_mem(bool store, unsigned q, unsigned count = 1) {
         emit_ir(store ? IR_A64_STR_Q : IR_A64_LDR_Q, q, R10, count);
     }
+    __device__ void a64_simd_mem(bool store, unsigned reg, unsigned count, unsigned bytes) {
+        unsigned width=bytes/count;
+        if (width==16) { a64_vector_mem(store,reg,count); return; }
+        for (unsigned i=0; i<count; ++i) {
+            if (store) {
+                if (width==4) movss_mx(R10,i*width,reg+i);
+                else movsd_mx(R10,i*width,reg+i);
+            } else {
+                if (width==4) movss_xm(reg+i,R10,i*width);
+                else movsd_xm(reg+i,R10,i*width);
+            }
+        }
+    }
     __device__ void a64_interleave(bool store) {
         emit_ir(store ? IR_A64_ST4 : IR_A64_LD4, R10, RAX);
     }
@@ -171,6 +185,9 @@ struct X64IrRec {
     }
     __device__ void a64_system(uint32_t word, unsigned site = 0) {
         emit_ir(IR_A64_SYSTEM, 0, 0, word, site);
+    }
+    __device__ uint32_t a64_jump_label(bool branch, unsigned site) {
+        return emit_ir(IR_A64_JUMP_LABEL,branch,0,UINT32_MAX,site);
     }
     __device__ void a64_fallthrough() { emit_ir(IR_A64_FALLTHROUGH); }
     __device__ void a64_rmw(uint8_t op, uint8_t width, unsigned flags) {
@@ -435,7 +452,7 @@ __device__ inline void opt_regalloc_warp(
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
-        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_A64_SYSTEM ||
+        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_A64_SYSTEM || op == IR_A64_JUMP_LABEL ||
             op == IR_A64_LDAR || op == IR_A64_STLR || op == IR_A64_RMW || (op >= IR_A64_PMULL && op <= IR_A64_STR_Q) || op == IR_RAW_BYTES) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
@@ -452,7 +469,7 @@ __device__ inline void opt_regalloc_warp(
     // Step 0b (32-lane coalesced): mark branch targets (bit 0) & loop-bucket bitmask in SMEM!
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
-        if (op == IR_JMP || op == IR_JCC) {
+        if (op == IR_JMP || op == IR_JCC || op == IR_A64_JUMP_LABEL) {
             uint32_t tgt = (uint32_t)ops[i].imm;
             if (tgt < n) ops[tgt].flags |= 1u;
             if (!has_asm && !has_setjmp && tgt < i && i - tgt <= 2048u) {

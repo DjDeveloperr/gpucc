@@ -461,4 +461,41 @@ cat >"$tmp/attribute.c" <<'SRC'
 int x;
 SRC
 "${target[@]}" -Werror=undef -c "$tmp/attribute.c" -o "$tmp/attribute.o"
+reject enum-enum-conversion 'enum A { A0 }; enum B { B0 }; int f(enum A a,enum B b) { return a | b; }'
+reject enum-compare-conditional 'enum A { A0 }; enum B { B0 }; int f(enum A a,enum B b,int c) { return c ? a : b; }'
+reject address-of-packed-member 'struct __attribute__((packed)) S { char c; int x; }; int *f(struct S *s) { return &s->x; }'
+reject frame-address 'void *f(void) { return __builtin_return_address(1); }'
+reject default-const-init-unsafe 'int f(void) { const int v; return 0; }'
+reject gnu 'int f(int x) { return x ?: 3; }'
+reject microsoft-anon-tag 'struct A { int a; }; struct B { struct A; };'
+reject unused-const-variable 'static const int gone = 42;'
+reject unaligned-access 'struct A { int a; }; struct __attribute__((packed)) B { char c; struct A a; };'
+reject trigraphs 'const char *s = "??=";'
+reject format-overflow-non-kprintf 'int sprintf(char*,const char*,...); int f(void *p) { char b[2]; return sprintf(b,"%pK",p); }'
+reject format-truncation-non-kprintf 'int snprintf(char*,unsigned long,const char*,...); int f(char *p) { return snprintf(p,2,"%pI4",p); }'
+reject missing-format-attribute 'int vprintf(const char*,__builtin_va_list); int f(const char *s,...) { __builtin_va_list v; __builtin_va_start(v,s); return vprintf(s,v); }'
+reject psabi 'struct S { float x; int :0; float y; }; float f(struct S s) { return s.y; }'
+cat >"$tmp/specific.c" <<'SRC'
+struct A { int a; };
+struct B { struct A named; };
+static const int used = 7;
+struct P { char c; int i; };
+int *address(struct P *p) { return &p->i; }
+void *caller(void) { return __builtin_frame_address(0); }
+int read_value(void) { const int v = 4; return v + used; }
+enum X { A }; enum Y { B };
+int mask(enum X a, enum Y b) { return a | b; }
+int sprintf(char*,const char*,...);
+int f(void *p) { char b[2]; return sprintf(b,"%pK",p); }
+SRC
+"${target[@]}" -Werror=unknown-warning-option -Werror=frame-address -Werror=unused-const-variable \
+    -Werror=gnu -Werror=microsoft-anon-tag -Werror=unaligned-access -Werror=default-const-init-unsafe \
+    -Werror=address-of-packed-member -Wno-enum-enum-conversion -Werror=enum-conversion \
+    -Wno-format-overflow-non-kprintf -Werror=format-overflow -Werror=trigraphs \
+    -Werror=psabi -Werror=missing-format-attribute -c "$tmp/specific.c" -o "$tmp/specific.o"
+echo 'const char *p="??!";' >"$tmp/tri.h"
+echo '#include "tri.h"' >"$tmp/tri.c"
+if "${target[@]}" -Werror=trigraphs -E -P "$tmp/tri.c" >"$tmp/tri.out" 2>"$tmp/err"; then exit 1; fi
+grep -F '[-Werror=trigraphs]' "$tmp/err"
+"${target[@]}" -Werror=trigraphs -Wno-trigraphs -E -P "$tmp/tri.c" | grep -F '??!'
 echo 'ARM64 diagnostics passed'

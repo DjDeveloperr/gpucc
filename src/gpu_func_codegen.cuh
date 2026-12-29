@@ -5,6 +5,7 @@
 #include "gpu_decl_pass.cuh"
 #ifdef GPUCC_ARCH_D_ONLY
 #include "gpu_a64_bug.cuh"
+#include "gpu_a64_jump.cuh"
 #include "gpu_a64_pairs.cuh"
 #include "gpu_a64_atomic.cuh"
 #include "gpu_a64_system.cuh"
@@ -325,7 +326,7 @@ struct FuncCompilerT {
     uint32_t     const_memo_epoch;    // bumped whenever cur.ts or any known_kind==1 local changes
     uint32_t     cache_epoch;         // epoch for field_cache & sym_cache (zero per-func clears!)
     int32_t      err_code;
-    uint32_t     warnings;
+    uint64_t     warnings;
     A64InlineTrace* inline_trace;
     FuncProf*    prof;
 #ifdef GPUCC_ARCH_D_ONLY
@@ -1021,6 +1022,19 @@ struct FuncCompilerT {
                     else if (pd == 0 && bd == 0 && sd == 0 && k == TK_LAND) break;
                     p++;
                 }
+            }
+        }
+        // Evaluate a parenthesized operand separately so its short-circuit
+        // rules apply before the flat purity scan sees any unevaluated reads.
+        // Only fold sums whose value is independent of integer promotions.
+        if ((env->compile_flags & CF_AARCH64) && dm && e-s >= 5 &&
+            cur.kinds[s] == TK_INT && cur.vals[s] <= INT32_MAX &&
+            cur.kinds[s+1] == TK_PLUS && cur.kinds[s+2] == TK_LPAREN && dm[s+2] == e-1) {
+            int64_t rhs = 0;
+            if (is_range_pure_const(s+3, e-1, rhs, pdep+1) &&
+                rhs >= 0 && rhs <= INT32_MAX - (int64_t)cur.vals[s]) {
+                out_val = (int64_t)cur.vals[s] + rhs;
+                return memo_store(true, out_val, 0);
             }
         }
         // Fast zero-ABI-call iterative Shunting-Yard evaluator (handles >95% of pure integer clauses in ~120 cycles!)
@@ -1842,7 +1856,7 @@ struct FuncCompilerT {
             emit_cast(from_tid, (t.kind == TY_U128) ? TID_U64 : TID_I64);
             int32_t s = alloc_stack(16, 16);
             a.mov_mr64(RBP, s, RAX);
-            if (t.kind == TY_U128) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
+            if ((env->compile_flags & CF_AARCH64) ? f.is_unsigned : t.kind == TY_U128) { a.xor_rr32(RCX, RCX); a.mov_mr64(RBP, s + 8, RCX); }
             else { a.cqo(); a.mov_mr64(RBP, s + 8, RDX); }
             a.lea(RAX, RBP, s, 16);
             return;
@@ -2055,6 +2069,24 @@ struct FuncCompilerT {
             if (encloses) { p++; e--; } else break;
         }
         if (p < e && cur.kinds[p] == TK_AMP) { had_outer_amp = true; p++; }
+
+        // &(&object)->member is the address of object.member. Resolve
+        // only a direct global object, without evaluating a pointer load.
+        if ((env->compile_flags & CF_AARCH64) && had_outer_amp && e-p==6 &&
+            cur.kinds[p]==TK_LPAREN && cur.kinds[p+1]==TK_AMP && cur.kinds[p+2]==TK_IDENT &&
+            cur.kinds[p+3]==TK_RPAREN && cur.kinds[p+4]==TK_ARROW && cur.kinds[p+5]==TK_IDENT) {
+            unsigned id=p+2;
+            const char* name=cur.src+cur.offs[id];
+            if (find_local(cur.vals[id],name,cur.lens[id])>=0) return false;
+            int sid=tu_find_sym(*env,cur.src,env->sym_hash,cur.vals[id],name,cur.lens[id]);
+            if (sid<0 || env->syms[sid].kind!=SYM_VAR) return false;
+            FieldRec f{}; unsigned extra=0;
+            if (!tu_find_field(*env,cur.src,env->syms[sid].type_id,cur.vals[p+5],
+                               cur.src+cur.offs[p+5],cur.lens[p+5],f,extra) || f.bit_width) return false;
+            out_sid=sid;
+            out_add=extra+f.offset;
+            return true;
+        }
 
         // Check trailing `[const_expr]` at end of [p, e)
         int64_t trail_brack_idx = 0;
@@ -2297,7 +2329,7 @@ struct FuncCompilerT {
                 if (inl_is_agg) {
                     inl_ret_slot = alloc_stack(inl_rt.size, inl_rt.align);
                     inl_rc = classify_sysv_agg(*env, hft.base);
-                    if (inl_rc.n_eightbytes == 0 && !a64_vector_count(*env, inl_rt)) {
+                    if (inl_rc.n_eightbytes == 0 && !a64_simd_count(*env, inl_rt)) {
                         int32_t sret_ptr_slot = alloc_stack(8, 8);
                         a.lea(RAX, RBP, inl_ret_slot, inl_rt.size);
                         a.mov_mr64(RBP, sret_ptr_slot, RAX);
@@ -2333,9 +2365,9 @@ struct FuncCompilerT {
                 }
                 if (inl_is_agg) {
 #ifdef GPUCC_ARCH_D_ONLY
-                    if (unsigned nq = a64_vector_count(*env, inl_rt)) {
+                    if (unsigned nq = a64_simd_count(*env, inl_rt)) {
                         a.lea(R10, RBP, inl_ret_slot, inl_rt.size);
-                        a.a64_vector_mem(true, 0, nq);
+                        a.a64_simd_mem(true, 0, nq, inl_rt.size);
                     } else
 #endif
                     if (inl_rc.n_eightbytes > 0) {
@@ -2425,7 +2457,7 @@ struct FuncCompilerT {
         uint32_t nparams = unary_param != TID_VOID ? 1 : (ft.kind == TY_FUNC) ? ft.members_count : 0;
 
         bool ret_mem = (ty_is_agg(env->types[rtid]) && classify_sysv_agg(*env, rtid).n_eightbytes == 0 &&
-                        env->types[rtid].size > 0 && !a64_vector_count(*env, env->types[rtid]));
+                        env->types[rtid].size > 0 && !a64_simd_count(*env, env->types[rtid]));
         int32_t ret_slot = 0;
         if (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0) {
             ret_slot = alloc_stack(env->types[rtid].size, env->types[rtid].align);
@@ -2446,15 +2478,15 @@ struct FuncCompilerT {
         const char* literal_fmt=nullptr;
         bool nonliteral_fmt=false;
         uint64_t format_cap = 0;
-        unsigned bounds_warning = 0;
-        if ((env->warnings.enabled & (AW_FORMAT | AW_FORMAT_SECURITY | AW_TRUNCATION | AW_OVERFLOW)) &&
+        uint64_t bounds_warning = 0;
+        if ((env->warnings.enabled & (AW_FORMAT | AW_FORMAT_SECURITY | AW_TRUNCATION | AW_OVERFLOW | AW_PTR_TRUNC | AW_PTR_OVER)) &&
             direct_sym>=0 &&
             (unsigned)direct_sym<env->num_syms && env->syms[direct_sym].linkage!=LINK_STATIC)
         {
             uint64_t name=env->syms[direct_sym].name_hash;
             fmt_idx=a64_format_index(name);
-            if (name==decl_fnv1a_cstr("sprintf")) bounds_warning=env->warnings.enabled & AW_OVERFLOW;
-            if (name==decl_fnv1a_cstr("snprintf")) bounds_warning=env->warnings.enabled & AW_TRUNCATION;
+            if (name==decl_fnv1a_cstr("sprintf")) bounds_warning=AW_OVERFLOW | AW_PTR_OVER;
+            if (name==decl_fnv1a_cstr("snprintf")) bounds_warning=AW_TRUNCATION | AW_PTR_TRUNC;
         }
 #endif
         int nargs = 0;
@@ -2469,14 +2501,14 @@ struct FuncCompilerT {
             uint8_t ak0 = cur.kind();
             uint8_t ak1 = cur.kind(1);
 #ifdef GPUCC_ARCH_D_ONLY
-            if (nargs==0 && bounds_warning==AW_OVERFLOW && ak0==TK_IDENT && ak1==TK_COMMA) {
+            if (nargs==0 && (bounds_warning & AW_OVERFLOW) && ak0==TK_IDENT && ak1==TK_COMMA) {
                 int li=find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
                 if (li>=0) {
                     const TypeRec& dst=env->types[sc->locals[li].type_id];
                     if (dst.kind==TY_ARRAY && env->types[dst.base].size==1) format_cap=dst.size;
                 }
             }
-            if (nargs==1 && bounds_warning==AW_TRUNCATION && ak0==TK_INT && ak1==TK_COMMA)
+            if (nargs==1 && (bounds_warning & AW_TRUNCATION) && ak0==TK_INT && ak1==TK_COMMA)
                 format_cap=cur.tok_val();
             if (nargs==fmt_idx && ak0==TK_IDENT && ak1==TK_RPAREN)
                 nonliteral_fmt=true;
@@ -2582,8 +2614,13 @@ struct FuncCompilerT {
 
 #ifdef GPUCC_ARCH_D_ONLY
         if (nonliteral_fmt) warnings |= env->warnings.enabled & AW_FORMAT_SECURITY;
-        if (literal_fmt && format_cap && a64_min_format_size(literal_fmt)>format_cap)
-            warnings |= bounds_warning;
+        if (literal_fmt && format_cap) {
+            bool pointer_format=false;
+            if (a64_min_format_size(literal_fmt,pointer_format)>format_cap) {
+                uint64_t group = pointer_format ? AW_PTR_TRUNC | AW_PTR_OVER : AW_TRUNCATION | AW_OVERFLOW;
+                warnings |= env->warnings.enabled & bounds_warning & group;
+            }
+        }
         if (literal_fmt && (env->warnings.enabled & AW_FORMAT) && !err_code &&
             !a64_printf_matches(*env,literal_fmt,fmt_idx+1,nargs,args))
             warnings |= AW_FORMAT;
@@ -2608,12 +2645,13 @@ struct FuncCompilerT {
         for (int i = 0; i < nargs; i++) {
             on_stack[i] = false;
             const TypeRec& at = env->types[args[i].tid];
-            if (int nq = a64_vector_count(*env, at)) {
+            if (int nq = a64_simd_count(*env, at)) {
                 if (fp_idx + nq <= 8) fp_idx += nq;
                 else {
                     fp_idx = 8;
                     on_stack[i] = true;
-                    stack_qwords = ((stack_qwords + 1) & ~1) + 2*nq;
+                    if (at.size==16*nq) stack_qwords = (stack_qwords+1)&~1;
+                    stack_qwords += (at.size+7)/8;
                 }
             } else if (ty_is_agg(at)) {
                 if (args[i].is_agg_mem) {
@@ -2685,9 +2723,9 @@ struct FuncCompilerT {
             if (on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
 #ifdef GPUCC_ARCH_D_ONLY
-            if (int nq = a64_vector_count(*env, at)) {
+            if (int nq = a64_simd_count(*env, at)) {
                 a.lea(R10, RBP, args[i].rbp_off, at.size);
-                a.a64_vector_mem(false, fp_idx, nq);
+                a.a64_simd_mem(false, fp_idx, nq, at.size);
                 fp_idx += nq;
             } else
 #endif
@@ -2729,9 +2767,9 @@ struct FuncCompilerT {
         // Handle struct return values (copy from rax:rdx / xmm0:xmm1 into ret_slot and return addr in RAX!)
         if (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0) {
 #ifdef GPUCC_ARCH_D_ONLY
-            if (unsigned nq = a64_vector_count(*env, env->types[rtid])) {
+            if (unsigned nq = a64_simd_count(*env, env->types[rtid])) {
                 a.lea(R10, RBP, ret_slot, env->types[rtid].size);
-                a.a64_vector_mem(true, 0, nq);
+                a.a64_simd_mem(true, 0, nq, env->types[rtid].size);
             } else
 #endif
             if (!ret_mem) {
@@ -2765,7 +2803,7 @@ struct FuncCompilerT {
     }
 
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
-    __device__ __noinline__ ExprVal gen_addr(int depth) {
+    __device__ __noinline__ ExprVal gen_addr(int depth, bool taking_address = false) {
         if (depth > 128) return {TID_I32, true, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
@@ -2780,7 +2818,7 @@ struct FuncCompilerT {
             if (cur.kind(1) == TK_LBRACE) {
                 ExprVal v = gen_primary(depth + 1);
                 v.is_lval = false; // RAX already holds the evaluated rvalue pointer, NOT ptr-to-ptr!
-                return gen_postfix_addr(v, depth + 1);
+                return gen_postfix_addr(v, depth + 1, taking_address);
             }
             // Check compound literal `(Type){ ... }` or cast `(Type)expr` vs grouped expr `(expr)`
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
@@ -2792,7 +2830,7 @@ struct FuncCompilerT {
                 uint32_t save_c = a.pos;
                 uint32_t save_r = a.num_relocs;
                 cur.pos++;
-                ExprVal v = gen_addr(depth + 1);
+                ExprVal v = gen_addr(depth + 1, taking_address);
                 if (cur.kind() != TK_RPAREN) {
                     // Inner expression was a non-lvalue like `(p + 4)` or `(c ? p : q)` -> evaluate as rvalue!
                     cur.pos = save_p;
@@ -2802,12 +2840,12 @@ struct FuncCompilerT {
                     v.is_lval = false;
                 }
                 cur.match(TK_RPAREN);
-                return gen_postfix_addr(v, depth + 1);
+                return gen_postfix_addr(v, depth + 1, taking_address);
             }
         }
         // Start with primary lvalue (ident / string / compound literal) then postfix `.`, `->`, `[]`
         ExprVal base = gen_primary_addr(depth + 1);
-        return gen_postfix_addr(base, depth + 1);
+        return gen_postfix_addr(base, depth + 1, taking_address);
     }
 
     // The direct-call shortcut must defer every library candidate to
@@ -2907,7 +2945,7 @@ struct FuncCompilerT {
         return stride && !t.size ? 1 : t.size;
     }
 
-    __device__ __noinline__ ExprVal gen_postfix_addr(ExprVal v, int depth) {
+    __device__ __noinline__ ExprVal gen_postfix_addr(ExprVal v, int depth, bool taking_address) {
         while (cur.pos < cur.end) {
             uint8_t k = cur.kind();
             if (k == TK_LBRACK) {
@@ -2949,6 +2987,13 @@ struct FuncCompilerT {
                     cur.pos++;
                 }
                 uint32_t off = f.offset + ex;
+                if (taking_address && (env->warnings.enabled & AW_PACKED_ADDR) &&
+                    cur.kind()!=TK_ARROW && cur.kind()!=TK_DOT && cur.kind()!=TK_LBRACK) {
+                    const TypeRec& base = env->types[v.type_id];
+                    unsigned align = env->types[f.type_id].align;
+                    if (align && (base.align<align || off%align))
+                        warnings |= AW_PACKED_ADDR;
+                }
                 if (off > 0) a.add_ri64(RAX, (int32_t)off);
                 if (!new_as) new_as = env->types[f.type_id].addr_space;
                 v = {f.type_id, true, f.bit_offset, f.bit_width, new_as};
@@ -3651,7 +3696,7 @@ struct FuncCompilerT {
                     err_code = -101;
                     return {vtid, false, 0, 0};
                 }
-                unsigned nq = a64_vector_count(*env, vt);
+                unsigned nq = a64_simd_count(*env, vt);
                 bool fp = ty_is_float(vt) || nq, indirect = a64_indirect_struct(*env, vt);
                 int step = indirect ? 8 : (vt.size + 7u) & ~7u;
                 int slot = fp ? 28 : 24;
@@ -3660,17 +3705,33 @@ struct FuncCompilerT {
                 a.movsxd_rm(RCX, R10, slot);
                 a.cmp_ri32(RCX, 0);
                 uint32_t exhausted = a.jcc_rel32(CC_GE);
-                a.lea(R11, RCX, ty_is_float(vt) ? 16 : step);
+                a.lea(R11, RCX, nq ? 16*nq : ty_is_float(vt) ? 16 : step);
                 a.mov_mr32(R10, slot, R11);
                 a.cmp_ri32(R11, 0);
                 uint32_t spill = a.jcc_rel32(CC_G);
                 a.mov_rm64(RDX, R10, fp ? 16 : 8);
                 a.add_rr64(RDX, RCX);
+                if (nq && vt.size!=16*nq) {
+                    // FP register saves have a 16-byte stride. Repack
+                    // the low lane of each register into a C object.
+                    int32_t dest=alloc_stack(vt.size,vt.align);
+                    unsigned width=vt.size/nq;
+                    for (unsigned j=0; j<nq; ++j) {
+                        if (width==4) {
+                            a.mov_rm32(RAX,RDX,16*j);
+                            a.mov_mr32(RBP,dest+4*j,RAX);
+                        } else {
+                            a.mov_rm64(RAX,RDX,16*j);
+                            a.mov_mr64(RBP,dest+8*j,RAX);
+                        }
+                    }
+                    a.lea(RDX,RBP,dest,vt.size);
+                }
                 uint32_t load = a.jmp_rel32();
                 a.patch_branch(exhausted, a.pos);
                 a.patch_branch(spill, a.pos);
                 a.mov_rm64(RDX, R10, 0);
-                if (nq) {
+                if (nq && vt.size==16*nq) {
                     a.add_ri64(RDX, 15);
                     a.and_ri64(RDX, -16);
                 }
@@ -3956,6 +4017,33 @@ struct FuncCompilerT {
             cur.match(TK_RPAREN);
             a.mov_ri64(RAX, (os_type & 2) ? 0ULL : ~0ULL);
             return {TID_U64, false, 0, 0};
+        }
+        if ((env->compile_flags & CF_AARCH64) &&
+            (k == TK_BUILTIN_RET_ADDR || k == TK_BUILTIN_FRAME_ADDR)) {
+            cur.pos++;
+            uint32_t end = cur.kind()==TK_LPAREN ? cur.ts->d_match[cur.pos] : UINT32_MAX;
+            int64_t level = 0;
+            if (end>=cur.end || !is_range_pure_const(cur.pos+1,end,level) || level<0 || level>64) {
+                err_code=-102;
+                return {TID_VOIDPTR, false, 0, 0};
+            }
+            cur.pos=end+1;
+            if (level) warnings |= env->warnings.enabled & AW_FRAME_ADDR;
+            // Each AAPCS64 frame record holds the previous FP and saved LR.
+            a.mov_rr64(RAX, RBP);
+            for (int64_t i=0; i<level; ++i) a.mov_rm64(RAX, RAX, 0);
+            if (k==TK_BUILTIN_RET_ADDR) {
+                a.mov_rm64(RAX, RAX, 8);
+#ifdef GPUCC_ARCH_D_ONLY
+                if (env->compile_flags & CF_A64_PAC_RET) {
+                    // XPACLRI strips the signature of LR without modifying SP.
+                    a.a64_system(0xaa0803fe); // mov x30,x8
+                    a.a64_system(0xd50320ff); // xpaclri
+                    a.a64_system(0xaa1e03e8); // mov x8,x30
+                }
+#endif
+            }
+            return {TID_VOIDPTR, false, 0, 0};
         }
         if (k == TK_BUILTIN_RET_ADDR) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
@@ -4402,7 +4490,7 @@ struct FuncCompilerT {
         if (k == TK_AMP) {
             needs_guard = true;
             cur.pos++;
-            ExprVal lv = gen_addr(depth + 1);
+            ExprVal lv = gen_addr(depth + 1, true);
             uint32_t ptid = lv.addr_space ? tu_make_ptr(*env, tu_make_addr_space(*env, lv.type_id, lv.addr_space))
                                           : tu_make_ptr(*env, lv.type_id);
             return {ptid, false, 0, 0};
@@ -4528,12 +4616,19 @@ struct FuncCompilerT {
     }
 
     __device__ void check_sign_compare(uint8_t op, uint32_t left, uint32_t right, uint32_t common) {
+        if (left!=right && env->types[left].kind==TY_ENUM && env->types[right].kind==TY_ENUM &&
+            (op<TK_LT || op>TK_NE) && op!=TK_SHL && op!=TK_SHR)
+            warnings |= env->warnings.enabled & AW_ENUM_BINARY;
         if (!(env->warnings.enabled & AW_SIGN_COMPARE) || op<TK_LT || op>TK_NE ||
             !env->types[common].is_unsigned || !ty_is_int(env->types[left]) ||
             !ty_is_int(env->types[right])) return;
         if (env->types[ty_int_promote(*env,left)].is_unsigned !=
             env->types[ty_int_promote(*env,right)].is_unsigned) warnings |= AW_SIGN_COMPARE;
     }
+
+#ifdef GPUCC_ARCH_D_ONLY
+#include "gpu_a64_wide.cuh"
+#endif
 
     // Binary operator helper (LHS in RCX/XMM1, RHS in RAX/XMM0 -> result in RAX/XMM0)
     __device__ __noinline__ uint32_t emit_binary_op(uint8_t op, uint32_t ltid, uint32_t rtid) {
@@ -4554,6 +4649,9 @@ struct FuncCompilerT {
         bool l128 = (lt.kind == TY_I128 || lt.kind == TY_U128);
         bool r128 = (rt.kind == TY_I128 || rt.kind == TY_U128);
         if (l128 || r128) {
+#ifdef GPUCC_ARCH_D_ONLY
+            if (env->compile_flags & CF_AARCH64) return emit_a64_wide(op, ltid, rtid);
+#endif
             uint32_t res128 = (lt.kind == TY_U128 || rt.kind == TY_U128) ? TID_U128 : TID_I128;
             if (op == TK_STAR) {
                 // Full 64x64 -> 128-bit multiply (RDX:RAX = lo(LHS) * lo(RHS))
@@ -5829,6 +5927,7 @@ struct FuncCompilerT {
     __device__ __noinline__ ExprVal gen_cond_tail(ExprVal c, uint32_t cond_s, uint32_t ir_s, uint32_t rel_s, bool ovf_s, int depth) {
         uint32_t qpos = cur.pos;
         cur.pos++; // consume '?'
+        if (cur.kind()==TK_COLON) warnings |= env->warnings.enabled & AW_GNU;
         {
             int64_t cv = 0;
             bool is_const_c = a.try_get_single_imm(ir_s, cv) ||
@@ -5865,6 +5964,8 @@ struct FuncCompilerT {
         ExprVal fv = gen_cond(depth + 1);
         uint32_t ftid = ty_decay(*env, fv.type_id);
 
+        if (ttid!=ftid && env->types[ttid].kind==TY_ENUM && env->types[ftid].kind==TY_ENUM)
+            warnings |= env->warnings.enabled & AW_ENUM_TERNARY;
         uint32_t res_tid = ttid;
         if (env->types[ttid].kind == TY_VOID || env->types[ftid].kind == TY_VOID) {
             res_tid = TID_VOID;
@@ -6348,6 +6449,12 @@ struct FuncCompilerT {
                         }
                         cur.match(TK_ASSIGN);
                     }
+                    // Unnamed bit-fields do not consume positional initializers.
+                    while (fidx < t.members_count) {
+                        const FieldRec& field = env->fields[t.members_start + fidx];
+                        if (field.pad != 2 && (!field.bit_width || field.name_len)) break;
+                        ++fidx;
+                    }
                     if (fidx < t.members_count) {
                         mark_init(t.kind==TY_UNION ? 0 : fidx);
                         const FieldRec& f = env->fields[t.members_start + fidx];
@@ -6721,6 +6828,7 @@ struct FuncCompilerT {
         // GNU `__auto_type x = expr;` (used in Linux 6.12.6 min()/max()/clamp()/swap()!)
         if (cur.kind() == TK_AUTO_TYPE || (cur.kind() == TK_CONST && cur.kind(1) == TK_AUTO_TYPE)) {
             if (cur.kind() == TK_CONST) cur.pos++;
+            warnings |= env->warnings.enabled & AW_GNU;
             cur.pos++; // consume __auto_type
             if (cur.kind() == TK_IDENT) {
                 uint32_t nt = cur.pos++;
@@ -6766,6 +6874,7 @@ struct FuncCompilerT {
                     (fk_after==TK_SEMI || fk_after==TK_ASSIGN))
                     check_local_use(cur.vals[fp], fp+1, false);
                 if (fk_after == TK_SEMI) {
+                    if (cur.kind()==TK_CONST) warnings |= env->warnings.enabled & AW_CONST_INIT;
                     if (env->warnings.enabled & AW_MAYBE_UNINIT)
                         check_conditional_init(cur.vals[fp],fp+2);
                     const TypeRec& vt = env->types[ftid];
@@ -7316,6 +7425,31 @@ struct FuncCompilerT {
             for (uint32_t j = 0; j < tpl_len; ++j) if (tpl[j] == '\t') tpl[j] = ' ';
             unsigned first = 0;
             while (first < tpl_len && tpl[first] == ' ') ++first;
+            if (is_goto && tpl_len<4094 && cur.match(TK_COLON) && cur.match(TK_COLON) &&
+                decode_strs(in_c,sizeof(in_c))==1 && in_c[0]=='i' && cur.match(TK_LPAREN)) {
+                unsigned begin=cur.pos, end=cur.ts->d_match[begin-1];
+                if (begin<end && end<asm_end && asm_end-end==4 && cur.kinds[end+1]==TK_COLON &&
+                    cur.kinds[end+2]==TK_COLON && cur.kinds[end+3]==TK_IDENT && num_gotos<FC_MAX_GOTOS) {
+                    cur.pos=end+3;
+                    bool branch=false;
+                    unsigned sid=0;
+                    int64_t add=0;
+                    if (a64_parse_jump(tpl,tpl_len,cur.tok_str(),cur.tok_len(),branch) &&
+                        try_extract_global_sym_expr(begin,end,false,sid,add) && add>=0 && add<=INT32_MAX &&
+                        sid<env->num_syms && env->syms[sid].kind==SYM_VAR) {
+                        unsigned base=tu_alloc_asm_text(*env,sizeof(A64JumpSite)+3);
+                        if (base!=UINT32_MAX) {
+                            unsigned id=((base+3)&~3u)+1;
+                            a64_jump_site(*env,id)={sid,(unsigned)add,UINT32_MAX,UINT32_MAX,0};
+                            unsigned jp=a.a64_jump_label(branch,id);
+                            sc->gotos[num_gotos++]={cur.tok_val(),tag_cur_off(cur.tok_off()),
+                                                    cur.tok_len(),jp,cur_inline_id};
+                            cur=saved_cur;
+                            return;
+                        }
+                    }
+                }
+            }
             if (!is_goto && !(env->compile_flags & CF_NO_SSE) && tpl_len < 4094 &&
                 cur.kind() == TK_COLON && cur.kind(1) == TK_LBRACK) {
                 // Three distinct read/write locals and explicit SIMD,
@@ -9342,9 +9476,9 @@ struct FuncCompilerT {
                         if (!ty_is_agg(env->types[rvt])) {
                             // Already scalar value in RAX (e.g. cast/bit-pattern return of <=8B struct) — do NOT deref!
 #ifdef GPUCC_ARCH_D_ONLY
-                        } else if (unsigned nq = a64_vector_count(*env, env->types[ret_tid])) {
+                        } else if (unsigned nq = a64_simd_count(*env, env->types[ret_tid])) {
                             a.mov_rr64(R10, RAX);
-                            a.a64_vector_mem(false, 0, nq);
+                            a.a64_simd_mem(false, 0, nq, env->types[ret_tid].size);
 #endif
                         } else if (sret_rbp_off != 0) {
                             // Copy struct at [RAX] to hidden sret ptr at [rbp + sret_rbp_off] and return sret ptr in RAX!
@@ -9521,7 +9655,7 @@ struct FuncCompilerT {
 
         // Hidden sret pointer in RDI if returning >16B struct
         if (ty_is_agg(env->types[ret_tid]) && env->types[ret_tid].size > 0 &&
-            classify_sysv_agg(*env, ret_tid).n_eightbytes == 0 && !a64_vector_count(*env, env->types[ret_tid])) {
+            classify_sysv_agg(*env, ret_tid).n_eightbytes == 0 && !a64_simd_count(*env, env->types[ret_tid])) {
             sret_rbp_off = alloc_stack(8, 8);
             a.mov_mr64(RBP, sret_rbp_off, (env->compile_flags & CF_AARCH64) ? RAX : GP_REGS[gp_idx++]);
         }
@@ -9536,19 +9670,19 @@ struct FuncCompilerT {
                            alloc_stack(pt.size ? pt.size : 8, pt.align ? pt.align : 8);
 
 #ifdef GPUCC_ARCH_D_ONLY
-            if (int nq = a64_vector_count(*env, pt)) {
+            if (int nq = a64_simd_count(*env, pt)) {
                 if (fp_idx + nq <= 8) {
                     a.lea(R10, RBP, slot, pt.size);
-                    a.a64_vector_mem(true, fp_idx, nq);
+                    a.a64_simd_mem(true, fp_idx, nq, pt.size);
                     fp_idx += nq;
                 } else {
                     fp_idx = 8;
-                    caller_stk_off = (caller_stk_off + 15) & ~15;
+                    if (pt.size==16*nq) caller_stk_off = (caller_stk_off + 15) & ~15;
                     a.lea(R10, RBP, caller_stk_off, pt.size);
-                    a.a64_vector_mem(false, 16, nq);
+                    a.a64_simd_mem(false, 16, nq, pt.size);
                     a.lea(R10, RBP, slot, pt.size);
-                    a.a64_vector_mem(true, 16, nq);
-                    caller_stk_off += pt.size;
+                    a.a64_simd_mem(true, 16, nq, pt.size);
+                    caller_stk_off += (pt.size+7)&~7u;
                 }
             } else if ((env->compile_flags & CF_AARCH64) && a64_indirect_struct(*env, pt)) {
                 if (gp_idx < gp_limit) a.mov_rr64(R10, GP_REGS[gp_idx++]);

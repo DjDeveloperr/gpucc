@@ -12282,6 +12282,27 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     C.cached_undef = bool(vfs.undef_severity);
 }
 
+// The GNU dialect ignores trigraphs. Scan the original bytes of the
+// main file and entered includes, before comments and strings are lost.
+static __global__ void k_pp_trigraphs(GpuVfs vfs, const TuDesc* tus, unsigned count,
+                                      const unsigned* included, unsigned stride, unsigned* first) {
+    unsigned file=blockIdx.x;
+    bool active=false;
+    for (unsigned i=0; i<count && !active; ++i)
+        active=tus[i].vfs_file_id==file || (included[(size_t)i*stride+file/32] & (1u<<(file%32)));
+    if (!active) return;
+    auto entry=vfs.d_files[file];
+    const char* src=vfs.d_data+entry.data_off;
+    for (unsigned j=threadIdx.x; j+2<entry.data_len; j+=blockDim.x) {
+        if (src[j]!='?' || src[j+1]!='?') continue;
+        switch (src[j+2]) {
+        case '=': case '/': case 39: case '(': case ')': case '!': case '<': case '>': case '-':
+            atomicMin(first,file);
+            return;
+        }
+    }
+}
+
 // ============================================================
 // Main Entry Point: run_gpu_preprocessor
 // ============================================================
@@ -12404,7 +12425,7 @@ inline bool run_gpu_preprocessor(
     // Record only includes entered by the active preprocessor branches.
     // All translation units inherit the forced includes from Pass 0.
     uint32_t* included = nullptr;
-    if (dependencies) {
+    if (dependencies || vfs.trigraph_severity) {
         included = C.dep_fids.ensure<uint32_t>((size_t)num_tus * once_words);
         for (uint32_t i = 0; i < num_tus; ++i)
             CUDA_CHECK(cudaMemcpyAsync(included + (size_t)i * once_words, C.tmpl_fids.ptr,
@@ -12505,6 +12526,25 @@ inline bool run_gpu_preprocessor(
                                          code == -14 ? "include depth or count exceeded" : "preprocessor error";
                     fprintf(stderr, "gpucc: TU %u: %s (%d)\n", tu, reason, code);
                 }
+                if (tr) {
+                    if (d_p1_prof) cudaFree(d_p1_prof);
+                    cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
+                }
+                return false;
+            }
+        }
+    }
+    if (vfs.trigraph_severity && vfs.num_files) {
+        unsigned first;
+        CUDA_CHECK(cudaMemsetAsync(d_cnts+19,0xff,sizeof(first)));
+        k_pp_trigraphs<<<vfs.num_files,128>>>(vfs,d_tus,num_tus,included,once_words,d_cnts+19);
+        CUDA_CHECK(cudaMemcpy(&first,d_cnts+19,sizeof(first),cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemsetAsync(d_cnts+19,0,sizeof(first)));
+        if (first<vfs.num_files) {
+            bool error=vfs.trigraph_severity==2;
+            fprintf(stderr,"gpucc: AArch64: %s: trigraph ignored (file %u) [-W%strigraphs]\n",
+                    a64_severity(error,vfs.diagnostic_color),first,error ? "error=" : "");
+            if (error) {
                 if (tr) {
                     if (d_p1_prof) cudaFree(d_p1_prof);
                     cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);

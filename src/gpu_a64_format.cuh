@@ -81,7 +81,7 @@ __device__ __noinline__ bool a64_printf_matches(const TuEnv& env, const char* fm
 // A conservative lower bound for successful, non-positional narrow
 // formatting. Count the terminating byte and constant field widths.
 // Unknown conversions and dynamic precisions cannot prove overflow.
-__device__ __noinline__ uint64_t a64_min_format_size(const char* p) {
+__device__ __noinline__ uint64_t a64_min_format_size(const char* p, bool& pointer_format) {
     uint64_t bytes = 1;
     auto digit = [](char c) { return c>='0' && c<='9'; };
     while (*p) {
@@ -103,6 +103,12 @@ __device__ __noinline__ uint64_t a64_min_format_size(const char* p) {
         switch (*p++) {
         case 'c': bytes += width ? width : 1; break;
         case 's': bytes += width; break;
+        case 'p':
+            // A pointer needs at least a prefix and one digit. Suffixes
+            // such as %pK have a different meaning for Linux printk.
+            pointer_format=true;
+            bytes += width>3 ? width : 3;
+            break;
         case 'u': case 'd': case 'i': case 'o': case 'x': case 'X':
             bytes += width || precision ? width : 1;
             break;

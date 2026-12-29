@@ -8,6 +8,7 @@
 #include <atomic>
 #include <mutex>
 #include <fcntl.h>
+#include <fnmatch.h>
 #include <unistd.h>
 #include <signal.h>
 #include <sys/socket.h>
@@ -38,7 +39,14 @@ static std::string resolve_builtin_inc() {
     return "include";
 }
 
+struct WarningRule {
+    uint64_t bits;
+    std::string pattern;
+    bool emit;
+};
+
 struct CliOpts {
+    std::vector<WarningRule> warning_rules;
     std::vector<std::string> inputs;
     std::vector<std::string> link_inputs;
     std::vector<std::string> link_flags;
@@ -154,6 +162,61 @@ static std::string make_quote(const std::string& path) {
     return result;
 }
 
+// Linux context-analysis mappings use ordered source globs. Reject
+// unknown sections and directives instead of suppressing unrelated checks.
+static bool load_warning_rules(const std::string& name, std::vector<WarningRule>& rules) {
+    std::ifstream file(name);
+    if (!file) {
+        fprintf(stderr,"gpucc: cannot open warning suppression mappings '%s'\n",name.c_str());
+        return false;
+    }
+    uint64_t bits=0;
+    unsigned number=0;
+    std::string line;
+    while (std::getline(file,line)) {
+        ++number;
+        auto start=line.find_first_not_of(" \t\r");
+        if (start==std::string::npos || line[start]=='#') continue;
+        line=line.substr(start,line.find_last_not_of(" \t\r")-start+1);
+        if (line=="[thread-safety]") bits=AW_THREAD | AW_THREAD_POINTER | AW_THREAD_BETA;
+        else if (line=="[thread-safety-pointer]") bits=AW_THREAD_POINTER;
+        else if (line=="[thread-safety-beta]") bits=AW_THREAD_BETA;
+        else {
+            bool emit=has_suffix(line,"=emit");
+            if (emit) line.resize(line.size()-5);
+            if (!bits || line.rfind("src:",0)!=0 || line.size()<=4 ||
+                line.find_first_of("=\\[]?")!=std::string::npos) {
+                fprintf(stderr,"gpucc: unsupported warning suppression mapping at %s:%u\n",name.c_str(),number);
+                return false;
+            }
+            rules.push_back({bits,line.substr(4),emit});
+        }
+    }
+    if (file.bad()) {
+        fprintf(stderr,"gpucc: cannot read warning suppression mappings '%s'\n",name.c_str());
+        return false;
+    }
+    return true;
+}
+
+static std::vector<uint64_t> suppressed_warnings(const GpuVfs& vfs, const std::vector<WarningRule>& rules) {
+    if (rules.empty()) return {};
+    std::vector<VfsFileEntry> files(vfs.num_files);
+    std::string paths(vfs.paths_size,'\0');
+    CUDA_CHECK(cudaMemcpy(files.data(),vfs.d_files,files.size()*sizeof(VfsFileEntry),cudaMemcpyDeviceToHost));
+    CUDA_CHECK(cudaMemcpy(paths.data(),vfs.d_paths,paths.size(),cudaMemcpyDeviceToHost));
+    std::vector<uint64_t> result(files.size());
+    for (unsigned i=0; i<files.size(); ++i) {
+        std::string path=paths.substr(files[i].path_off,files[i].path_len);
+        for (const auto& rule : rules) {
+            if (fnmatch(rule.pattern.c_str(),path.c_str(),0)!=0) continue;
+            if (rule.emit) result[i]&=~rule.bits;
+            else result[i]|=rule.bits;
+        }
+    }
+    return result;
+}
+
 // GCC looks beside included headers for a compiled .gch file. gpucc
 // cannot consume a foreign PCH. Check only files the preprocessor entered.
 static bool check_a64_pch(const CliOpts& opt, const GpuVfs& vfs, const std::vector<uint32_t>& bits,
@@ -231,7 +294,7 @@ static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<
 // A positive option enables a warning without cancelling explicit
 // promotion. -Wno-error= only changes severity and never enables a check.
 struct WarningSelection {
-    unsigned enabled = 0, errors = 0;
+    uint64_t enabled = 0, errors = 0;
 };
 
 static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
@@ -241,7 +304,7 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
     bool demote = arg.rfind("-Wno-error=",0)==0;
     bool disable = !demote && arg.rfind("-Wno-",0)==0;
     std::string name = arg.substr(promote ? 8 : demote ? 11 : disable ? 5 : 2);
-    static constexpr struct { const char* name; unsigned bit; } checks[] = {
+    static constexpr struct { const char* name; uint64_t bit; } checks[] = {
         {"missing-prototypes", AW_PROTOTYPE}, {"missing-declarations", AW_DECLARATION},
         {"implicit-fallthrough", AW_FALLTHROUGH}, {"format", AW_FORMAT},
         {"format-security", AW_FORMAT_SECURITY}, {"missing-include-dirs", AW_INCLUDE_DIR},
@@ -262,9 +325,26 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
         {"type-limits", AW_LIMITS},
         {"tautological-constant-out-of-range-compare", AW_RANGE},
         {"shift-negative-value", AW_NEG_SHIFT},
+        {"enum-enum-conversion", AW_ENUM_BINARY},
+        {"enum-compare-conditional", AW_ENUM_TERNARY},
+        {"frame-address", AW_FRAME_ADDR},
+        {"address-of-packed-member", AW_PACKED_ADDR},
+        {"default-const-init-unsafe", AW_CONST_INIT},
+        {"gnu", AW_GNU},
+        {"format-truncation-non-kprintf", AW_PTR_TRUNC},
+        {"format-overflow-non-kprintf", AW_PTR_OVER},
+        {"missing-format-attribute", AW_FMT_ATTR},
+        {"unused-const-variable", AW_UNUSED_CONST},
+        {"microsoft-anon-tag", AW_MS_ANON},
+        {"unaligned-access", AW_UNALIGNED},
+        {"trigraphs", AW_TRIGRAPHS},
+        {"psabi", AW_PSABI},
+        {"thread-safety", AW_THREAD},
+        {"thread-safety-pointer", AW_THREAD_POINTER},
+        {"thread-safety-beta", AW_THREAD_BETA},
         {"unterminated-string-initialization", AW_UNTERM}
     };
-    unsigned bit=0;
+    uint64_t bit=0;
     for (const auto& check : checks)
         if (name==check.name) bit=check.bit;
     if (name.rfind("frame-larger-than=",0)==0 && !demote && !disable) {
@@ -282,21 +362,27 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
     } else if (name=="frame-larger-than" && (disable || demote)) bit=AW_FRAME;
     // Explicit checks outrank subgroups, which outrank broad groups.
     // Keep severity separate so a demotion never enables a check.
-    constexpr unsigned unused = AW_UNUSED_FUNCTION | AW_UNUSED_VARIABLE | AW_UNUSED_SET;
+    constexpr uint64_t unused = AW_UNUSED_FUNCTION | AW_UNUSED_VARIABLE | AW_UNUSED_SET | AW_UNUSED_CONST;
     WarningSelection blocked{};
-    if (name=="all" || name=="extra" || name=="unused") {
+    if (name=="all" || name=="extra" || name=="unused" || bit==AW_TRUNCATION || bit==AW_OVERFLOW ||
+        bit==AW_ENUM_CONVERSION) {
         blocked = named;
-        if (name=="unused") {
-            bit = unused;
+        if (name!="all" && name!="extra") {
+            if (name=="unused") bit = unused;
+            else if (bit==AW_TRUNCATION) bit |= AW_PTR_TRUNC;
+            else if (bit==AW_OVERFLOW) bit |= AW_PTR_OVER;
+            else bit |= AW_ENUM_BINARY | AW_ENUM_TERNARY;
             if (!demote) subgroup.enabled |= bit;
             if (promote || demote || disable) subgroup.errors |= bit;
         } else {
             blocked.enabled |= subgroup.enabled;
             blocked.errors |= subgroup.errors;
             bit = name=="all" ? unused | AW_INDENT | AW_FORMAT | AW_POINTER_SIGN | AW_UNKNOWN_PRAGMA |
-                                AW_TRUNCATION | AW_OVERFLOW | AW_NONNULL | AW_MAYBE_UNINIT
+                                AW_TRUNCATION | AW_OVERFLOW | AW_PTR_TRUNC | AW_PTR_OVER |
+                                AW_NONNULL | AW_MAYBE_UNINIT | AW_FRAME_ADDR
                               : AW_SIGN_COMPARE | AW_MISSING_FIELDS | AW_UNUSED_PARAM |
-                                AW_ENUM_CONVERSION | AW_CAST_FUNCTION | AW_FALLTHROUGH | AW_OVERRIDE |
+                                AW_ENUM_CONVERSION | AW_ENUM_BINARY | AW_ENUM_TERNARY |
+                                AW_CAST_FUNCTION | AW_FALLTHROUGH | AW_OVERRIDE |
                                 AW_LIMITS | AW_NEG_SHIFT;
         }
     } else {
@@ -431,6 +517,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.warnings.color = isatty(STDERR_FILENO) && getenv("TERM") && strcmp(getenv("TERM"),"dumb");
         else if (a=="-fdiagnostics-show-inlining-chain" || a=="-fno-diagnostics-show-inlining-chain")
             opt.warnings.show_inlining = a=="-fdiagnostics-show-inlining-chain";
+        else if (a.rfind("--warning-suppression-mappings=",0)==0) {
+            if (!load_warning_rules(a.substr(a.find('=')+1),opt.warning_rules)) return false;
+        }
         else if (parse_a64_warning(a,opt.warnings,named_warnings,warning_subgroups)) {}
         else if (a.rfind("-Wframe-larger-than",0)==0) unsupported_arm = a;
         else if (a == "-Wno-error") {
@@ -1337,6 +1426,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         vfs.diagnostic_color = opt.warnings.color;
         vfs.undef_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNDEF)
             ? ((opt.warnings.errors & AW_UNDEF) ? 2 : 1) : 0;
+        vfs.trigraph_severity = vfs.strict_pp && (opt.warnings.enabled & AW_TRIGRAPHS)
+            ? ((opt.warnings.errors & AW_TRIGRAPHS) ? 2 : 1) : 0;
         vfs.pragma_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNKNOWN_PRAGMA)
             ? ((opt.warnings.errors & AW_UNKNOWN_PRAGMA) ? 2 : 1) : 0;
         bool check_pch = vfs.strict_pp && (opt.warnings.enabled & AW_INVALID_PCH);
@@ -1392,7 +1483,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
-                                                            (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id, layout, opt.warnings); break;
+                                                            (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id, layout, opt.warnings,
+                                                            suppressed_warnings(vfs,opt.warning_rules)); break;
         }
         auto tw_s3 = std::chrono::high_resolution_clock::now();
 

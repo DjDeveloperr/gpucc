@@ -424,6 +424,7 @@ struct GpuVfs {
     bool           strict_pp;
     bool           error_date_time;
     bool           diagnostic_color;
+    uint8_t        trigraph_severity;
     uint8_t        pragma_severity;
     uint8_t        undef_severity; // 0 disabled, 1 warning, 2 error
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
@@ -512,7 +513,7 @@ struct A64FrameInfo {
 
 // Diagnostics with independent warning and error severity. Keep these
 // separate from target flags, including the encoded stack guard offset.
-enum A64Warning : uint32_t {
+enum A64Warning : uint64_t {
     AW_PROTOTYPE = 1u << 0,
     AW_DECLARATION = 1u << 1,
     AW_FALLTHROUGH = 1u << 2,
@@ -545,10 +546,28 @@ enum A64Warning : uint32_t {
     AW_RANGE = 1u << 29,
     AW_NEG_SHIFT = 1u << 30,
     AW_UNTERM = 1u << 31,
+    AW_ENUM_BINARY = 1ull << 32,
+    AW_ENUM_TERNARY = 1ull << 33,
+    AW_FRAME_ADDR = 1ull << 34,
+    AW_PACKED_ADDR = 1ull << 35,
+    AW_CONST_INIT = 1ull << 36,
+    AW_GNU = 1ull << 37,
+    AW_PTR_TRUNC = 1ull << 38,
+    AW_PTR_OVER = 1ull << 39,
+    AW_FMT_ATTR = 1ull << 40,
+    AW_UNUSED_CONST = 1ull << 41,
+    AW_MS_ANON = 1ull << 42,
+    AW_UNALIGNED = 1ull << 43,
+    AW_TRIGRAPHS = 1ull << 44,
+    AW_PSABI = 1ull << 45,
+    AW_THREAD = 1ull << 46,
+    AW_THREAD_POINTER = 1ull << 47,
+    AW_THREAD_BETA = 1ull << 48,
 };
 
 struct A64Warnings {
-    uint32_t enabled, errors, frame_limit;
+    uint64_t enabled, errors;
+    uint32_t frame_limit;
     bool color, show_inlining;
 };
 
@@ -579,9 +598,11 @@ struct FuncJob {
     int32_t  error_code;
     uint32_t func_flags;    // bit 0: static inline candidate for dead-function elimination
     A64FrameInfo frame;
-    uint32_t warnings, frame_bytes;
+    uint64_t warnings;
+    uint32_t frame_bytes;
     A64InlineTrace inline_trace;
     uint32_t debug_file, debug_line;
+    uint32_t jump_head;    // first lowered static-key site
     uint32_t bug_head;     // first lowered arm64 BUG site, one-based byte offset
 };
 

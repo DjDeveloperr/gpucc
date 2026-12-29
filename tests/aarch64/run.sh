@@ -15,7 +15,7 @@ qemu-aarch64-static "$tmp/link"
 for code in 'long double f(int x, ...) { __builtin_va_list ap; __builtin_va_start(ap, x); return __builtin_va_arg(ap, long double); }' \
             '__asm__("nop");' \
             'void f(void) { __asm__ volatile("invalid_insn"); }' \
-            'struct S { float i; }; int f(struct S s) { return s.i; }' \
+            'union S { float i; }; int f(union S s) { return s.i; }' \
             'long double f(long double d) { return d; }'; do
     echo "$code" > "$tmp/bad.c"
     if "${target[@]}" -c "$tmp/bad.c" -o "$tmp/bad.o" 2>"$tmp/err"; then

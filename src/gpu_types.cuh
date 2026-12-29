@@ -79,7 +79,7 @@ struct FieldRec {
     uint8_t  bit_offset;     // bit offset within storage unit (0..63)
     uint8_t  bit_width;      // 0 = normal field, >0 = bitfield width in bits
     uint8_t  is_anon;
-    uint8_t  pad;
+    uint8_t  pad; // packed request (1) before layout, zero-width separator (2) after
     uint32_t count_field; // one-based index in env.fields for counted_by
 };
 
@@ -507,12 +507,42 @@ __device__ inline unsigned a64_vector_count(const TuEnv& env, const TypeRec& t) 
     return a.array_len;
 }
 
+// AAPCS64 passes homogeneous FP aggregates in consecutive SIMD
+// registers, even when the aggregate is larger than sixteen bytes.
+// Require contiguous, equal-width scalar members or arrays. A zero-width
+// bit-field affects layout but contributes no element to the aggregate.
+__device__ inline unsigned a64_simd_count(const TuEnv& env, const TypeRec& t,
+                                          bool* separator = nullptr) {
+    if (!(env.compile_flags & CF_AARCH64) || t.kind!=TY_STRUCT || !t.is_complete ||
+        !t.size || t.members_start>=env.max_fields || t.members_count>env.max_fields-t.members_start)
+        return 0;
+    if (unsigned vectors=a64_vector_count(env,t)) return vectors;
+    unsigned count=0, width=0;
+    for (unsigned i=0; i<t.members_count; ++i) {
+        const FieldRec& f=env.fields[t.members_start+i];
+        if (f.pad==2) {
+            if (separator) *separator=true;
+            continue;
+        }
+        const TypeRec& field=env.types[f.type_id];
+        bool array=field.kind==TY_ARRAY;
+        const TypeRec& elem=array ? env.types[field.base] : field;
+        if ((elem.kind!=TY_F32 && elem.kind!=TY_F64) || (width && elem.size!=width) ||
+            f.offset!=count*elem.size) return 0;
+        unsigned n=array ? field.array_len : 1;
+        if (!n || n>4-count) return 0;
+        count+=n;
+        width=elem.size;
+    }
+    return t.size==count*width && t.align==width ? count : 0;
+}
+
 // For small integer composites AAPCS64 assigns one or two consecutive
-// general registers. Keep rejecting FP classes and over-aligned parameters.
+// general registers. Keep rejecting unclassified FP aggregates.
 __device__ inline bool a64_abi_type(const TuEnv& env, uint32_t tid) {
     const TypeRec& t = env.types[tid];
     if (!ty_is_agg(t)) return t.kind != TY_F80 && t.size <= 8;
-    if (a64_vector_count(env,t)) return !(env.compile_flags & CF_NO_SSE);
+    if (a64_simd_count(env,t)) return !(env.compile_flags & CF_NO_SSE);
     if (t.size > 16) return a64_indirect_struct(env,t);
     if (t.kind == TY_I128 || t.kind == TY_U128 || !t.size || t.align > 8) return false;
     SysvClass c = classify_sysv_agg(env, tid);

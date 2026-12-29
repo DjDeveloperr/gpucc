@@ -399,6 +399,13 @@ struct A64Emitter {
                  (k==IR_NEG64 || k==IR_NEG32 ? 0x4b0003e0 : 0x2a2003e0) | d<<16 | d);
             break;
         case IR_SETCC: emit(0x1a9f07e0 | (cond(x)^1)<<12 | s); break;
+        case IR_A64_JUMP_LABEL: {
+            if (!o.aux || o.imm>=fm.ir_len) { error=-104; break; }
+            int delta=code ? int(offsets[o.imm])-int(pos) : 0;
+            if (delta<-(1<<25) || delta>=(1<<25)) { error=-104; break; }
+            emit(x ? 0x14000000u | (delta & 0x3ffffffu) : 0xd503201fu);
+            break;
+        }
         case IR_JMP: case IR_JCC: {
             if (o.imm>=fm.ir_len) { error=-104; break; }
             int delta = code ? int(offsets[o.imm])-int(pos) : 0;
@@ -480,6 +487,104 @@ struct A64Emitter {
 };
 
 #include "gpu_a64_leaf.cuh"
+#include "gpu_a64_locks.cuh"
+
+// Per-TU checks also cover inputs without any function definitions.
+// Keep the first TU for each diagnostic independent of block scheduling.
+static __global__ void k_a64_decl_warnings(const TuEnv* envs, const TuDesc* tus,
+                                          TokenStreamSoA ts, unsigned* first) {
+    const TuDesc& td=tus[blockIdx.x];
+    const TuEnv& env=envs[blockIdx.x];
+    unsigned end=td.tok_start+td.tok_count;
+    uint64_t enabled=env.warnings.enabled;
+    if (enabled & AW_UNUSED_CONST) {
+        for (unsigned i=threadIdx.x; i<env.num_syms && i<env.max_syms; i+=blockDim.x) {
+            const SymRec& s=env.syms[i];
+            if (s.kind!=SYM_VAR || s.linkage!=LINK_STATIC || !s.is_defined || !s.read_only ||
+                s.retain_object || s.is_alias || s.is_referenced || (s.name_off & 0xc0000000u)) continue;
+            // Count even uses folded away during code generation.
+            bool used=false;
+            for (unsigned j=td.tok_start; j<end; ++j) {
+                if (ts.d_kind[j]==TK_IDENT && ts.d_val[j]==s.name_hash && ts.d_off[j]!=s.name_off) {
+                    used=true;
+                    break;
+                }
+            }
+            if (!used) { atomicMin(first,blockIdx.x); break; }
+        }
+    }
+    if (enabled & AW_MS_ANON) {
+        // Distinguish a tagged member declaration from a forward
+        // declaration in a function body or at file scope.
+        for (unsigned i=td.tok_start+threadIdx.x; i+1<end; i+=blockDim.x) {
+            if (ts.d_kind[i]!=TK_STRUCT && ts.d_kind[i]!=TK_UNION) continue;
+            unsigned open=i+1;
+            if (ts.d_kind[open]==TK_IDENT) ++open;
+            if (open>=end || ts.d_kind[open]!=TK_LBRACE) continue;
+            unsigned close=ts.d_match[open];
+            if (close>=end) continue;
+            for (unsigned j=open+1; j+2<close; ++j) {
+                unsigned k=ts.d_kind[j];
+                if (k==TK_LBRACE || k==TK_LPAREN || k==TK_LBRACK) {
+                    unsigned next=ts.d_match[j];
+                    if (next<=j || next>=close) break;
+                    j=next;
+                } else if ((k==TK_STRUCT || k==TK_UNION) &&
+                           (j==open+1 || ts.d_kind[j-1]==TK_SEMI) &&
+                           ts.d_kind[j+1]==TK_IDENT && ts.d_kind[j+2]==TK_SEMI) {
+                    atomicMin(first+1,blockIdx.x);
+                    break;
+                }
+            }
+        }
+    }
+    if (enabled & AW_UNALIGNED) {
+        for (unsigned i=threadIdx.x; i<env.num_types && i<env.max_types; i+=blockDim.x) {
+            const TypeRec& t=env.types[i];
+            if (t.kind!=TY_STRUCT || !t.is_complete || t.members_start>=env.max_fields ||
+                t.members_count>env.max_fields-t.members_start) continue;
+            for (unsigned j=0; j<t.members_count; ++j) {
+                const FieldRec& f=env.fields[t.members_start+j];
+                if (f.type_id>=env.max_types) continue;
+                const TypeRec& item=env.types[f.type_id];
+                if ((item.kind==TY_STRUCT || item.kind==TY_UNION) && item.align && f.offset%item.align) {
+                    atomicMin(first+2,blockIdx.x);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static __device__ __noinline__ bool a64_missing_format(const TuEnv& env, const TypeRec& ft,
+                                                       const FuncJob& job, TokenStreamSoA ts,
+                                                       unsigned start) {
+    if (!ft.is_variadic || !ft.members_count) return false;
+    const FuncParamRec& param=env.params[ft.members_start+ft.members_count-1];
+    const TypeRec& type=env.types[param.type_id];
+    if (!param.name_len || type.kind!=TY_PTR || env.types[type.base].size!=1) return false;
+    for (unsigned j=job.body_start; j>start; ) {
+        --j;
+        if (ts.d_kind[j]==TK_SEMI || ts.d_kind[j]==TK_RBRACE) break;
+        if (ts.d_kind[j]==TK_IDENT && (ts.d_val[j]==decl_fnv1a_cstr("format") ||
+            ts.d_val[j]==decl_fnv1a_cstr("__format__")) && ts.d_kind[j+1]==TK_LPAREN) return false;
+    }
+    for (unsigned j=job.body_start+1; j+3<job.body_end; ++j) {
+        if (ts.d_kind[j]!=TK_IDENT || ts.d_kind[j+1]!=TK_LPAREN) continue;
+        uint64_t fn=ts.d_val[j];
+        int index=fn==decl_fnv1a_cstr("vprintf") ? 0 : fn==decl_fnv1a_cstr("vsnprintf") ? 2 :
+                  fn==decl_fnv1a_cstr("vsprintf") || fn==decl_fnv1a_cstr("vfprintf") ? 1 : -1;
+        if (index<0) continue;
+        unsigned at=j+2;
+        while (index && at+1<job.body_end && ts.d_kind[at+1]==TK_COMMA) {
+            at+=2;
+            --index;
+        }
+        if (!index && at+1<job.body_end && ts.d_kind[at]==TK_IDENT &&
+            ts.d_val[at]==param.name_hash && ts.d_kind[at+1]==TK_COMMA) return true;
+    }
+    return false;
+}
 
 // Check the first file-scope declaration, including unused declarations.
 // Its source offset survives a subsequent upgrade to a definition.
@@ -822,7 +927,7 @@ static __device__ __noinline__ bool a64_falls_through(const IrOp* ops, unsigned 
         const auto& op=ops[i];
         if (op.op==IR_A64_FALLTHROUGH) return true;
         if (op.op==IR_UD2 || op.op==IR_RET) continue;
-        if (op.op==IR_JMP || op.op==IR_JCC) visit(op.imm);
+        if (op.op==IR_JMP || op.op==IR_JCC || op.op==IR_A64_JUMP_LABEL) visit(op.imm);
         if (op.op!=IR_JMP) visit(i+1);
     }
     return false;
@@ -879,7 +984,7 @@ static __global__ void k_arch_d_lower_a64(
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j>=count) return;
     FuncJob& job = jobs[j];
-    job.code_len = job.reloc_count = job.bug_head = 0;
+    job.code_len = job.reloc_count = job.bug_head = job.jump_head = 0;
     const TuEnv& env = envs[job.tu_id];
     if (job.func_flags & (16u|64u)) {
         job.warnings=0;
@@ -891,7 +996,8 @@ static __global__ void k_arch_d_lower_a64(
         return;
     }
     const uint8_t* kinds = ts.d_kind;
-    if (env.compile_flags & CF_A64_DWARF4) {
+    uint64_t lock_warnings=env.warnings.enabled & (AW_THREAD | AW_THREAD_POINTER | AW_THREAD_BETA);
+    if ((env.compile_flags & CF_A64_DWARF4) || lock_warnings) {
         job.debug_file = tus[job.tu_id].vfs_file_id;
         job.debug_line = 1;
         // Resolve the opening brace against this wave's preprocessor map.
@@ -919,8 +1025,14 @@ static __global__ void k_arch_d_lower_a64(
     A64Emitter a{};
     a.error = job.error_code;
     if (!a64_abi_type(env, ft.base)) a.error=-101;
-    for (unsigned i=0; i<ft.members_count; ++i)
-        if (!a64_abi_type(env, env.params[ft.members_start+i].type_id)) a.error=-101;
+    for (unsigned i=0; i<ft.members_count; ++i) {
+        unsigned tid=env.params[ft.members_start+i].type_id;
+        if (!a64_abi_type(env,tid)) a.error=-101;
+        if (env.warnings.enabled & AW_PSABI) {
+            bool separator=false;
+            if (a64_simd_count(env,env.types[tid],&separator) && separator) job.warnings |= AW_PSABI;
+        }
+    }
     if (!fm.ir_len) a.error=-98;
     const SymRec& fn = env.syms[job.sym_id];
     if (fn.linkage==LINK_GLOBAL && !fn.prior_declaration &&
@@ -931,6 +1043,10 @@ static __global__ void k_arch_d_lower_a64(
             kinds[job.body_start-1]==TK_RPAREN && kinds[job.body_start-2]==TK_LPAREN &&
             kinds[job.body_start-3]==TK_IDENT && ts.d_val[job.body_start-3]==fn.name_hash)
             job.warnings |= AW_OLD_STYLE;
+        if (lock_warnings) job.warnings |= lock_warnings & a64_locks::check(env,ts,tus[job.tu_id],job);
+        if ((env.warnings.enabled & AW_FMT_ATTR) &&
+            a64_missing_format(env,ft,job,ts,tus[job.tu_id].tok_start))
+            job.warnings |= AW_FMT_ATTR;
         if ((env.warnings.enabled & AW_INDENT) && a64_misleading_indent(ts,job.body_start+1,job.body_end))
             job.warnings |= AW_INDENT;
     }
@@ -1000,9 +1116,19 @@ static __global__ void k_arch_d_lower_a64(
                 a.unwind = &job.frame;
             }
             uint32_t* next_site = &job.bug_head;
+            uint32_t* next_jump = &job.jump_head;
             if (sibling) tail.emit(a);
             else if (simple) leaf.emit(a);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
+                if (ops[i].op==IR_A64_JUMP_LABEL) {
+                    A64JumpSite& site=a64_jump_site(env,ops[i].aux);
+                    if (site.pc!=UINT32_MAX || site.key>=env.num_syms) { a.error=-102; break; }
+                    site.pc=4*a.pos;
+                    site.target=4*off[ops[i].imm];
+                    *next_jump=ops[i].aux;
+                    next_jump=&site.next;
+                    atomicOr((uint32_t*)&env.syms[site.key].is_referenced,4u);
+                }
                 if (ops[i].op == IR_A64_SYSTEM && ops[i].aux) {
                     *next_site = ops[i].aux;
                     A64BugSite& site = a64_bug_site(env, ops[i].aux);

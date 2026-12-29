@@ -3,6 +3,7 @@
 #include "gpu_x86_enc.cuh"
 #include "gpu_types.cuh"
 #include "gpu_a64_bug.cuh"
+#include "gpu_a64_jump.cuh"
 
 // ============================================================
 // Parallel GPU ELF64 Relocatable Object (.o) Builder
@@ -279,6 +280,7 @@ struct A64Sections {
     uint8_t* out;
     char* strings;
     Elf64_Shdr_Dev* headers;
+    unsigned jump_rela = 0, jump_count = 0;
 
     __device__ uint32_t name(const char* s) {
         unsigned off = names;
@@ -288,6 +290,38 @@ struct A64Sections {
         } while (*s++);
         return off;
     }
+    // Each writable static key record contains two PREL32 offsets and
+    // one PREL64 key. The latter carries the branch bit in its addend.
+    __device__ void jump_table(const TuEnv& env, const TuDesc& td, const FuncJob* jobs, unsigned symtab) {
+        for (unsigned i=0; i<td.func_count; ++i)
+            for (unsigned id=jobs[td.func_start+i].jump_head; id; id=a64_jump_site(env,id).next)
+                ++jump_count;
+        if (!jump_count) return;
+        unsigned table=name("__jump_table"), rela=name(".rela__jump_table");
+        pos=(pos+7u)&~7u;
+        jump_rela=pos+16*jump_count;
+        if (out) {
+            headers[count]={table,1,3,0,pos,16u*jump_count,0,0,8,0};
+            headers[count+1]={rela,4,0x40,0,jump_rela,72u*jump_count,symtab,count,8,24};
+            auto dst=(Elf64_Rela_Dev*)(out+jump_rela);
+            unsigned j=0;
+            for (unsigned i=0; i<td.func_count; ++i) {
+                const FuncJob& job=jobs[td.func_start+i];
+                for (unsigned id=job.jump_head; id; id=a64_jump_site(env,id).next) {
+                    const A64JumpSite& site=a64_jump_site(env,id);
+                    uint64_t sec=env.syms[job.sym_id].section;
+                    elf_write_rela_64(dst,3*j,16*j,(sec<<32)|261,job.text_sec_off+site.pc);
+                    elf_write_rela_64(dst,3*j+1,16*j+4,(sec<<32)|261,job.text_sec_off+site.target);
+                    // TU symbol ID is translated once the parallel map is ready.
+                    elf_write_rela_64(dst,3*j+2,16*j+8,((uint64_t)site.key<<32)|260,site.addend);
+                    ++j;
+                }
+            }
+        }
+        count+=2;
+        pos=jump_rela+72*jump_count;
+    }
+
     // Use section symbols for both signed, self-relative pointers.
     // A BUG record contains two 32-bit displacements, line and flags.
     __device__ void bug_table(const TuEnv& env, const TuDesc& td, const FuncJob* jobs, unsigned symtab) {
@@ -428,7 +462,10 @@ struct A64Sections {
             ++count;
             pos += 36;
         }
-        if (env.asm_text_used) bug_table(env,td,jobs,symtab);
+        if (env.asm_text_used) {
+            bug_table(env,td,jobs,symtab);
+            jump_table(env,td,jobs,symtab);
+        }
         if (env.compile_flags & CF_A64_UNWIND) unwind(env,td,jobs,symtab);
         if (!(env.compile_flags & CF_A64_PATCH_4_2)) return;
         for (unsigned sec=1; sec<5+nc; ++sec) {
@@ -900,6 +937,7 @@ static __global__ void k_elf_emit_tus(
     __shared__ uint32_t s_crela_shname[MAX_CUSTOM_SECS_TU];
     __shared__ uint32_t s_crpos[MAX_CUSTOM_SECS_TU];
     __shared__ uint32_t s_symtab_off, s_strtab_off;
+    __shared__ uint32_t s_jump_rela, s_jump_count;
     __shared__ uint32_t s_relat_off, s_relad_off, s_shstr_off, s_shdr_off;
     // Scratch for rare custom data reloc chunks
     __shared__ uint16_t  s_dr_cidx[256];
@@ -1004,9 +1042,12 @@ static __global__ void k_elf_emit_tus(
 
         // Emit Section Headers
         Elf64_Shdr_Dev* sh = (Elf64_Shdr_Dev*)(out + s_shdr_off);
+        s_jump_count=0;
         if (add_extra) {
             A64Sections writer{extra_start,base_names,11u+nc+n_crelas,out,(char*)out+s_shstr_off,sh};
             writer.add(env,td,d_jobs,nc,sec_symtab,debug);
+            s_jump_rela=writer.jump_rela;
+            s_jump_count=writer.jump_count;
         }
         sh[1] = {1,  1, 6, 0, s_text_off, text_sz, 0, 0, function_alignment(env.compile_flags), 0};
         sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
@@ -1141,6 +1182,14 @@ static __global__ void k_elf_emit_tus(
         str_cur += str_tot;
     }
     __syncthreads();
+
+    for (unsigned j=tid; j<s_jump_count; j+=blockDim.x) {
+        auto& key=((Elf64_Rela_Dev*)(out+s_jump_rela))[3*j+2];
+        unsigned id=key.r_info>>32;
+        unsigned sym=id<min(env.num_syms,max_syms_per_tu) ? sym_map[id] : 0;
+        if (!sym && failed) atomicMin(failed,tu);
+        key.r_info=((uint64_t)sym<<32)|260;
+    }
 
     // 3. Emit custom-exec functions (or ALL functions when emit_text_inline == 1 for Arch A/B!)
     if (eo.has_cust_exec || emit_text_inline) {

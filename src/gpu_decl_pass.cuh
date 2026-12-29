@@ -2302,7 +2302,8 @@ __device__ inline bool layout_struct_fields_dev(
         const TypeRec& ft = env.types[f.type_id];
         uint32_t field_align_ov = f.offset;
         bool field_packed = packed || ((f.pad & 1) != 0);
-        f.pad = 0;
+        // Retain the zero-width separator after its layout is resolved.
+        f.pad = f.bit_width==255 ? 2 : 0;
         uint32_t fal = field_packed ? 1 : (ft.align ? ft.align : 1);
         if (field_align_ov > fal) fal = field_align_ov;
         if (pack_align > 0 && fal > pack_align) fal = pack_align;
@@ -4461,6 +4462,12 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                         continue;
                     }
                     cur.match(TK_ASSIGN);
+                }
+                // Unnamed bit-fields do not consume positional initializers.
+                while (fidx < t.members_count) {
+                    const FieldRec& field = env.fields[t.members_start + fidx];
+                    if (field.pad != 2 && (!field.bit_width || field.name_len)) break;
+                    ++fidx;
                 }
                 if (fidx < t.members_count) {
                     const FieldRec& f = env.fields[t.members_start + fidx];

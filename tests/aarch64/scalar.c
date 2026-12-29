@@ -72,3 +72,19 @@ int cast_operand(unsigned int value) {
     if (__builtin_constant_p((unsigned long)(value) != 0)) unexpected_type();
     return value < limit ? value : limit;
 }
+
+#define NONNEG(x) (__builtin_constant_p((long long)(x) >= 0) && ((long long)(x) >= 0))
+#define MASK(x) (((typeof(x))(-1) < (typeof(x))1) ? (2 + NONNEG(x)) : (1 + 2*(sizeof(x)<4)))
+int checked_signed(int value) {
+    __auto_type a = (value);
+    __auto_type b = (1);
+    if (!(!(!(MASK(a) & MASK(b))))) unexpected_type();
+    if (!(MASK(b) & 1)) unexpected_type();
+    return a < b ? a : b;
+}
+int dynamic_sum(int enabled, int *calls) {
+    return 2 + (enabled && ++*calls);
+}
+
+void *caller_frame(void) { return __builtin_frame_address(1); }
+void *caller_return(void) { return __builtin_return_address(1); }

@@ -3,6 +3,13 @@
 #include <limits.h>
 typedef unsigned long U;
 extern int right_target;
+extern void *caller_frame(void), *caller_return(void);
+static __attribute__((noinline)) int frames(void) {
+    void *fp = __builtin_frame_address(0);
+    void *lr = __builtin_return_address(0);
+    return caller_frame() == fp && caller_return() == lr;
+}
+extern int checked_signed(int), dynamic_sum(int, int *);
 extern int cast_operand(unsigned int);
 extern unsigned long checked_min(unsigned long, unsigned long);
 extern U ten(U, U, U, U, U, U, U, U, U, U), caller(U), indirect(U (*)(U), U);
@@ -26,7 +33,12 @@ static U incr(U x) { return x + 1; }
     } while (0)
 int main(void) {
     CHECK(right_target == 17);
+    CHECK(frames());
     CHECK(checked_min(7, 5) == 5 && checked_min(2, 3) == 2);
+    CHECK(checked_signed(-7) == -7 && checked_signed(5) == 1);
+    int calls = 0;
+    CHECK(dynamic_sum(0, &calls) == 2 && calls == 0);
+    CHECK(dynamic_sum(1, &calls) == 3 && calls == 1);
     CHECK(cast_operand(2) == 2 && cast_operand(20) == 4);
     CHECK(ten(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 385);
     CHECK(caller(11) == 537);

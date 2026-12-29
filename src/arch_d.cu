@@ -4532,10 +4532,11 @@ __global__ void k_post_ir_scan(
         for (uint32_t k = lane; k < fm.ir_len; k += 32u) {
             const IrOp o = ops[k];
             if (o.op == IR_INLINE_ASM) my_asm = 1u;
-            if ((o.op == IR_A64_GUARD_SAVE && (o.aux & 0x80000000u)) ||
+            if (o.op == IR_A64_JUMP_LABEL || (o.op == IR_A64_GUARD_SAVE && (o.aux & 0x80000000u)) ||
                 o.op == IR_CALL_SYM || o.op == IR_A64_GUARD_CHECK || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
-                uint32_t tsid = (uint32_t)o.imm;
+                uint32_t tsid = o.op == IR_A64_JUMP_LABEL
+                    ? a64_jump_site(d_envs[can_tu],o.aux).key : (uint32_t)o.imm;
                 if (need_remap && tsid >= pch_ns) {
                     int32_t dsid = icf_remap_sym(d_envs[can_tu], env, d_src, tsid);
                     if (dsid < 0) continue;
@@ -5251,7 +5252,8 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint64_t compile_flags,
     const GpuPchContext* pch,
-    const int8_t* d_tu_pch_id, A64LayoutOptions layout, A64Warnings warnings)
+    const int8_t* d_tu_pch_id, A64LayoutOptions layout, A64Warnings warnings,
+    const std::vector<uint64_t>& suppressed)
 {
     ArchDPool& P = g_arch_d_pool;
     P.init_events();
@@ -6317,13 +6319,28 @@ void gpu_run_backend_arch_d(
                 if (!job.warnings) continue;
                 char name[96]="?";
                 get_name(job,name);
-                auto report = [&](unsigned bit,const char* option,const char* reason) {
+                auto report = [&](uint64_t bit,const char* option,const char* reason) {
                     if (!(job.warnings & bit)) return;
+                    if ((bit & (AW_THREAD | AW_THREAD_BETA | AW_THREAD_POINTER)) &&
+                        job.debug_file<suppressed.size() && (suppressed[job.debug_file] & bit)) return;
                     bool error = warnings.errors & bit;
                     fprintf(stderr,"gpucc: AArch64: %s: %s in %s (TU %u) [-W%s%s]\n",
                             a64_severity(error,warnings.color),reason,name,job.tu_id,error ? "error=" : "",option);
                     if (error) out.failed=true;
                 };
+                report(AW_THREAD,"thread-safety","inconsistent lock state or unprotected access");
+                report(AW_THREAD_POINTER,"thread-safety-pointer","pointer to guarded object escapes without its lock");
+                report(AW_THREAD_BETA,"thread-safety-beta","capability acquisition violates the declared lock order");
+                report(AW_PSABI,"psabi","passing an FP aggregate with a zero-width bit-field changed in GCC 12.1");
+                report(AW_ENUM_BINARY,"enum-enum-conversion","arithmetic between different enumeration types");
+                report(AW_ENUM_TERNARY,"enum-compare-conditional","conditional expression between different enumeration types");
+                report(AW_FRAME_ADDR,"frame-address","nonzero frame depth is unsafe");
+                report(AW_PACKED_ADDR,"address-of-packed-member","address of a packed member may be unaligned");
+                report(AW_CONST_INIT,"default-const-init-unsafe","const variable declared without an initializer");
+                report(AW_GNU,"gnu","GNU language extension");
+                report(AW_PTR_TRUNC,"format-truncation-non-kprintf","snprintf truncates a pointer format");
+                report(AW_PTR_OVER,"format-overflow-non-kprintf","sprintf overflows with a pointer format");
+                report(AW_FMT_ATTR,"missing-format-attribute","printf wrapper lacks a format attribute");
                 report(AW_PROTOTYPE,"missing-prototypes","no previous prototype");
                 report(AW_DECLARATION,"missing-declarations","no previous declaration");
                 report(AW_FALLTHROUGH,"implicit-fallthrough","implicit switch fallthrough");
@@ -6582,6 +6599,23 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D4: Parallel GPU ELF64 `.o` Construction
     // ========================================================
+    if (arm64 && (warnings.enabled & (AW_UNUSED_CONST | AW_MS_ANON | AW_UNALIGNED))) {
+        uint32_t first[3];
+        CUDA_CHECK(cudaMemsetAsync(d_bumps+40,0xff,sizeof(first)));
+        k_a64_decl_warnings<<<num_tus,128>>>(d_envs,d_tus,ts,d_bumps+40);
+        CUDA_CHECK(cudaMemcpy(first,d_bumps+40,sizeof(first),cudaMemcpyDeviceToHost));
+        auto report = [&](unsigned tu,uint64_t bit,const char* name,const char* reason) {
+            if (tu>=num_tus) return;
+            bool error=warnings.errors & bit;
+            fprintf(stderr,"gpucc: AArch64: %s: %s (TU %u) [-W%s%s]\n",
+                    a64_severity(error,warnings.color),reason,tu,error ? "error=" : "",name);
+            if (error) out.failed=true;
+        };
+        report(first[0],AW_UNUSED_CONST,"unused-const-variable","unused static const object");
+        report(first[1],AW_MS_ANON,"microsoft-anon-tag","anonymous member with a named tag is a Microsoft extension");
+        report(first[2],AW_UNALIGNED,"unaligned-access","packed field has insufficient alignment for a nested aggregate");
+        if (out.failed) return;
+    }
     if (arm64 && (compile_flags & (CF_ERR_STRICT_PROTO | CF_ERR_EMPTY_BODY |
                                     CF_ERR_IMPLICIT_INT | CF_ERR_IGNORED_QUAL))) {
         uint32_t bad[4];

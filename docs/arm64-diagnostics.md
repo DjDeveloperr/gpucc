@@ -8,7 +8,7 @@ blanket `-Werror` and unimplemented `-Werror=NAME` options.
 Group coverage follows the checks implemented in gpucc. It does not cover
 every warning issued by GCC or Clang.
 
-- `-Wunused` enables the unused function, variable and set-variable checks.
+- `-Wunused` enables unused function, variable, static constant and set-variable checks.
 - `-Wall` adds misleading indentation, printf format, pointer sign,
   unknown pragmas, format truncation and overflow, nonnull comparisons
   and possibly uninitialized locals to the unused checks.
@@ -27,6 +27,19 @@ The following options can also report warnings and continue compilation.
 
 | Option | Check |
 | --- | --- |
+| `-Wenum-enum-conversion` | Binary arithmetic between distinct enumeration types. |
+| `-Wenum-compare-conditional` | Conditional expressions with distinct enum alternatives. |
+| `-Wframe-address` | Nonzero constant frame and return address depths. |
+| `-Waddress-of-packed-member` | Address of a member with insufficient alignment. |
+| `-Wdefault-const-init-unsafe` | Selected uninitialized local const declarations. |
+| `-Wgnu` | GNU omitted middle operands and inferred `__auto_type` declarations. |
+| `-Wformat-truncation-non-kprintf`, `-Wformat-overflow-non-kprintf` | Size checks on literal snprintf and sprintf formats containing pointer conversions. |
+| `-Wmissing-format-attribute` | Simple variadic wrappers passing their format parameter to a known va_list function. |
+| `-Wunused-const-variable` | Unused file-scope static constants. |
+| `-Wmicrosoft-anon-tag` | Selected anonymous members declared with a named aggregate tag. |
+| `-Wunaligned-access` | Nested aggregate members with inadequate alignment. |
+| `-Wtrigraphs` | Ignored trigraph sequences in a GNU source file or entered header. The raw byte scan can also warn inside comments and inactive lines. |
+| `-Wpsabi` | Homogeneous floating-point struct parameters containing zero-width bit-fields. |
 | `-Wtype-limits` | Integer comparisons against immediate bounds that are constant due to the left operand's type. |
 | `-Wtautological-constant-out-of-range-compare` | A signed constant exceeds the left operand's range after value-preserving promotion. |
 | `-Wshift-negative-value` | A known negative signed integer is shifted left. |
@@ -77,6 +90,33 @@ The variable and parameter checks use a token scan through the end of
 the current block, limited to 2,048 tokens per declaration. They can miss
 shadowed names and compound assignments. They skip inlined bodies, and
 the local variable checks skip complex declarations and static objects.
+
+## Capability checks
+
+`-Wthread-safety` tracks up to eight held locks in straight-line code.
+It checks direct acquire, release, assert, require and exclude calls, access
+to guarded objects and declared lock order. `-Wthread-safety-pointer` checks
+selected escapes of addresses of guarded globals. `-Wthread-safety-beta`
+selects lock-order diagnostics separately. These checks cover simple
+trailing GNU attributes on file-scope declarations with a named global or
+first parameter as the capability. The scan skips annotated definitions
+and stops at branches and other expressions it cannot model. It does
+not resolve aliases, nested lock expressions or shadowed names reliably.
+
+`--warning-suppression-mappings=FILE` accepts sections named
+`[thread-safety]`, `[thread-safety-pointer]` and `[thread-safety-beta]`.
+The first section applies to all three checks. Rules match the source
+path of the function's opening brace. A later matching rule overrides
+an earlier one. For example, the following rules suppress header
+diagnostics except for one directory.
+
+```ini
+[thread-safety]
+src:*include/*
+src:*include/checked/*=emit
+```
+
+Run `tests/aarch64/locks.sh` to exercise the annotations and mappings.
 
 ## Diagnostic presentation
 
