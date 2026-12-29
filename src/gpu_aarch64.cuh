@@ -9,6 +9,7 @@ struct A64Emitter {
     uint32_t pos, nr;
     bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic;
     A64FrameInfo* unwind;
+    const TuEnv* env;
     __device__ void entry(uint64_t flags, bool nonleaf) {
         optimize = flags & CF_A64_OPT;
         tiny = flags & CF_A64_TINY;
@@ -395,6 +396,26 @@ struct A64Emitter {
             break;
         case IR_LEA: addr(d,s,v); if (d==15) sync_sp(); break;
         case IR_LEA_RIP_RELOC: case IR_MOV_SYM_32S: case IR_MOV_RIP_GOT: {
+            if (o.r2==REL_SYM && o.imm<env->num_syms && env->syms[o.imm].is_tls) {
+                if (tiny || o.aux) { error=-102; break; }
+                if (pic) {
+                    // The descriptor resolver returns a TP offset in x0.
+                    // Preserve both argument registers around the ABI sequence.
+                    emit(0xa9bf07e0); // stp x0,x1,[sp,#-16]!
+                    reloc(o,562); emit(0x90000000); // adrp x0,:tlsdesc:sym
+                    reloc(o,563); emit(0xf9400001); // ldr x1,[x0,:tlsdesc_lo12:sym]
+                    reloc(o,564); emit(0x91000000); // add x0,x0,:tlsdesc_lo12:sym
+                    reloc(o,569); emit(0xd63f0020); // .tlsdesccall sym / blr x1
+                    emit(0xaa0003e9); // mov x9,x0
+                    emit(0xa8c107e0); // ldp x0,x1,[sp],#16
+                } else {
+                    reloc(o,541); emit(0x90000009); // adrp x9,:gottprel:sym
+                    reloc(o,542); emit(0xf9400129); // ldr x9,[x9,:gottprel_lo12:sym]
+                }
+                emit(0xd53bd04c); // mrs x12,tpidr_el0
+                emit(0x8b090180 | d); // add xd,x12,x9
+                break;
+            }
             bool got = k==IR_MOV_RIP_GOT;
             if (tiny) {
                 reloc(o,got ? 309 : 274); // GOT_LD_PREL19 / ADR_PREL_LO21
@@ -837,6 +858,8 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     }
     for (unsigned id = 0; id < env.num_syms; ++id) {
         SymRec& symbol = env.syms[id];
+        if (symbol.is_tls && (symbol.is_alias || (symbol.is_defined &&
+            symbol.section!=SEC_DATA && symbol.section!=SEC_BSS))) { fail(); return; }
         if (!symbol.is_defined || symbol.is_alias || symbol.linkage == LINK_LOCAL) continue;
         bool code = symbol.kind == SYM_FUNC;
         bool bss = symbol.section == SEC_BSS;
@@ -848,7 +871,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             if (!(env.compile_flags & CF_FUNC_SECTIONS) || symbol.section != SEC_TEXT) continue;
         } else {
             if (symbol.kind != SYM_VAR || (!bss && symbol.section != SEC_DATA)) continue;
-            if (!split && !symbol.read_only) {
+            if (!split && !symbol.is_tls && !symbol.read_only) {
                 if (bss) keep_bss = true;
                 else keep_data = true;
                 continue;
@@ -891,7 +914,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             }
             // The fixed .rodata section is 16-byte aligned and has no
             // relocation table. Use custom sections for the other cases.
-            if (!split && !reloc && align <= 16) {
+            if (!split && !symbol.is_tls && !reloc && align <= 16) {
                 unsigned dest = (env.rodata_size + align - 1) & ~(align - 1);
                 if (dest > env.rodata_cap || size > env.rodata_cap-dest) { fail(); return; }
                 for (unsigned i=env.rodata_size; i<dest; ++i) env.rodata[i] = 0;
@@ -906,12 +929,14 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             writable_reloc = !symbol.read_only && local_relocs && reloc &&
                              (env.compile_flags & CF_A64_PIC);
         }
-        const char* prefix = code ? ".text." : relro && local_relocs ? ".data.rel.ro.local." :
+        const char* prefix = symbol.is_tls ?
+                             (bss ? (split ? ".tbss." : ".tbss") : (split ? ".tdata." : ".tdata")) :
+                             code ? ".text." : relro && local_relocs ? ".data.rel.ro.local." :
                              relro ? (split ? ".data.rel.ro." : ".data.rel.ro") :
                              writable_reloc ? ".data.rel.local." :
                              symbol.read_only ? ".rodata." : bss ? ".bss." : ".data.";
         unsigned n = dev_strlen(prefix);
-        unsigned len = relro && !split ? 0 : (symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len);
+        unsigned len = (relro || symbol.is_tls) && !split ? 0 : (symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len);
         const char* nm = tu_str_ptr(env,src,symbol.asm_name_len ? symbol.asm_name_off : symbol.name_off);
         unsigned off = tu_alloc_synth(env, n + len + 1);
         if (off == UINT32_MAX) { fail(); return; }
@@ -921,6 +946,11 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         dst[n+len] = 0;
         unsigned sec = tu_get_or_add_custom_sec(env,src,off|0x80000000u,n+len,code,symbol.read_only,bss,align);
         if (sec < SEC_FIRST_CUSTOM) { fail(); return; }
+        CustomSecRec& cs = env.custom_secs[sec-SEC_FIRST_CUSTOM];
+        if (symbol.is_tls) {
+            cs.is_tls = cs.is_write = 1;
+            cs.is_nobits = bss;
+        } else if (cs.is_tls) { fail(); return; }
         symbol.section = sec;
         if (code) continue;
         if (!bss) {
@@ -1158,6 +1188,7 @@ static __global__ void k_arch_d_lower_a64(
     const IrOp* ops = ir + fm.ir_off;
     uint32_t* off = positions + fm.ir_off;
     A64Emitter a{};
+    a.env = &env;
     a.error = job.error_code;
     if (!a64_abi_type(env, ft.base)) a.error=-101;
     for (unsigned i=0; i<ft.members_count; ++i) {
@@ -1236,8 +1267,12 @@ static __global__ void k_arch_d_lower_a64(
     if (job.warnings) atomicMin(bumps+41,j);
     bool nonleaf = false;
     if (!a.error && !sibling && !simple && (env.compile_flags & CF_A64_PAC_RET)) {
-        for (unsigned i=0; i<fm.ir_len; ++i)
-            if (ops[i].op == IR_CALL_SYM || ops[i].op == IR_CALL_R64 || ops[i].op == IR_A64_GUARD_CHECK) { nonleaf = true; break; }
+        for (unsigned i=0; i<fm.ir_len; ++i) {
+            const IrOp& op = ops[i];
+            if (op.op == IR_CALL_SYM || op.op == IR_CALL_R64 || op.op == IR_A64_GUARD_CHECK ||
+                ((env.compile_flags & CF_A64_PIC) && (op.op==IR_LEA_RIP_RELOC || op.op==IR_MOV_RIP_GOT) &&
+                 op.r2==REL_SYM && op.imm<env.num_syms && env.syms[op.imm].is_tls)) { nonleaf = true; break; }
+        }
     }
     a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
     if (sibling) tail.emit(a);
@@ -1261,6 +1296,7 @@ static __global__ void k_arch_d_lower_a64(
         if (bytes>code_cap || co>code_cap-bytes || nr>reloc_cap || ro>reloc_cap-nr) a.error=-99;
         else {
             a = {};
+            a.env = &env;
             a.code = (uint32_t*)(code+co);
             a.rel = relocs+ro;
             a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));

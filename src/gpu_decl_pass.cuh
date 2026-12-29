@@ -250,6 +250,7 @@ enum SpecFlags : uint16_t {
     SF_SEG_FS   = 1 << 11,
     SF_PTR_DECL = 1 << 12,
     SF_PTR_CONST = 1 << 13,
+    SF_THREAD = 1 << 14,
 };
 
 struct DeclAttrInfo {
@@ -414,6 +415,7 @@ __device__ inline void skip_gnu_attrs(
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION || k == TK_NORETURN || k == TK_THREAD) {
             if (k == TK_NORETURN && attr) attr->no_return = true;
+            if (k == TK_THREAD) flags |= SF_THREAD;
             cur.pos++;
             continue;
         }
@@ -3445,6 +3447,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
         switch (k) {
             case TK_EXTENSION: case TK_NORETURN: case TK_THREAD:
                 if (k == TK_NORETURN && attr) attr->no_return = true;
+                if (k == TK_THREAD) fl |= SF_THREAD;
                 pos++; continue;
             case TK_ATTRIBUTE: case TK_ALIGNAS: case TK_ASM:
                 cur.pos = pos;
@@ -5258,6 +5261,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     }
 
                     if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
+                    if (sid >= 0 && (dflags & SF_THREAD)) env.syms[sid].is_tls = 1;
                     if (sid >= 0 && (dflags & SF_USED)) env.syms[sid].used_object = 1;
                     if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
                     if (has_init && sid >= 0) {
@@ -7737,8 +7741,8 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     auto skip_benign_attrs = [&](uint32_t& pos) -> bool {
         while (pos < semi_p) {
             uint8_t ak = __ldg(kinds + pos);
-            if (ak == TK_NORETURN) return false;
-            if (ak == TK_EXTENSION || ak == TK_THREAD) { pos++; continue; }
+            if (ak == TK_NORETURN || ak == TK_THREAD) return false;
+            if (ak == TK_EXTENSION) { pos++; continue; }
             if (ak == TK_ATTRIBUTE) {
                 pos++;
                 if (pos >= semi_p || __ldg(kinds + pos) != TK_LPAREN) continue;
@@ -7770,7 +7774,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     uint32_t ctid = UINT32_MAX;
     while (p < semi_p) {
         uint8_t pk = __ldg(kinds + p);
-        if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_EXTENSION || pk == TK_THREAD) { p++; continue; }
+        if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT || pk == TK_EXTENSION) { p++; continue; }
         if (pk == TK_ATTRIBUTE) { if (!skip_benign_attrs(p)) return false; continue; }
         if (pk == TK_VOID) { hv = true; p++; continue; }
         if (pk == TK_BOOL) { hb = true; p++; continue; }
@@ -10658,6 +10662,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             }
 
                             if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
+                            if (sid >= 0 && (dflags & SF_THREAD)) env.syms[sid].is_tls = 1;
                             if (sid >= 0 && (dflags & SF_USED)) env.syms[sid].used_object = 1;
                             if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
                             if (has_init && sid >= 0) {

@@ -136,7 +136,7 @@ struct CustomSecRec {
     uint8_t  is_exec;    // SHF_ALLOC | SHF_EXECINSTR
     uint8_t  is_write;   // SHF_WRITE (0 => read-only SHF_ALLOC)
     uint8_t  is_nobits;  // SHT_NOBITS (.bss*)
-    uint8_t  pad;
+    uint8_t  is_tls;
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
     uint32_t reloc_cnt;  // computed in k_elf_layout_tus
@@ -173,6 +173,7 @@ struct SymRec {
     uint8_t  prior_declaration : 1; // function prototype seen before its definition
     uint8_t  explicit_align : 1; // suppress target-specific array overalignment
     uint8_t  compound_literal : 1;
+    uint8_t  is_tls : 1;
     uint8_t  used_object : 1; // explicit used attribute, independent of volatile
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
@@ -935,7 +936,7 @@ __device__ inline uint16_t tu_get_or_add_custom_sec(
     cs.is_exec   = is_exec ? 1 : 0;
     cs.is_write  = want_write ? 1 : 0;
     cs.is_nobits = force_nobits ? 1 : 0;
-    cs.pad       = 0;
+    cs.is_tls    = 0;
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;

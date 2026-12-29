@@ -7188,6 +7188,7 @@ struct FuncCompilerT {
         DeclAttrInfo base_attr{};
         LocalTypedefTable lt = get_ltabs();
         uint32_t base_tid = parse_type_specifiers(cur, *env, flags, align_ov, 0, &lt, &base_attr);
+        if ((env->compile_flags & CF_AARCH64) && (flags & SF_THREAD)) err_code=-102;
         if (cur.match(TK_SEMI)) return;
 
         while (cur.pos < cur.end && cur.kind() != TK_SEMI && cur.kind() != TK_EOF) {
