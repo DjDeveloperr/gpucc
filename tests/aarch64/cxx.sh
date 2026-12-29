@@ -236,6 +236,49 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/byval-check.c" "$tmp/byval.o" -o "$tmp/byval"
 timeout 15 qemu-aarch64-static "$tmp/byval"
 
+cat >"$tmp/list.cc" <<'SRC'
+extern "C" {
+    typedef __builtin_va_list Args;
+    typedef __builtin_va_list More;
+    typedef Args More;
+    typedef __builtin_va_list Args;
+    extern int extra;
+    int receiver(int, const char *, Args);
+    int dispatch(const char *, More);
+    extern __inline __attribute__ ((__gnu_inline__)) int
+    dispatch(const char *fmt, More args) {
+        return receiver(extra, fmt, args);
+    }
+    int entry(const char *fmt, Args args) {
+        return dispatch(fmt, args);
+    }
+}
+SRC
+cat >"$tmp/list-check.c" <<'SRC'
+#include <stdarg.h>
+extern int entry(const char *, va_list);
+int extra = 27;
+int receiver(int bias, const char *fmt, va_list args) {
+    int a = va_arg(args, int);
+    double b = va_arg(args, double);
+    return *fmt == 'k' ? bias + a + (int)b : -1;
+}
+static int start(const char *fmt, ...) {
+    va_list args;
+    va_start(args, fmt);
+    int result = entry(fmt, args);
+    va_end(args);
+    return result;
+}
+int main(void) { return start("key", 5, 10.) != 42; }
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/list.cc" -o "$tmp/list.o"
+aarch64-linux-gnu-nm -g "$tmp/list.o" >"$tmp/list.nm"
+grep -Eq ' U receiver$' "$tmp/list.nm"
+if grep -Eq ' (dispatch|_Z_gnu_inline_.*)$' "$tmp/list.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -O2 -static "$tmp/list-check.c" "$tmp/list.o" -o "$tmp/list"
+timeout 15 qemu-aarch64-static "$tmp/list"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64

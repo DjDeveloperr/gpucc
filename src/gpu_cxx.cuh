@@ -55,6 +55,7 @@ struct Symbol {
     Scalar first, trailing[2]; // types for direct record and overload calls
     bool records, prototype_only, variadic;
     uint32_t inline_callee[2]; // body call token, indexed by pointee const
+    uint32_t c_inline; // private C linkage body, separate from its external prototype
     bool called;
     bool takes_pointer; // first parameter, for deallocator attributes
 };
@@ -83,6 +84,7 @@ struct Parser {
     // appear in several forward declarations but have only one definition.
     uint32_t tag_names[64] = {};
     unsigned tag_count = 0;
+    uint16_t va_list_id = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -140,8 +142,22 @@ struct Parser {
         sym.len = ts.d_len[pos];
         sym.role = role;
         sym.type = type;
-        if ((role == Record || role == VaList) && !type.record) sym.type.record = uint16_t(count);
+        if ((role == Record || role == Opaque) && !type.record) sym.type.record = uint16_t(count);
         ++pos;
+        return true;
+    }
+
+    // Several headers can declare different names for the same builtin
+    // type, or repeat a compatible declaration under another include guard.
+    __device__ bool va_list_alias() {
+        if (Symbol* prior = lookup()) {
+            if (prior->role != VaList) return false;
+            ++pos;
+            return true;
+        }
+        if (!add(VaList)) return false;
+        if (!va_list_id) va_list_id = uint16_t(count);
+        symbols[count-1].type.record = va_list_id;
         return true;
     }
 
@@ -467,6 +483,7 @@ struct Parser {
                         }
                         if (!take(TK_LPAREN)) return false;
                         s->called = true;
+                        if (s->c_inline) use_name(callee, s->c_inline);
                         if (s->records)
                             return callee == start && record_call(*s, use, target);
                         if (s->alternate)
@@ -768,8 +785,8 @@ struct Parser {
         return start == pos || kind() == TK_SEMI;
     }
 
-    __device__ bool inline_attributes() {
-        bool always = false, gnu = false;
+    __device__ bool inline_attributes(bool& always) {
+        bool gnu = false;
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             do {
@@ -780,7 +797,27 @@ struct Parser {
             } while (take(TK_COMMA));
             if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
-        return gnu && always;
+        return gnu;
+    }
+
+    // Keep a GNU inline-only C definition and its external prototype as
+    // distinct backend symbols. Bind subsequent direct calls to the private
+    // body. No indirect/address-taking uses are permitted by this grammar.
+    __device__ bool c_inline_body(Symbol& fn, uint32_t name) {
+        const char prefix[] = "_Z_gnu_inline_"; // _Z is reserved by the parser
+        constexpr unsigned n = sizeof(prefix)-1;
+        if (fn.len > a64_mangle::detail::MaxId || next_name >= ts.src_cap ||
+            n + fn.len >= ts.src_cap - next_name) return false;
+        char* dst = ts.d_src + next_name;
+        for (unsigned i = 0; i < n; ++i) dst[i] = prefix[i];
+        for (unsigned i = 0; i < fn.len; ++i) dst[n+i] = ts.d_src[fn.off+i];
+        dst[n+fn.len] = 0;
+        ts.d_off[name] = next_name;
+        ts.d_len[name] = n + fn.len;
+        ts.d_val[name] = fnv1a_hash(dst, n + fn.len);
+        next_name += n + fn.len + 1;
+        fn.c_inline = name;
+        return true;
     }
 
     // These builtins have an external libc implementation with the same
@@ -842,7 +879,8 @@ struct Parser {
     enum Linkage { Inherit, C, Cxx };
     __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal) {
         bool inlined = external && take(TK_INLINE);
-        if (inlined && !inline_attributes()) return false;
+        bool always = false;
+        if (inlined && !inline_attributes(always)) return false;
         uint32_t start = pos;
         Scalar result;
         if (!type(result, linkage == C) || kind() != TK_IDENT) return false;
@@ -873,7 +911,8 @@ struct Parser {
             fn.cxx = linkage != C;
             fn.internal = internal;
         }
-        if (inlined && !fn.alternate) return false;
+        if (inlined && (fn.cxx ? !always || !fn.alternate :
+                        always || !prior || fn.called || fn.c_inline || fn.label)) return false;
         if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const)) return false;
         if (fn.cxx && (result.restricted ||
                        (result.pointers && result.base == Kind::Invalid))) return false;
@@ -910,10 +949,7 @@ struct Parser {
                     fn.takes_pointer = t.pointers != 0;
                     fn.first = first = t;
                 } else if (!prior && arity <= 2) fn.trailing[arity-1] = t;
-                if (t.by_value()) {
-                    fn.records = true;
-                    if (symbols[t.record-1].role == VaList) fn.prototype_only = true;
-                }
+                if (t.by_value()) fn.records = true;
                 if (fn.cxx) {
                     if (!t.signature(params[arity])) return false;
                 } else if (prior) {
@@ -936,15 +972,16 @@ struct Parser {
             (entry && arity)) return false;
         fn.variadic = variadic;
         if (variadic || (fn.records && (arity > 3 || array_parameter))) fn.prototype_only = true;
-        fn.start = start;
+        if (!inlined) fn.start = start;
         fn.arity = arity;
         bool different = fn.cxx && !result.same_as(fn.type);
         if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings)) return false;
         if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
-        if (inlined) {
+        if (inlined && fn.cxx) {
             if (!inline_forwarder(fn, name, result, params, globals)) return false;
         } else if (!take(TK_SEMI)) {
             if (fn.prototype_only || array_parameter || fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
+            if (inlined && (fn.nothrow || !c_inline_body(fn, name))) return false;
             fn.role = Definition;
             bool returned = false;
             while (kind() != TK_RBRACE) {
@@ -963,7 +1000,7 @@ struct Parser {
                     if (!take(TK_ASSIGN) || !expression(NeedValue, s->type)) return false;
                 } else if (!local()) return false;
             }
-            if ((!returns_void && !returned) || !take(TK_RBRACE)) return false;
+            if ((!returns_void && !returned) || (inlined && fn.called) || !take(TK_RBRACE)) return false;
         }
         count = globals;
         return true;
@@ -990,13 +1027,15 @@ struct Parser {
                 if (take(TK_STRUCT) || take(TK_UNION)) {
                     if (!record(true)) return false;
                 } else if (take(TK_BUILTIN_VA_LIST)) {
-                    if (!add(VaList)) return false;
+                    if (!va_list_alias()) return false;
                 } else {
                     Symbol* source = lookup();
                     if (source && (source->role == Record || source->role == Opaque || source->role == VaList) &&
                         pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_IDENT) {
                         ++pos;
-                        if (!add(source->role, source->type)) return false;
+                        if (source->role == VaList) {
+                            if (!va_list_alias()) return false;
+                        } else if (!add(source->role, source->type)) return false;
                     } else {
                         Scalar t;
                         if (!type(t)) return false;

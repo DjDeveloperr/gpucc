@@ -131,6 +131,27 @@ int main() {
                  "extern int write(struct Buffer *, const char *, ...) asm(\"sink\");"
                  "extern int read(const char *, Args) __attribute__((__format__(__scanf__,1,0)));"
                  "extern void warn(const char *) __attribute__((__cold__)); }", "write write read warn"));
+    assert(lower("extern \"C\" { typedef __builtin_va_list A; typedef __builtin_va_list B;"
+                 "typedef A B; typedef __builtin_va_list A; extern int prefix; int emit(int,const char*,A);"
+                 "int route(const char*,B); extern inline __attribute__((__gnu_inline__))"
+                 "int route(const char *s,B ap) { return emit(prefix,s,ap); }"
+                 "int wrapper(const char *s,A ap) { return route(s,ap); }}",
+                 "emit route _Z_gnu_inline_route emit wrapper _Z_gnu_inline_route"));
+    assert(lower("extern \"C\" { int get(); extern int data; int next(int);"
+                 "extern inline __attribute__((__gnu_inline__)) int get() { return next(data); }}"
+                 "int fetch() { return get(); }", "get next _Z_gnu_inline_get next _Z5fetchv _Z_gnu_inline_get"));
+    for (const char *bad : {
+        "typedef int A; typedef __builtin_va_list A;",
+        "typedef __builtin_va_list A; typedef int A;",
+        "typedef __builtin_va_list A; typedef int B; typedef A B;",
+        "extern inline __attribute__((__gnu_inline__)) int f() { return 1; }",
+        "int f(); extern inline __attribute__((__gnu_inline__)) int f() { return f(); }",
+        "int f(); int call(){return f();} extern inline __attribute__((__gnu_inline__)) int f(){return 2;}",
+        "int f(); extern inline __attribute__((__gnu_inline__)) int f() { return x; }",
+        "int f(); extern inline __attribute__((__gnu_inline__)) long f() { return 2; }",
+        "int f(); extern inline __attribute__((__gnu_inline__)) int f() { throw 1; }",
+        "int f(); extern inline __attribute__((__always_inline__,__gnu_inline__)) int f() {return 1;}"
+    }) assert(!lower(std::string("extern \"C\" { ") + bad + "}"));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";
@@ -139,7 +160,7 @@ int main() {
         "int f(int n) { return use(n); }", "int f(X x) { return use(x+1); }",
         "int f(X x) { return x; }", "int f(X x) { return use(x)+1; }",
         "X make() { return make(); }", "void f() { make(); }", "void f(int n) { read(n); }",
-        "int read(List args) { return 1; }", "int f(X); int f(Y);"
+        "int read(List args) { return args; }", "int f(X); int f(Y);"
     }) assert(!lower(records + bad + "}"));
     for (const char* bad : {
         "int v(...);", "int v(int,...,int);", "int v(int,...); int v(int);",
