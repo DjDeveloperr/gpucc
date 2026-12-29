@@ -447,6 +447,38 @@ cat >records.S <<'SRC'
 .reloc 4, R_AARCH64_PREL32, data_end
 .popsection
 SRC
+cat >traps.S <<'SRC'
+.macro trap line
+    .pushsection __bug_table, "aw"
+    .align 2
+1:  .long 2f - .
+    .pushsection .rodata.str, "aMS", @progbits, 1
+3:  .string "fixture.S"
+    .popsection
+    .long 3b - .
+    .short \line
+    .short 3
+    .align 2
+    .popsection
+2:  brk 0x400
+.endm
+.macro adjust
+.Lstart\@:
+    add sp, sp, x1
+    sub x2, sp, x3, lsl #2
+    add wsp, w0, w1
+.Lend\@:
+    .if ((.Lend\@ - .Lstart\@) > 12)
+        .error "unexpected length"
+    .endif
+.endm
+adjust
+trap 123
+again:
+adjust
+trap 456
+ret
+SRC
 cat >expressions.S <<'SRC'
 .macro high dst, val
     .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
@@ -848,7 +880,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -890,6 +922,12 @@ done
 for change in 's/PREL32/PREL64/' 's/\.reloc 4/.reloc 8/' 's/\.reloc 4/.reloc 1/' \
               's/\.reloc 4/.reloc 0/' 's/data_begin +/unknown +/' 's/\.word 0/nop/'; do
     sed "$change" records.S >bad.S
+    reject
+done
+for change in 's/\.string/.byte/' 's/aMS/aM/' 's/progbits, 1/progbits, 2/' \
+              's/3b -/4b -/' 's/\.long 2f/.long 1b/' 's/\.short 3/.short 65536/' \
+              's/brk 0x400/brk 65536/' 's/> 12/> 8/' 's/\.align 2/.align 4/'; do
+    sed "$change" traps.S >bad.S
     reject
 done
 cp max-exceptions.S bad.S
@@ -1088,7 +1126,7 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             'ldr x1, =123' 'ldr x2, =.Lmissing' 'ldr w3, =bare' 'ldr x0, =foo; .ltorg; ret' \
             'msr id_aa64mmfr1_el1,x0' 'msr oslsr_el1,x2' 'msr spsel,#2' 'sbfx w1,w2,1,32' \
             'sbfx x0,x1,#3,0' 'ldr x0, =foo+4' 'ldr x0, =foo; foo: ret' \
-            'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4097' 'add x0,x1,#1,lsl 13' 'sub x0,x1,#16777216' \
+            'add x1,x2,w3' 'sub x3,sp,x0,lsl #5' 'add sp,sp,x1,asr #1' 'sub sp,xzr,x2' 'add x0,xzr,#3' 'add w3,w5,#4097' 'add x0,x1,#1,lsl 13' 'sub x0,x1,#16777216' \
             'add x1,x2,#1 junk' 'ldp x0,x0,[sp]' 'ldr x2,[x2],#8' 'str w1,[xzr]' \
             'stp w0,w2,[x3,#3]' 'mov sp,xzr' 'mov w1,#0x12340001' 'mov x0,#4294967299' \
             'mov x1,#(1 << 64)' 'lsr w1,w2,#32' 'bfi x0,x1,#63,#2' 'tbz w0,#32,1f; 1: nop' 'ret w1' \

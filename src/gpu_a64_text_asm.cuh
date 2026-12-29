@@ -91,7 +91,7 @@ struct Symbol {
     unsigned value, size, index;
     unsigned alias_of;
     bool global, declared, defined, function, constant, sized, weak, export_label;
-    bool named_label, alias, secondary, rodata;
+    bool named_label, alias, secondary, rodata, metadata;
 };
 struct Export {
     unsigned label, target, offset, size;
@@ -396,7 +396,7 @@ struct Plan {
     unsigned alt_end[max_alternatives][2];
     unsigned nalt, nexcept, alt_field, except_field, nsecondary;
     unsigned alt_first, except_first;
-    bool secondary, kvm_exceptions;
+    bool secondary, kvm_exceptions, bug_table;
     uint8_t rodata[8192];
     unsigned rosize, roalign, rofirst;
     bool romapped, roreferenced;
@@ -458,6 +458,10 @@ struct Plan {
                 code[d.offset/4]=left.value-right.value;
             }
         }
+        if (bug_table) {
+            roalign=1;
+            romapped=roreferenced=true;
+        }
         if (!pool()) return false;
         if (alt_field || except_field || secondary || (roalign && !rosize)) return false;
         for (unsigned i=0; i<nsecondary/2; ++i) {
@@ -484,7 +488,9 @@ struct Plan {
                     if (start.defined) return false;
                     continue;
                 }
-                if (!start.defined || start.global || start.constant || start.rodata) return false;
+                bool str=bug_table && i>=nalt && j==1;
+                if (!start.defined || start.global || start.constant ||
+                    start.metadata || start.rodata!=str) return false;
                 if (i>=nalt) continue;
                 auto& end=symbols[alt_end[i][j]];
                 if (!end.defined || start.secondary!=end.secondary ||
@@ -496,7 +502,7 @@ struct Plan {
             auto& f=fix[i];
             auto& s=symbols[f.target];
             line=f.line;
-            if (s.constant) return false;
+            if (s.constant || s.metadata) return false;
             if (f.secondary) f.pc+=count-nsecondary;
             if (s.global || s.rodata) {
                 if (!f.relocation || (s.rodata && f.width)) return false;
@@ -582,8 +588,15 @@ struct Parser : Cursor {
                 }
                 if (*p=='.') {
                     auto* s=a.symbol(token(),false);
-                    if (!s || !s->constant) return false;
-                    v=s->value;
+                    if (!s) return false;
+                    if (s->constant) v=s->value;
+                    else {
+                        if (!s->defined || s->metadata || s->rodata || !take('-')) return false;
+                        auto* first=a.symbol(token(),false);
+                        if (!first || !first->defined || first->metadata || first->rodata ||
+                            first->constant || first->secondary!=s->secondary) return false;
+                        v=uint64_t(s->value)-first->value;
+                    }
                 } else {
                     // A same-subsection difference is absolute even before
                     // subsection 1 has its final position in the stream.
@@ -594,6 +607,7 @@ struct Parser : Cursor {
                         auto* last=numeric_reference(left);
                         auto* first=numeric_reference(probe.token());
                         if (!last || !first || !last->defined || !first->defined ||
+                            last->metadata || last->rodata || first->metadata || first->rodata ||
                             last->secondary!=first->secondary) return false;
                         v=uint64_t(last->value)-first->value;
                         p=probe.p;
@@ -879,7 +893,15 @@ struct Parser : Cursor {
             else if (!shift.is("lsl")) return false;
             bits|=amount<<10;
         }
-        return !n.sp && !d.sp && m.bits==d.bits && a.emit(bits|0x0b000000|(m.id<<16));
+        if (n.sp || d.sp) {
+            // With SP, a bare register or LSL selects the extended form.
+            unsigned amount=(bits>>10)&63;
+            if (m.bits!=d.bits || n.zero() || (flags ? d.sp : d.zero()) ||
+                (bits&(3u<<22)) || amount>4) return false;
+            unsigned extend=d.bits==64 ? 3 : 2;
+            return a.emit((bits&~(63u<<10))|0x0b200000|(m.id<<16)|(extend<<13)|(amount<<10));
+        }
+        return m.bits==d.bits && a.emit(bits|0x0b000000|(m.id<<16));
     }
     __device__ bool logical_mask(Reg d, unsigned opc, unsigned rn, uint64_t v) {
         unsigned bits=a64_logical::encode(v,d.bits==64,opc,rn,d.id);
@@ -1125,6 +1147,8 @@ struct Parser : Cursor {
             unsigned base=op.is("movz") ? 0x52800000 : op.is("movn") ? 0x12800000 : 0x72800000;
             return a.emit(d.sf()|base|((shift/16)<<21)|(imm<<5)|d.id);
         }
+        if (op.is("brk"))
+            return immediate(imm,true) && imm<65536 && a.emit(0xd4200000|(imm<<5));
         if (op.is("svc") || op.is("hvc") || op.is("smc"))
             return immediate(imm,true) && imm<65536 &&
                    a.emit(0xd4000000|(imm<<5)|(op.is("svc") ? 1 : op.is("hvc") ? 2 : 3));
@@ -1236,7 +1260,9 @@ struct Parser : Cursor {
     }
 
     __device__ bool label(Token name) {
-        if (a.alt_field || a.except_field || (a.secondary && !name.numeric())) return false;
+        if (a.alt_field || (a.secondary && !name.numeric())) return false;
+        if (a.except_field && (!a.bug_table || !name.numeric() ||
+            (a.except_field!=2 && a.except_field!=4))) return false;
         if (a.data_only() && (a.popped || !name.numeric())) return false;
         if (name.numeric()) {
             if (name.n>1 && name.s[0]=='0') return false;
@@ -1244,6 +1270,13 @@ struct Parser : Cursor {
         }
         auto* s=a.symbol(name,true);
         if (!s || s->weak || s->defined) return false;
+        if (a.except_field) {
+            s->defined=true;
+            s->rodata=a.except_field==4;
+            s->metadata=!s->rodata;
+            s->value=s->rodata ? a.rosize : a.nexcept*12;
+            return true;
+        }
         if (a.roalign) {
             if (!name.local()) return false;
             s->rodata=s->defined=true;
@@ -1313,7 +1346,38 @@ struct Parser : Cursor {
         auto& rec=a.exceptions[a.nexcept];
         unsigned field=a.except_field++;
         if (field==1) return op.is(".align") && word(a.kvm_exceptions ? "3" : "2");
-        if (a.kvm_exceptions) {
+        if (a.bug_table) {
+            // The second PREL32 field refers to an embedded string section.
+            if (field==2 || field==6) {
+                if (!op.is(".long")) return false;
+                auto* target=numeric_reference(token());
+                if (!target || !take('-') || !word(".")) return false;
+                rec.start[field==6]=unsigned(target-a.symbols);
+                return true;
+            }
+            if (field==3)
+                return op.is(".pushsection") && word(".rodata.str") && take(',') &&
+                       literal("\"aMS\"") && take(',') && take('@') && word("progbits") &&
+                       take(',') && word("1");
+            if (field==4) {
+                if (!op.is(".string") || !take('"')) return false;
+                while (p<end && *p!='"') {
+                    if (*p=='\\' || a.rosize==sizeof(a.rodata)) return false;
+                    a.rodata[a.rosize++]=uint8_t(*p++);
+                }
+                if (!take('"') || a.rosize==sizeof(a.rodata)) return false;
+                ++a.rosize;
+                return true;
+            }
+            if (field==5) return op.is(".popsection");
+            if (field==7 || field==8) {
+                unsigned value;
+                if (!op.is(".short") || !integer(value) || value>65535) return false;
+                rec.data|=value<<((field-7)*16);
+                return true;
+            }
+            if (field==9) return op.is(".align") && word("2");
+        } else if (a.kvm_exceptions) {
             if (field==2) {
                 if (!op.is(".long")) return false;
                 for (unsigned j=0; j<2; ++j) {
@@ -1354,7 +1418,7 @@ struct Parser : Cursor {
     __device__ Symbol* label_reference() {
         Token name=token();
         auto* s=name.numeric() ? numeric_reference(name) : a.symbol(name,false);
-        return s && s->defined && !s->constant ? s : nullptr;
+        return s && s->defined && !s->constant && !s->metadata && !s->rodata ? s : nullptr;
     }
     __device__ bool difference(unsigned& length) {
         if (!take('(')) return false;
@@ -1524,10 +1588,12 @@ struct Parser : Cursor {
             return (op.is(".align") || op.is(".p2align")) && word("2");
         if (op.is(".pushsection")) {
             bool kvm=word("__kvm_ex_table");
-            if (kvm || word("__ex_table")) {
+            bool bug=!kvm && word("__bug_table");
+            if (kvm || bug || word("__ex_table")) {
                 if (!a.count || a.nexcept==max_exceptions || a.nexport ||
-                    (a.nexcept && kvm!=a.kvm_exceptions) ||
-                    !take(',') || !literal("\"a\"")) return false;
+                    (a.nexcept && (kvm!=a.kvm_exceptions || bug!=a.bug_table)) ||
+                    !take(',') || !literal(bug ? "\"aw\"" : "\"a\"")) return false;
+                a.bug_table=bug;
                 if (!a.nexcept) a.except_first=a.nsym;
                 a.kvm_exceptions=kvm;
                 a.except_field=1;
@@ -1977,7 +2043,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned exceptidx=altidx+(a.nalt ? 2 : 0);
     unsigned expidx=exceptidx+(a.nexcept ? 2 : 0);
     unsigned roidx=expidx+(a.nexport ? 2 : 0), symidx=roidx+unsigned(a.rosize!=0);
-    unsigned roname=a.rosize ? names.add(".rodata") : 0;
+    unsigned roname=a.rosize ? names.add(a.bug_table ? ".rodata.str" : ".rodata") : 0;
     unsigned alt=0, altrela=0;
     if (a.nalt) {
         alt=names.add(".altinstructions");
@@ -1985,8 +2051,9 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     }
     unsigned except=0, exceptrela=0;
     if (a.nexcept) {
-        except=names.add(a.kvm_exceptions ? "__kvm_ex_table" : "__ex_table");
-        exceptrela=names.add(a.kvm_exceptions ? ".rela__kvm_ex_table" : ".rela__ex_table");
+        except=names.add(a.bug_table ? "__bug_table" : a.kvm_exceptions ? "__kvm_ex_table" : "__ex_table");
+        exceptrela=names.add(a.bug_table ? ".rela__bug_table" :
+                             a.kvm_exceptions ? ".rela__kvm_ex_table" : ".rela__ex_table");
     }
     unsigned pairs=a.nalt+a.nexcept;
     unsigned data_mapping=(pairs || a.nexport || a.romapped || a.pool_offset) ? names.add("$d") : 0;
@@ -2016,7 +2083,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned exceptoff=(altoff+altsize+exceptalign-1)&~(exceptalign-1);
     unsigned exceptsize=a.nexcept*stride;
     unsigned expoff=(exceptoff+exceptsize+7)&~7u;
-    unsigned rooff=a.rosize ? (altoff+a.roalign-1)&~(a.roalign-1) : expoff+a.export_size;
+    unsigned rooff=a.bug_table ? exceptoff+exceptsize :
+                   a.rosize ? (altoff+a.roalign-1)&~(a.roalign-1) : expoff+a.export_size;
     unsigned symoff=(rooff+a.rosize+7)&~7u, symsize=nsyms*sizeof(Elf64_Sym_Dev);
     unsigned reloff=symoff+symsize, relsize=a.nrel*sizeof(Elf64_Rela_Dev);
     unsigned altreloff=reloff+relsize, altrelsize=a.nalt*2*sizeof(Elf64_Rela_Dev);
@@ -2043,7 +2111,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
                        symidx,altidx,8,sizeof(Elf64_Rela_Dev)};
     }
     if (a.nexcept) {
-        sec[exceptidx]={names.offset[except],1,2,0,exceptoff,exceptsize,0,0,exceptalign,0};
+        sec[exceptidx]={names.offset[except],1,a.bug_table ? 3u : 2u,0,exceptoff,exceptsize,0,0,exceptalign,0};
         sec[exceptidx+1]={names.offset[exceptrela],4,0x40,0,exceptreloff,exceptrelsize,
                           symidx,exceptidx,8,sizeof(Elf64_Rela_Dev)};
     }
@@ -2053,7 +2121,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
                        symidx,expidx,8,sizeof(Elf64_Rela_Dev)};
     }
     if (a.rosize) {
-        sec[roidx]={names.offset[roname],1,2,0,rooff,a.rosize,0,0,a.roalign,0};
+        sec[roidx]={names.offset[roname],1,a.bug_table ? 0x32u : 2u,0,rooff,
+                    a.rosize,0,0,a.roalign,a.bug_table ? 1u : 0u};
         for (unsigned i=0; i<a.rosize; ++i) dst[rooff+i]=a.rodata[i];
     }
     sec[symidx]={names.offset[sym],2,0,0,symoff,symsize,1,nlocal,8,sizeof(Elf64_Sym_Dev)};
@@ -2062,6 +2131,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned local=1;
     if (pairs) tab[local++]={0,3,0,codeidx,0,0}; // STT_SECTION
     bool mapped=false;
+    unsigned rosym=0;
     for (unsigned i=0; i<=a.nsym; ++i) {
         // The metadata sections may appear between named text labels.
         bool alt_here=a.nalt && i==a.alt_first, except_here=a.nexcept && i==a.except_first;
@@ -2072,14 +2142,21 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         }
         if (alt_here) tab[local++]={names.offset[data_mapping],0,0,uint16_t(altidx),0,0};
         if (except_here) tab[local++]={names.offset[data_mapping],0,0,uint16_t(exceptidx),0,0};
+        if (except_here && a.bug_table) {
+            rosym=local;
+            tab[local++]={0,3,0,uint16_t(roidx),0,0};
+            tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),0,0};
+        }
         if (!named) continue;
         auto& s=a.symbols[i];
         tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,codeidx,s.value,s.size};
     }
     if (a.pool_offset) tab[local++]={names.offset[data_mapping],0,0,codeidx,a.pool_offset,0};
-    unsigned rosym=local;
-    if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
-    if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
+    if (!a.bug_table) {
+        rosym=local;
+        if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
+        if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
+    }
     // Relocation offsets are relative to the beginning of each table.
     auto* pairrel=(Elf64_Rela_Dev*)(dst+altreloff);
     for (unsigned i=0; i<pairs; ++i) {
@@ -2092,7 +2169,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         for (unsigned j=0; j<2; ++j) {
             auto& start=a.symbols[rec.start[j]];
             // PREL32 targets .text plus an offset or an external callback.
-            unsigned index=start.global ? start.index : 1;
+            unsigned index=start.global ? start.index : start.rodata ? rosym : 1;
             pairrel[2*i+j]={offset+4*j,(uint64_t(index)<<32)|261,start.value};
         }
     }
