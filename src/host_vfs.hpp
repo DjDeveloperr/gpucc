@@ -1647,7 +1647,9 @@ struct HostVfsBuilder {
         size_t nd = dirs.size();
         if (nd == 0) return;
         std::vector<std::vector<std::string>> per_dir(nd);
-        std::vector<bool> ok_dir(nd, false);
+        // Workers update adjacent directory results concurrently. Packed
+        // vector<bool> bits share a read-modify-write and can lose a header.
+        std::vector<uint8_t> ok_dir(nd, 0);
 
         global_vfs_pool().parallel_for(nd, [&](size_t idx) {
             const std::string& d = dirs[idx];

@@ -27,7 +27,7 @@ echo '#define OFFSET 200' >"$tmp/right.h"
 for unit in a b c; do
     echo 'int value(void) { return TAG + __LINE__; }' >"$tmp/$unit.c"
 done
-includes=(-include "$tmp/first.h" -include "$tmp/second.h")
+includes=(-I"$tmp" -include "$tmp/first.h" -include "$tmp/second.h")
 "${cc[@]}" "${includes[@]}" -DTAG=3 -DEXTRA -DLAST=1 "$tmp/a.c" -o "$tmp/one-a.o"
 "${cc[@]}" "${includes[@]}" -DTAG=7 -DLAST=1 "$tmp/b.c" -o "$tmp/one-b.o"
 "${cc[@]}" "${includes[@]}" -DTAG=11 -DLAST=1 "$tmp/c.c" -o "$tmp/one-c.o"
