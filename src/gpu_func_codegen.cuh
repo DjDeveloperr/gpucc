@@ -3204,6 +3204,46 @@ struct FuncCompilerT {
                         return {TID_VOID,false,0,0};
                     }
                 }
+                if (nl>=20 && nm[0]=='_' && nm[1]=='_' && nm[2]=='b') {
+                    A64VectorOp op =
+                        h==decl_fnv1a_cstr("__builtin_gpucc_add4s") ? VQ_ADD_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_rev32") ? VQ_REV32_8H :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_shl4s") ? VQ_SHL_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_sri4s") ? VQ_SRI_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_trn1s") ? VQ_TRN1_4S :
+                        h==decl_fnv1a_cstr("__builtin_gpucc_trn2s") ? VQ_TRN2_4S : VQ_EOR;
+                    if (op!=VQ_EOR) {
+                        cur.pos+=2;
+                        ExprVal lhs=gen_assign(depth+1);
+                        if (!a64_vector(*env,env->types[lhs.type_id])) err_code=-102;
+                        if (op==VQ_REV32_8H || op==VQ_SHL_4S) {
+                            a.mov_rr64(RCX,RAX);
+                        } else {
+                            a.push(RAX);
+                            if (!cur.match(TK_COMMA)) err_code=-102;
+                            ExprVal rhs=gen_assign(depth+1);
+                            if (!a64_vector(*env,env->types[rhs.type_id])) err_code=-102;
+                            a.pop(RCX);
+                        }
+                        int64_t shift=0;
+                        if (op==VQ_SHL_4S || op==VQ_SRI_4S) {
+                            if (!cur.match(TK_COMMA)) err_code=-102;
+                            uint32_t start=cur.pos;
+                            skip_dead_expr(TK_RPAREN,TK_EOF);
+                            int lo=op==VQ_SRI_4S ? 1 : 0;
+                            if (try_eval_fast_const(start,cur.pos,shift)!=1 || shift<lo || shift>31+lo) {
+                                err_code=-102;
+                                shift=lo;
+                            }
+                        }
+                        if (!cur.match(TK_RPAREN)) err_code=-102;
+                        int32_t slot=alloc_stack(16,16);
+                        a.lea(R10,RBP,slot,16);
+                        a.a64_vector_op(op,unsigned(shift));
+                        a.mov_rr64(RAX,R10);
+                        return {lhs.type_id,false,0,0};
+                    }
+                }
                 if (h == decl_fnv1a_cstr("__builtin_gpucc_ld4q_u8") ||
                     h == decl_fnv1a_cstr("__builtin_gpucc_st4q_u8")) {
                     cur.pos += 2;
@@ -3236,7 +3276,7 @@ struct FuncCompilerT {
                     a.mov_rr64(R10, RAX);
                     a.pop(R11);
                     a.pop(RAX);
-                    a.a64_vector_op(true);
+                    a.a64_pmull();
                     return {TID_VOID, false, 0, 0};
                 }
                 if (h == decl_fnv1a_cstr("__builtin_counted_by_ref")) {
@@ -4727,7 +4767,7 @@ struct FuncCompilerT {
             if (op != TK_CARET || !a64_vector(*env, lt) || !a64_vector(*env, rt)) err_code = -102;
             int32_t slot = alloc_stack(16, 16);
             a.lea(R10, RBP, slot, 16);
-            a.a64_vector_op(false);
+            a.a64_vector_op(VQ_EOR);
             a.mov_rr64(RAX, R10);
             return ltid;
         }

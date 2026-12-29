@@ -267,10 +267,18 @@ struct A64Emitter {
             emit(0x0ef1e210); // pmull v16.1q,v16.1d,v17.1d
             emit(0x3d800150); // str q16,[x10]
             break;
-        case IR_A64_EOR_Q:
+        case IR_A64_VECTOR:
             emit(0x3dc00070); // ldr q16,[x3]
-            emit(0x3dc00111); // ldr q17,[x8]
-            emit(0x6e311e10); // eor v16.16b,v16.16b,v17.16b
+            if (x!=VQ_REV32_8H && x!=VQ_SHL_4S) emit(0x3dc00111); // ldr q17,[x8]
+            switch (x) {
+            case VQ_EOR:      emit(0x6e311e10); break;
+            case VQ_ADD_4S:   emit(0x4eb18610); break;
+            case VQ_REV32_8H: emit(0x6e600a10); break;
+            case VQ_SHL_4S:   emit(0x4f205610 | (unsigned(o.imm)<<16)); break;
+            case VQ_SRI_4S:   emit(0x6f204630 | ((32u-unsigned(o.imm))<<16)); break;
+            case VQ_TRN1_4S:  emit(0x4e912a10); break;
+            case VQ_TRN2_4S:  emit(0x4e916a10); break;
+            }
             emit(0x3d800150); // str q16,[x10]
             break;
         case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;

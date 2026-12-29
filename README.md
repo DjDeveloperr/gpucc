@@ -106,6 +106,13 @@ The [wide arithmetic tests](tests/aarch64/wide.sh) exercise local signed and uns
 
 The [jump-label tests](tests/aarch64/jump.sh) exercise Linux arm64 static-key templates with a NOP or direct branch and a single alternate label. The ELF writer emits two PREL32 offsets and a PREL64 key with its branch bit in each `__jump_table` record. The test patches both instructions in a QEMU process and verifies both paths.
 
+The [32-bit NEON tests](tests/aarch64/neon32.sh) cover four-lane unsigned
+addition, XOR, halfword reversal, immediate shifts, shift-right insertion and
+transposition. They check both halves of a vector across calls to GCC,
+including unaligned byte stores. Shift counts must be constant expressions.
+The header aliases its 128-bit types to a shared storage type, so it does
+not check all ACLE type distinctions.
+
 The bundled [NEON header](include/aarch64/arm_neon.h) supports 16-byte loads, 64-bit lane selection and extraction, XOR and interleaved byte loads and stores with `vld4q_u8` and `vst4q_u8`. The compiler uses AAPCS64 SIMD registers for short vectors and homogeneous structs containing a single array of up to four vectors. The interleaved operations use LD4 and ST4. Run [the GCC interoperability test](tests/aarch64/interleave.sh) to check register, stack and variadic transfers. The default ARM64 target defines `__ARM_NEON` unless `-mgeneral-regs-only` is active.
 
 `-march=armv8-a+crypto` also enables carryless multiplication via PMULL. A later `-march=armv8-a` disables the crypto extension. General vector indexing, AES and SHA intrinsics remain unsupported. The ARM64 backend expands explicit `__builtin_memcpy` and `__builtin_memset` calls into byte loops.
