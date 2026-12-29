@@ -51,14 +51,35 @@ before definition. Function metadata supports `.type` and `.size`.
 Branches to numeric labels (`1f`, `1b`) and `.L` labels resolve locally.
 Global and external `b` and `bl` targets use JUMP26 and CALL26 relocations.
 
+Use `.weak alias` followed by `.set alias,impl` for a weak alias of a
+previously defined global function. The alias inherits its value and size.
+Text files may include up to 64 top-level Linux function export records.
+Each record adds a local label to the symbol budget and emits an ABS64
+relocation against the named function or weak alias.
+
+```asm
+.section ".export_symbol","a"
+__export_symbol_alias:
+.asciz ""
+.ascii "" "\0"
+.balign 8
+.quad alias
+.previous
+```
+
+Use printable ASCII without escapes, embedded quotes or semicolons for
+the license and namespace. The combined limit is 128 bytes including
+both terminators. The namespace may also use a single `.asciz`. The
+label suffix must match the `.quad` operand.
+
 The text assembler accepts power-of-two alignment up to 4096 bytes,
 4096 instruction words including padding, 256 symbols including local
 constants, 512 branch fixups, 64 register aliases and 128 macro definitions.
 Expansion supports a single level of zero- or one-argument macros or
 `.irp` with up to 64 values and 512 bytes per expanded statement.
-Nested expansion, arbitrary expressions, SIMD, literal pools and mixed
-sections are unsupported. Run `tests/aarch64/text-asm.sh` for a CPU unit
-test of the device routines against Clang. Set `GPUCC=./build/gpucc`
+Nested expansion, arbitrary expressions, SIMD, literal pools and other
+section combinations are unsupported. Run `tests/aarch64/text-asm.sh` for
+a CPU test of the device routines against Clang. Set `GPUCC=./build/gpucc`
 to test the complete GPU compilation path instead.
 
 The C declaration pass also handles file-scope assembly for relative

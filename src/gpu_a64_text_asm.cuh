@@ -1,10 +1,11 @@
 #pragma once
 #include "gpu_elf_format.cuh"
 
-// Bounded, single-section AArch64 instruction assembler. All scratch storage
+// Bounded AArch64 text and Linux function export assembler. All scratch storage
 // lives in the zeroed device allocation, including the two-pass fixup table.
 namespace a64_text_asm {
 constexpr unsigned max_words=4096, max_symbols=256, max_fixups=512, max_macros=128;
+constexpr unsigned max_exports=64;
 constexpr unsigned capacity=128*1024;
 
 struct Token {
@@ -38,6 +39,11 @@ struct Cursor {
         if (token().is(v)) return true;
         p=save;
         return false;
+    }
+    __device__ bool literal(const char* v) {
+        spaces();
+        while (*v) if (p==end || *p++!=*v++) return false;
+        return true;
     }
     __device__ Cursor next(unsigned& line) {
         const char* start=p;
@@ -78,7 +84,12 @@ struct Reg {
 struct Symbol {
     char name[128];
     unsigned value, size, index;
-    bool global, declared, defined, function, constant, sized;
+    unsigned alias_of;
+    bool global, declared, defined, function, constant, sized, weak, export_label;
+};
+struct Export {
+    unsigned label, target, offset, size;
+    char data[128]; // License and namespace, including their terminators and padding.
 };
 struct Fixup {
     unsigned pc, target, width, line;
@@ -88,11 +99,13 @@ struct Plan {
     unsigned code[max_words], count, alignment, nsym, nfix, nrel, nmacro, nalias, line;
     Symbol symbols[max_symbols];
     Fixup fix[max_fixups];
+    Export exports[max_exports];
+    unsigned nexport, export_size;
     Macro macros[max_macros];
     struct Alias { char name[64]; Reg reg; } aliases[64];
     char expanded[512];
     bool crc;
-    a64_layout::NameTable<max_symbols+5> names;
+    a64_layout::NameTable<max_symbols+8> names;
 
     __device__ bool emit(unsigned op) {
         if (count==max_words) return false;
@@ -106,7 +119,8 @@ struct Plan {
         for (unsigned i=nsym; i; --i) {
             Symbol& s=symbols[i-1];
             if (name.numeric() && s.defined!=backward) continue;
-            if (name.is(s.name)) return &s;
+            // Export labels reserve their names but are never text operands.
+            if (name.is(s.name)) return s.export_label ? nullptr : &s;
         }
         if (!create || nsym==max_symbols) return nullptr;
         Symbol& s=symbols[nsym++];
@@ -114,6 +128,13 @@ struct Plan {
         return &s;
     }
     __device__ bool resolve() {
+        // A .weak declaration must be completed by a direct function alias.
+        for (unsigned i=0; i<nsym; ++i) {
+            auto& s=symbols[i];
+            if (!s.weak) continue;
+            if (!s.defined) return false;
+            s.size=symbols[s.alias_of].size;
+        }
         for (unsigned i=0; i<nfix; ++i) {
             auto& f=fix[i];
             auto& s=symbols[f.target];
@@ -541,7 +562,7 @@ struct Parser : Cursor {
             for (unsigned i=0; i<name.n; ++i) if (!is_digit_ch(name.s[i])) return false;
         }
         auto* s=a.symbol(name,name.local() || name.numeric());
-        if (!s || s->defined || (!s->declared && !name.local() && !name.numeric())) return false;
+        if (!s || s->weak || s->defined || (!s->declared && !name.local() && !name.numeric())) return false;
         s->value=4*a.count;
         s->defined=true;
         return true;
@@ -580,15 +601,28 @@ struct Parser : Cursor {
         }
         Token name=token();
         if (name.numeric()) return false;
-        if (op.is(".global") || op.is(".globl")) {
+        if (op.is(".global") || op.is(".globl") || op.is(".weak")) {
             auto* s=a.symbol(name,true);
-            if (!s || name.local() || s->constant) return false;
+            if (!s || name.local() || s->constant || s->weak) return false;
+            if (op.is(".weak")) {
+                if (s->declared || s->function) return false;
+                s->weak=true;
+            }
             s->declared=s->global=true;
             return true;
         }
         if (op.is(".set") || op.is(".equ")) {
-            auto* s=a.symbol(name,true);
-            if (!name.local() || !s || !take(',')) return false;
+            auto* s=a.symbol(name,name.local());
+            if (!s || !take(',')) return false;
+            if (!name.local()) {
+                if (!op.is(".set") || !s->weak || s->defined) return false;
+                auto* target=a.symbol(token(),false);
+                if (!target || !target->defined || !target->function || target->weak) return false;
+                s->alias_of=unsigned(target-a.symbols);
+                s->value=target->value;
+                s->defined=s->function=true;
+                return true;
+            }
             if (s->defined) {
                 unsigned value;
                 return s->constant && integer(value) && value==s->value;
@@ -603,7 +637,7 @@ struct Parser : Cursor {
             return true;
         }
         auto* s=a.symbol(name,false);
-        if (!s || !s->global) return false;
+        if (!s || !s->global || s->weak) return false;
         if (op.is(".type")) {
             take(',');
             s->function=word("STT_FUNC") || (take('%') && word("function"));
@@ -619,6 +653,56 @@ struct Parser : Cursor {
             if (!size || !size->constant) return false;
             s->size=size->value;
         }
+        return true;
+    }
+    // Consume a complete export at top level. No instruction, arbitrary data
+    // directive or nested section switch can occur inside the record.
+    __device__ bool export_next(Cursor& src, unsigned& line) {
+        while (src.p<src.end) {
+            a.line=line;
+            static_cast<Cursor&>(*this)=src.next(line);
+            if (!done()) return true;
+        }
+        return false;
+    }
+    __device__ bool export_string(Export& rec) {
+        if (!take('"')) return false;
+        while (p<end && *p!='"') {
+            if (*p<32 || *p>126 || *p=='\\' || rec.size>=sizeof(rec.data)-1) return false;
+            rec.data[rec.size++]=*p++;
+        }
+        if (p==end || rec.size==sizeof(rec.data)) return false;
+        ++p;
+        rec.data[rec.size++]=0;
+        return true;
+    }
+    __device__ bool export_record(Cursor& src, unsigned& line) {
+        if (a.nexport==max_exports || !literal("\".export_symbol\"") || !take(',') ||
+            !literal("\"a\"") || !done() || !export_next(src,line)) return false;
+        Token label=token();
+        constexpr unsigned prefix=sizeof("__export_symbol_")-1;
+        if (label.n<=prefix || !dev_streq_cstr(label.s,prefix,"__export_symbol_") ||
+            !take(':') || a.symbol(label,false)) return false;
+        auto* target=a.symbol({label.s+prefix,label.n-prefix},false);
+        if (!target || !target->global || !target->defined || !target->function) return false;
+        auto* local=a.symbol(label,true);
+        if (!local) return false;
+        local->export_label=true;
+        auto& rec=a.exports[a.nexport];
+        rec.label=unsigned(local-a.symbols);
+        rec.target=unsigned(target-a.symbols);
+        rec.offset=a.export_size;
+        if (done() && !export_next(src,line)) return false;
+        if (!word(".asciz") || !export_string(rec) || !done() || !export_next(src,line)) return false;
+        bool ascii=word(".ascii");
+        if ((!ascii && !word(".asciz")) || !export_string(rec) ||
+            (ascii && !literal("\"\\0\"")) || !done()) return false;
+        if (!export_next(src,line) || !word(".balign") || !word("8") || !done() ||
+            !export_next(src,line) || !word(".quad") || !word(target->name) || !done() ||
+            !export_next(src,line) || !word(".previous") || !done()) return false;
+        rec.size=(rec.size+7)&~7u;
+        a.export_size+=rec.size+8;
+        ++a.nexport;
         return true;
     }
     __device__ Macro* lookup(Token name) {
@@ -711,6 +795,10 @@ struct Parser : Cursor {
                 if (done()) continue;
                 op=token();
             }
+            if (op.is(".section") && !done() && *p=='"') {
+                if (!export_record(src,line)) return false;
+                continue;
+            }
             if (op.is(".macro") || op.is(".irp")) {
                 if (!block(op,src,line)) return false;
             } else if (auto* macro=lookup(op)) {
@@ -731,7 +819,17 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     auto& names=a.names;
     unsigned str=names.add(".strtab"), text=names.add(".text"), sym=names.add(".symtab");
     unsigned mapping=names.add("$x"), rela=a.nrel ? names.add(".rela.text") : 0;
-    unsigned first_global=names.count, nsyms=2, symidx=a.nrel ? 4 : 3;
+    unsigned expidx=a.nrel ? 4 : 3, symidx=expidx+(a.nexport ? 2 : 0);
+    unsigned exp=0, exprela=0, data_mapping=0;
+    if (a.nexport) {
+        exp=names.add(".export_symbol");
+        exprela=names.add(".rela.export_symbol");
+        data_mapping=names.add("$d");
+    }
+    unsigned first_export=names.count;
+    for (unsigned i=0; i<a.nexport; ++i) names.add(a.symbols[a.exports[i].label].name);
+    unsigned nlocal=a.nexport ? 3+a.nexport : 2;
+    unsigned first_global=names.count, nsyms=nlocal;
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
         if (!s.global) continue;
@@ -739,9 +837,11 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         names.add(s.name);
     }
     unsigned base=(64+a.alignment-1)&~(a.alignment-1);
-    unsigned symoff=(base+a.count*4+7)&~7u, symsize=nsyms*sizeof(Elf64_Sym_Dev);
+    unsigned expoff=(base+a.count*4+7)&~7u;
+    unsigned symoff=expoff+a.export_size, symsize=nsyms*sizeof(Elf64_Sym_Dev);
     unsigned reloff=symoff+symsize, relsize=a.nrel*sizeof(Elf64_Rela_Dev);
-    unsigned stroff=reloff+relsize;
+    unsigned expreloff=reloff+relsize, exprelsize=a.nexport*sizeof(Elf64_Rela_Dev);
+    unsigned stroff=expreloff+exprelsize;
     if (stroff>=cap) return 0;
     unsigned len=names.write((char*)dst+stroff,cap-stroff,0,names.count,true);
     unsigned shoff=(stroff+len+7)&~7u, length=shoff+(symidx+1)*sizeof(Elf64_Shdr_Dev);
@@ -752,13 +852,29 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     sec[1]={names.offset[str],3,0,0,stroff,len,0,0,1,0};
     sec[2]={names.offset[text],1,6,0,base,4*a.count,0,0,a.alignment,0};
     if (a.nrel) sec[3]={names.offset[rela],4,0x40,0,reloff,relsize,symidx,2,8,sizeof(Elf64_Rela_Dev)};
-    sec[symidx]={names.offset[sym],2,0,0,symoff,symsize,1,2,8,sizeof(Elf64_Sym_Dev)};
+    if (a.nexport) {
+        sec[expidx]={names.offset[exp],1,2,0,expoff,a.export_size,0,0,8,0};
+        sec[expidx+1]={names.offset[exprela],4,0x40,0,expreloff,exprelsize,
+                       symidx,expidx,8,sizeof(Elf64_Rela_Dev)};
+    }
+    sec[symidx]={names.offset[sym],2,0,0,symoff,symsize,1,nlocal,8,sizeof(Elf64_Sym_Dev)};
     auto* tab=(Elf64_Sym_Dev*)(dst+symoff);
     tab[1]={names.offset[mapping],0,0,2,0,0};
+    // The first export label precedes the section's single $d mapping symbol.
+    unsigned local=2;
+    auto* exprel=(Elf64_Rela_Dev*)(dst+expreloff);
+    for (unsigned i=0; i<a.nexport; ++i) {
+        auto& rec=a.exports[i];
+        tab[local++]={names.offset[first_export+i],0,0,uint16_t(expidx),rec.offset,0};
+        if (!i) tab[local++]={names.offset[data_mapping],0,0,uint16_t(expidx),0,0};
+        for (unsigned j=0; j<rec.size; ++j) dst[expoff+rec.offset+j]=rec.data[j];
+        // R_AARCH64_ABS64 refers to the named export, including weak aliases.
+        exprel[i]={rec.offset+rec.size,(uint64_t(a.symbols[rec.target].index)<<32)|257,0};
+    }
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
-        if (s.global) tab[s.index]={names.offset[first_global+s.index-2],
-            uint8_t(s.function ? 18 : 16),0,uint16_t(s.defined ? 2 : 0),s.value,s.size};
+        if (s.global) tab[s.index]={names.offset[first_global+s.index-nlocal],
+            uint8_t(s.weak ? 34 : s.function ? 18 : 16),0,uint16_t(s.defined ? 2 : 0),s.value,s.size};
     }
     auto* rel=(Elf64_Rela_Dev*)(dst+reloff);
     for (unsigned i=0; i<a.nfix; ++i) {

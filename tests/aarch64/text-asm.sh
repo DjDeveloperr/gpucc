@@ -201,6 +201,83 @@ for stmt in 'ldp x0,x1,[x1,16]!' 'stp w2,w3,[x2],-8' 'ldp w0,w1,[x3],256' \
     fi
     reject
 done
+
+# Pre-expanded weak function alias and Linux export directives. Compare the
+# complete ELF, including local mapping symbols, weak size and ABS64 target.
+cat >alias.S <<'SRC'
+.text
+.globl impl ; .balign 8 ; impl:
+    nop
+    ret
+.type impl STT_FUNC ; .set .Llen, .-impl ; .size impl,.Llen
+.weak entry ; .set entry,impl
+SRC
+record='.section ".export_symbol","a" ; __export_symbol_entry: ; .asciz "" ; .ascii "" "\0" ; .balign 8 ; .quad entry ; .previous'
+cat alias.S >export.S
+printf '%s\n' "$record" >>export.S
+
+# Both relocation sections, nonzero alias address, two export records, and
+# code resumed after .previous. Exercise the older .asciz namespace too.
+cat >exports.S <<'SRC'
+.text
+    bl external
+.global worker
+.type worker,%function
+worker: ret
+.weak action
+.set action,worker
+.size worker,.-worker
+.section ".export_symbol","a"
+__export_symbol_action: .asciz "GPL"
+.ascii "SUBSYSTEM" "\0"
+.balign 8
+.quad action
+.previous
+    bl action
+.section ".export_symbol","a"
+__export_symbol_worker:
+.asciz ""
+.asciz "API"
+.balign 8
+.quad worker
+.previous
+    ret
+SRC
+
+# Fill both the export table and the 128-byte string payload exactly.
+printf -v ns '%0126d' 0
+export_function() {
+    printf '.global fn%s ; .type fn%s,%%function ; fn%s: ret\n' "$1" "$1" "$1"
+    printf '.section ".export_symbol","a" ; __export_symbol_fn%s: .asciz "" ; .asciz "%s" ; .balign 8 ; .quad fn%s ; .previous\n' "$1" "$2" "$1"
+}
+for i in {1..64}; do export_function "$i" "$ns"; done >full.S
+for src in alias.S export.S exports.S full.S; do
+    clang "${flags[@]}" -c "$src" -o expected.o
+    assemble "$src"
+    cmp expected.o actual.o
+done
+
+cat full.S >bad.S
+export_function 65 "" >>bad.S
+reject
+export_function 1 "${ns}X" >bad.S
+reject
+
+for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
+            '.weak x ; .set x,entry' '.weak x ; .set x,x' '.weak x ; .set x,.Llen' \
+            '.weak x ; .set x,impl+4' '.weak x ; .equ x,impl' '.set entry,impl' \
+            '.global entry' '.weak impl' '.set x,impl' '.weak .Lx ; .set .Lx,impl' \
+            '.global raw ; raw: nop ; .weak x ; .set x,raw' \
+            '.previous' '.quad impl' "${record/entry:/impl:}" "${record/quad entry/quad missing}" \
+            "${record/balign 8/balign 4}" "${record/quad entry/quad entry+4}" \
+            "${record/.asciz/nop ; .asciz}" "${record/previous/text}" "${record% ; .previous}" \
+            "${record/\\0/\\1}" "${record/\\0/}" "${record/\",\"a\"/\",\"aw\"}" \
+            "$record ; $record" "$record ; bl __export_symbol_entry"; do
+    cat alias.S >bad.S
+    printf '%s\n' "$stmt" >>bad.S
+    reject
+done
+
 for stmt in 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
             'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4096' \
             'add x1,x2,#1 junk' 'ldp x0,x0,[sp]' 'ldr x2,[x2],#8' 'str w1,[xzr]' \
