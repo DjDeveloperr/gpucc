@@ -479,6 +479,48 @@ adjust
 trap 456
 ret
 SRC
+cat >suspend.S <<'SRC'
+.global enter
+enter:
+    bl first_call
+.pushsection ".identity", "a"
+.global trampoline
+.balign 8
+trampoline:
+    bl switch_state
+    ldr x9, =resume
+    br x9
+    .ltorg
+.popsection
+.global resume
+resume:
+    bl last_call
+    ret
+SRC
+cat >nested.S <<'SRC'
+.pushsection .early, "ax"
+.balign 128
+.global vectors
+vectors:
+    b local_handler
+    b .
+local_handler:
+    bl setup
+    b continuation
+.pushsection .translation, "ax"
+.balign 16
+continuation:
+    isb
+    eret
+.popsection
+    ret
+.popsection
+.globl invoke
+.balign 8
+invoke:
+    hvc #1
+    ret
+SRC
 cat >expressions.S <<'SRC'
 .macro high dst, val
     .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
@@ -880,7 +922,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -952,13 +994,15 @@ for change in 's/\.word 13f/\.word 15f/' 's/\.byte 14f-13f/\.byte 14f-11f/' \
     sed "$change" alternatives.S >bad.S
     reject
 done
-# A single instruction stream must never merge multiple sections.
+# Reject conflicting sections, unfinished pushes and unsupported nesting.
 for stmt in '.section ".only","ax"; nop; .popsection' '.section ".only","ax"; nop; .text; ret' \
             '.macro x; .ifc one; nop; .endif; .endm; x' '.macro x; .ifnc one,two; bad; .endif; .endm; x' \
             '.popsection' '.pushsection .x,"ax"; nop' '.pushsection .x,"az"; ret; .popsection' \
             '.pushsection .x,"ax"; ret; .popsection; nop' '.pushsection .x,"ax"; .text; nop; .popsection' \
             '.pushsection .x,"ax"; .pushsection .y,"ax"; ret; .popsection; .popsection' \
-            'nop; .pushsection .x,"ax"; ret; .popsection' '.pushsection .text,"ax"; ret; .popsection' \
+            'nop; .pushsection .x,"ax"; ret; .pushsection .y,"ax"; ret; .popsection; .popsection' \
+            'nop; .pushsection .x,"ax"; ret; .popsection; .pushsection .x,"a"; ret; .popsection' \
+            'nop; .pushsection .x,"ax"; ret; .popsection; .section .rodata,"a"; .word 1' '.pushsection .text,"ax"; ret; .popsection' \
             '.pushsection .x,"aw",%nobits; nop; .popsection' 'movz w2, 65536' 'movk sp, #1' \
             'movn w3, #1, lsl 32' 'movz x1, 1, lsl 64' 'movk x2, #1, lsl #8' 'wfi x0'; do
     printf '%s\n' "$stmt" >bad.S

@@ -255,7 +255,8 @@ __global__ void parse(const char* src, unsigned n, Image* image) {
         plan.valid=text.parse(cursor,line);
         plan.line=image->text.line;
         plan.use_text_layout=true;
-        plan.text_size=image->text.data_only() ? 0 : 4*image->text.count;
+        auto& a=image->text;
+        plan.text_size=a.data_only() ? 0 : 4*(a.count+a.nested.count+a.resumed.count);
     }
 }
 
