@@ -10,7 +10,8 @@ using Section = Elf64_Shdr_Dev;
 using Symbol = Elf64_Sym_Dev;
 using Rela = Elf64_Rela_Dev;
 constexpr unsigned extra_bytes = 8192;
-constexpr unsigned max_sec = 3200, max_sym = 16384, max_names = max_sec + max_sym;
+// Each split section can also have its own relocation section.
+constexpr unsigned max_sec = 2 * MAX_CUSTOM_SECS_TU + 128, max_sym = 16384, max_names = max_sec + max_sym;
 
 struct Names {
     const char* text[max_names];

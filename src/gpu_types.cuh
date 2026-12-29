@@ -122,9 +122,12 @@ enum SymSection : uint16_t {
 // x86 allocation for large batches and precompiled headers.
 static constexpr uint32_t X86_CUSTOM_SECS_TU = 250;
 static constexpr uint32_t X86_CDATA_ITEMS_TU = 512;
-static constexpr uint32_t MAX_CUSTOM_SECS_TU = 1536;
+static constexpr uint32_t MAX_CUSTOM_SECS_TU = 2048;
+// Five per-section arrays plus the fixed scratch in k_elf_emit_tus
+// must fit in CUDA's 48 KiB static shared memory budget.
+static_assert(5 * sizeof(uint32_t) * MAX_CUSTOM_SECS_TU + 2048 <= 48 * 1024);
 static_assert(MAX_CUSTOM_SECS_TU + SEC_FIRST_CUSTOM <= 4096, "RelocRec source section overflow");
-static constexpr uint32_t MAX_CDATA_ITEMS_TU = 1536;
+static constexpr uint32_t MAX_CDATA_ITEMS_TU = MAX_CUSTOM_SECS_TU;
 
 struct CustomSecRec {
     uint64_t name_hash;

@@ -259,14 +259,17 @@ predefined macros. Saved precompiled headers retain the smaller capacity
 needed by larger batches. `tests/aarch64/macro-capacity.sh` checks both
 sides of this limit.
 
-The writer supports a bounded set of sections and symbols. It rejects
-inputs with more than 3,196 incoming sections or with a symbol count plus
+The ARM64 backend supports up to 2,048 custom sections and 2,048 custom
+data items per translation unit. Run `tests/aarch64/section-capacity.sh`
+to check every relocation at that limit and rejection above it.
+The layout writer rejects inputs with more than 4,220 incoming sections
+or with a symbol count plus
 twice the input section count above 16,376. The layout stage reuses
 up to 16 GPU workspaces across a batch. Each output has room for twice
 the original object size plus 8 KiB. It does not reproduce optimization,
 instruction scheduling, compiler-specific unwind choices or LTO. LLVM
-address significance is currently based on relocations and retained
-kernel address records. Use `-fno-addrsig` to omit that table.
+address significance is based on relocations and data objects with an
+explicit `used` attribute. Use `-fno-addrsig` to omit that table.
 
 ## Executable smoke test
 
