@@ -572,6 +572,8 @@ enum A64Warning : uint64_t {
     AW_SET_PARAM = 1ull << 58,
     AW_WRITE_STRINGS = 1ull << 59,
     AW_PACKED_ALIGN = 1ull << 60,
+    AW_ABSOLUTE = 1ull << 61,
+    AW_MS_ENUM = 1ull << 62,
 };
 
 struct A64Warnings {

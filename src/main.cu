@@ -351,6 +351,8 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
         {"unused-but-set-parameter", AW_SET_PARAM},
         {"write-strings", AW_WRITE_STRINGS},
         {"packed-not-aligned", AW_PACKED_ALIGN},
+        {"absolute-value", AW_ABSOLUTE},
+        {"microsoft-enum-forward-reference", AW_MS_ENUM},
         {"thread-safety", AW_THREAD},
         {"thread-safety-pointer", AW_THREAD_POINTER},
         {"thread-safety-beta", AW_THREAD_BETA},
@@ -477,6 +479,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-addrsig" || a == "-faddrsig") {
             opt.layout.addrsig = explicit_addrsig = a == "-faddrsig";
         }
+        else if (a == "--no-default-config") {} // gpucc has no implicit driver configuration files.
         else if (a == "-pipe") {} // Preprocessing, IR and object emission already communicate in memory.
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
@@ -507,7 +510,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-builtin" || a == "-fbuiltin") no_builtin = a == "-fno-builtin";
         else if (a == "-fno-math-errno") opt.compile_flags |= CF_NO_MATH_ERRNO;
         else if (a == "-fmath-errno") opt.compile_flags &= ~CF_NO_MATH_ERRNO;
-        else if (a == "-fno-trapping-math" || a == "-ftrapping-math") no_trapping_math = a == "-fno-trapping-math";
+        // Arch D preserves control dependencies on scalar FP operations.
+        // A later maytrap option must cancel a preceding nontrapping mode.
+        else if (a == "-fno-trapping-math" || a == "-ftrapping-math" ||
+                 a == "-ffp-exception-behavior=maytrap")
+            no_trapping_math = a == "-fno-trapping-math";
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") {
             opt.compile_flags |= CF_KERNEL_MODEL;
             pic_mode.clear();

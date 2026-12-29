@@ -2565,6 +2565,22 @@ struct FuncCompilerT {
             if (frame_used != f_pre_arg) any_arg_expr_alloc = true;
             uint32_t atid = ty_decay(*env, av.type_id);
 
+#ifdef GPUCC_ARCH_D_ONLY
+            // Inspect the argument before parameter conversions erase
+            // its signedness, width and floating-point category.
+            if (!nargs && (env->warnings.enabled & AW_ABSOLUTE) &&
+                !(env->compile_flags & CF_NO_BUILTIN) && direct_sym>=0 &&
+                (unsigned)direct_sym<env->num_syms && nparams==1) {
+                const SymRec& fn=env->syms[direct_sym];
+                const TypeRec& arg=env->types[atid];
+                uint64_t h=fn.name_hash;
+                unsigned width=h==decl_fnv1a_cstr("abs") ? 4 :
+                    (h==decl_fnv1a_cstr("labs") || h==decl_fnv1a_cstr("llabs")) ? 8 : 0;
+                if (width && fn.linkage!=LINK_STATIC && !fn.is_defined && !fn.asm_name_len &&
+                    (ty_is_float(arg) || (ty_is_int(arg) && (arg.is_unsigned || arg.size>width))))
+                    warnings |= AW_ABSOLUTE;
+            }
+#endif
             // Convert argument to parameter type (or default argument promotions for variadics!)
             if (nargs < (int)nparams) {
                 uint32_t ptid = unary_param != TID_VOID ? unary_param : env->params[ft.members_start + nargs].type_id;
@@ -3322,6 +3338,11 @@ struct FuncCompilerT {
                         cur.pos += 2;
                         ExprVal v = gen_assign(depth + 1);
                         if (!cur.match(TK_RPAREN)) err_code = -102;
+                        if (!root && !round && (env->warnings.enabled & AW_ABSOLUTE)) {
+                            const TypeRec& arg=env->types[v.type_id];
+                            if (ty_is_int(arg) || (ty_is_float(arg) && arg.size>env->types[tid].size))
+                                warnings |= AW_ABSOLUTE;
+                        }
                         emit_cast(v.type_id, tid);
                         a.a64_fp_unary(round ? 2 : root, single);
                         return {round ? TID_I64 : tid, false, 0, 0};

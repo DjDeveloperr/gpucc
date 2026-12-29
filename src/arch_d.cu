@@ -6361,6 +6361,7 @@ void gpu_run_backend_arch_d(
                     if (error) out.failed=true;
                 };
                 report(AW_VLA,"vla","variable length array");
+                report(AW_ABSOLUTE,"absolute-value","absolute value function does not match argument type");
                 report(AW_POINTER_ARITH,"pointer-arith","arithmetic on a void or function pointer");
                 report(AW_DECL_AFTER,"declaration-after-statement","declaration after a statement");
                 report(AW_INIT_SELF,"init-self","local variable initialized with itself");
@@ -6639,8 +6640,8 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D4: Parallel GPU ELF64 `.o` Construction
     // ========================================================
-    if (arm64 && (warnings.enabled & (AW_UNUSED_CONST | AW_MS_ANON | AW_UNALIGNED | AW_PACKED_ALIGN))) {
-        uint32_t first[4];
+    if (arm64 && (warnings.enabled & (AW_UNUSED_CONST | AW_MS_ANON | AW_UNALIGNED | AW_PACKED_ALIGN | AW_MS_ENUM))) {
+        uint32_t first[5];
         CUDA_CHECK(cudaMemsetAsync(d_bumps+40,0xff,sizeof(first)));
         k_a64_decl_warnings<<<num_tus,128>>>(d_envs,d_tus,ts,d_bumps+40);
         CUDA_CHECK(cudaMemcpy(first,d_bumps+40,sizeof(first),cudaMemcpyDeviceToHost));
@@ -6652,6 +6653,7 @@ void gpu_run_backend_arch_d(
             if (error) out.failed=true;
         };
         report(first[0],AW_UNUSED_CONST,"unused-const-variable","unused static const object");
+        report(first[4],AW_MS_ENUM,"microsoft-enum-forward-reference","forward reference to an enum is a Microsoft extension");
         report(first[1],AW_MS_ANON,"microsoft-anon-tag","anonymous member with a named tag is a Microsoft extension");
         report(first[3],AW_PACKED_ALIGN,"packed-not-aligned","packed member has insufficient alignment");
         report(first[2],AW_UNALIGNED,"unaligned-access","packed field has insufficient alignment for a nested aggregate");

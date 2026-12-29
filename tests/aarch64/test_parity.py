@@ -331,6 +331,15 @@ class ParityTest(TestCase):
         self.assertEqual(parity.unreplayed_warnings(args), invalid)
         self.assertEqual(parity.unreplayed_errors(args), [])
 
+    def test_clang_exception_and_warning_flags(self):
+        options = ['--no-default-config', '-fno-trapping-math', '-ffp-exception-behavior=maytrap']
+        diagnostics = ['-Wabsolute-value', '-Wno-microsoft-enum-forward-reference']
+        args = ['clang', *options, *diagnostics, '-fasync-exceptions']
+        self.assertEqual(parity.target_flags(args), options)
+        self.assertEqual(parity.source_flags(args), diagnostics)
+        self.assertEqual(parity.unreplayed_warnings(args), [])
+        self.assertEqual(parity.unreplayed_flags(args), ['-fasync-exceptions'])
+
     def test_gcc_warning_levels(self):
         options = ['-Wdeclaration-after-statement', '-Wempty-body', '-Wignored-qualifiers',
                    '-Winit-self', '-Wlogical-op', '-Wno-packed-not-aligned', '-Wpointer-arith',

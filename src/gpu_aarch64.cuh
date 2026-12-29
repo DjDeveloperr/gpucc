@@ -551,6 +551,26 @@ static __global__ void k_a64_decl_warnings(const TuEnv* envs, const TuDesc* tus,
             if (!used) { atomicMin(first,blockIdx.x); break; }
         }
     }
+    if (enabled & AW_MS_ENUM) {
+        // A declaration after a definition is not a forward reference.
+        // Only inspect plain named tags. Fixed underlying types have
+        // their own rules for incomplete declarations.
+        for (unsigned i=td.tok_start+threadIdx.x; i+2<end; i+=blockDim.x) {
+            if (ts.d_kind[i]!=TK_ENUM || ts.d_kind[i+1]!=TK_IDENT) continue;
+            unsigned k=ts.d_kind[i+2];
+            if (k!=TK_SEMI && k!=TK_STAR && k!=TK_IDENT) continue;
+            bool declared=false;
+            for (unsigned j=td.tok_start; j+2<i; ++j) {
+                if (ts.d_kind[j]==TK_ENUM && ts.d_kind[j+1]==TK_IDENT &&
+                    ts.d_val[j+1]==ts.d_val[i+1] &&
+                    (ts.d_kind[j+2]==TK_LBRACE || ts.d_kind[j+2]==TK_COLON)) {
+                    declared=true;
+                    break;
+                }
+            }
+            if (!declared) { atomicMin(first+4,blockIdx.x); break; }
+        }
+    }
     if (enabled & AW_MS_ANON) {
         // Distinguish a tagged member declaration from a forward
         // declaration in a function body or at file scope.

@@ -65,6 +65,8 @@ The following options can also report warnings and continue compilation.
 | `-Wpointer-arith` | Void and function pointer arithmetic, including increments and sizeof |
 | `-Wdeclaration-after-statement` | Declarations following a statement in a parsed block. |
 | `-Winit-self` | A simple scalar declaration initializes itself directly. |
+| `-Wabsolute-value` | Direct calls to abs, labs and llabs with unsigned, floating-point or over-wide inputs. Also checks selected fabs and fabsf calls with integer or over-wide arguments. |
+| `-Wmicrosoft-enum-forward-reference` | Plain named enum declarations and pointer references preceding a visible definition. This token check does not distinguish scopes. |
 | `-Wlogical-op` | The two operands of a logical AND or OR are identical single identifiers. |
 | `-Wpacked-not-aligned` | Insufficient alignment of a nested aggregate in a packed structure. |
 | `-Wshift-overflow=1`, `-Wshift-overflow=2` | Signed left shifts of positive immediate values with a constant count. Level two includes shifts into the sign bit. |

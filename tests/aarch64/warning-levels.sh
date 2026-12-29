@@ -60,3 +60,18 @@ SRC
 for option in -funsigned-char -fsigned-char; do
     "${target[@]}" "$option" -Werror=pointer-sign -c "$tmp/string.c" -o "$tmp/string.o"
 done
+
+check absolute-value 'extern int abs(int); int f(unsigned v) { return abs(v); }'
+check absolute-value 'extern int abs(int); int f(long v) { return abs(v); }'
+check absolute-value 'extern double fabs(double); double f(int v) { return fabs(v); }'
+check microsoft-enum-forward-reference 'enum tag; enum tag { value }; int use(void) { return value; }'
+cat >"$tmp/abs.c" <<'SRC'
+enum tag { first, last };
+enum tag *entry;
+extern int abs(int);
+extern long labs(long);
+extern double fabs(double);
+double magnitude(int x, long y, double z) { return abs(x) + labs(y) + fabs(z); }
+SRC
+"${target[@]}" -Werror=microsoft-enum-forward-reference -Werror=absolute-value \
+    -c "$tmp/abs.c" -o "$tmp/abs.o"
