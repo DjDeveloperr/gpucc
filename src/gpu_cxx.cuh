@@ -10,16 +10,19 @@
 // An unrecognized declaration or expression fails the entire translation unit.
 namespace gpu_cxx {
 using a64_mangle::Kind;
-enum Role : uint8_t { Alias, Opaque, Record, Function, Definition, Value, ThreadValue, Callback };
+enum Role : uint8_t { Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
     bool is_const;
     Kind base;
     uint8_t pointers, const_mask;
     bool restricted;
+    uint16_t record; // one-based index of the original complete typedef
+
+    __device__ bool by_value() const { return record && !pointers; }
 
     __device__ bool same_as(const Scalar& other) const {
-        return kind == other.kind && is_const == other.is_const && base == other.base &&
+        return record == other.record && kind == other.kind && is_const == other.is_const && base == other.base &&
                pointers == other.pointers && const_mask == other.const_mask && restricted == other.restricted;
     }
 
@@ -49,12 +52,14 @@ struct Symbol {
     bool nothrow;
     bool internal;
     uint32_t label, alternate; // assembler string and second overload's name token
-    Scalar trailing[2]; // shared second and third parameters of an overload pair
+    Scalar first, trailing[2]; // types for direct record and overload calls
+    bool records, prototype_only, variadic;
     uint32_t inline_callee[2]; // body call token, indexed by pointee const
     bool called;
     bool takes_pointer; // first parameter, for deallocator attributes
 };
-constexpr unsigned max_symbols = 256;
+constexpr unsigned max_symbols = 512;
+static_assert(sizeof(Symbol) * max_symbols <= 48 * 1024, "C++ symbol table exceeds static shared memory");
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
 // _Z[L] + decimal length + identifier + parameter encodings + NUL.
 // A parameter has at most MaxLayers qualifiers and a builtin or Sxx_ substitution.
@@ -135,13 +140,14 @@ struct Parser {
         sym.len = ts.d_len[pos];
         sym.role = role;
         sym.type = type;
+        if ((role == Record || role == VaList) && !type.record) sym.type.record = uint16_t(count);
         ++pos;
         return true;
     }
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    __device__ bool type(Scalar& out, bool field = false) {
+    __device__ bool type(Scalar& out, bool allow_record = false) {
         bool prefix = take(TK_CONST);
         bool opaque = false;
         out = {};
@@ -153,10 +159,14 @@ struct Parser {
             ts.d_flags[pos++] = TF_WIDE | (half ? TF_UNSIGNED : 0);
             ++wide;
             if (half) ++narrow;
+        } else if (allow_record && (take(TK_STRUCT) || take(TK_UNION))) {
+            if (!tag()) return false;
+            opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = lookup();
-            if (!sym || (sym->role != Alias && sym->role != Opaque && sym->role != Record)) return false;
-            opaque = sym->role == Opaque || (sym->role == Record && !field);
+            if (!sym || (sym->role != Alias && sym->role != Opaque &&
+                         sym->role != Record && sym->role != VaList)) return false;
+            opaque = sym->role == Opaque || ((sym->role == Record || sym->role == VaList) && !allow_record);
             out = sym->type;
             ++pos;
         } else if (take(TK_VOID)) out.kind = Kind::Void;
@@ -390,6 +400,29 @@ struct Parser {
         return take(TK_RPAREN) && take(TK_SEMI);
     }
 
+    // Keep complete trivial records as aggregates for the C ABI pass. A
+    // direct call must pass an actual object of the same record type at
+    // each by-value position. A pointer or a same-sized record is not enough.
+    __device__ bool record_call(const Symbol& fn, Use use, Scalar target) {
+        if (use == NeedValue) {
+            target.is_const = fn.type.is_const;
+            if ((target.pointers && target.base == Kind::Invalid && !target.record) ||
+                !target.same_as(fn.type)) return false;
+        } else if (use == ReturnVoid && fn.type.kind != Kind::Void) return false;
+        for (unsigned i = 0; i < fn.arity; ++i) {
+            if (i && !take(TK_COMMA)) return false;
+            Symbol* arg = lookup();
+            if (!arg || arg->role != Value || ts.d_kind[arg->name+1] == TK_LBRACK) return false;
+            Scalar expected = i ? fn.trailing[i-1] : fn.first;
+            Scalar t = arg->type;
+            t.is_const = expected.is_const;
+            t.restricted = expected.restricted;
+            if ((t.pointers && t.base == Kind::Invalid && !t.record) || !t.same_as(expected)) return false;
+            ++pos;
+        }
+        return take(TK_RPAREN) && take(TK_SEMI);
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}) {
         const uint32_t start = pos;
         bool void_call = false;
@@ -420,7 +453,8 @@ struct Parser {
                     ts.d_kind[pos++] = TK_INT;
                 } else if (k == TK_IDENT) {
                     Symbol* s = lookup();
-                    if (!s || s->role == Alias || s->role == Opaque || s->role == Record) return false;
+                    if (!s || s->role == Alias || s->role == Opaque || s->role == Record ||
+                        s->role == VaList || s->type.by_value() || s->prototype_only) return false;
                     ++pos;
                     if (s->role == Value || s->role == ThreadValue) {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
@@ -433,6 +467,8 @@ struct Parser {
                         }
                         if (!take(TK_LPAREN)) return false;
                         s->called = true;
+                        if (s->records)
+                            return callee == start && record_call(*s, use, target);
                         if (s->alternate)
                             return callee == start && overload_call(*s, callee, use, target);
                         if (s->cxx) use_name(callee, s->name);
@@ -476,7 +512,7 @@ struct Parser {
             --size;
             if (!integer()) {
                 Symbol* s = lookup();
-                if (storage || !s || s->role != Value) return false;
+                if (storage || !s || s->role != Value || s->type.by_value()) return false;
                 ++pos;
             }
             if (!take(TK_COMMA)) break;
@@ -647,7 +683,8 @@ struct Parser {
     // Header prototypes use nonthrowing declarations with GNU access
     // contracts. They do not change the call ABI. Keep the attributes in
     // the token stream and reject unknown names, arguments and definitions.
-    __device__ bool prototype_suffix(Symbol& fn, bool prior, bool needs_label, bool entry, bool inlined) {
+    __device__ bool prototype_suffix(Symbol& fn, bool prior, bool needs_label, bool entry, bool inlined,
+                                     uint64_t strings) {
         const uint32_t start = pos;
         bool nothrow = kind() == TK_IDENT && spelling("noexcept");
         if (prior && nothrow != fn.nothrow) return false;
@@ -686,8 +723,17 @@ struct Parser {
         } else if (needs_label) return false;
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
-            if (spelling("__pure__") || spelling("__const__")) ++pos;
-            else if (fn.type.pointers && spelling("__malloc__")) {
+            if (spelling("__pure__") || spelling("__const__") || spelling("__cold__")) ++pos;
+            else if (spelling("__format__")) {
+                ++pos;
+                if (!take(TK_LPAREN) || !(spelling("__printf__") || spelling("__scanf__"))) return false;
+                ++pos;
+                if (!take(TK_COMMA) || !integer()) return false;
+                uint64_t fmt = ts.d_val[pos-1];
+                if (!fmt || fmt > fn.arity || !(strings & (1ull << (fmt-1)))) return false;
+                if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != (fn.variadic ? fn.arity+1 : 0) ||
+                    !take(TK_RPAREN)) return false;
+            } else if (fn.type.pointers && spelling("__malloc__")) {
                 ++pos;
                 if (take(TK_LPAREN)) {
                     Symbol* release = lookup();
@@ -799,12 +845,13 @@ struct Parser {
         if (inlined && !inline_attributes()) return false;
         uint32_t start = pos;
         Scalar result;
-        if (!type(result) || kind() != TK_IDENT) return false;
+        if (!type(result, linkage == C) || kind() != TK_IDENT) return false;
         if (pos + 1 < ts.total_tokens && ts.d_kind[pos+1] != TK_LPAREN) {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if (inlined || internal || (!single && linkage != C && !external) || result.kind == Kind::Void ||
+            if (inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
+                result.kind == Kind::Void ||
                 result.is_const || !add(Value, result)) return false;
             if (take(TK_ASSIGN)) {
                 if (!integer()) return false;
@@ -842,26 +889,40 @@ struct Parser {
         if (!take(TK_LPAREN)) return false;
         a64_mangle::Type params[max_params];
         Scalar first{};
-        bool array_parameter = false;
+        bool array_parameter = false, variadic = false;
+        uint64_t strings = 0;
         unsigned arity = 0;
+        if (result.by_value()) fn.prototype_only = true;
         if (kind() != TK_RPAREN) {
             do {
+                if (take(TK_ELLIPSIS)) {
+                    if (fn.cxx || !arity) return false;
+                    variadic = true;
+                    break;
+                }
                 uint32_t arg = pos;
                 Scalar t;
-                if (!type(t)) return false;
+                if (!type(t, !fn.cxx)) return false;
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
-                if (!arity) fn.takes_pointer = t.pointers != 0;
+                if (t.pointers == 1 && t.base == Kind::Char) strings |= 1ull << arity;
+                if (!arity) {
+                    fn.takes_pointer = t.pointers != 0;
+                    fn.first = first = t;
+                } else if (!prior && arity <= 2) fn.trailing[arity-1] = t;
+                if (t.by_value()) {
+                    fn.records = true;
+                    if (symbols[t.record-1].role == VaList) fn.prototype_only = true;
+                }
                 if (fn.cxx) {
-                    if (!arity) first = t;
-                    else if (!prior && arity <= 2) fn.trailing[arity-1] = t;
                     if (!t.signature(params[arity])) return false;
                 } else if (prior) {
                     if (arity >= fn.arity) return false;
                     for (uint32_t i = arg; i < pos; ++i)
                         if (!same(prev++, i)) return false;
                     if (ts.d_kind[prev] == TK_IDENT) ++prev;
-                    if (ts.d_kind[prev++] != (arity+1 < fn.arity ? TK_COMMA : TK_RPAREN)) return false;
+                    if (ts.d_kind[prev++] != (arity+1 < fn.arity || fn.variadic ? TK_COMMA : TK_RPAREN))
+                        return false;
                 }
                 if (kind() == TK_IDENT && !add(Value, t)) return false;
                 if (take(TK_LBRACK)) {
@@ -871,16 +932,19 @@ struct Parser {
                 ++arity;
             } while (take(TK_COMMA));
         }
-        if (!take(TK_RPAREN) || (prior && arity != fn.arity) || (entry && arity)) return false;
+        if (!take(TK_RPAREN) || (prior && (arity != fn.arity || variadic != fn.variadic)) ||
+            (entry && arity)) return false;
+        fn.variadic = variadic;
+        if (variadic || (fn.records && (arity > 3 || array_parameter))) fn.prototype_only = true;
         fn.start = start;
         fn.arity = arity;
         bool different = fn.cxx && !result.same_as(fn.type);
-        if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined)) return false;
+        if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings)) return false;
         if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
         if (inlined) {
             if (!inline_forwarder(fn, name, result, params, globals)) return false;
         } else if (!take(TK_SEMI)) {
-            if (array_parameter || fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
+            if (fn.prototype_only || array_parameter || fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
             fn.role = Definition;
             bool returned = false;
             while (kind() != TK_RBRACE) {
@@ -926,10 +990,10 @@ struct Parser {
                 if (take(TK_STRUCT) || take(TK_UNION)) {
                     if (!record(true)) return false;
                 } else if (take(TK_BUILTIN_VA_LIST)) {
-                    if (!add(Opaque)) return false;
+                    if (!add(VaList)) return false;
                 } else {
                     Symbol* source = lookup();
-                    if (source && (source->role == Record || source->role == Opaque) &&
+                    if (source && (source->role == Record || source->role == Opaque || source->role == VaList) &&
                         pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_IDENT) {
                         ++pos;
                         if (!add(source->role, source->type)) return false;

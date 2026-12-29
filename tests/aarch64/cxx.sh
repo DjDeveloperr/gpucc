@@ -196,6 +196,46 @@ if grep -Eq ' (route_outer|__builtin_[^ ]+|_Z[^ ]+)$' "$tmp/forward.nm"; then ex
 aarch64-linux-gnu-gcc -static "$tmp/forward-check.c" "$tmp/forward.o" -o "$tmp/forward"
 timeout 15 qemu-aarch64-static "$tmp/forward"
 
+cat >"$tmp/byval.cc" <<'SRC'
+extern "C" {
+    typedef int Function(int x);
+    typedef struct { Function *one; Function *two; Function *three; Function *four; } Hooks;
+    typedef Hooks Callbacks;
+    typedef struct { int left; int right; } Pair;
+    int invoke(void *ctx, const char *key, Hooks hooks);
+    int forward(void *ctx, const char *key, Callbacks callbacks) {
+        return invoke(ctx,key,callbacks);
+    }
+    int sum(Pair pair);
+    int small(Pair pair) { return sum(pair); }
+}
+SRC
+cat >"$tmp/byval-check.c" <<'SRC'
+typedef int Function(int);
+typedef struct { Function *one; Function *two; Function *three; Function *four; } Hooks;
+typedef struct { int left, right; } Pair;
+extern int forward(void *, const char *, Hooks);
+extern int small(Pair);
+static int inc(int n) { return n+1; }
+static int triple(int n) { return n*3; }
+int invoke(void *ctx, const char *key, Hooks hooks) {
+    int n = *(int *)ctx;
+    if (*key != 'k' || hooks.one != triple || hooks.two != inc ||
+        hooks.three != 0 || hooks.four != triple) return -1;
+    hooks.one = hooks.two;
+    return hooks.four(hooks.one(n));
+}
+int sum(Pair pair) { return pair.left * 10 + pair.right; }
+int main(void) {
+    int n = 7;
+    Hooks hooks = {triple, inc, 0, triple};
+    return forward(&n,"key",hooks) != 24 || hooks.one != triple || small((Pair){2,3}) != 23;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/byval.cc" -o "$tmp/byval.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/byval-check.c" "$tmp/byval.o" -o "$tmp/byval"
+timeout 15 qemu-aarch64-static "$tmp/byval"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64

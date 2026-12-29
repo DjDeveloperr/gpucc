@@ -122,6 +122,34 @@ int main() {
 )cpp", "Reader release acquire getpath report"));
     assert(lower("typedef __builtin_va_list Args; typedef Args MoreArgs;"
                  "extern \"C\" char *copy(char[20]) __attribute__((__malloc__(__builtin_free,1)));", "copy"));
+    assert(lower("extern \"C\" { typedef int Callback(int); typedef struct { Callback *fn; } Hook;"
+                 "typedef Hook Alias; int invoke(int, const char *, Hook);"
+                 "int forward(int n, const char *s, Alias h) { return invoke(n,s,h); }"
+                 "Hook produce(int); }", "Callback invoke forward invoke produce"));
+    assert(lower("extern \"C\" { struct Buffer; typedef __builtin_va_list Args;"
+                 "extern int write(struct Buffer *, const char *, ...) __attribute__((__format__(__printf__,2,3)));"
+                 "extern int write(struct Buffer *, const char *, ...) asm(\"sink\");"
+                 "extern int read(const char *, Args) __attribute__((__format__(__scanf__,1,0)));"
+                 "extern void warn(const char *) __attribute__((__cold__)); }", "write write read warn"));
+    const std::string records =
+        "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
+        "int use(X); X make(); typedef __builtin_va_list List; int read(List);";
+    for (const char* bad : {
+        "int f(Y y) { return use(y); }", "int f(X *x) { return use(x); }",
+        "int f(int n) { return use(n); }", "int f(X x) { return use(x+1); }",
+        "int f(X x) { return x; }", "int f(X x) { return use(x)+1; }",
+        "X make() { return make(); }", "void f() { make(); }", "void f(int n) { read(n); }",
+        "int read(List args) { return 1; }", "int f(X); int f(Y);"
+    }) assert(!lower(records + bad + "}"));
+    for (const char* bad : {
+        "int v(...);", "int v(int,...,int);", "int v(int,...); int v(int);",
+        "int v(int); int v(int,...);", "int v(int,...) {return 0;}",
+        "int v(int,...); int f(){return v(1);}",
+        "int v(int,...) __attribute__((__format__(__printf__,1,2)));",
+        "int v(char*,...) __attribute__((__format__(__printf__,1,0)));",
+        "int v(char*,...) __attribute__((__format__(__printf__,2,3)));",
+        "int v(char*,...) __attribute__((__format__(unknown,1,2)));"
+    }) assert(!lower(std::string("extern \"C\" { ") + bad + "}"));
     assert(lower("struct Stream; typedef struct Stream File; struct Stream;"
                  "typedef struct { long long n __attribute__((__aligned__(__alignof__(long long))));"
                  "long double d __attribute__((__aligned__(__alignof__(long double)))); } MaxAlign;"
