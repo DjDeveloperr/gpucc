@@ -193,18 +193,93 @@ def preprocess_args(args):
     return input_args(args) + ['-E', '-P', '-o', '-']
 
 
-def reference_control(args, cwd, reference):
+def gcc_lto_sections(data):
+    """Index unlinked, single-unit GCC sections. Never strip a function ordinal."""
+    if not is_arm_object(data):
+        return None
+    offset, = struct.unpack_from('<Q', data, 40)
+    stride, count, names = struct.unpack_from('<HHH', data, 58)
+    if stride != 64 or not 0 < names < count or offset + stride * count > len(data):
+        return None
+
+    def header(i):
+        return struct.unpack_from('<IIQQQQIIQQ', data, offset + i * stride)
+
+    _, kind, _, _, base, size, *_ = header(names)
+    if kind != 3 or base + size > len(data):
+        return None
+    sections, positions, unit = {}, [], None
+    for i in range(1, count):
+        index, kind, flags, _, start, length, _, _, align, _ = header(i)
+        end = data.find(b'\0', base + index, base + size)
+        if end < 0:
+            return None
+        name = bytes(data[base + index:end])
+        if not name.startswith(b'.gnu.lto_'):
+            continue
+        # SHT_PROGBITS, SHF_EXCLUDE, byte alignment.
+        if (kind, flags, align) != (1, 0x80000000, 1) or start + length > len(data):
+            return None
+        if name != b'.gnu.lto_.opts':
+            name, _, suffix = name.rpartition(b'.')
+            if (not name.startswith(b'.gnu.lto_') or not re.fullmatch(rb'[0-9a-f]{1,16}', suffix)
+                    or unit is not None and unit != suffix):
+                return None
+            unit = suffix
+            positions.append(end - len(unit))
+        if name in sections:
+            return None
+        sections[name] = memoryview(data)[start:start + length]
+    required = {b'.gnu.lto_.' + key for key in (b'lto', b'decls', b'symtab', b'ext_symtab', b'opts')}
+    if not unit or not required.issubset(sections):
+        return None
+    return unit, sections, sorted(positions)
+
+
+def gcc_lto_diff(first, second):
+    """Compare payloads by section and separately test for ID-only drift."""
+    left, right = gcc_lto_sections(first), gcc_lto_sections(second)
+    if left is None or right is None:
+        return None
+    a, old, positions = left
+    b, new, other = right
+    changed = sorted(name.decode('utf-8', 'surrogateescape') for name in old.keys() | new.keys()
+                     if old.get(name) != new.get(name))
+    # A positive result covers every byte including headers, padding and
+    # native code. Different-width IDs can change layout, so fail closed.
+    only_id = a != b and len(a) == len(b) and positions == other and not changed
+    if only_id:
+        start = 0
+        for end in positions:
+            if first[start:end] != second[start:end]:
+                only_id = False
+                break
+            start = end + len(a)
+        only_id = only_id and first[start:] == second[start:]
+    return dict(units=[a.decode(), b.decode()], id_only=only_id,
+                changed_count=len(changed), changed=changed[:16])
+
+
+def reference_control(args, cwd, reference, lto_reference=None):
     """Run the original compiler twice, never writing to the build tree."""
     hashes = []
+    diagnostics = {}
     with tempfile.TemporaryDirectory() as tmp:
         inputs = input_args(args)
         for run in range(2):
             output = Path(tmp) / f'control-{run}.o'
             subprocess.run([*inputs, '-c', '-o', str(output)], cwd=cwd, capture_output=True, check=True)
-            hashes.append(digest(output.read_bytes()))
+            data = output.read_bytes()
+            hashes.append(digest(data))
+            if lto_reference is not None:
+                if run == 0:
+                    diagnostics['lto_vs_reference'] = gcc_lto_diff(lto_reference, data)
+                    first = data
+                else:
+                    diagnostics['lto_repeat'] = gcc_lto_diff(first, data)
     status = ('unstable' if hashes[0] != hashes[1] else
               'same' if hashes[0] == reference else 'different')
-    return dict(status=status, hashes=hashes)
+    return dict(status=status, hashes=hashes, **diagnostics)
 
 
 def target_flags(args):
@@ -340,7 +415,8 @@ def capture_one(item, root, versions, base=None, verify=False, probe_seed=False)
                 controls.append(('seeded_control', [*args, '-frandom-seed=' + seed]))
             for key, invocation in controls:
                 try:
-                    row[key] = reference_control(invocation, cwd, row['reference_sha256'])
+                    row[key] = reference_control(invocation, cwd, row['reference_sha256'],
+                                                 lto_reference=ref if row['lto'] else None)
                 except (OSError, subprocess.CalledProcessError) as error:
                     msg = error.stderr.decode(errors='replace') if isinstance(error, subprocess.CalledProcessError) else str(error)
                     row[key] = dict(status='failed', error=msg[:1024])

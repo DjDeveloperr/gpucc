@@ -62,6 +62,33 @@ two new outputs agree with each other but differ from the original object.
 Only the unmodified reference determines acceptance. The probe does not
 enable LTO in gpucc.
 
+For LTO commands, each control records `lto_vs_reference` (original versus
+first rebuild) and `lto_repeat` (first versus second rebuild). For a
+single-unit GCC object, `units` lists the two section name suffixes.
+`changed_count` counts missing, extra or differing raw LTO payloads after
+matching sections without the suffix. `changed` lists up to 16 such names.
+Function ordinals remain part of the name. `id_only` requires two distinct
+equal-width IDs at identical positions and exact equality of every other
+object byte. A null comparison means the reader could not identify both
+section sets. These diagnostics never affect the whole-object verdict.
+
+### GCC linker plugin symbol tables
+
+Run `python3 tests/aarch64/test_lto.py -v` for the CPU-only checks. The
+standalone C++ test exercises the device serializer in
+`src/gpu_a64_lto.cuh`. With AArch64 GCC 16 and its linker plugin installed,
+the tests also compare the complete `.gnu.lto_.symtab` and
+`.gnu.lto_.ext_symtab` payloads against a small fat object. Set
+`AARCH64_GCC` to select the reference compiler. The test obtains only the
+declaration slots from the plugin's resolution file. The symbol names,
+attributes and order are specified independently in the test.
+
+The serializer requires resolved symbols in stream order and indices into
+GCC's declaration stream. gpucc still lacks that stream, GIMPLE bodies,
+interprocedural summaries and the remaining LTO sections. The serializer
+is isolated from object generation and the AArch64 driver still rejects
+`-flto` and `-ffat-lto-objects`.
+
 ## Selecting a complete thin archive
 
 Run `archive-db` inside the original build environment to select a library
