@@ -520,9 +520,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             }
             continue;
         }
+        // Both object writers run the same ARM64 diagnostics. Parse once so
+        // the COFF allowlist sees only implemented warning groups, including
+        // switches before --target. Unknown -Wno-* must still be rejected.
+        const bool warning = parse_a64_warning(a,opt.warnings,named_warnings,warning_subgroups);
         // Record before consuming arguments, including options preceding --target.
         // The Linux driver accepts some options as no-ops. COFF must opt in.
-        if (unsupported_coff.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
+        if (!warning && unsupported_coff.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" && a!="-pipe" &&
             a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" && a!="-g0" &&
             a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" &&
@@ -653,7 +657,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         // Virtual methods cannot occur in the supported C++ subset.
         else if (a == "-Wno-non-virtual-dtor") {}
-        else if (parse_a64_warning(a,opt.warnings,named_warnings,warning_subgroups)) {}
+        else if (warning) {}
         else if (a.rfind("-Wframe-larger-than",0)==0) unsupported_arm = a;
         else if (a == "-Wno-error") {
             // General demotion preserves more specific -Werror= options.

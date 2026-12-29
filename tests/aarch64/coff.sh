@@ -67,6 +67,18 @@ if (( $# )); then
             exit 1
         fi
     }
+    echo 'int value(int unused) { return 7; }' >"$tmp/unused.c"
+    "$gpucc" -Wall "${opts[@]}" -Wextra -Wno-microsoft-enum-forward-reference \
+        "$tmp/unused.c" -o "$tmp/warn.obj" 2>"$tmp/warnings"
+    grep -F '[-Wunused-parameter]' "$tmp/warnings"
+    "$gpucc" -Wno-unused-parameter "${opts[@]}" -Wall -Wextra \
+        "$tmp/unused.c" -o "$tmp/quiet.obj" 2>"$tmp/quiet"
+    if grep -F 'unused-parameter' "$tmp/quiet"; then exit 1; fi
+    cmp "$tmp/warn.obj" "$tmp/quiet.obj"
+    reject -Werror=unused-parameter "${opts[@]}" "$tmp/unused.c" 2>"$tmp/promoted"
+    grep -F '[-Werror=unused-parameter]' "$tmp/promoted"
+    reject "${opts[@]}" -Wno-unknown-coff-check "$tmp/unused.c"
+    reject -Werror "${opts[@]}" "$tmp/unused.c"
     reject --target=arm64ec-pc-windows-msvc -c "$src/fixture.c"
     reject -DTEST -target arm64ec-windows -c "$src/fixture.c"
     reject -DTEST "${opts[@]}" -fasync-exceptions "$src/fixture.c"

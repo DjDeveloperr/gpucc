@@ -10,7 +10,8 @@ constexpr unsigned capacity = 128 * 1024, section_limit = 32768;
 constexpr unsigned max_symbols = 256, max_functions = 64, max_tokens = 8192;
 constexpr uint64_t required = CF_AARCH64 | CF_A64_COFF | CF_SHORT_WCHAR;
 constexpr uint64_t allowed = required | CF_A64_OPT | CF_A64_OPT3 | CF_FREESTANDING |
-                             CF_NO_BUILTIN | CF_C17 | CF_STRICT_ANSI;
+                             CF_NO_BUILTIN | CF_C17 | CF_STRICT_ANSI |
+                             CF_ERR_VLA | CF_ERR_POINTER_ARITH;
 
 enum Error : unsigned { ok, limit, abi, frame, symbol, relocation };
 struct Result { Error error; unsigned bytes=0, text=0; };
