@@ -699,7 +699,7 @@ struct A64SiblingCall {
 static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
-    uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap, const uint8_t* kinds)
+    uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap, TokenStreamSoA ts, const TuDesc* tus)
 {
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j>=count) return;
@@ -707,6 +707,28 @@ static __global__ void k_arch_d_lower_a64(
     job.code_len = job.reloc_count = job.bug_head = 0;
     if ((job.func_flags & (16u|64u)) != 0) return;
     const TuEnv& env = envs[job.tu_id];
+    const uint8_t* kinds = ts.d_kind;
+    if (env.compile_flags & CF_A64_DWARF4) {
+        job.debug_file = tus[job.tu_id].vfs_file_id;
+        job.debug_line = 1;
+        // Resolve the opening brace against this wave's preprocessor map.
+        // Avoid a line-number allocation for every token of every input.
+        if (!(job.func_flags & 256u) && job.body_start < ts.total_tokens) {
+            unsigned at = ts.d_off[job.body_start], lo = 0, hi = ts.pp_count;
+            while (lo < hi) {
+                unsigned mid = lo+(hi-lo)/2;
+                if (ts.pp_offsets[mid] <= at) lo = mid+1;
+                else hi = mid;
+            }
+            if (lo && ts.pp_chunks[lo-1].tu_id == job.tu_id && ts.pp_chunks[lo-1].file_id >= 0) {
+                const PpChunk& chunk = ts.pp_chunks[lo-1];
+                job.debug_file = chunk.file_id;
+                job.debug_line = chunk.line_start ? chunk.line_start : 1;
+                for (unsigned k=ts.pp_offsets[lo-1]; k<at; ++k)
+                    job.debug_line += ts.d_src[k]=='\n';
+            }
+        }
+    }
     const TypeRec& ft = env.types[job.type_id];
     const IrFuncMeta fm = meta[j];
     const IrOp* ops = ir + fm.ir_off;

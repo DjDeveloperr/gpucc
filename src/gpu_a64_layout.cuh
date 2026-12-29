@@ -239,9 +239,12 @@ struct Writer {
                 if (pass != phase) continue;
             }
             if (sec[i].sh_type == 4) continue;
-            bool section_sym = old < table && syms[old].st_info == 3;
-            if (!llvm || (section_sym && needed[old]))
-                symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym ? old : 0);
+            unsigned section_sym = old < table && syms[old].st_info == 3 ? old : 0;
+            if (env.compile_flags & CF_A64_DWARF4)
+                for (unsigned j=table; j<table+2; ++j)
+                    if (syms[j].st_shndx == old) section_sym = j;
+            if (!llvm || (section_sym && needed[section_sym]))
+                symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
             bool mapped = false;
             for (unsigned j = 1; j < in[table].sh_info; ++j) {
                 Symbol s = syms[j];

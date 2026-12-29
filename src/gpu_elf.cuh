@@ -269,6 +269,8 @@ __device__ __forceinline__ void elf_copy_warp(
 // ============================================================
 // Run once for sizing and once to write the exact same ELF layout. A patch
 // table has SHF_LINK_ORDER, so each input code section needs its own table.
+#include "gpu_a64_dwarf.cuh"
+
 struct A64Sections {
     uint32_t pos, names, count;
     uint8_t* out;
@@ -397,7 +399,11 @@ struct A64Sections {
     }
 
     __device__ void add(const TuEnv& env, const TuDesc& td, const FuncJob* jobs,
-                        unsigned nc, unsigned symtab) {
+                        unsigned nc, unsigned symtab, A64DebugInput debug) {
+        if (env.compile_flags & CF_A64_DWARF4) {
+            A64Dwarf dwarf{out,pos};
+            dwarf.write(*this,env,td,jobs,symtab,debug);
+        }
         if (env.compile_flags & CF_A64_PAC_RET) {
             unsigned note = name(".note.gnu.property");
             pos = (pos+7u) & ~7u;
@@ -461,7 +467,7 @@ static __global__ void k_elf_layout_tus(
     uint32_t num_jobs,
     const char* __restrict__ d_src,
     ElfOutputDesc* __restrict__ d_out,
-    uint32_t* __restrict__ d_tu_elf_sizes)
+    uint32_t* __restrict__ d_tu_elf_sizes, A64DebugInput debug = {})
 {
     uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
@@ -778,7 +784,7 @@ static __global__ void k_elf_layout_tus(
         uint32_t text_off   = s_text_off;
         uint32_t trelocs    = s_trelocs;
         uint32_t drelocs    = s_drelocs;
-        uint32_t n_local    = 5u + nc + s_tot_loc;
+        uint32_t n_local    = 5u + nc + s_tot_loc + ((env.compile_flags & CF_A64_DWARF4) ? 2u : 0u);
         uint32_t n_elf_syms = n_local + s_tot_glb;
         uint32_t strtab_sz  = 1u + s_tot_str;
 
@@ -818,7 +824,7 @@ static __global__ void k_elf_layout_tus(
         }
         if (env.compile_flags & CF_AARCH64) {
             A64Sections extra{sz,shstr_sz,num_elf_secs,nullptr,nullptr,nullptr};
-            extra.add(env,td,d_jobs,nc,5u+nc);
+            extra.add(env,td,d_jobs,nc,5u+nc,debug);
             sz = extra.pos;
             shstr_sz = extra.names;
             num_elf_secs = extra.count;
@@ -861,7 +867,7 @@ static __global__ void k_elf_emit_tus(
     uint8_t* __restrict__ d_elf_buf,
     uint32_t* __restrict__ d_sym_to_elf_all,
     uint32_t max_syms_per_tu,
-    uint32_t emit_text_inline = 1u)
+    uint32_t emit_text_inline = 1u, A64DebugInput debug = {})
 {
     uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
@@ -950,7 +956,7 @@ static __global__ void k_elf_emit_tus(
         unsigned extra_start = cur;
         A64Sections extra{cur,0,11u+nc+n_crelas,nullptr,nullptr,nullptr};
         const bool add_extra = env.compile_flags & CF_AARCH64;
-        if (add_extra) extra.add(env,td,d_jobs,nc,sec_symtab);
+        if (add_extra) extra.add(env,td,d_jobs,nc,sec_symtab,debug);
         s_shstr_off = align16(extra.pos);
         const char base_shstr[] = "\0.text\0.rodata\0.data\0.bss\0.symtab\0.strtab\0.rela.text\0.rela.data\0.shstrtab\0.note.GNU-stack";
         uint32_t shstr_pos = (uint32_t)sizeof(base_shstr);
@@ -997,7 +1003,7 @@ static __global__ void k_elf_emit_tus(
         Elf64_Shdr_Dev* sh = (Elf64_Shdr_Dev*)(out + s_shdr_off);
         if (add_extra) {
             A64Sections writer{extra_start,base_names,11u+nc+n_crelas,out,(char*)out+s_shstr_off,sh};
-            writer.add(env,td,d_jobs,nc,sec_symtab);
+            writer.add(env,td,d_jobs,nc,sec_symtab,debug);
         }
         sh[1] = {1,  1, 6, 0, s_text_off, text_sz, 0, 0, function_alignment(env.compile_flags), 0};
         sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
@@ -1028,6 +1034,11 @@ static __global__ void k_elf_emit_tus(
 
         // Section symbols 1 .. 4+nc (STT_SECTION = 3, STB_LOCAL = 0)
         Elf64_Sym_Dev* esyms = (Elf64_Sym_Dev*)(out + s_symtab_off);
+        if (env.compile_flags & CF_A64_DWARF4) {
+            unsigned first = 11u+nc+n_crelas;
+            elf_write_sym_64(esyms, sec_symtab, 0, 3, 0, first, 0, 0);
+            elf_write_sym_64(esyms, sec_symtab+1, 0, 3, 0, first+1, 0, 0);
+        }
         for (uint16_t sec = 1; sec < (uint16_t)(5u + nc); sec++) {
             elf_write_sym_64(esyms, sec, 0u, 3u, 0u, sec, 0ULL, 0ULL);
         }
@@ -1045,7 +1056,7 @@ static __global__ void k_elf_emit_tus(
     Elf64_Sym_Dev* esyms = (Elf64_Sym_Dev*)(out + s_symtab_off);
     char* strtab = (char*)(out + s_strtab_off);
     uint32_t nsyms = env.num_syms;
-    uint32_t loc_cur = 5u + nc;
+    uint32_t loc_cur = 5u + nc + ((env.compile_flags & CF_A64_DWARF4) ? 2u : 0u);
     uint32_t glb_cur = eo.sym_local_cnt;
     uint32_t str_cur = 1u;
 

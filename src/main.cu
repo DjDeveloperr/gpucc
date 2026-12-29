@@ -209,7 +209,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::string pic_mode;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false, unwind_explicit = false;
-    bool tune_x3 = false;
+    bool tune_x3 = false, dwarf = false;
     bool stack_strong = false, sysreg = false, sp_el0 = false;
     long guard_offset = -1;
     for (int i = 1; i < argc; i++) {
@@ -305,6 +305,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mcmodel=tiny") opt.compile_flags |= CF_A64_TINY;
         else if (a == "-mcmodel=small") opt.compile_flags &= ~CF_A64_TINY;
         else if (a.rfind("-mcmodel=", 0) == 0) unsupported_arm = a;
+        else if (a == "-g" || a == "-gdwarf-4" || a == "-g0") dwarf = a != "-g0";
+        else if (a == "-fcf-protection=none") {} // ARM64 emits no CET instructions
+        else if (a == "-fuse-ld=lld") opt.link_flags.push_back(a);
         else if (a == "-O0" || a == "-O1" || a == "-O2" || a == "-O3" || a == "-Os" || a == "-O") {
             opt.compile_flags &= ~(CF_A64_OPT | CF_A64_OPT3);
             if (a != "-O0") opt.compile_flags |= CF_A64_OPT;
@@ -463,6 +466,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
+        if (dwarf) opt.compile_flags |= CF_A64_DWARF4;
         if (tune_x3 && !optimize_size && (opt.compile_flags & CF_A64_OPT) &&
             !(opt.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)))
             opt.compile_flags |= CF_ALIGN_32;

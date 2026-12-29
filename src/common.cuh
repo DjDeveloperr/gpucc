@@ -82,6 +82,7 @@ enum CompileFlags : uint64_t {
     CF_A64_V82       = 1ull << 40,
     CF_ALIGN_32      = 1ull << 41,
     CF_ALIGN_16      = 1ull << 42,
+    CF_A64_DWARF4    = 1ull << 43,
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
@@ -450,7 +451,22 @@ struct TuDesc {
     char     error_msg[128];
 };
 
+struct PpChunk {
+    uint32_t tu_id;
+    int32_t  file_id;
+    uint32_t src_off;
+    uint32_t src_len;
+    uint32_t line_start;
+    uint32_t epoch;
+    uint32_t flags;       // ChunkFlags
+    uint32_t dir_id;      // VfsDirEntry index for d_dir_cache, or UINT32_MAX if uncacheable
+};
+
 struct TokenStreamSoA {
+    // Borrowed from the current preprocessing wave, through backend emission.
+    const PpChunk* pp_chunks;
+    const uint32_t* pp_offsets;
+    uint32_t pp_count;
     char*     d_src;        // contiguous preprocessed source buffer for all TUs
     uint32_t  src_size;
     uint32_t  src_cap;
@@ -492,6 +508,7 @@ struct FuncJob {
     int32_t  error_code;
     uint32_t func_flags;    // bit 0: static inline candidate for dead-function elimination
     A64FrameInfo frame;
+    uint32_t debug_file, debug_line;
     uint32_t bug_head;     // first lowered arm64 BUG site, one-based byte offset
 };
 

@@ -186,17 +186,6 @@ struct PpMacroVer {
     uint16_t tag16;       // (uint16_t)(name_hash >> 32) -> 99.998% collision reject without reading sh.defs!
 };
 
-struct PpChunk {
-    uint32_t tu_id;
-    int32_t  file_id;
-    uint32_t src_off;
-    uint32_t src_len;
-    uint32_t line_start;
-    uint32_t epoch;
-    uint32_t flags;       // ChunkFlags
-    uint32_t dir_id;      // VfsDirEntry index for d_dir_cache, or UINT32_MAX if uncacheable
-};
-
 static constexpr uint32_t PP_MAX_CACHE_DEPS = 256;
 
 struct HdrCacheMeta {
@@ -12683,6 +12672,9 @@ inline bool run_gpu_preprocessor(
     }
     ts.src_size = total_pp_bytes;
 
+    ts.pp_chunks = d_flat_chunks;
+    ts.pp_offsets = d_cout_off;
+    ts.pp_count = total_chunks;
     // Coalesced warp-per-chunk gather into contiguous ts.d_src!
     if (total_chunks > 0) {
         k_pp_gather_chunks<<<sm_cnt * 4u, 128>>>(
