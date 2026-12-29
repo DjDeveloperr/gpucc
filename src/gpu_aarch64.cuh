@@ -550,6 +550,101 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     if (!keep_bss) env.bss_size = 0;
 }
 
+// A leaf wrapper can reuse its caller's LR when its only effect is a
+// direct call with the same result type. Prove that the incoming scalar
+// FP argument survives every spill/reload and the optional integer
+// argument is a constant. Never discard a memory access through a pointer,
+// a conversion of the return value, or a stack guard.
+struct A64SiblingCall {
+    const IrOp* call;
+    unsigned value;
+    bool has_integer;
+
+    __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
+                                      const IrOp* ops, unsigned n) {
+        if (n > 64 || ft.is_variadic || ft.members_count != 1) return false;
+        unsigned fp = env.types[env.params[ft.members_start].type_id].kind;
+        if (fp != TY_F32 && fp != TY_F64) return false;
+        if (ft.base != TID_F32 && ft.base != TID_F64) return false;
+        unsigned width = fp == TY_F64 ? 8 : 4;
+        uint32_t spills = 0, known = 0;
+        bool test = false, leave = false;
+        for (unsigned i=0; i<n; ++i) {
+            const IrOp& op = ops[i];
+            unsigned a=op.r1, b=op.r2;
+            if ((op.flags & 0x30) || a>=32 || b>=32) return false;
+            if (op.op == IR_NOP) continue;
+            if (op.op == IR_JMP && op.imm>i && op.imm<n) {
+                i=op.imm-1;
+                continue;
+            }
+            if (call) {
+                if (op.op==IR_MOV_RM64 && a==RSP && b==RSP && !op.imm) continue;
+                if (op.op==IR_LEAVE) { leave=true; continue; }
+                return leave && op.op==IR_RET;
+            }
+            if (op.op==IR_PUSH && a==RBP && i==0) continue;
+            if (op.op==IR_PROLOGUE_SUB_RSP) continue;
+            if (op.op==IR_MOV_RR64 && (a==RBP || a==R11) && b==RSP) {
+                known &= ~(1u<<a);
+                continue;
+            }
+            if (op.op==IR_SUB_RI64 && a==RSP && op.imm==16) continue;
+            if (op.op==IR_AND_RI64 && a==RSP && (int)op.imm==-16) continue;
+            if (op.op==IR_MOV_MR64 && a==RSP && b==R11 && !op.imm) continue;
+            bool store=op.op==(width==8 ? IR_MOVSD_MX : IR_MOVSS_MX);
+            bool load=op.op==(width==8 ? IR_MOVSD_XM : IR_MOVSS_XM);
+            if (store || load) {
+                unsigned disp=0u-(unsigned)op.imm;
+                if ((store ? a : b)!=RBP || (store ? b : a)!=0 ||
+                    !disp || disp%width || disp/width>=32) return false;
+                unsigned slot=1u<<(disp/width);
+                if (load && !(spills & slot)) return false;
+                spills |= slot;
+                continue;
+            }
+            if ((op.op==IR_MOV_RI32 || op.op==IR_MOV_RI64) && !known && op.imm<=65535) {
+                known=1u<<a;
+                value=op.imm;
+                continue;
+            }
+            if (op.op==IR_TEST_RR64 && a==b && (known & (1u<<a))) { test=true; continue; }
+            if (test && op.op==IR_SETCC && a==CC_NE && known==(1u<<b)) {
+                value=value!=0;
+                test=false;
+                continue;
+            }
+            if ((op.op==IR_MOV_RR64 || op.op==IR_MOV_RR32) && (known & (1u<<b))) {
+                known |= 1u<<a;
+                continue;
+            }
+            if (op.op!=IR_CALL_SYM || op.imm>=env.num_syms || op.aux) return false;
+            const auto& sym=env.syms[op.imm];
+            if (sym.kind!=SYM_FUNC || sym.type_id>=env.num_types) return false;
+            const auto& to=env.types[sym.type_id];
+            if (to.kind!=TY_FUNC || to.is_variadic || to.base!=ft.base ||
+                (to.members_count!=1 && to.members_count!=2)) return false;
+            unsigned floats=0;
+            for (unsigned j=0; j<to.members_count; ++j) {
+                unsigned k=env.types[env.params[to.members_start+j].type_id].kind;
+                if (k==fp) ++floats;
+                else if (k<TY_BOOL || k>TY_U64) return false;
+            }
+            if (floats!=1) return false;
+            has_integer=to.members_count==2;
+            if (has_integer && !(known & (1u<<RDI))) return false;
+            call=&op;
+        }
+        return false;
+    }
+
+    __device__ void emit(A64Emitter& a) const {
+        if (has_integer) a.emit(0x52800000 | value<<5); // movz w0,#imm16
+        a.reloc(*call,282); // R_AARCH64_JUMP26
+        a.emit(0x14000000);
+    }
+};
+
 static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
@@ -571,13 +666,17 @@ static __global__ void k_arch_d_lower_a64(
     for (unsigned i=0; i<ft.members_count; ++i)
         if (!a64_abi_type(env, env.params[ft.members_start+i].type_id)) a.error=-101;
     if (!fm.ir_len) a.error=-98;
+    A64SiblingCall tail{};
+    bool sibling = !a.error && (env.compile_flags & CF_A64_OPT3) &&
+        !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);
     bool nonleaf = false;
-    if (!a.error && (env.compile_flags & CF_A64_PAC_RET)) {
+    if (!a.error && !sibling && (env.compile_flags & CF_A64_PAC_RET)) {
         for (unsigned i=0; i<fm.ir_len; ++i)
             if (ops[i].op == IR_CALL_SYM || ops[i].op == IR_CALL_R64 || ops[i].op == IR_A64_GUARD_CHECK) { nonleaf = true; break; }
     }
     a.entry(env.compile_flags, nonleaf);
-    for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
+    if (sibling) tail.emit(a);
+    else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
         if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP_UNARY ||
             (ops[i].op>=IR_A64_PMULL && ops[i].op<=IR_A64_STR_Q))) {
             a.error=-105;
@@ -599,11 +698,13 @@ static __global__ void k_arch_d_lower_a64(
             if (env.compile_flags & CF_A64_UNWIND) {
                 job.frame = {};
                 job.frame.pac = a.sign_return;
+                job.frame.frameless = sibling;
                 job.frame.save_base = fm.callee_save_base;
                 a.unwind = &job.frame;
             }
             uint32_t* next_site = &job.bug_head;
-            for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
+            if (sibling) tail.emit(a);
+            else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
                 if (ops[i].op == IR_A64_SYSTEM && ops[i].aux) {
                     *next_site = ops[i].aux;
                     A64BugSite& site = a64_bug_site(env, ops[i].aux);

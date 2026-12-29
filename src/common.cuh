@@ -77,6 +77,8 @@ enum CompileFlags : uint64_t {
     CF_A64_CRYPTO    = 1ull << 35, // ARMv8 AES/PMULL and SHA extensions
     CF_C17           = 1ull << 36,
     CF_STRICT_ANSI   = 1ull << 37,
+    CF_A64_NO_TAIL   = 1ull << 38,
+    CF_A64_GNU       = 1ull << 39,
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
@@ -465,6 +467,7 @@ struct A64FrameInfo {
     uint32_t leave_pc;   // instruction index after callee restores
     uint8_t save_pc[5];  // instruction index after saving x19 through x23
     uint8_t pac;
+    uint8_t frameless;
 };
 
 struct FuncJob {

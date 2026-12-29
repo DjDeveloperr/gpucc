@@ -162,6 +162,9 @@ struct Writer {
         auto append = [&](unsigned i) {
             Section x = in[i];
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
+            if (!llvm && x.sh_size && (x.sh_flags & 4) && (env.compile_flags & CF_A64_OPT3) &&
+                !(env.compile_flags & CF_ALIGN_8) && x.sh_addralign < 32)
+                x.sh_addralign = 32;
             unsigned id = section(strings + x.sh_name, x, i);
             for (unsigned j = 1; j < h.e_shnum; ++j) {
                 if (in[j].sh_type != 4 || in[j].sh_info != i || !in[j].sh_size) continue;
@@ -187,12 +190,15 @@ struct Writer {
         // Module-level assembly precedes compiler-generated definitions.
         for (unsigned i = 5; i < h.e_shnum; ++i)
             if (named(i, ".export_symbol")) append(i);
+        unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
+            if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if (in[i].sh_type == 1 || in[i].sh_type == 8) append(i);
         }
         unsigned comment = section(".comment", {0, 1, 0x30, 0, 0, dev_strlen(opts.ident) + 2u, 0, 0, 1, 1});
         unsigned stack = section(".note.GNU-stack", {0, 1, 0, 0, 0, 0, 0, 0, 1, 0});
+        if (unwind) append(unwind);
         const char attrs[] = "A\x23\0\0\0"
                              "aeabi_feature_and_bits\0\1\0\0\0\1\0\2";
         unsigned old_attr = 0;
@@ -243,11 +249,37 @@ struct Writer {
             if (attr) symbol("$d", {0, 0, 0, (uint16_t)attr, 0, 0});
         } else {
             symbol(nullptr, {0, 3, 0, (uint16_t)stack, 0, 0});
+            if (unwind) {
+                auto eh = (uint16_t)new_sec[unwind];
+                symbol("$d", {0, 0, 0, eh, 20, 0});
+                symbol(nullptr, {0, 3, 0, eh, 0, 0});
+            }
             symbol(nullptr, {0, 3, 0, (uint16_t)comment, 0, 0});
             symbol(nullptr, {0, 3, 0, (uint16_t)attr, 0, 0});
         }
         sec[tab].sh_info = nsym;
+        // GNU as interns undefined targets when their reference is first
+        // encountered in the defining function, before later definitions.
+        if (!llvm) {
+            for (unsigned i = 1; i < comment; ++i) {
+                if (!(sec[i].sh_flags & 4)) continue;
+                for (unsigned j = in[table].sh_info; j < ns; ++j) {
+                    Symbol s = syms[j];
+                    if (s.st_shndx != old_sec[i]) continue;
+                    s.st_shndx = i;
+                    symbol(str + s.st_name, s, j);
+                }
+                if (sec[i+1].sh_type != 4) continue;
+                auto r = (const Rela*)(src + in[old_sec[i+1]].sh_offset);
+                for (unsigned k=0; k<sec[i+1].sh_size/sizeof(Rela); ++k) {
+                    unsigned j = r[k].r_info >> 32;
+                    if (j>=ns || j<in[table].sh_info || syms[j].st_shndx || new_sym[j]) continue;
+                    symbol(str + syms[j].st_name, syms[j], j);
+                }
+            }
+        }
         for (unsigned j = in[table].sh_info; j < ns; ++j) {
+            if (new_sym[j]) continue;
             Symbol s = syms[j];
             if (s.st_shndx) {
                 if (s.st_shndx >= h.e_shnum || !new_sec[s.st_shndx]) return 0;
@@ -259,6 +291,8 @@ struct Writer {
         auto reserve = [&](unsigned i) {
             Section& x = sec[i];
             unsigned a = x.sh_addralign;
+            // BFD caps file padding at the ELF word size for relocatable output.
+            if (!llvm && a > 8) a = 8;
             pos = (pos + a - 1) & ~(a - 1);
             x.sh_offset = pos;
             if (x.sh_type != 8) pos += x.sh_size;
@@ -297,7 +331,7 @@ struct Writer {
             return size != 0;
         };
         if (!llvm && !write_names(strtab, section_names, names.count)) return 0;
-        for (unsigned i = 1; i < comment; ++i)
+        for (unsigned i = 1; i < tab; ++i)
             if (sec[i].sh_type == 4) {
                 if (!reserve(i)) return 0;
                 sec[i].sh_link = tab;

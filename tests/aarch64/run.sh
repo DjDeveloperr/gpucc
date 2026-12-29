@@ -617,3 +617,40 @@ test ! -e "$tmp/recursive.o"
 } >"$tmp/deep.c"
 "${target[@]}" -E -P "$tmp/deep.c" -o "$tmp/deep.i"
 aarch64-linux-gnu-gcc -fsyntax-only "$tmp/deep.i"
+# Floating wrappers can forward the original FP register, optionally with
+# an extra constant integer argument. Calls with conversions must stay calls.
+cat >"$tmp/sibling.c" <<'SRC'
+extern float convert(double, _Bool);
+float normal(double d) { return convert(d, 0); }
+float alternate(double d) { return convert(d, 1); }
+SRC
+cat >"$tmp/ordinary.c" <<'SRC'
+extern float convert(double, _Bool);
+float adjust(double d) { return convert(d + 2., 0); }
+double promote(double d) { return convert(d, 1); }
+SRC
+cat >"$tmp/caller.c" <<'SRC'
+extern float normal(double), alternate(double), adjust(double);
+extern double promote(double);
+float convert(double d, _Bool b) { return (float)(b ? -d : d); }
+int main(void) {
+    for (int i = -256; i <= 256; ++i) {
+        double x = i * 0.25;
+        if (normal(x) != x || alternate(x) != -x || adjust(x) != x + 2 || promote(x) != -x) return 1;
+    }
+    return 0;
+}
+SRC
+opts=(--elf-layout=gnu -O3 -ffunction-sections -fPIC -fvisibility=hidden)
+"${target[@]}" "${opts[@]}" -c "$tmp/sibling.c" -o "$tmp/sibling.o"
+test "$(aarch64-linux-gnu-readelf -Wr "$tmp/sibling.o" | grep -c R_AARCH64_JUMP26)" = 2
+aarch64-linux-gnu-readelf --debug-dump=frames "$tmp/sibling.o" | grep 'FDE.*0000000000000008'
+"${target[@]}" "${opts[@]}" -fno-optimize-sibling-calls -c "$tmp/sibling.c" -o "$tmp/call.o"
+"${target[@]}" "${opts[@]}" -c "$tmp/ordinary.c" -o "$tmp/ordinary.o"
+for obj in call ordinary; do
+    test "$(aarch64-linux-gnu-readelf -Wr "$tmp/$obj.o" | grep -c R_AARCH64_CALL26)" = 2
+done
+for obj in sibling call; do
+    aarch64-linux-gnu-gcc -O2 -static "$tmp/caller.c" "$tmp/ordinary.o" "$tmp/$obj.o" -o "$tmp/caller"
+    qemu-aarch64-static "$tmp/caller"
+done

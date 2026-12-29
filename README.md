@@ -98,7 +98,7 @@ For a single input, `-E -P` writes GPU-preprocessed source without line markers 
 
 The driver writes make dependencies for `-MD`, `-MMD` and the kernel's `-Wp,-MMD,FILE` form. It supports `-MF`, `-MT`, `-MQ`, `-MP` and `-isystem`. Included headers use normalized absolute paths. Supply a separate dependency output for each input. `-pthread` defines `_REENTRANT` and is forwarded when linking.
 
-The AArch64 optimization flags enable gpucc's own instruction selection. `-O2`, `-O3` and `-Os` shorten immediate loads, shifts and branches. `-O3` also lowers multiplication by a positive power of two to a shift. These passes do not reproduce the GCC or LLVM optimizer. The driver accepts `-mcmodel=tiny` for short-range references and `-mstrict-align` for bytewise accesses to potentially unaligned scalar data. With `-fno-math-errno`, scalar square roots can use `fsqrt`. The test suite checks native ARM64 execution under QEMU with an independent GCC caller.
+The AArch64 optimization flags enable gpucc's own instruction selection. `-O2`, `-O3` and `-Os` shorten immediate loads, shifts and branches. `-O3` also lowers multiplication by a positive power of two to a shift. At `-O3`, a scalar floating-point wrapper that forwards its input and optionally one constant integer argument can use a sibling branch. Use `-fno-optimize-sibling-calls` to keep the call and return. These passes do not reproduce the GCC or LLVM optimizer. The driver accepts `-mcmodel=tiny` for short-range references and `-mstrict-align` for bytewise accesses to potentially unaligned scalar data. With `-fno-math-errno`, scalar square roots can use `fsqrt`. The test suite checks native ARM64 execution under QEMU with an independent GCC caller.
 
 ## How It Works
 

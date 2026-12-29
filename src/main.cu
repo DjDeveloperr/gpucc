@@ -208,7 +208,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool optimize_size = false, no_markers = false, explicit_addrsig = false;
     std::string pic_mode;
     std::string unsupported_arm;
-    bool lto = false, fat_lto = false;
+    bool lto = false, fat_lto = false, unwind_explicit = false;
     bool stack_strong = false, sysreg = false, sp_el0 = false;
     long guard_offset = -1;
     for (int i = 1; i < argc; i++) {
@@ -310,7 +310,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         // x18 is never allocated, all frames use x29, and aggregate brace
         // initializers zero the entire storage before writing members.
         else if (a == "-ffixed-x18" || a == "-mlittle-endian" || a == "-fno-common" ||
-                 a == "-fno-omit-frame-pointer" || a == "-fno-optimize-sibling-calls" ||
+                 a == "-fno-omit-frame-pointer" ||
                  a == "-fno-strict-aliasing" || a == "-fno-strict-overflow" ||
                  a == "-fno-delete-null-pointer-checks" || a == "-fno-stack-check" ||
                  a == "-fno-stack-clash-protection" ||
@@ -325,10 +325,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         // initializer passes. Explicit [0] and [1] have fixed extents.
         else if (a == "-fstrict-flex-arrays=3") {}
         else if (a.rfind("-fstrict-flex-arrays", 0) == 0) unsupported_arm = a;
-        else if (a == "-fasynchronous-unwind-tables" || a == "-funwind-tables")
+        else if (a == "-fno-optimize-sibling-calls") opt.compile_flags |= CF_A64_NO_TAIL;
+        else if (a == "-foptimize-sibling-calls") opt.compile_flags &= ~CF_A64_NO_TAIL;
+        else if (a == "-fasynchronous-unwind-tables" || a == "-funwind-tables") {
+            unwind_explicit = true;
             opt.compile_flags |= CF_A64_UNWIND;
-        else if (a == "-fno-asynchronous-unwind-tables" || a == "-fno-unwind-tables")
+        }
+        else if (a == "-fno-asynchronous-unwind-tables" || a == "-fno-unwind-tables") {
+            unwind_explicit = true;
             opt.compile_flags &= ~CF_A64_UNWIND;
+        }
         else if (a == "-fshort-wchar") opt.compile_flags |= CF_SHORT_WCHAR;
         else if (a == "-fno-short-wchar") opt.compile_flags &= ~CF_SHORT_WCHAR;
         else if (a == "-fstack-protector-strong") stack_strong = true;
@@ -423,6 +429,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
     }
     if (opt.compile_flags & CF_AARCH64) {
+        if (opt.layout.kind == 2) {
+            opt.compile_flags |= CF_A64_GNU;
+            if (!unwind_explicit) opt.compile_flags |= CF_A64_UNWIND;
+        }
         if (explicit_addrsig && opt.layout.kind != 1) unsupported_arm = "-faddrsig requires --elf-layout=llvm";
         if (stack_strong) {
             if (!sysreg && !sp_el0 && guard_offset < 0)
@@ -474,7 +484,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
+        opt.compile_flags &= ~(CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO);
     }
     opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());

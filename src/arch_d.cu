@@ -6266,6 +6266,24 @@ void gpu_run_backend_arch_d(
 
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (total_funcs && arm64) {
+        if (const char* select = getenv("GPUCC_DUMP_A64_IR")) {
+            char* end = nullptr;
+            unsigned long index = strtoul(select, &end, 10);
+            if (*select && !*end && index < total_funcs) {
+                IrFuncMeta info{};
+                CUDA_CHECK(cudaMemcpy(&info, d_meta+index, sizeof(info), cudaMemcpyDeviceToHost));
+                if (info.ir_off <= ir_used && info.ir_len <= ir_used-info.ir_off && info.ir_len) {
+                    std::vector<IrOp> ops(info.ir_len);
+                    CUDA_CHECK(cudaMemcpy(ops.data(), d_ir_arena+info.ir_off,
+                                          ops.size()*sizeof(IrOp), cudaMemcpyDeviceToHost));
+                    for (unsigned i=0; i<ops.size(); ++i) {
+                        const IrOp& op = ops[i];
+                        fprintf(stderr, "[a64-ir %lu] %u op=%u r1=%u r2=%u flags=%u aux=%u imm=%lld\n",
+                                index, i, op.op, op.r1, op.r2, op.flags, op.aux, (long long)op.imm);
+                    }
+                }
+            }
+        }
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
         k_arch_d_lower_a64<<<(total_funcs+63)/64,64>>>(
             d_jobs, total_funcs, d_envs, d_ir_arena, d_meta, d_ir_to_byte,

@@ -331,10 +331,12 @@ struct A64Sections {
         };
         // CIE v1, zR augmentation, data alignment -8, LR=x30,
         // DW_EH_PE_pcrel | DW_EH_PE_sdata4, initial CFA=SP.
-        word(20); word(0);
+        bool gnu = env.compile_flags & CF_A64_GNU;
+        word(gnu ? 16 : 20); word(0);
         byte(1); byte('z'); byte('R'); byte(0);
         byte(4); byte(0x78); byte(30); byte(1); byte(0x1b);
-        byte(0x0c); byte(31); byte(0); word(0);
+        byte(0x0c); byte(31); byte(0); if (!gnu) word(0);
+        unsigned remaining = n;
         unsigned prefix = env.compile_flags & CF_A64_PATCH_4_2 ? 2 : 0;
         for (unsigned i=0; i<td.func_count; ++i) {
             const FuncJob& job = jobs[td.func_start+i];
@@ -350,6 +352,12 @@ struct A64Sections {
                 pc = next;
             };
             const A64FrameInfo& frame = job.frame;
+            --remaining;
+            if (frame.frameless) {
+                while (pos & (gnu && remaining ? 3 : 7)) byte(0);
+                if (out) *(uint32_t*)(out+fde) = pos-fde-4;
+                continue;
+            }
             unsigned first = 2*prefix;
             if (frame.pac) { advance(++first); byte(0x2d); } // negate_ra_state
             advance(first+1); // stp x29,x30,[sp,#-16]!
@@ -375,7 +383,7 @@ struct A64Sections {
             headers[count] = {eh,1,2,0,start,pos-start,0,0,8,0};
             headers[count+1] = {rela,4,0x40,0,pos,24u*n,symtab,count,8,24};
             auto dst = (Elf64_Rela_Dev*)(out+pos);
-            unsigned fde = 24, j = 0;
+            unsigned fde = gnu ? 20 : 24, j = 0;
             for (unsigned i=0; i<td.func_count; ++i) {
                 const FuncJob& job = jobs[td.func_start+i];
                 if (job.func_flags & (16u|64u)) continue;

@@ -138,6 +138,12 @@ compares every byte, including the comment, padding, symbol names and
 relocations. Inspect `payloads` to distinguish objects containing machine
 code, data-only objects and empty translation units.
 
+The GNU layout enables unwind tables by default. Explicit unwind flags
+override that default. It supports a compact CIE and frameless FDEs for
+optimized sibling calls, with an AArch64 JUMP26 relocation for each
+direct tail branch. Use `GPUCC_DUMP_A64_IR=0` to print the first job's
+post-allocation IR to stderr. Job indices are zero-based.
+
 The writer supports a bounded set of sections and symbols. It rejects
 inputs with more than 60 incoming sections or with a symbol count plus
 twice the input section count above 184. The layout stage reserves up to
