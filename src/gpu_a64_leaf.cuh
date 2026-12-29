@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_a64_popcount.cuh"
 #include "gpu_a64_power.cuh"
+#include "gpu_a64_subtract.cuh"
 #include "gpu_a64_lookup.cuh"
 #include "gpu_a64_fields.cuh"
 
@@ -134,6 +135,10 @@ struct A64Leaf {
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                        const IrOp* ops, unsigned n) {
+        if (n==1 && ops[0].op==IR_A64_SUB_COUNT) {
+            count=a64_subtract::select(ops[0],code);
+            return true;
+        }
         if (n==1 && ops[0].op==IR_A64_DIGIT_LOOP) {
             digit_loop(ops[0]);
             return true;

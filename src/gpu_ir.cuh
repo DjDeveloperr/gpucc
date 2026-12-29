@@ -83,7 +83,8 @@ enum IrOpcode : uint8_t {
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
     IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
     IR_A64_MEMORY, // r1 = a64_memory::Kind, imm = byte count (x8 for MoveRuntime), x0/x1 -> x8
-    IR_A64_DIGIT_LOOP // r1 accumulator shift, r2 bit stride, aux first input entering loop
+    IR_A64_DIGIT_LOOP, // r1 accumulator shift, r2 bit stride, aux first input entering loop
+    IR_A64_SUB_COUNT // r1 divisor width, aux counter increment, imm initial count
 };
 
 struct alignas(16) IrOp {

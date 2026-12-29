@@ -118,6 +118,7 @@ __device__ __noinline__ Value evaluate(const IrOp* ops, unsigned n, unsigned bit
 } // namespace a64_count
 
 #include "gpu_a64_digit.cuh"
+#include "gpu_a64_subtract.cuh"
 
 namespace a64_count {
 // A warp owns one translation unit. Each round reads only summaries
@@ -128,6 +129,7 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
     const TuDesc& tu=tus[blockIdx.x];
     const TuEnv& env=envs[blockIdx.x];
     unsigned lane=threadIdx.x, count=0;
+    bool subtract_helper=false;
     for (unsigned pass=0; pass<3; ++pass) {
         unsigned available=count;
         for (unsigned base=0; base<tu.func_count; base+=32) {
@@ -138,6 +140,9 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
                 const FuncJob& job=jobs[j];
                 IrFuncMeta& fm=meta[j];
                 const TypeRec& ft=env.types[job.type_id];
+                if (!pass && ft.members_count==3 && fm.ir_len>=16 && fm.ir_len<=64 &&
+                    a64_subtract::fold(env,ts,tu,jobs,ir,meta,j,false))
+                    subtract_helper |= (job.func_flags & 1u)!=0;
                 if (!job.error_code && !(job.func_flags & 256u) && fm.ir_len>=4 && fm.ir_len<=64 &&
                     ft.members_count==1 && !ft.is_variadic && (env.types[ft.base].kind==TY_I32 ||
                     env.types[ft.base].kind==TY_U32) && job.body_end<ts.total_tokens) {
@@ -186,6 +191,16 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
         }
         __syncwarp();
         if (count==available) break;
+    }
+    // All lanes have published their loop summaries. Only non-inline
+    // callers are rewritten here, so static inline callees stay immutable.
+    if (__any_sync(0xffffffffu,subtract_helper)) {
+        for (unsigned k=lane;k<tu.func_count;k+=32) {
+            unsigned j=tu.func_start+k;
+            if (!(jobs[j].func_flags & 1u) && env.types[jobs[j].type_id].members_count==3)
+                a64_subtract::fold(env,ts,tu,jobs,ir,meta,j,true);
+        }
+        __syncwarp();
     }
     if (!count) return;
     // The loop matcher needs fused comparisons and promoted locals, but

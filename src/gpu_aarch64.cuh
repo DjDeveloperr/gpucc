@@ -1247,7 +1247,9 @@ static __global__ void k_arch_d_lower_a64(
         leaf.match(env,ft,ops,fm.ir_len);
     // The shared IR does not track volatile qualifiers on stack spills.
     // Retain the ordinary frame if any explicit access might be volatile.
-    if (sibling || simple) {
+    // Subtraction summaries already checked both bodies for volatile
+    // accesses and proved the sole asm was an empty tied operand.
+    if (sibling || (simple && ops[0].op!=IR_A64_SUB_COUNT)) {
         if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
         else {
             if (kinds[job.body_start+1] != TK_RETURN) sibling=false;
