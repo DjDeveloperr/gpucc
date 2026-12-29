@@ -2544,16 +2544,18 @@ struct FuncCompilerT {
             return None;
         const SymRec& fn = env->syms[id];
         bool fill = fn.name_hash==decl_fnv1a_cstr("memset");
-        if ((!fill && fn.name_hash!=decl_fnv1a_cstr("memcpy")) ||
-            (flags & (fill ? CF_NO_BUILTIN_MEMSET : CF_NO_BUILTIN_MEMCPY)) ||
+        bool move = fn.name_hash==decl_fnv1a_cstr("memmove");
+        if ((!fill && !move && fn.name_hash!=decl_fnv1a_cstr("memcpy")) ||
+            (flags & (fill ? CF_NO_BUILTIN_MEMSET : move ? CF_NO_BUILTIN_MEMMOVE : CF_NO_BUILTIN_MEMCPY)) ||
             fn.kind!=SYM_FUNC || fn.linkage!=LINK_EXTERN || fn.is_defined || fn.is_weak ||
-            fn.is_alias || fn.asm_name_len || fn.no_return || fn.name_len!=6 ||
-            !dev_streq_cstr(tu_str_ptr(*env,cur.src,fn.name_off),fn.name_len,fill ? "memset" : "memcpy"))
+            fn.is_alias || fn.asm_name_len || fn.no_return || fn.name_len!=(move ? 7 : 6) ||
+            !dev_streq_cstr(tu_str_ptr(*env,cur.src,fn.name_off),fn.name_len,
+                            fill ? "memset" : move ? "memmove" : "memcpy"))
             return None;
         const FuncParamRec* p = env->params+ft.members_start;
         if (p[0].type_id!=TID_VOIDPTR || p[1].type_id!=(fill ? TID_I32 : TID_VOIDPTR) ||
             p[2].type_id!=TID_U64) return None;
-        return fill ? Fill : Copy;
+        return fill ? Fill : move ? Move : Copy;
     }
 #endif
 
@@ -4521,7 +4523,11 @@ struct FuncCompilerT {
         }
         // Keep ARM builtins self-contained even in the vDSO. The byte loop
         // supports arbitrary alignment, runtime sizes, and a zero byte count.
-        if ((k == TK_BUILTIN_MEMSET || k == TK_BUILTIN_MEMCPY) && (env->compile_flags & CF_AARCH64)) {
+        bool memory_builtin = k == TK_BUILTIN_MEMSET || k == TK_BUILTIN_MEMCPY;
+#ifdef GPUCC_ARCH_D_ONLY
+        memory_builtin |= k == TK_BUILTIN_MEMMOVE;
+#endif
+        if (memory_builtin && (env->compile_flags & CF_AARCH64)) {
             cur.pos++;
             if (!cur.match(TK_LPAREN)) err_code = -102;
             gen_assign(depth + 1);
@@ -4538,11 +4544,14 @@ struct FuncCompilerT {
             emit_cast(ty_decay(*env, size.type_id), TID_U64);
             if (!cur.match(TK_RPAREN)) err_code = -102;
 #ifdef GPUCC_ARCH_D_ONLY
-            unsigned bytes;
-            if ((env->compile_flags & CF_A64_OPT) && a.take_a64_memory_size(size_ir,bytes)) {
+            unsigned bytes = 0;
+            bool fixed = (env->compile_flags & CF_A64_OPT) && a.take_a64_memory_size(size_ir,bytes);
+            if (fixed || k == TK_BUILTIN_MEMMOVE) {
                 a.pop(RSI);
                 a.pop(RDI);
-                a.a64_memory_op(k==TK_BUILTIN_MEMSET ? a64_memory::Fill : a64_memory::Copy,bytes);
+                a.a64_memory_op(k==TK_BUILTIN_MEMSET ? a64_memory::Fill :
+                                k==TK_BUILTIN_MEMCPY ? a64_memory::Copy :
+                                fixed ? a64_memory::Move : a64_memory::MoveRuntime,bytes);
                 return {TID_VOIDPTR,false,0,0};
             }
 #endif

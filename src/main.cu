@@ -568,6 +568,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-ffreestanding" || a == "-fhosted") freestanding = a == "-ffreestanding";
         else if (a == "-fno-builtin" || a == "-fbuiltin") no_builtin = a == "-fno-builtin";
         else if (a == "-fno-builtin-memcpy") opt.compile_flags |= CF_NO_BUILTIN_MEMCPY;
+        else if (a == "-fno-builtin-memmove") opt.compile_flags |= CF_NO_BUILTIN_MEMMOVE;
         else if (a == "-fno-builtin-memset") opt.compile_flags |= CF_NO_BUILTIN_MEMSET;
         else if (a == "-fno-math-errno") opt.compile_flags |= CF_NO_MATH_ERRNO;
         else if (a == "-fmath-errno") opt.compile_flags &= ~CF_NO_MATH_ERRNO;
@@ -941,7 +942,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     } else {
         opt.compile_flags &= ~(CF_A64_V82 | CF_ALIGN_16 | CF_ALIGN_32 | CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO |
-                               CF_NO_BUILTIN_MEMCPY | CF_NO_BUILTIN_MEMSET);
+                               CF_NO_BUILTIN_MEMCPY | CF_NO_BUILTIN_MEMSET | CF_NO_BUILTIN_MEMMOVE);
     }
     opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());
     if ((opt.layout.kind && !(opt.compile_flags & CF_AARCH64)) ||

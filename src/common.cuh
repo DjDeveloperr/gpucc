@@ -95,6 +95,7 @@ enum CompileFlags : uint64_t {
     CF_ERR_ARRAY_DIV = 1ull << 58,
     CF_NO_BUILTIN_MEMCPY = 1ull << 59,
     CF_NO_BUILTIN_MEMSET = 1ull << 60,
+    CF_NO_BUILTIN_MEMMOVE = 1ull << 62,
     CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
