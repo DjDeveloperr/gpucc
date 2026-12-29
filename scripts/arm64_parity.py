@@ -789,13 +789,13 @@ def batch_command(units, wave_size):
             '-c', *(str(unit.source) for unit in units)]
 
 
-def finish_candidate(row, ref, first, repeat, objects):
+def finish_candidate(row, ref, first, hashes, objects):
     if objects is not None:
         with (objects / f"{row['id']}.o").open('xb') as out:
             out.write(first)
     return dict(row, status='exact' if first == ref else 'different',
-                candidate_sha256=digest(first), reference_bytes=len(ref),
-                candidate_bytes=len(first), runs=repeat,
+                candidate_sha256=hashes[0], candidate_hashes=hashes, reference_bytes=len(ref),
+                candidate_bytes=len(first), runs=len(hashes),
                 payloads=payload_diff(ref, first), symbols=symbol_diff(ref, first))
 
 
@@ -825,6 +825,7 @@ def compare_group(group, root, work, repeat, objects, wave_size=None):
     else:
         cmd = [*head.compiler, '--target=aarch64-linux-gnu', *head.flags, '-c', str(head.source)]
     first = [None] * len(units)
+    hashes = [[] for _ in units]
     failed = {}
     for i in range(repeat):
         # Isolate every invocation so earlier runs cannot supply missing files.
@@ -839,7 +840,9 @@ def compare_group(group, root, work, repeat, objects, wave_size=None):
         result = subprocess.run(cmd + output_args, cwd=head.cwd, capture_output=True, timeout=90)
         log = plain_diagnostics(result.stderr + result.stdout)
         # A daemon or wrapper can return success even after a CUDA fault.
-        fault = re.search(r'cuda[ _]?(?:driver )?error|unspecified launch failure', log, re.I)
+        fault = re.search(r'cuda[ _]?(?:driver )?(?:error|failure)|launch failure|GPU failure|'
+                          r'illegal memory access|misaligned address|device-side assert|'
+                          r'segmentation fault|core dumped', log, re.I)
         if (fault or result.returncode < 0 or (result.returncode and not log.strip())
                 or 'cannot connect to daemon' in log):
             details = log[fault.start():fault.start() + 1024] if fault else log[-1024:]
@@ -873,16 +876,18 @@ def compare_group(group, root, work, repeat, objects, wave_size=None):
                 continue
             data = output.read_bytes()
             output.unlink()
+            hashes[j].append(digest(data))
             if not is_arm_object(data):
                 failed[j] = dict(unit.row, status='invalid-output')
             elif i == 0:
                 first[j] = data
             elif data != first[j]:
-                failed[j] = dict(unit.row, status='unstable', first=digest(first[j]), second=digest(data))
+                failed[j] = dict(unit.row, status='unstable', first=hashes[j][0],
+                                 second=hashes[j][-1], candidate_hashes=hashes[j])
         if len(failed) == len(units):
             break
     for j, unit in enumerate(units):
-        yield failed[j] if j in failed else finish_candidate(unit.row, refs[j], first[j], repeat, objects)
+        yield failed[j] if j in failed else finish_candidate(unit.row, refs[j], first[j], hashes[j], objects)
 
 
 def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):

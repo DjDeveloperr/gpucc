@@ -178,6 +178,8 @@ class KernelAuditTest(unittest.TestCase):
         for change in [dict(id=1), dict(driver_sha256='d' * 64), dict(daemon=True), dict(status='exact'),
                        dict(status='rejected'), dict(mode='preprocessed'), dict(runs=1), dict(source_sha256=''),
                        dict(unreplayed_warnings=['-Wfoo']), dict(reference_control={}),
+                       dict(candidate_hashes=[rows[0]['candidate_sha256']] * 2),
+                       dict(candidate_hashes=[rows[0]['candidate_sha256']] * 2 + ['0' * 64]),
                        dict(candidate_sha256=''), dict(command_sha256=''), dict(output='b/item.o')]:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 jsonl(report, [dict(rows[0], **change), rows[1]])

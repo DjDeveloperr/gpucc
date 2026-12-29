@@ -96,6 +96,7 @@ class BatchTest(TestCase):
                               '--input-define=1:KBUILD_MODNAME="beta"', '--input-define=1:COUNT=2'])
         for i, row in enumerate(rows):
             self.assertEqual(row['batch_ids'], [0, 1])
+            self.assertEqual(row['candidate_hashes'], [row['candidate_sha256']] * 3)
             self.assertEqual(row['batch_index'], i)
             self.assertEqual(row['reference_control'], self.rows[i]['reference_control'])
             self.assertEqual(row['status'], 'exact')
@@ -189,6 +190,7 @@ class BatchTest(TestCase):
         rows = self.check(1, drift)
         self.assertEqual([r['status'] for r in rows], ['exact', 'unstable'])
         self.assertNotEqual(rows[1]['first'], rows[1]['second'])
+        self.assertEqual(rows[1]['candidate_hashes'], [rows[1]['first']] * 2 + [rows[1]['second']])
 
     def test_changed_capture(self):
         self.add('gamma')
@@ -223,6 +225,15 @@ class BatchTest(TestCase):
         with self.assertRaisesRegex(RuntimeError, 'GPU failure'):
             self.check(1, fail)
         self.assertEqual(len(self.commands), 1)
+        self.assertFalse(list(self.opt.objects.iterdir()))
+
+    def test_device_fault_on_later_repeat_aborts_batch(self):
+        def fail(i, result, outputs):
+            if i == 2:
+                result.stderr = b'device-side assert triggered'
+        with self.assertRaisesRegex(RuntimeError, 'GPU failure'):
+            self.check(1, fail)
+        self.assertEqual(len(self.commands), 2)
         self.assertFalse(list(self.opt.objects.iterdir()))
 
     def test_omitted_flags_and_controls_still_fail_gate(self):

@@ -107,6 +107,13 @@ def reports(runs, selected):
                     and row['reference_control'] == dict(status='same', hashes=[row['reference_sha256']] * 2)
                     and all(row[k] == [] for k in ('unreplayed_flags', 'unreplayed_errors', 'unreplayed_warnings')),
                     f'unstable or incomplete source comparison for {name}')
+            # Older receipts only stored the first hash and a byte-equality
+            # count. When individual hashes exist every run must agree.
+            if 'candidate_hashes' in row:
+                hashes = row['candidate_hashes']
+                require(isinstance(hashes, list) and len(hashes) == row['runs']
+                        and all(h == row['candidate_sha256'] for h in hashes),
+                        f'inconsistent candidate repeats for {name}')
             folder = capture / str(i)
             require(digest((folder / 'reference.o').read_bytes()) == row['reference_sha256']
                     and digest((folder / Path(row['file']).name).read_bytes()) == row['input_sha256'],
