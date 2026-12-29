@@ -105,6 +105,7 @@ struct Writer {
     unsigned nsec, nsym;
     Names names;
     char file[256];
+    char patch_label[max_sec/2][10];
 
     __device__ unsigned section(const char* name, Section header, unsigned old = 0) {
         unsigned id = nsec++;
@@ -202,7 +203,8 @@ struct Writer {
                         // An assembler-only reference need not take the
                         // address in C. A separate addressable initializer
                         // will independently mark the same symbol.
-                        if ((uint32_t)r[k].r_info == 257 && !named(i,".export_symbol"))
+                        if ((uint32_t)r[k].r_info == 257 && !named(i,".export_symbol") &&
+                            !named(i,"__patchable_function_entries"))
                             significant[target] = true;
                     }
                 }
@@ -218,14 +220,43 @@ struct Writer {
         // Module-level assembly precedes compiler-generated definitions.
         for (unsigned i = 5; i < h.e_shnum; ++i)
             if (named(i, ".export_symbol")) append(i);
+        // LLVM MC emits one link-order section and one relocation per
+        // patch site, before ordinary globals. The internal ELF groups
+        // sites by target section. Split the primary text group here.
+        unsigned patch=0, sites=0;
+        if (llvm && (env.compile_flags & CF_A64_PATCH_4_2)) {
+            for (unsigned i=5; i<h.e_shnum; ++i) {
+                if (in[i].sh_link!=1 || !named(i,"__patchable_function_entries")) continue;
+                unsigned ri=first_rela[i];
+                sites=in[i].sh_size/8;
+                if (patch || !sites || !ri || next_rela[ri] || in[i].sh_size!=8ull*sites ||
+                    in[ri].sh_size!=sizeof(Rela)*sites || sites>max_sec/2 ||
+                    h.e_shnum+4+2*(sites-1)>max_sec ||
+                    ns+2*h.e_shnum+8+2*sites>max_sym) return 0;
+                patch=nsec;
+                const auto* rel=(const Rela*)(src+in[ri].sh_offset);
+                for (unsigned k=0; k<sites; ++k) {
+                    if (rel[k].r_offset!=8*k || rel[k].r_info!=((1ull<<32)|257) ||
+                        (uint64_t)rel[k].r_addend>=in[1].sh_size) return 0;
+                    unsigned data=section(strings+in[i].sh_name,in[i],i);
+                    unsigned refs=section(strings+in[ri].sh_name,in[ri],ri);
+                    sec[data].sh_size=8;
+                    sec[refs].sh_info=data;
+                    sec[refs].sh_size=sizeof(Rela);
+                }
+                needed[1]=true;
+            }
+        }
         // GCC emits optimized constant definitions in reverse declaration
         // order after code. Restrict reordering to separate object sections,
         // leaving pools, custom sections and their relocations intact.
         bool reverse_constants = !llvm && (env.compile_flags & CF_A64_OPT) &&
                                  (env.compile_flags & CF_DATA_SECTIONS);
         auto constant_object = [&](unsigned i) {
-            if (!reverse_constants || i<5 || in[i].sh_type!=1 || !first_global[i]) return false;
-            const Symbol& s = syms[first_global[i]];
+            if (!reverse_constants || i<5 || in[i].sh_type!=1) return false;
+            unsigned object = first_global[i] ? first_global[i] : first_local[i];
+            if (!object) return false;
+            const Symbol& s = syms[object];
             if ((s.st_info & 15)!=1 || s.st_value || s.st_size!=in[i].sh_size) return false;
             const char* name = strings + in[i].sh_name;
             return dev_strlen(name)>8 && dev_streq_cstr(name,8,".rodata.") &&
@@ -269,6 +300,7 @@ struct Writer {
         }
         unsigned section_names = names.count;
         symbol(file, {0, 4, 0, 0xfff1, 0, 0});
+        if (patch) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
         // LLVM emits module assembly and its mapping symbols before
         // function bodies. Section numbering still starts with .text.
         for (unsigned pass = 0; pass < (llvm ? 3u : 1u); ++pass)
@@ -279,15 +311,29 @@ struct Writer {
                                  (sec[i].sh_flags & 4) ? 1 : 2;
                 if (pass != phase) continue;
             }
-            if (sec[i].sh_type == 4) continue;
+            if (sec[i].sh_type == 4 || (patch && i>=patch && i<patch+2*sites)) continue;
+            if (patch && old==1) {
+                const auto* rel=(const Rela*)(src+in[old_sec[patch+1]].sh_offset);
+                for (unsigned k=0; k<sites; ++k) {
+                    char* end=patch_label[k]+sizeof(patch_label[k]);
+                    *--end=0;
+                    unsigned value=k;
+                    do { *--end='0'+value%10; value/=10; } while (value);
+                    *--end='p'; *--end='m'; *--end='t'; *--end='L'; *--end='.';
+                    symbol(end,{0,0,0,(uint16_t)i,(uint64_t)rel[k].r_addend,0});
+                    if (!k) symbol("$x",{0,0,0,(uint16_t)i,0,0});
+                    symbol("$d",{0,0,0,(uint16_t)(patch+2*k),0,0});
+                }
+            }
             unsigned section_sym = old < table && syms[old].st_info == 3 ? old : 0;
             if (env.compile_flags & CF_A64_DWARF4)
                 for (unsigned j=table; j<table+2; ++j)
                     if (syms[j].st_shndx == old) section_sym = j;
-            if (!llvm || (section_sym && needed[section_sym]))
+            if (!llvm || (section_sym && needed[section_sym] && !new_sym[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
-            bool mapped = false;
+            bool mapped = patch && old==1;
             for (unsigned j = first_local[old]; j; j = next_sym[j]) {
+                if (new_sym[j]) continue;
                 Symbol s = syms[j];
                 s.st_shndx = i;
                 if (named(old, ".export_symbol")) {
@@ -301,7 +347,33 @@ struct Writer {
                     mapped = true;
                 }
             }
-            if (sec[i].sh_size && !mapped) symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, 0, 0});
+            if (sec[i].sh_size && !mapped) {
+                // For byte-aligned strings GNU as emits no mapping
+                // symbol for the string directive itself. A trailing
+                // zero-fill directive starts a data mapping at its offset.
+                unsigned offset=0;
+                if (!llvm && sec[i].sh_addralign==1 && constant_object(old)) {
+                    const uint8_t* data=src+in[old].sh_offset;
+                    unsigned end=in[old].sh_size;
+                    while (end && !data[end-1]) --end;
+                    if (end) offset=end+(end<in[old].sh_size);
+                }
+                if (offset<sec[i].sh_size)
+                    symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, offset, 0});
+            }
+            // GNU as interns the local object name at its first use,
+            // even when the referenced array is defined later.
+            if (!llvm && sec[i+1].sh_type==4) {
+                auto r = (const Rela*)(src + in[old_sec[i+1]].sh_offset);
+                for (unsigned k=0; k<sec[i+1].sh_size/sizeof(Rela); ++k) {
+                    unsigned j = r[k].r_info >> 32;
+                    if (!j || j>=first_nonlocal || new_sym[j] || (uint32_t)r[k].r_info!=257) continue;
+                    Symbol s = syms[j];
+                    if (s.st_info!=1 || s.st_shndx>=h.e_shnum || !constant_object(s.st_shndx)) continue;
+                    s.st_shndx = new_sec[s.st_shndx];
+                    symbol(str+s.st_name,s,j);
+                }
+            }
         }
         if (llvm) {
             symbol("$d", {0, 0, 0, (uint16_t)comment, 0, 0});
@@ -393,6 +465,7 @@ struct Writer {
                     out[j] = attrs[j];
             } else {
                 const uint8_t* data = src + in[old_sec[i]].sh_offset;
+                if (patch && i>=patch && i<patch+2*sites) data+=8*((i-patch)/2);
                 for (unsigned j = 0; j < x.sh_size; ++j)
                     out[j] = data[j];
             }
@@ -413,11 +486,22 @@ struct Writer {
                 if (!reserve(i)) return 0;
                 sec[i].sh_link = tab;
                 auto r = (const Rela*)(src + in[old_sec[i]].sh_offset);
+                bool site=patch && i>=patch && i<patch+2*sites;
+                if (site) r+=(i-patch)/2;
                 auto out = (Rela*)(dst + sec[i].sh_offset);
                 for (unsigned j = 0; j < sec[i].sh_size / sizeof(Rela); ++j) {
                     unsigned old = r[j].r_info >> 32;
                     if (old >= ns || !new_sym[old]) return 0;
                     out[j] = r[j];
+                    if (site) out[j].r_offset=0;
+                    // Resolve local ABS64 references to single-object
+                    // constant sections through the section symbol. The
+                    // predicate proves zero offset, preserving the addend.
+                    unsigned target = syms[old].st_shndx;
+                    if (!llvm && (uint32_t)r[j].r_info==257 && syms[old].st_info==1 &&
+                        !syms[old].st_value && target<table && target<ns && constant_object(target) &&
+                        syms[target].st_info==3 && syms[target].st_shndx==target && new_sym[target])
+                        old = target;
                     out[j].r_info = ((uint64_t)new_sym[old] << 32) | (uint32_t)r[j].r_info;
                 }
             }

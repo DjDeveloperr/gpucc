@@ -165,6 +165,7 @@ struct SymRec {
     uint8_t  no_stack_protector : 1;
     uint8_t  retain_object : 1; // used or volatile on any file-scope declaration
     uint8_t  prior_declaration : 1; // function prototype seen before its definition
+    uint8_t  explicit_align : 1; // suppress target-specific array overalignment
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
@@ -232,6 +233,7 @@ struct TuEnv {
     uint32_t      data_cap;
 
     uint32_t      bss_size;
+    uint32_t      storage_exhausted; // sticky failure across parallel initializer allocations
 
     RelocRec*     data_relocs;
     uint32_t      num_data_relocs;
@@ -270,6 +272,7 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
+    uint8_t         symbols_exhausted; // warp reservations clamp num_syms at max_syms
 };
 
 // ============================================================
@@ -792,41 +795,42 @@ __device__ inline int32_t tu_add_sym(
 }
 
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
-__device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
-    if (align == 0) align = 1u;
-    uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
-    if (padded == 0) padded = align;
-    if (single_threaded) {
-        uint32_t off = (*size_ptr + align - 1u) & ~(align - 1u);
-        if (off + padded > cap) return 0;
-        *size_ptr = off + padded;
-        return off;
+__device__ inline uint32_t tu_alloc_aligned(TuEnv& env, uint32_t* size_ptr, uint32_t cap,
+                                            uint32_t bytes, uint32_t align) {
+    if (!align) align = 1;
+    // Offset zero is valid. Record exhaustion separately, even if two
+    // individually valid objects exceed the arena only in combination.
+    // Avoid publishing an oversized cursor to other initializer workers.
+    if (bytes <= cap && align <= cap) {
+        uint32_t padded = bytes ? (bytes + align - 1u) & ~(align - 1u) : align;
+        uint32_t old = *size_ptr;
+        while (old <= cap) {
+            uint32_t off = (old + align - 1u) & ~(align - 1u);
+            if (off > cap || padded > cap-off) break;
+            if (env.single_threaded) {
+                *size_ptr = off + padded;
+                return off;
+            }
+            uint32_t prev = atomicCAS(size_ptr,old,off+padded);
+            if (prev == old) return off;
+            old = prev;
+        }
     }
-    if (align <= 1u) {
-        uint32_t off = atomicAdd(size_ptr, padded);
-        return (off + padded <= cap) ? off : 0;
-    }
-    uint32_t old = *size_ptr;
-    while (true) {
-        uint32_t off = (old + align - 1u) & ~(align - 1u);
-        uint32_t nxt = off + padded;
-        if (nxt > cap) return 0;
-        uint32_t prev = atomicCAS(size_ptr, old, nxt);
-        if (prev == old) return off;
-        old = prev;
-    }
+    if (env.single_threaded) env.storage_exhausted = 1;
+    else atomicExch(&env.storage_exhausted,1u);
+    return 0;
 }
 
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(env,&env.rodata_size, env.rodata_cap, bytes, align);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(env,&env.data_size, env.data_cap, bytes, align);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(env,&env.bss_size, 0x7FFFFFFFu, bytes, align);
 }
 
 __device__ inline uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {

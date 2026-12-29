@@ -35,7 +35,7 @@ The following options can also report warnings and continue compilation.
 | `-Wgnu` | GNU omitted middle operands and inferred `__auto_type` declarations. |
 | `-Wformat-truncation-non-kprintf`, `-Wformat-overflow-non-kprintf` | Size checks on literal snprintf and sprintf formats containing pointer conversions. |
 | `-Wmissing-format-attribute` | Simple variadic wrappers passing their format parameter to a known va_list function. |
-| `-Wunused-const-variable` | Unused file-scope static constants. |
+| `-Wunused-const-variable` | Unused file-scope static constants. Level one and the group default check the primary file. Level two and the explicit unnumbered option also check included headers. |
 | `-Wmicrosoft-anon-tag` | Selected anonymous members declared with a named aggregate tag. |
 | `-Wunaligned-access` | Nested aggregate members with inadequate alignment. |
 | `-Wtrigraphs` | Ignored trigraph sequences in a GNU source file or entered header. The raw byte scan can also warn inside comments and inactive lines. |
@@ -58,9 +58,21 @@ The following options can also report warnings and continue compilation.
 | `-Wcast-function-type` | Explicit casts between function pointers with incompatible results, arities or parameters. Allows the generic void callback, equal-width integer substitutions and pointer substitutions. |
 | `-Wenum-conversion` | Implicit scalar conversions between distinct enum types when both types survive expression parsing. |
 | `-Wpointer-sign` | Pointers to integers of the same width with different signedness in assignments, arguments and returns. |
+| `-Wstrict-prototypes` | Empty parameter lists on the first file-scope declaration |
+| `-Wignored-qualifiers` | Top-level const or volatile on simple function return types |
+| `-Wempty-body` | Empty conditional statements |
+| `-Wvla` | Local variable length arrays |
+| `-Wpointer-arith` | Void and function pointer arithmetic, including increments and sizeof |
+| `-Wdeclaration-after-statement` | Declarations following a statement in a parsed block. |
+| `-Winit-self` | A simple scalar declaration initializes itself directly. |
+| `-Wlogical-op` | The two operands of a logical AND or OR are identical single identifiers. |
+| `-Wpacked-not-aligned` | Insufficient alignment of a nested aggregate in a packed structure. |
+| `-Wshift-overflow=1`, `-Wshift-overflow=2` | Signed left shifts of positive immediate values with a constant count. Level two includes shifts into the sign bit. |
+| `-Wunused-but-set-parameter` | A parameter is assigned but never read. Uses the same scope limit as the unused parameter check. |
+| `-Wwrite-strings` | Direct literal initialization of a writable byte pointer in a local declaration. Full const-qualified string typing is unsupported. |
 | `-Wold-style-definition` | A definition uses an empty parameter list. K&R identifier lists are outside this check. |
 | `-Wmisleading-indentation` | Two simple statements at the same indentation follow an unbraced control statement. Checks preprocessed lines with eight-column tab stops. |
-| `-Wunused-function` | Unreachable static functions after call-graph pruning, excluding inline and retained definitions. |
+| `-Wunused-function` | Unused static functions, excluding inline and retained definitions. Direct calls and explicit address uses in discarded inline bodies also count. |
 | `-Wunused-variable` | Unreferenced simple scalar locals on the primitive declaration path. |
 | `-Wunused-but-set-variable` | The only later uses of a simple scalar local are direct assignments. |
 | `-Wunused-parameter` | A named parameter of a function without attributes has no use in its body. |
@@ -139,16 +151,11 @@ The compiler does not emit a lower-severity warning for them.
 | --- | --- |
 | `date-time` | Expansion of the predefined date, time or timestamp in ordinary code |
 | `implicit-function-declaration` | Direct calls without an earlier declaration in the same token stream |
-| `strict-prototypes` | Empty parameter lists on the first file-scope declaration |
 | `implicit-int` | Missing type specifiers on simple file-scope declarations |
-| `ignored-qualifiers` | Top-level const or volatile on simple function return types |
 | `return-type` | Invalid returns and reachable fallthrough in non-void functions |
-| `vla` | Local variable length arrays |
-| `pointer-arith` | Void and function pointer arithmetic, including increments and sizeof |
 | `int-conversion` | Implicit pointer and integer conversions in scalar assignments, calls and returns |
 | `incompatible-pointer-types` | Selected mismatches in pointee types in those contexts |
 | `sizeof-array-div` | Direct division of an array size by a different element size |
-| `empty-body` | Empty conditional statements |
 
 Coverage is partial. The compiler can miss errors or reject valid programs
 involving redeclarations, unused inline bodies, global initializers,
@@ -175,6 +182,7 @@ warning groups that gpucc does not implement. In [source comparison
 mode](arm64-parity.md), skipped warning flags remain visible and prevent
 acceptance even when a file matches byte for byte.
 
-Run `GPUCC=./build/gpucc tests/aarch64/diagnostics.sh` for positive and
+Run `GPUCC=./build/gpucc tests/aarch64/diagnostics.sh` and
+`GPUCC=./build/gpucc tests/aarch64/warning-levels.sh` for positive and
 negative checks. They require CUDA, the AArch64 GNU toolchain and
 `qemu-aarch64-static`.

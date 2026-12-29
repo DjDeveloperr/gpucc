@@ -489,6 +489,28 @@ struct A64Emitter {
 #include "gpu_a64_leaf.cuh"
 #include "gpu_a64_locks.cuh"
 
+// A helper called only from discarded static inline bodies still has a
+// source-level use. Keep this separate from ELF/IR reachability so that
+// enabling diagnostics never changes the generated object.
+static __global__ void k_a64_source_uses(const FuncJob* raw, const TuEnv* envs,
+                                         TokenStreamSoA wave, TokenStreamSoA pch,
+                                         unsigned* uses) {
+    const FuncJob& job = raw[blockIdx.x];
+    const TuEnv& env = envs[job.tu_id];
+    const TokenStreamSoA& ts = (job.func_flags & 256u) ? pch : wave;
+    if (!ts.d_src || job.body_end >= ts.total_tokens) return;
+    for (unsigned i=job.body_start+1+threadIdx.x; i<job.body_end; i+=blockDim.x) {
+        if (ts.d_kind[i]!=TK_IDENT) continue;
+        unsigned prev = ts.d_kind[i-1];
+        if (prev==TK_DOT || prev==TK_ARROW) continue;
+        if (ts.d_kind[i+1]!=TK_LPAREN && prev!=TK_AMP) continue;
+        int sid = tu_find_sym_ro(env,ts.d_src,env.sym_hash,ts.d_val[i],
+                                 ts.d_src+ts.d_off[i],ts.d_len[i]);
+        if (sid>=0 && (unsigned)sid!=job.sym_id && env.syms[sid].kind==SYM_FUNC)
+            atomicExch(uses+(size_t)job.tu_id*env.max_syms+sid,1u);
+    }
+}
+
 // Per-TU checks also cover inputs without any function definitions.
 // Keep the first TU for each diagnostic independent of block scheduling.
 static __global__ void k_a64_decl_warnings(const TuEnv* envs, const TuDesc* tus,
@@ -502,6 +524,17 @@ static __global__ void k_a64_decl_warnings(const TuEnv* envs, const TuDesc* tus,
             const SymRec& s=env.syms[i];
             if (s.kind!=SYM_VAR || s.linkage!=LINK_STATIC || !s.is_defined || !s.read_only ||
                 s.retain_object || s.is_alias || s.is_referenced || (s.name_off & 0xc0000000u)) continue;
+            if (!env.warnings.check_header_constants && ts.pp_count) {
+                unsigned lo=0, hi=ts.pp_count;
+                while (lo<hi) {
+                    unsigned mid=lo+(hi-lo)/2;
+                    if (ts.pp_offsets[mid]<=s.name_off) lo=mid+1;
+                    else hi=mid;
+                }
+                if (lo && ts.pp_chunks[lo-1].tu_id==blockIdx.x &&
+                    ts.pp_chunks[lo-1].file_id>=0 && ts.pp_chunks[lo-1].file_id!=td.vfs_file_id)
+                    continue;
+            }
             // Count even uses folded away during code generation.
             bool used=false;
             for (unsigned j=td.tok_start; j<end; ++j) {
@@ -538,7 +571,7 @@ static __global__ void k_a64_decl_warnings(const TuEnv* envs, const TuDesc* tus,
             }
         }
     }
-    if (enabled & AW_UNALIGNED) {
+    if (enabled & (AW_UNALIGNED | AW_PACKED_ALIGN)) {
         for (unsigned i=threadIdx.x; i<env.num_types && i<env.max_types; i+=blockDim.x) {
             const TypeRec& t=env.types[i];
             if (t.kind!=TY_STRUCT || !t.is_complete || t.members_start>=env.max_fields ||
@@ -547,9 +580,12 @@ static __global__ void k_a64_decl_warnings(const TuEnv* envs, const TuDesc* tus,
                 const FieldRec& f=env.fields[t.members_start+j];
                 if (f.type_id>=env.max_types) continue;
                 const TypeRec& item=env.types[f.type_id];
-                if ((item.kind==TY_STRUCT || item.kind==TY_UNION) && item.align && f.offset%item.align) {
-                    atomicMin(first+2,blockIdx.x);
-                    break;
+                if ((item.kind==TY_STRUCT || item.kind==TY_UNION) && item.align) {
+                    if ((enabled & AW_UNALIGNED) && f.offset%item.align)
+                        atomicMin(first+2,blockIdx.x);
+                    if ((enabled & AW_PACKED_ALIGN) && t.is_packed &&
+                        (t.align<item.align || f.offset%item.align))
+                        atomicMin(first+3,blockIdx.x);
                 }
             }
         }
@@ -593,7 +629,8 @@ static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc*
     const TuDesc& td = tus[blockIdx.x];
     const TuEnv& env = envs[blockIdx.x];
     unsigned end = td.tok_start + td.tok_count;
-    if (env.compile_flags & (CF_ERR_STRICT_PROTO | CF_ERR_IMPLICIT_INT | CF_ERR_IGNORED_QUAL)) {
+    if ((env.warnings.enabled & (AW_STRICT_PROTO | AW_IGNORED_QUAL)) ||
+        (env.compile_flags & CF_ERR_IMPLICIT_INT)) {
         for (unsigned i=threadIdx.x; i<env.num_syms && i<env.max_syms; i+=blockDim.x) {
             const SymRec& s = env.syms[i];
             if ((s.kind!=SYM_FUNC && s.kind!=SYM_VAR) || (s.name_off & 0xc0000000u)) continue;
@@ -605,9 +642,9 @@ static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc*
             }
             if (lo>=end || ts.d_off[lo]!=s.name_off || ts.d_depth[lo] || ts.d_kind[lo]!=TK_IDENT) continue;
             bool fn=s.kind==SYM_FUNC && lo+2<end && ts.d_kind[lo+1]==TK_LPAREN;
-            if ((env.compile_flags & CF_ERR_STRICT_PROTO) && fn && ts.d_kind[lo+2]==TK_RPAREN)
+            if ((env.warnings.enabled & AW_STRICT_PROTO) && fn && ts.d_kind[lo+2]==TK_RPAREN)
                 atomicMin(failed,blockIdx.x);
-            if (!(env.compile_flags & (CF_ERR_IMPLICIT_INT | CF_ERR_IGNORED_QUAL))) continue;
+            if (!(env.compile_flags & CF_ERR_IMPLICIT_INT) && !(env.warnings.enabled & AW_IGNORED_QUAL)) continue;
             // Only diagnose simple file-scope declarators. Stop at a
             // pointer star so qualifiers on the pointee remain valid.
             bool type=false, qualified=false;
@@ -633,11 +670,11 @@ static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc*
             }
             if (!type && (env.compile_flags & CF_ERR_IMPLICIT_INT))
                 atomicMin(failed+2,blockIdx.x);
-            if (fn && qualified && (env.compile_flags & CF_ERR_IGNORED_QUAL))
+            if (fn && qualified && (env.warnings.enabled & AW_IGNORED_QUAL))
                 atomicMin(failed+3,blockIdx.x);
         }
     }
-    if (env.compile_flags & CF_ERR_EMPTY_BODY) {
+    if (env.warnings.enabled & AW_EMPTY_BODY) {
         for (unsigned i=td.tok_start+threadIdx.x; i+1<end; i+=blockDim.x) {
             if (ts.d_kind[i]==TK_ELSE && ts.d_kind[i+1]==TK_SEMI)
                 atomicMin(failed+1,blockIdx.x);
@@ -650,6 +687,16 @@ static __global__ void k_a64_declaration_checks(const TuEnv* envs, const TuDesc*
     }
 }
 
+static __host__ __device__ bool a64_decl_overflow(const TuEnv& e) {
+    return e.storage_exhausted || e.symbols_exhausted || e.num_syms > e.max_syms || e.num_types > e.max_types ||
+           e.num_fields > e.max_fields || e.num_params > e.max_params;
+}
+
+static __global__ void k_a64_decl_capacity(const TuEnv* envs, unsigned count, unsigned* bad) {
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count && a64_decl_overflow(envs[i])) atomicMax(bad,i+1);
+}
+
 // Assign final, live symbols to individual sections after the declaration
 // and function parsers have finished allocating their TU-local storage.
 static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed,
@@ -657,7 +704,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     TuEnv& env = envs[blockIdx.x];
     if (threadIdx.x) return;
     auto fail = [&]() { atomicMin(failed, blockIdx.x); };
-    if (env.num_syms > env.max_syms || env.num_data_relocs > env.max_data_relocs ||
+    if (a64_decl_overflow(env) || env.num_data_relocs > env.max_data_relocs ||
         env.num_custom_secs > env.max_custom_secs) { fail(); return; }
     bool keep_data = false, keep_bss = false;
     const bool split = env.compile_flags & CF_DATA_SECTIONS;
@@ -726,6 +773,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         bool bss = symbol.section == SEC_BSS;
         unsigned size = 0, begin = UINT32_MAX;
         bool relro = false;
+        bool local_relocs = split && (env.compile_flags & CF_A64_GNU);
         unsigned align = function_alignment(env.compile_flags);
         if (code) {
             if (!(env.compile_flags & CF_FUNC_SECTIONS) || symbol.section != SEC_TEXT) continue;
@@ -740,11 +788,18 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             const TypeRec& type = env.types[symbol.type_id];
             align = symbol.object_align ? symbol.object_align : (type.align ? type.align : 1u);
             size = symbol.elf_size ? symbol.elf_size : type.size;
-            // GCC increases alignment for large standalone arrays on
-            // AArch64. Preserve any stronger user-specified alignment.
+            // GNU AArch64 promotes standalone arrays to word alignment.
+            // Only arrays of scalars get the larger vector alignment.
             if (split && (env.compile_flags & CF_A64_GNU) && (env.compile_flags & CF_A64_OPT) &&
-                type.kind == TY_ARRAY && size >= 16 && align == type.align && align < 16)
-                align = 16;
+                type.kind == TY_ARRAY && !symbol.explicit_align && align < 16) {
+                unsigned base = type.base;
+                while (base < env.num_types && env.types[base].kind == TY_ARRAY &&
+                       env.types[base].base < base)
+                    base = env.types[base].base;
+                unsigned preferred = size >= 16 && base < env.num_types &&
+                                     ty_is_scalar(env.types[base]) ? 16 : 8;
+                if (align < preferred) align = preferred;
+            }
             bool reloc = false;
             if (!bss) {
                 begin = (unsigned)symbol.val;
@@ -753,7 +808,10 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
                     const RelocRec& rr = env.data_relocs[r];
                     if (rr.src_sec < SEC_FIRST_CUSTOM && rr.offset >= begin && rr.offset-begin < size) {
                         reloc = true;
-                        break;
+                        if (rr.target_kind == REL_SYM &&
+                            (rr.target_id >= env.num_syms || env.syms[rr.target_id].linkage != LINK_STATIC))
+                            local_relocs = false;
+                        if (!local_relocs) break;
                     }
                 }
             }
@@ -777,7 +835,8 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             if (env.num_cdata_items >= env.max_cdata_items) { fail(); return; }
             relro = symbol.read_only && reloc && (env.compile_flags & CF_A64_PIC);
         }
-        const char* prefix = code ? ".text." : relro ? (split ? ".data.rel.ro." : ".data.rel.ro") :
+        const char* prefix = code ? ".text." : relro && local_relocs ? ".data.rel.ro.local." :
+                             relro ? (split ? ".data.rel.ro." : ".data.rel.ro") :
                              symbol.read_only ? ".rodata." : bss ? ".bss." : ".data.";
         unsigned n = dev_strlen(prefix);
         unsigned len = relro && !split ? 0 : (symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len);
@@ -979,7 +1038,8 @@ static __device__ __noinline__ bool a64_misleading_indent(const TokenStreamSoA& 
 static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
-    uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap, TokenStreamSoA ts, const TuDesc* tus)
+    uint32_t code_cap, RelocRec* relocs, uint32_t reloc_cap, TokenStreamSoA ts, const TuDesc* tus,
+    const unsigned* source_uses)
 {
     unsigned j = blockIdx.x * blockDim.x + threadIdx.x;
     if (j>=count) return;
@@ -989,7 +1049,9 @@ static __global__ void k_arch_d_lower_a64(
     if (job.func_flags & (16u|64u)) {
         job.warnings=0;
         if ((env.warnings.enabled & AW_UNUSED_FUNCTION) && (job.func_flags & 16u) &&
-            !(job.func_flags & (1u|32u|64u)) && !env.syms[job.sym_id].is_referenced) {
+            !(job.func_flags & (1u|32u|64u)) && job.sym_id<env.max_syms &&
+            !env.syms[job.sym_id].is_referenced &&
+            !source_uses[(size_t)job.tu_id*env.max_syms+job.sym_id]) {
             job.warnings=AW_UNUSED_FUNCTION;
             atomicMin(bumps+41,j);
         }
@@ -1043,6 +1105,17 @@ static __global__ void k_arch_d_lower_a64(
             kinds[job.body_start-1]==TK_RPAREN && kinds[job.body_start-2]==TK_LPAREN &&
             kinds[job.body_start-3]==TK_IDENT && ts.d_val[job.body_start-3]==fn.name_hash)
             job.warnings |= AW_OLD_STYLE;
+        if (env.warnings.enabled & AW_LOGICAL_OP) {
+            // Restrict this check to complete, single-identifier operands.
+            for (unsigned i=job.body_start+2; i+2<=job.body_end; ++i) {
+                if ((kinds[i]!=TK_LAND && kinds[i]!=TK_LOR) ||
+                    kinds[i-1]!=TK_IDENT || kinds[i+1]!=TK_IDENT ||
+                    ts.d_val[i-1]!=ts.d_val[i+1]) continue;
+                unsigned left=kinds[i-2], right=kinds[i+2];
+                if ((left==TK_LPAREN || left==TK_RETURN || left==TK_ASSIGN) &&
+                    (right==TK_RPAREN || right==TK_SEMI)) job.warnings |= AW_LOGICAL_OP;
+            }
+        }
         if (lock_warnings) job.warnings |= lock_warnings & a64_locks::check(env,ts,tus[job.tu_id],job);
         if ((env.warnings.enabled & AW_FMT_ATTR) &&
             a64_missing_format(env,ft,job,ts,tus[job.tu_id].tok_start))

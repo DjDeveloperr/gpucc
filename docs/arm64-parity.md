@@ -213,6 +213,28 @@ optimized sibling calls, with an AArch64 JUMP26 relocation for each
 direct tail branch. Use `GPUCC_DUMP_A64_IR=0` to print the first job's
 post-allocation IR to stderr. Job indices are zero-based.
 
+In optimized GNU layout with `-fdata-sections`, separate array constants
+use target alignment and reverse declaration order. The writer preserves
+explicit alignment. For a read-only PIC table that points only to local
+objects it uses `.data.rel.ro.local.*`. It can resolve absolute 64-bit
+references to individual constant arrays through their section symbols.
+The relocation addends remain intact.
+
+With LLVM layout and `-fpatchable-function-entry=4,2`, the writer splits
+the primary text section's patch table into link-order sections, one per
+function. Each site gets a local label and its own absolute relocation.
+The patch records do not make the text section address-significant.
+The extra sections and symbols count against the limits below.
+
+The declaration pass reserves extra space for dense headers in small
+ARM64 batches. Allocation failures in declaration or static storage
+pools can prevent object emission. Run `tests/aarch64/capacity.sh` to
+exercise symbol and data pool exhaustion. Batches of up to 16 translation
+units can use up to 65,534 macro history entries per unit, including
+predefined macros. Saved precompiled headers retain the smaller capacity
+needed by larger batches. `tests/aarch64/macro-capacity.sh` checks both
+sides of this limit.
+
 The writer supports a bounded set of sections and symbols. It rejects
 inputs with more than 3,196 incoming sections or with a symbol count plus
 twice the input section count above 16,376. The layout stage reuses
@@ -227,7 +249,9 @@ kernel address records. Use `-fno-addrsig` to omit that table.
 Run `GPUCC=./build/gpucc tests/aarch64/byte-parity.sh` on a CUDA host
 with Clang and `aarch64-linux-gnu-gcc` on the path. The test compiles a
 bit-field expression, leading and trailing zero counts through inline
-helpers, and two floating-point wrappers. It captures two
+helpers, two patchable functions, two floating-point wrappers, aligned arrays, pointers to static
+tables and a generated source with 9,001 enumerators and two arrays
+of records containing strings. It captures two
 additional reference builds and compares three GPU builds of each input
 from source. It prints the JSON records, including both compiler versions
 and requested producer comments. Unbranded GCC's `(GCC)` version prefix

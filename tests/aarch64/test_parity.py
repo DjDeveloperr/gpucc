@@ -331,6 +331,18 @@ class ParityTest(TestCase):
         self.assertEqual(parity.unreplayed_warnings(args), invalid)
         self.assertEqual(parity.unreplayed_errors(args), [])
 
+    def test_gcc_warning_levels(self):
+        options = ['-Wdeclaration-after-statement', '-Wempty-body', '-Wignored-qualifiers',
+                   '-Winit-self', '-Wlogical-op', '-Wno-packed-not-aligned', '-Wpointer-arith',
+                   '-Wshift-overflow=2', '-Wstrict-prototypes', '-Wunused-but-set-parameter',
+                   '-Wunused-const-variable=1', '-Werror=unused-const-variable=2',
+                   '-Wvla', '-Wwrite-strings', '-Werror=shift-overflow=1', '-Wno-error=shift-overflow']
+        self.assertEqual(parity.target_flags(['gcc', '-pipe', '-O2']), ['-pipe', '-O2'])
+        args = ['gcc', *options, '-Wshift-overflow=3']
+        self.assertEqual(parity.source_flags(args), options)
+        self.assertEqual(parity.unreplayed_warnings(args), ['-Wshift-overflow=3'])
+        self.assertEqual(parity.unreplayed_errors(args), [])
+
     def test_diagnostic_options(self):
         args = ['clang', '-fdiagnostics-show-inlining-chain', '-fdiagnostics-color=always',
                 '-fno-diagnostics-show-inlining-chain', '-fdiagnostics-color=never',

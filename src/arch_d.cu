@@ -5266,10 +5266,15 @@ void gpu_run_backend_arch_d(
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (num_tus >= 200);
-    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
+    const bool arm64 = (compile_flags & CF_AARCH64) != 0;
+    // Generated headers can consume a symbol every two tokens (enum
+    // constants). Grow declaration storage independently of code/data
+    // arenas, and only for small batches where the extra memory is bounded.
+    const bool dense_decls = heavy_tu || (arm64 && num_tus <= 8 && ts.total_tokens >= 16384);
+    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (dense_decls ? 49152 : 8192));
+    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (dense_decls ? 98304 : 16384));
+    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (dense_decls ? 98304 : 16384));
+    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (dense_decls ? 49152 : 8192));
     const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
     const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024));
     const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
@@ -5287,7 +5292,6 @@ void gpu_run_backend_arch_d(
     uint8_t*      d_all_data    = P.data.ensure<uint8_t>((size_t)num_tus * MAX_DATA_TU);
     RelocRec*     d_all_drelocs = P.drelocs.ensure<RelocRec>((size_t)num_tus * MAX_DRELOC_TU);
     char*         d_all_synth   = P.synth.ensure<char>((size_t)num_tus * MAX_SYNTH_TU);
-    const bool arm64 = (compile_flags & CF_AARCH64) != 0;
     const unsigned section_cap = arm64 ? MAX_CUSTOM_SECS_TU : X86_CUSTOM_SECS_TU;
     const unsigned item_cap = arm64 ? MAX_CDATA_ITEMS_TU : X86_CDATA_ITEMS_TU;
     CustomSecRec* d_all_csecs   = P.csecs.ensure<CustomSecRec>((size_t)num_tus * section_cap);
@@ -5447,9 +5451,32 @@ void gpu_run_backend_arch_d(
     }
     k_arch_d_decl_deferred_structs_fast<<<sm_cnt * 8u, 32>>>(
         ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_slow_structs, d_bumps + 19);
+    // Slot 20 is still zero until the layout pass. Check on the existing
+    // declaration sync, before initializers can use incomplete metadata.
+    if (arm64) k_a64_decl_capacity<<<(num_tus+127)/128,128>>>(d_envs,num_tus,d_bumps+20);
     // Read [9]=n_def, [10]=n_def_structs, [17]=n_def_inits, [19]=n_slow_str in ONE tiny D2H!
     uint32_t h_3a_cnts[12] = {};
     CUDA_CHECK(cudaMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
+    auto report_capacity = [&](uint32_t tu, const TuEnv& e) {
+        out.failed = true;
+        if (e.storage_exhausted) {
+            fprintf(stderr,"gpucc: AArch64: TU %u static storage capacity exceeded "
+                    "(data %u/%u, rodata %u/%u, bss %u/%u)\n",tu,e.data_size,e.data_cap,
+                    e.rodata_size,e.rodata_cap,e.bss_size,0x7fffffffu);
+            return;
+        }
+        fprintf(stderr,"gpucc: AArch64: TU %u declaration capacity exceeded "
+                "(symbols %u%s/%u, types %u/%u, fields %u/%u, parameters %u/%u)\n",
+                tu,e.num_syms,e.symbols_exhausted ? "+" : "",e.max_syms,e.num_types,e.max_types,
+                e.num_fields,e.max_fields,e.num_params,e.max_params);
+    };
+    if (arm64 && h_3a_cnts[11]) {
+        unsigned bad = h_3a_cnts[11]-1;
+        TuEnv e;
+        CUDA_CHECK(cudaMemcpy(&e,d_envs+bad,sizeof(e),cudaMemcpyDeviceToHost));
+        report_capacity(bad,e);
+        return;
+    }
     uint32_t h_n_def_pre    = (h_3a_cnts[0]  < max_deferred)    ? h_3a_cnts[0]  : max_deferred;
     uint32_t h_n_str_pre    = (h_3a_cnts[1]  < max_def_structs) ? h_3a_cnts[1]  : max_def_structs;
     uint32_t h_ni_pre       = (h_3a_cnts[8]  < max_def_inits)   ? h_3a_cnts[8]  : max_def_inits;
@@ -6294,10 +6321,15 @@ void gpu_run_backend_arch_d(
                 }
             }
         }
+        if (warnings.enabled & AW_UNUSED_FUNCTION) {
+            // The BFS symbol map is scratch until the ELF writer runs.
+            CUDA_CHECK(cudaMemsetAsync(d_sym_map,0,(size_t)num_tus*MAX_SYMS_TU*sizeof(uint32_t)));
+            k_a64_source_uses<<<raw_total,128>>>(d_flat_raw,d_envs,ts,pch_ts,d_sym_map);
+        }
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, 2*sizeof(uint32_t)));
         k_arch_d_lower_a64<<<(total_funcs+63)/64,64>>>(
             d_jobs, total_funcs, d_envs, d_ir_arena, d_meta, d_ir_to_byte,
-            d_code_arena, d_bumps, CODE_ARENA_CAP, d_reloc_arena, RELOC_ARENA_CAP, ts, d_tus);
+            d_code_arena, d_bumps, CODE_ARENA_CAP, d_reloc_arena, RELOC_ARENA_CAP, ts, d_tus, d_sym_map);
         uint32_t first[2];
         CUDA_CHECK(cudaMemcpy(first,d_bumps+40,sizeof(first),cudaMemcpyDeviceToHost));
         auto get_name = [&](const FuncJob& job, char (&name)[96]) {
@@ -6328,6 +6360,14 @@ void gpu_run_backend_arch_d(
                             a64_severity(error,warnings.color),reason,name,job.tu_id,error ? "error=" : "",option);
                     if (error) out.failed=true;
                 };
+                report(AW_VLA,"vla","variable length array");
+                report(AW_POINTER_ARITH,"pointer-arith","arithmetic on a void or function pointer");
+                report(AW_DECL_AFTER,"declaration-after-statement","declaration after a statement");
+                report(AW_INIT_SELF,"init-self","local variable initialized with itself");
+                report(AW_LOGICAL_OP,"logical-op","logical operator has identical operands");
+                report(AW_SHIFT_OVERFLOW,"shift-overflow","left shift overflows the signed result");
+                report(AW_SET_PARAM,"unused-but-set-parameter","parameter written but never read");
+                report(AW_WRITE_STRINGS,"write-strings","string literal converted to writable pointer");
                 report(AW_THREAD,"thread-safety","inconsistent lock state or unprotected access");
                 report(AW_THREAD_POINTER,"thread-safety-pointer","pointer to guarded object escapes without its lock");
                 report(AW_THREAD_BETA,"thread-safety-beta","capability acquisition violates the declared lock order");
@@ -6599,8 +6639,8 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D4: Parallel GPU ELF64 `.o` Construction
     // ========================================================
-    if (arm64 && (warnings.enabled & (AW_UNUSED_CONST | AW_MS_ANON | AW_UNALIGNED))) {
-        uint32_t first[3];
+    if (arm64 && (warnings.enabled & (AW_UNUSED_CONST | AW_MS_ANON | AW_UNALIGNED | AW_PACKED_ALIGN))) {
+        uint32_t first[4];
         CUDA_CHECK(cudaMemsetAsync(d_bumps+40,0xff,sizeof(first)));
         k_a64_decl_warnings<<<num_tus,128>>>(d_envs,d_tus,ts,d_bumps+40);
         CUDA_CHECK(cudaMemcpy(first,d_bumps+40,sizeof(first),cudaMemcpyDeviceToHost));
@@ -6613,23 +6653,31 @@ void gpu_run_backend_arch_d(
         };
         report(first[0],AW_UNUSED_CONST,"unused-const-variable","unused static const object");
         report(first[1],AW_MS_ANON,"microsoft-anon-tag","anonymous member with a named tag is a Microsoft extension");
+        report(first[3],AW_PACKED_ALIGN,"packed-not-aligned","packed member has insufficient alignment");
         report(first[2],AW_UNALIGNED,"unaligned-access","packed field has insufficient alignment for a nested aggregate");
         if (out.failed) return;
     }
-    if (arm64 && (compile_flags & (CF_ERR_STRICT_PROTO | CF_ERR_EMPTY_BODY |
-                                    CF_ERR_IMPLICIT_INT | CF_ERR_IGNORED_QUAL))) {
+    if (arm64 && ((warnings.enabled & (AW_STRICT_PROTO | AW_EMPTY_BODY | AW_IGNORED_QUAL)) ||
+                  (compile_flags & CF_ERR_IMPLICIT_INT))) {
         uint32_t bad[4];
         CUDA_CHECK(cudaMemsetAsync(d_bumps+40,0xff,sizeof(bad)));
         k_a64_declaration_checks<<<num_tus,128>>>(d_envs,d_tus,ts,d_bumps+40);
         CUDA_CHECK(cudaMemcpy(bad,d_bumps+40,sizeof(bad),cudaMemcpyDeviceToHost));
-        if (bad[0]<num_tus || bad[1]<num_tus || bad[2]<num_tus || bad[3]<num_tus) {
-            if (bad[2]<num_tus) fprintf(stderr,"gpucc: TU %u: missing type specifier [-Werror=implicit-int]\n",bad[2]);
-            if (bad[3]<num_tus) fprintf(stderr,"gpucc: TU %u: qualified function return type [-Werror=ignored-qualifiers]\n",bad[3]);
-            if (bad[0]<num_tus) fprintf(stderr,"gpucc: TU %u: declaration without a prototype [-Werror=strict-prototypes]\n",bad[0]);
-            if (bad[1]<num_tus) fprintf(stderr,"gpucc: TU %u: empty conditional body [-Werror=empty-body]\n",bad[1]);
+        if (bad[2]<num_tus) {
+            fprintf(stderr,"gpucc: TU %u: missing type specifier [-Werror=implicit-int]\n",bad[2]);
             out.failed=true;
-            return;
         }
+        auto report = [&](unsigned tu,uint64_t bit,const char* option,const char* reason) {
+            if (tu>=num_tus) return;
+            bool error=warnings.errors & bit;
+            fprintf(stderr,"gpucc: AArch64: %s: %s (TU %u) [-W%s%s]\n",
+                    a64_severity(error,warnings.color),reason,tu,error ? "error=" : "",option);
+            if (error) out.failed=true;
+        };
+        report(bad[0],AW_STRICT_PROTO,"strict-prototypes","declaration without a prototype");
+        report(bad[1],AW_EMPTY_BODY,"empty-body","empty conditional body");
+        report(bad[3],AW_IGNORED_QUAL,"ignored-qualifiers","qualified function return type");
+        if (out.failed) return;
     }
     if (arm64) {
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
@@ -6637,7 +6685,16 @@ void gpu_run_backend_arch_d(
         uint32_t bad;
         CUDA_CHECK(cudaMemcpy(&bad, d_bumps + 40, sizeof(bad), cudaMemcpyDeviceToHost));
         if (bad < num_tus) {
-            fprintf(stderr,"gpucc: AArch64: cannot split sections in TU %u (capacity or invalid symbol)\n",bad);
+            TuEnv e;
+            CUDA_CHECK(cudaMemcpy(&e,d_envs+bad,sizeof(e),cudaMemcpyDeviceToHost));
+            if (a64_decl_overflow(e)) {
+                report_capacity(bad,e);
+                return;
+            }
+            fprintf(stderr,"gpucc: AArch64: cannot split sections in TU %u "
+                    "(sections %u/%u, items %u/%u, relocations %u/%u, names %u/%u, data %u/%u)\n",
+                    bad,e.num_custom_secs,e.max_custom_secs,e.num_cdata_items,e.max_cdata_items,
+                    e.num_data_relocs,e.max_data_relocs,e.synth_used,e.synth_cap,e.data_size,e.data_cap);
             out.failed = true;
             return;
         }

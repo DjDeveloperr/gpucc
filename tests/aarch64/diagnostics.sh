@@ -287,6 +287,17 @@ grep -F 'int present;' "$tmp/out"
 cmp "$tmp/conditions.o" "$tmp/disabled.o"
 reject old-style-definition 'int f() { return 0; }'
 reject unused-function 'static int gone(void) { return 0; } int f(void) { return 1; }'
+reject unused-function 'static int gone(void) { return 1; } struct ops { int (*gone)(void); }; int f(struct ops *p) { return p->gone(); }'
+cat >"$tmp/header.c" <<'SRC'
+static int read_value(int v) { return v + 1; }
+static int callback(int v) { return v * 2; }
+static inline int wrapper(int x) { return read_value(x); }
+static inline int (*get_callback(void))(int) { return &callback; }
+int exported(void) { return 4; }
+SRC
+"${target[@]}" -O2 -Werror=unused-function -c "$tmp/header.c" -o "$tmp/header.o"
+"${target[@]}" -O2 -Wno-unused-function -c "$tmp/header.c" -o "$tmp/quiet.o"
+cmp "$tmp/header.o" "$tmp/quiet.o"
 reject misleading-indentation $'int f(int x) {\n if (x)\n    ++x;\n    ++x;\n return x;\n}'
 reject misleading-indentation $'int f(int x) {\n while (x)\n\t--x;\n        ++x;\n return x;\n}'
 cat >"$tmp/indent.c" <<'SRC'
@@ -469,6 +480,14 @@ reject default-const-init-unsafe 'int f(void) { const int v; return 0; }'
 reject gnu 'int f(int x) { return x ?: 3; }'
 reject microsoft-anon-tag 'struct A { int a; }; struct B { struct A; };'
 reject unused-const-variable 'static const int gone = 42;'
+echo 'static const int from_header = 42;' >"$tmp/constant.h"
+echo '#include "constant.h"' >"$tmp/header-constant.c"
+"${target[@]}" -Werror=unused-const-variable=1 -Wall -c "$tmp/header-constant.c" -o "$tmp/constant.o"
+if "${target[@]}" -Werror=unused-const-variable=2 -c "$tmp/header-constant.c" -o "$tmp/bad.o" 2>"$tmp/err"; then
+    exit 1
+fi
+grep -F -- '[-Werror=unused-const-variable]' "$tmp/err"
+test ! -e "$tmp/bad.o"
 reject unaligned-access 'struct A { int a; }; struct __attribute__((packed)) B { char c; struct A a; };'
 reject trigraphs 'const char *s = "??=";'
 reject format-overflow-non-kprintf 'int sprintf(char*,const char*,...); int f(void *p) { char b[2]; return sprintf(b,"%pK",p); }'

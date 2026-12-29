@@ -6,15 +6,31 @@ cd "$(dirname "$0")"/../..
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp tests/aarch64/{count,export-count}.c "$tmp/"
+cp "$tmp/export-count.c" "$tmp/patched.c"
 cat >"$tmp/field.c" <<'SRC'
 unsigned extract_byte(unsigned char x) {
     return (x & 7) + (x >> 3) * 19;
 }
 SRC
 cat >"$tmp/tables.c" <<'SRC'
+const unsigned char small[7] = { 1 };
+const unsigned char packed[20] __attribute__((aligned(1))) = { 1 };
+const unsigned exact[5] __attribute__((aligned(4))) = { 2 };
 const unsigned char steps[64] = { 0, 1, 3, 6, 10 };
 const unsigned scale[16] = { 0x100, 0x1000, 0x10000 };
 const unsigned char larger[256] __attribute__((aligned(32))) = { 127, 255 };
+SRC
+cat >"$tmp/pointers.c" <<'SRC'
+struct coord { unsigned x, y; };
+struct index {
+    const unsigned char *tags;
+    const struct coord *coord;
+    const unsigned *offsets;
+};
+static const struct coord points[3] = {{1,2}, {3,4}, {5,6}};
+static const unsigned offsets[4] = { 3, 6, 9, 12 };
+static const unsigned char tags[5] = { 2, 3, 5, 7, 11 };
+const struct index entries = { tags, points, offsets };
 SRC
 cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
@@ -25,14 +41,36 @@ python3 - "$tmp" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
 root = Path(sys.argv[1])
+# More than 8192 symbols in a relatively small source. Forward declarations,
+# nested string initializers, zero padding and the final enum value must all
+# survive the declaration and initialization passes.
+with (root/'dense.c').open('w') as f:
+    print('enum key {', file=f)
+    for i in range(9001):
+        print(f'    K{i},', file=f)
+    print('};', file=f)
+    print('struct entry { char name[256]; unsigned version; };', file=f)
+    for name in ('short_table', 'long_table'):
+        print(f'extern const struct entry {name}[];', file=f)
+    for name, count in [('short_table', 43), ('long_table', 439)]:
+        print(f'const struct entry {name}[{count}] = {{', file=f)
+        for i in range(count):
+            print(f'    {{"feature_{i}", K{9000-i}}},', file=f)
+        print('};', file=f)
 db = []
 for stem, command in [
     ('field', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mbranch-protection=pac-ret', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('patched', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
+                 '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
+                 '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('export-count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                       '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('dense', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden',
+               '-ffunction-sections', '-fdata-sections']),
+    ('pointers', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden'])
 ]:

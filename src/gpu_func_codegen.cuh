@@ -2950,6 +2950,7 @@ struct FuncCompilerT {
         const TypeRec& t = env->types[tid];
         if (t.kind==TY_VOID || t.kind==TY_FUNC) {
             if (env->compile_flags & CF_ERR_POINTER_ARITH) err_code=-110;
+            else warnings |= env->warnings.enabled & AW_POINTER_ARITH;
             if (env->compile_flags & CF_AARCH64) return 1;
         }
         return stride && !t.size ? 1 : t.size;
@@ -3397,7 +3398,7 @@ struct FuncCompilerT {
                     env->rodata[roff + i] = (uint8_t)fnm_p[i];
                 if (roff + fs.name_len < env->rodata_cap) env->rodata[roff + fs.name_len] = 0;
                 a.lea_rip_reloc(RAX, roff, 0, REL_RODATA);
-                return {tu_make_array(*env, TID_I8, fs.name_len + 1, true), true, 0, 0};
+                return {tu_make_array(*env, (env->compile_flags & CF_UNSIGNED_CHAR) ? TID_U8 : TID_I8, fs.name_len + 1, true), true, 0, 0};
             }
             cur.pos++;
 
@@ -5896,6 +5897,16 @@ struct FuncCompilerT {
                     uint8_t nk = (imm_next < cur.end) ? __ldg(cur.kinds + imm_next) : TK_EOF;
                     if (binop_prec_of(nk) <= prec) {
                         int64_t fv = 0; uint32_t ftid = 0;
+                        if ((env->warnings.enabled & AW_SHIFT_OVERFLOW) && op==TK_SHL && cur_is_imm &&
+                            cur_imm>0 && ty_is_int(env->types[ltid]) && !env->types[ltid].is_unsigned) {
+                            unsigned width=env->types[ltid].size==8 ? 64 : 32;
+                            if (rval>=0 && rval<width) {
+                                uint64_t sign=1ull << (width-1-rval);
+                                if ((uint64_t)cur_imm>sign ||
+                                    ((uint64_t)cur_imm==sign && env->warnings.shift_level_two))
+                                    warnings |= AW_SHIFT_OVERFLOW;
+                            }
+                        }
                         if (cur_is_imm && try_fold_int_const(op, ltid, cur_imm, rtid, rval, fv, ftid)) {
                             a.pos = cur_imm_ir;
                             a.mov_ri64(RAX, (uint64_t)fv);
@@ -6811,13 +6822,14 @@ struct FuncCompilerT {
             if (k==TK_LBRACE) ++braces;
             if (k==TK_RBRACE) {
                 if (braces) { --braces; continue; }
-                unsigned bit=parameter ? AW_UNUSED_PARAM : assigned ? AW_UNUSED_SET : AW_UNUSED_VARIABLE;
+                uint64_t bit=parameter ? (assigned ? AW_SET_PARAM : AW_UNUSED_PARAM)
+                                       : (assigned ? AW_UNUSED_SET : AW_UNUSED_VARIABLE);
                 warnings |= env->warnings.enabled & bit;
                 return;
             }
             if (k!=TK_IDENT || cur.vals[i]!=hash) continue;
             if (i && (cur.kinds[i-1]==TK_DOT || cur.kinds[i-1]==TK_ARROW)) continue;
-            if (!parameter && i+1<cur.end && cur.kinds[i+1]==TK_ASSIGN) {
+            if (i+1<cur.end && cur.kinds[i+1]==TK_ASSIGN) {
                 assigned=true;
                 continue;
             }
@@ -6937,6 +6949,9 @@ struct FuncCompilerT {
                     return;
                 }
                 if (fk_after == TK_ASSIGN) {
+                    if ((env->warnings.enabled & AW_INIT_SELF) && fp+3<cur.end &&
+                        cur.kinds[fp+2]==TK_IDENT && cur.vals[fp+2]==cur.vals[fp] &&
+                        cur.kinds[fp+3]==TK_SEMI) warnings |= AW_INIT_SELF;
                     uint32_t save_p = cur.pos;
                     cur.pos = fp + 2u;
                     uint32_t r_next = 0, r_tid = 0; int64_t r_iv = 0; int32_t r_slot = 0;
@@ -7021,6 +7036,7 @@ struct FuncCompilerT {
             if (is_vla) {
                 needs_guard = true;
                 if (env->compile_flags & CF_ERR_VLA) err_code = -107;
+                else warnings |= env->warnings.enabled & AW_VLA;
                 name_tok = cur.pos++;
                 cur.match(TK_LBRACK);
                 gen_expr(depth + 1); // count in RAX
@@ -7056,6 +7072,10 @@ struct FuncCompilerT {
                 uint32_t no = cur.ts->d_off[name_tok];
                 uint32_t nl = cur.ts->d_len[name_tok];
 
+                if ((env->warnings.enabled & AW_WRITE_STRINGS) && !(flags & SF_CONST) &&
+                    env->types[decl_tid].kind==TY_PTR && env->types[base_tid].size==1 &&
+                    cur.kind()==TK_ASSIGN && cur.kind(1)==TK_STR)
+                    warnings |= AW_WRITE_STRINGS;
                 if (flags & SF_TYPEDEF) {
                     add_local(nh, no, nl, decl_tid, 0, 2);
                     if (num_ltypedefs < 128) {
@@ -7116,6 +7136,7 @@ struct FuncCompilerT {
                     sr.linkage   = LINK_STATIC;
                     sr.is_defined = 1;
                     sr.object_align = al;
+                    sr.explicit_align = dalign != 0;
                     sr.read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
 
                     if (has_init) {
@@ -8984,7 +9005,7 @@ struct FuncCompilerT {
             cur.pos++;
             push_scope();
             bool block_dead = false;
-            bool seen_case = false;
+            bool seen_case = false, seen_statement = false;
             while (cur.pos < cur.end && cur.kind() != TK_RBRACE && cur.kind() != TK_EOF) {
                 if ((env->warnings.enabled & AW_FALLTHROUGH) && switch_depth &&
                     (cur.kind()==TK_CASE || cur.kind()==TK_DEFAULT)) {
@@ -9069,9 +9090,11 @@ struct FuncCompilerT {
                     }
                 }
                 if (is_local_or_global_type_start()) {
+                    if (seen_statement) warnings |= env->warnings.enabled & AW_DECL_AFTER;
                     gen_local_decl(depth + 1);
                     stmt_terminated = false;
                 } else {
+                    seen_statement = true;
                     gen_stmt(depth + 1);
                     if (stmt_terminated) block_dead = true;
                 }
@@ -9799,7 +9822,7 @@ struct FuncCompilerT {
             if (pr.name_len > 0) {
                 if ((env->warnings.enabled & AW_NONNULL) && pt.kind==TY_PTR && cur.kind()==TK_LBRACE)
                     check_nonnull(pr.name_hash,i+1);
-                if ((env->warnings.enabled & AW_UNUSED_PARAM) && cur.kind()==TK_LBRACE) {
+                if ((env->warnings.enabled & (AW_UNUSED_PARAM | AW_SET_PARAM)) && cur.kind()==TK_LBRACE) {
                     bool annotated=false;
                     for (unsigned j=cur.pos; j && cur.kinds[j-1]!=TK_SEMI && cur.kinds[j-1]!=TK_RBRACE; --j) {
                         if (cur.kinds[j-1]==TK_ATTRIBUTE) { annotated=true; break; }

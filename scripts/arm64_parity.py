@@ -206,7 +206,7 @@ def reference_control(args, cwd, reference):
 def target_flags(args):
     # Pass LTO through too: producing machine code alone cannot satisfy a
     # request for LTO objects. Unsupported values must be visible in the report.
-    exact = {'-pthread', '-O0', '-O1', '-O2', '-O3', '-Os', '-mcmodel=tiny', '-mcmodel=small',
+    exact = {'-pthread', '-pipe', '-O0', '-O1', '-O2', '-O3', '-Os', '-mcmodel=tiny', '-mcmodel=small',
              '-fno-math-errno', '-fmath-errno', '-fno-trapping-math', '-ftrapping-math',
              '-fexperimental-late-parse-attributes', '-fstrict-flex-arrays=3',
              '-march=armv8-a+crypto', '-march=armv8-a', '-march=armv8.2-a', '-march=armv8.2-a+crypto',
@@ -393,6 +393,9 @@ WARNING_OPTIONS = {'thread-safety', 'thread-safety-pointer', 'thread-safety-beta
                    'missing-format-attribute',
                    'unused-const-variable',
                    'microsoft-anon-tag',
+                   'strict-prototypes', 'empty-body', 'ignored-qualifiers', 'vla', 'pointer-arith',
+                   'declaration-after-statement', 'init-self', 'logical-op', 'shift-overflow',
+                   'unused-but-set-parameter', 'write-strings', 'packed-not-aligned',
                    'unaligned-access',
                    'trigraphs',
                    'all', 'extra', 'unused', 'missing-field-initializers', 'sign-compare',
@@ -412,6 +415,8 @@ ERROR_OPTIONS = WARNING_OPTIONS | {'implicit-function-declaration', 'return-type
 DIAGNOSTICS = {prefix + name for name in ERROR_OPTIONS
                for prefix in ('-Werror=', '-Wno-error=', '-Wno-')}
 DIAGNOSTICS.update('-W' + name for name in WARNING_OPTIONS)
+DIAGNOSTICS.update(prefix + name + '=' + level for prefix in ('-W', '-Werror=')
+                   for name in ('shift-overflow', 'unused-const-variable') for level in ('1', '2'))
 DIAGNOSTICS.update({'-Wno-error', '-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
 
 

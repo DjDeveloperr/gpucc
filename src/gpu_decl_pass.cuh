@@ -197,7 +197,7 @@ __device__ inline uint32_t wchar_tid(const TuEnv& env) {
 __device__ inline uint32_t string_tid(TokCursor cur, const TuEnv& env) {
     for (; cur.kind() == TK_STR; cur.pos++)
         if (cur.tok_flags() & TF_WIDE) return wchar_tid(env);
-    return TID_I8;
+    return (env.compile_flags & CF_UNSIGNED_CHAR) ? TID_U8 : TID_I8;
 }
 
 static __device__ __noinline__ uint32_t decode_literal(TokCursor& cur, unsigned width,
@@ -5155,6 +5155,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     }
 
                     if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
+                    if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
                     if (has_init && sid >= 0) {
                         const TypeRec& vt = env.types[decl_tid];
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
@@ -7286,7 +7287,10 @@ __device__ inline void warp_flush_func_batch_inline(
             }
         }
         if (base_sym + tot_nsym <= env.max_syms) env.num_syms = base_sym + tot_nsym;
-        else env.num_syms = env.max_syms;
+        else {
+            env.symbols_exhausted = 1;
+            env.num_syms = env.max_syms;
+        }
         uint32_t added_jobs = __popc(valid_job_mask);
         if (base_job + added_jobs > io_n_jobs) io_n_jobs = base_job + added_jobs;
         ws.fb_n = 0u;
@@ -7876,6 +7880,7 @@ __device__ inline void exec_fast_enum_warp_dev(
                         if (hc->sym_h[cs] == h) hc->sym_meta[cs] = 0u;
                     }
                 }
+                if (base_sym + cnt > env.max_syms) env.symbols_exhausted = 1;
                 env.num_syms = (base_sym + cnt <= env.max_syms) ? (base_sym + cnt) : env.max_syms;
             }
             __syncwarp();
@@ -10529,6 +10534,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             }
 
                             if (sid >= 0 && (dflags & (SF_USED | SF_VOLATILE))) env.syms[sid].retain_object = 1;
+                            if (sid >= 0 && dalign) env.syms[sid].explicit_align = 1;
                             if (has_init && sid >= 0) {
                                 ensure_type_complete(env, &ts, decl_tid, (DeclScratchHdr*)dscr, 0);
                                 const TypeRec& vt = env.types[decl_tid];

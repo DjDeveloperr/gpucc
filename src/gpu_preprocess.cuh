@@ -12331,7 +12331,12 @@ inline bool run_gpu_preprocessor(
     if (tr) cudaEventRecord(et0);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = linux_hdrs ? 49152u : 16384u;
+    // Generated SDK headers can exceed the normal 16K history even
+    // without forced includes. For small waves the full 16-bit index
+    // range costs at most 16 MiB. A saved PCH must still fit a later
+    // large wave, whose state is initialized by k_pp_clone_template.
+    const uint32_t max_macros_per_tu = !save_as_pchs && num_tus<=16u
+        ? 65534u : (linux_hdrs ? 49152u : 16384u);
     const uint32_t once_words        = C.tmpl_once_words;
     const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : (linux_hdrs ? 16384u : 8192u);
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;

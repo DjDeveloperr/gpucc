@@ -339,11 +339,35 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
         {"unaligned-access", AW_UNALIGNED},
         {"trigraphs", AW_TRIGRAPHS},
         {"psabi", AW_PSABI},
+        {"strict-prototypes", AW_STRICT_PROTO},
+        {"empty-body", AW_EMPTY_BODY},
+        {"ignored-qualifiers", AW_IGNORED_QUAL},
+        {"vla", AW_VLA},
+        {"pointer-arith", AW_POINTER_ARITH},
+        {"declaration-after-statement", AW_DECL_AFTER},
+        {"init-self", AW_INIT_SELF},
+        {"logical-op", AW_LOGICAL_OP},
+        {"shift-overflow", AW_SHIFT_OVERFLOW},
+        {"unused-but-set-parameter", AW_SET_PARAM},
+        {"write-strings", AW_WRITE_STRINGS},
+        {"packed-not-aligned", AW_PACKED_ALIGN},
         {"thread-safety", AW_THREAD},
         {"thread-safety-pointer", AW_THREAD_POINTER},
         {"thread-safety-beta", AW_THREAD_BETA},
         {"unterminated-string-initialization", AW_UNTERM}
     };
+    // GCC's -Wall checks constants in the primary file. A specific
+    // -Wunused-const-variable also includes headers.
+    if (!demote && !disable && (name=="unused-const-variable" ||
+        name=="unused-const-variable=1" || name=="unused-const-variable=2")) {
+        opts.check_header_constants = name!="unused-const-variable=1";
+        name="unused-const-variable";
+    }
+    if (!demote && !disable && (name=="shift-overflow" || name=="shift-overflow=1" ||
+                                name=="shift-overflow=2")) {
+        opts.shift_level_two = name=="shift-overflow=2";
+        name="shift-overflow";
+    }
     uint64_t bit=0;
     for (const auto& check : checks)
         if (name==check.name) bit=check.bit;
@@ -453,6 +477,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-addrsig" || a == "-faddrsig") {
             opt.layout.addrsig = explicit_addrsig = a == "-faddrsig";
         }
+        else if (a == "-pipe") {} // Preprocessing, IR and object emission already communicate in memory.
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
@@ -534,14 +559,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 {"ignored-optimization-argument", ignored_optimization},
                 {"implicit-function-declaration", CF_ERR_IMPLICIT},
                 {"return-type", CF_ERR_RETURN},
-                {"strict-prototypes", CF_ERR_STRICT_PROTO},
-                {"empty-body", CF_ERR_EMPTY_BODY},
                 {"date-time", CF_ERR_DATE_TIME},
-                {"vla", CF_ERR_VLA},
-                {"pointer-arith", CF_ERR_POINTER_ARITH},
                 {"sizeof-array-div", CF_ERR_ARRAY_DIV},
                 {"implicit-int", CF_ERR_IMPLICIT_INT},
-                {"ignored-qualifiers", CF_ERR_IGNORED_QUAL},
                 {"int-conversion", CF_ERR_INT_CONVERSION},
                 {"incompatible-pointer-types", CF_ERR_POINTER_TYPES},
             };
@@ -763,6 +783,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             return false;
         }
         opt.compile_flags |= error_flags & ~driver_errors;
+        // Preserve the parser's inline error trace for promoted checks.
+        if (opt.warnings.errors & AW_VLA) opt.compile_flags |= CF_ERR_VLA;
+        if (opt.warnings.errors & AW_POINTER_ARITH) opt.compile_flags |= CF_ERR_POINTER_ARITH;
         if (dwarf) opt.compile_flags |= CF_A64_DWARF4;
         if (tune_x3 && !optimize_size && (opt.compile_flags & CF_A64_OPT) &&
             !(opt.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)))
