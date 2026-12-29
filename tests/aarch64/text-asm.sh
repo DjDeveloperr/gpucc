@@ -241,7 +241,40 @@ entry:
 .type entry STT_NOTYPE
 .size entry, .-entry
 SRC
-for src in arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+cat >idle.S <<'SRC'
+.pushsection .hot.idle, "ax", %progbits
+.balign 128
+.global wait_for_event
+wait_for_event:
+    yield
+    sevl
+    wfe
+    bl service_event
+    wfi
+    sev
+    .balign 16
+    ret
+.type wait_for_event, %function
+.size wait_for_event, .-wait_for_event
+.popsection
+SRC
+cat >wakeup.S <<'SRC'
+.pushsection ".early.wakeup", "aw"
+.balign 64
+.global wakeup
+wakeup:
+    movz x0, #0x1234
+    movk x0, #0xabcd, lsl #48
+    movn w1, 65535, lsl 16
+    movz x2, 9, lsl 32
+    movk w3, #0
+    .balign 32
+1:  cbz x0, 1b
+    ret
+.size wakeup, .-wakeup
+.popsection
+SRC
+for src in idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -257,6 +290,16 @@ reject() {
     test ! -s actual.o
     grep -Eq 'rejected at line|unsupported or invalid' error.log
 }
+# A single instruction stream must never merge multiple sections.
+for stmt in '.popsection' '.pushsection .x,"ax"; nop' '.pushsection .x,"az"; ret; .popsection' \
+            '.pushsection .x,"ax"; ret; .popsection; nop' '.pushsection .x,"ax"; .text; nop; .popsection' \
+            '.pushsection .x,"ax"; .pushsection .y,"ax"; ret; .popsection; .popsection' \
+            'nop; .pushsection .x,"ax"; ret; .popsection' '.pushsection .text,"ax"; ret; .popsection' \
+            '.pushsection .x,"aw",%nobits; nop; .popsection' 'movz w2, 65536' 'movk sp, #1' \
+            'movn w3, #1, lsl 32' 'movz x1, 1, lsl 64' 'movk x2, #1, lsl #8' 'wfi x0'; do
+    printf '%s\n' "$stmt" >bad.S
+    reject
+done
 # Invalid addressing modes must be rejected by both assemblers.
 for stmt in 'ldp x0,x1,[x1,16]!' 'stp w2,w3,[x2],-8' 'ldp w0,w1,[x3],256' \
             'stp x1,x2,[sp,-520]!' 'ldpsw w0,w1,[sp]' 'ldpsw x0,x1,[sp,2]' \

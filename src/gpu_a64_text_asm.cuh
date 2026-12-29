@@ -224,7 +224,12 @@ struct Plan {
     struct Alias { char name[64]; Reg reg; } aliases[64];
     Expansion frames[max_depth];
     bool crc;
-    a64_layout::NameTable<max_symbols+8> names;
+    // This plan has one instruction stream. When it is pushed into a
+    // named section, the default .text remains an empty ELF section.
+    char rela_name[133];
+    unsigned section_flags;
+    bool popped;
+    a64_layout::NameTable<max_symbols+9> names;
 
     __device__ bool emit(unsigned op) {
         if (count==max_words) return false;
@@ -599,6 +604,19 @@ struct Parser : Cursor {
         Reg d,n,m;
         unsigned imm;
         if (op.is("nop")) return a.emit(0xd503201f);
+        if (op.is("yield")) return a.emit(0xd503203f);
+        if (op.is("wfe")) return a.emit(0xd503205f);
+        if (op.is("wfi")) return a.emit(0xd503207f);
+        if (op.is("sev")) return a.emit(0xd503209f);
+        if (op.is("sevl")) return a.emit(0xd50320bf);
+        if (op.is("movz") || op.is("movn") || op.is("movk")) {
+            if (!reg(d) || !take(',') || !immediate(imm,true) || imm>65535) return false;
+            unsigned shift=0;
+            if (take(',') && (!word("lsl") || !immediate(shift,true) ||
+                              shift>=d.bits || shift%16)) return false;
+            unsigned base=op.is("movz") ? 0x52800000 : op.is("movn") ? 0x12800000 : 0x72800000;
+            return a.emit(d.sf()|base|((shift/16)<<21)|(imm<<5)|d.id);
+        }
         if (op.is("svc") || op.is("hvc") || op.is("smc"))
             return immediate(imm,true) && imm<65536 &&
                    a.emit(0xd4000000|(imm<<5)|(op.is("svc") ? 1 : op.is("hvc") ? 2 : 3));
@@ -709,9 +727,36 @@ struct Parser : Cursor {
         return true;
     }
     __device__ bool directive(Token op) {
-        if (op.is(".text")) return true;
+        if (op.is(".pushsection")) {
+            if (a.count || a.section_flags || a.alignment!=4 || a.nexport) return false;
+            for (unsigned i=0; i<a.nsym; ++i)
+                if (a.symbols[i].defined && !a.symbols[i].constant) return false;
+            bool quoted=take('"');
+            const char* start=p;
+            Token name=token();
+            if (name.n<2 || name.n>=sizeof(a.rela_name)-5 || *name.s!='.' ||
+                name.is(".text") || name.is(".symtab") || name.is(".strtab") ||
+                name.is(".bss") || name.is(".export_symbol") ||
+                (quoted && (name.s!=start || p==end || *p++!='"')) ||
+                !take(',') || !take('"')) return false;
+            start=p;
+            Token flags=token();
+            a.section_flags=flags.is("ax") ? 6 : flags.is("aw") ? 3 : flags.is("a") ? 2 : 0;
+            if (!a.section_flags || flags.s!=start || p==end || *p++!='"' ||
+                (take(',') && (!take('%') || !word("progbits")))) return false;
+            for (unsigned i=0; i<5; ++i) a.rela_name[i]=".rela"[i];
+            for (unsigned i=0; i<name.n; ++i) a.rela_name[5+i]=name.s[i];
+            a.alignment=a.section_flags==6 ? 4 : 1;
+            return true;
+        }
+        if (op.is(".popsection")) {
+            if (!a.section_flags || a.popped || !a.count) return false;
+            a.popped=true;
+            return true;
+        }
+        if (op.is(".text")) return !a.section_flags;
         if (op.is(".section")) {
-            if (!word(".text")) return false;
+            if (a.section_flags || !word(".text")) return false;
             if (!take(',')) return true;
             spaces();
             if (end-p<4 || !dev_streq_cstr(p,4,"\"ax\"")) return false;
@@ -737,7 +782,8 @@ struct Parser : Cursor {
             }
             if (!align || align>4096 || (align&(align-1))) return false;
             if (align>a.alignment) a.alignment=align;
-            while ((4*a.count)&(align-1)) if (!a.emit(0xd503201f)) return false;
+            unsigned fill=!a.section_flags || a.section_flags==6 ? 0xd503201f : 0;
+            while ((4*a.count)&(align-1)) if (!a.emit(fill)) return false;
             return true;
         }
         Token name=token();
@@ -871,6 +917,7 @@ struct Parser : Cursor {
     }
     __device__ bool statement(Token& op) {
         if (done()) return true;
+        if (a.popped) return false;
         op=token();
         if (!op.n) return false;
         if (take(':')) {
@@ -943,7 +990,7 @@ struct Parser : Cursor {
             if (!statement(op)) return false;
             if (!op.n) continue;
             if (op.is(".section") && !done() && *p=='"') {
-                if (!export_record(src,line)) return false;
+                if (a.section_flags || !export_record(src,line)) return false;
                 continue;
             }
             if (op.is(".macro") || op.is(".irp")) {
@@ -952,7 +999,7 @@ struct Parser : Cursor {
                 if (!a.frames[0].bind(*macro,*this) || !expand()) return false;
             } else if (!simple(op) || !done()) return false;
         }
-        return a.resolve();
+        return (!a.section_flags || a.popped) && a.resolve();
     }
 };
 
@@ -961,8 +1008,11 @@ struct Parser : Cursor {
 __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     auto& names=a.names;
     unsigned str=names.add(".strtab"), text=names.add(".text"), sym=names.add(".symtab");
-    unsigned mapping=names.add("$x"), rela=a.nrel ? names.add(".rela.text") : 0;
-    unsigned expidx=a.nrel ? 4 : 3, symidx=expidx+(a.nexport ? 2 : 0);
+    uint16_t codeidx=a.section_flags ? 3 : 2;
+    unsigned code_name=a.section_flags ? names.add(a.rela_name+5) : text;
+    unsigned mapping=names.add("$x");
+    unsigned rela=a.nrel ? names.add(a.section_flags ? a.rela_name : ".rela.text") : 0;
+    unsigned expidx=codeidx+(a.nrel ? 2 : 1), symidx=expidx+(a.nexport ? 2 : 0);
     unsigned exp=0, exprela=0, data_mapping=0;
     if (a.nexport) {
         exp=names.add(".export_symbol");
@@ -993,8 +1043,11 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     *hdr={{0x7f,'E','L','F',2,1,1},1,183,1,0,0,shoff,0,64,0,0,64,uint16_t(symidx+1),1};
     auto* sec=(Elf64_Shdr_Dev*)(dst+shoff);
     sec[1]={names.offset[str],3,0,0,stroff,len,0,0,1,0};
-    sec[2]={names.offset[text],1,6,0,base,4*a.count,0,0,a.alignment,0};
-    if (a.nrel) sec[3]={names.offset[rela],4,0x40,0,reloff,relsize,symidx,2,8,sizeof(Elf64_Rela_Dev)};
+    if (a.section_flags) sec[2]={names.offset[text],1,6,0,64,0,0,0,4,0};
+    sec[codeidx]={names.offset[code_name],1,a.section_flags ? a.section_flags : 6,0,
+                  base,4*a.count,0,0,a.alignment,0};
+    if (a.nrel) sec[codeidx+1]={names.offset[rela],4,0x40,0,reloff,relsize,symidx,codeidx,
+                                8,sizeof(Elf64_Rela_Dev)};
     if (a.nexport) {
         sec[expidx]={names.offset[exp],1,2,0,expoff,a.export_size,0,0,8,0};
         sec[expidx+1]={names.offset[exprela],4,0x40,0,expreloff,exprelsize,
@@ -1002,7 +1055,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     }
     sec[symidx]={names.offset[sym],2,0,0,symoff,symsize,1,nlocal,8,sizeof(Elf64_Sym_Dev)};
     auto* tab=(Elf64_Sym_Dev*)(dst+symoff);
-    tab[1]={names.offset[mapping],0,0,2,0,0};
+    tab[1]={names.offset[mapping],0,0,codeidx,0,0};
     // The first export label precedes the section's single $d mapping symbol.
     unsigned local=2;
     auto* exprel=(Elf64_Rela_Dev*)(dst+expreloff);
@@ -1017,7 +1070,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
         if (s.global) tab[s.index]={names.offset[first_global+s.index-nlocal],
-            uint8_t(s.weak ? 34 : s.function ? 18 : 16),0,uint16_t(s.defined ? 2 : 0),s.value,s.size};
+            uint8_t(s.weak ? 34 : s.function ? 18 : 16),0,uint16_t(s.defined ? codeidx : 0),s.value,s.size};
     }
     auto* rel=(Elf64_Rela_Dev*)(dst+reloff);
     for (unsigned i=0; i<a.nfix; ++i) {
