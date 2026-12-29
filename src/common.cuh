@@ -574,12 +574,13 @@ enum A64Warning : uint64_t {
     AW_PACKED_ALIGN = 1ull << 60,
     AW_ABSOLUTE = 1ull << 61,
     AW_MS_ENUM = 1ull << 62,
+    AW_FORMAT_NONLITERAL = 1ull << 63,
 };
 
 struct A64Warnings {
     uint64_t enabled, errors;
     uint32_t frame_limit;
-    bool color, show_inlining, shift_level_two, check_header_constants;
+    bool color, show_inlining, shift_level_two, check_header_constants, format_level_two;
 };
 
 inline const char* a64_severity(bool error, bool color) {

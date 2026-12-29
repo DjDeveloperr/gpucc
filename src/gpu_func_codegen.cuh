@@ -2485,15 +2485,16 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
         int fmt_idx=-1;
         const char* literal_fmt=nullptr;
-        bool nonliteral_fmt=false;
+        bool nonliteral_fmt=false, time_fmt=false;
         uint64_t format_cap = 0;
         uint64_t bounds_warning = 0;
-        if ((env->warnings.enabled & (AW_FORMAT | AW_FORMAT_SECURITY | AW_TRUNCATION | AW_OVERFLOW | AW_PTR_TRUNC | AW_PTR_OVER)) &&
+        if ((env->warnings.enabled & (AW_FORMAT | AW_FORMAT_SECURITY | AW_FORMAT_NONLITERAL | AW_TRUNCATION | AW_OVERFLOW | AW_PTR_TRUNC | AW_PTR_OVER)) &&
             direct_sym>=0 &&
             (unsigned)direct_sym<env->num_syms && env->syms[direct_sym].linkage!=LINK_STATIC)
         {
             uint64_t name=env->syms[direct_sym].name_hash;
             fmt_idx=a64_format_index(name);
+            if (name==decl_fnv1a_cstr("strftime")) { time_fmt=true; fmt_idx=2; }
             if (name==decl_fnv1a_cstr("sprintf")) bounds_warning=AW_OVERFLOW | AW_PTR_OVER;
             if (name==decl_fnv1a_cstr("snprintf")) bounds_warning=AW_TRUNCATION | AW_PTR_TRUNC;
         }
@@ -2519,7 +2520,7 @@ struct FuncCompilerT {
             }
             if (nargs==1 && (bounds_warning & AW_TRUNCATION) && ak0==TK_INT && ak1==TK_COMMA)
                 format_cap=cur.tok_val();
-            if (nargs==fmt_idx && ak0==TK_IDENT && ak1==TK_RPAREN)
+            if (nargs==fmt_idx && ak0==TK_IDENT && (ak1==TK_RPAREN || ak1==TK_COMMA))
                 nonliteral_fmt=true;
 #endif
             bool arg_fast = false;
@@ -2638,7 +2639,11 @@ struct FuncCompilerT {
         cur.match(TK_RPAREN);
 
 #ifdef GPUCC_ARCH_D_ONLY
-        if (nonliteral_fmt) warnings |= env->warnings.enabled & AW_FORMAT_SECURITY;
+        if (nonliteral_fmt) {
+            if (!time_fmt && nargs==fmt_idx+1 && (env->warnings.enabled & AW_FORMAT_SECURITY))
+                warnings |= AW_FORMAT_SECURITY;
+            else warnings |= env->warnings.enabled & AW_FORMAT_NONLITERAL;
+        }
         if (literal_fmt && format_cap) {
             bool pointer_format=false;
             if (a64_min_format_size(literal_fmt,pointer_format)>format_cap) {
@@ -2646,9 +2651,11 @@ struct FuncCompilerT {
                 warnings |= env->warnings.enabled & bounds_warning & group;
             }
         }
-        if (literal_fmt && (env->warnings.enabled & AW_FORMAT) && !err_code &&
-            !a64_printf_matches(*env,literal_fmt,fmt_idx+1,nargs,args))
-            warnings |= AW_FORMAT;
+        if (literal_fmt && (env->warnings.enabled & AW_FORMAT) && !err_code) {
+            if (time_fmt) {
+                if (env->warnings.format_level_two && a64_short_year(literal_fmt)) warnings |= AW_FORMAT;
+            } else if (!a64_printf_matches(*env,literal_fmt,fmt_idx+1,nargs,args)) warnings |= AW_FORMAT;
+        }
 #endif
         // Save indirect callee function pointer if not direct call
         int32_t fn_ptr_slot = 0;

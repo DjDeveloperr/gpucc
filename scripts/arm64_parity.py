@@ -404,7 +404,7 @@ WARNING_OPTIONS = {'thread-safety', 'thread-safety-pointer', 'thread-safety-beta
                    'shift-negative-value', 'unterminated-string-initialization',
                    'format-truncation', 'format-overflow', 'nonnull-compare', 'maybe-uninitialized',
                    'override-init', 'c2x-extensions', 'pointer-to-enum-cast', 'unknown-pragmas', 'invalid-pch', 'missing-prototypes', 'missing-declarations', 'implicit-fallthrough',
-                   'format', 'format-security', 'missing-include-dirs', 'undef',
+                   'format', 'format-security', 'format-nonliteral', 'missing-include-dirs', 'undef',
                    'misleading-indentation', 'old-style-definition', 'unused-function',
                    'enum-conversion', 'cast-function-type', 'pointer-sign',
                    'unused-variable', 'unused-but-set-variable', 'unused-parameter'}
@@ -417,7 +417,7 @@ DIAGNOSTICS = {prefix + name for name in ERROR_OPTIONS
                for prefix in ('-Werror=', '-Wno-error=', '-Wno-')}
 DIAGNOSTICS.update('-W' + name for name in WARNING_OPTIONS)
 DIAGNOSTICS.update(prefix + name + '=' + level for prefix in ('-W', '-Werror=')
-                   for name in ('shift-overflow', 'unused-const-variable') for level in ('1', '2'))
+                   for name in ('shift-overflow', 'unused-const-variable', 'format') for level in ('1', '2'))
 DIAGNOSTICS.update({'-Wno-error', '-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
 
 

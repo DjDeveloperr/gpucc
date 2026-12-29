@@ -343,6 +343,7 @@ class ParityTest(TestCase):
     def test_gcc_warning_levels(self):
         options = ['-Wdeclaration-after-statement', '-Wempty-body', '-Wignored-qualifiers',
                    '-Winit-self', '-Wlogical-op', '-Wno-packed-not-aligned', '-Wpointer-arith',
+                   '-Wformat=2', '-Wno-format-nonliteral', '-Werror=format=1', '-Werror=format-nonliteral',
                    '-Wshift-overflow=2', '-Wstrict-prototypes', '-Wunused-but-set-parameter',
                    '-Wunused-const-variable=1', '-Werror=unused-const-variable=2',
                    '-Wvla', '-Wwrite-strings', '-Werror=shift-overflow=1', '-Wno-error=shift-overflow']

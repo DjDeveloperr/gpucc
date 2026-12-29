@@ -47,6 +47,7 @@ test-aarch64: all
 	./tests/aarch64/run.sh
 	./tests/aarch64/debug.sh
 	./tests/aarch64/diagnostics.sh
+	./tests/aarch64/format-level.sh
 	./tests/aarch64/attributes.sh
 	./tests/aarch64/noreturn.sh
 	./tests/aarch64/fields.sh

@@ -10,6 +10,21 @@ __device__ inline int a64_format_index(uint64_t name) {
     return -1;
 }
 
+// strftime conversions that use two-digit years or a locale-dependent
+// date representation. Escaped percent signs consume no conversion.
+__device__ inline bool a64_short_year(const char* p) {
+    while (*p) {
+        if (*p++!='%') continue;
+        if (*p=='%') { ++p; continue; }
+        while (*p=='_' || *p=='-' || *p=='^' || *p=='#' || (*p>='0' && *p<='9')) ++p;
+        if (*p=='E' || *p=='O') ++p;
+        if (!*p) break;
+        char c=*p++;
+        if (c=='y' || c=='g' || c=='D' || c=='x' || c=='c') return true;
+    }
+    return false;
+}
+
 // Check ordinary narrow printf literals against the promoted variadic
 // arguments. Stop at positional notation, which needs a separate index
 // for each conversion, field width and precision.

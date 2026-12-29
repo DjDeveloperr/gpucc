@@ -307,6 +307,7 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
     static constexpr struct { const char* name; uint64_t bit; } checks[] = {
         {"missing-prototypes", AW_PROTOTYPE}, {"missing-declarations", AW_DECLARATION},
         {"implicit-fallthrough", AW_FALLTHROUGH}, {"format", AW_FORMAT},
+        {"format-nonliteral", AW_FORMAT_NONLITERAL},
         {"format-security", AW_FORMAT_SECURITY}, {"missing-include-dirs", AW_INCLUDE_DIR},
         {"undef", AW_UNDEF}, {"misleading-indentation", AW_INDENT},
         {"old-style-definition", AW_OLD_STYLE}, {"unused-function", AW_UNUSED_FUNCTION},
@@ -390,7 +391,19 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
     // Keep severity separate so a demotion never enables a check.
     constexpr uint64_t unused = AW_UNUSED_FUNCTION | AW_UNUSED_VARIABLE | AW_UNUSED_SET | AW_UNUSED_CONST;
     WarningSelection blocked{};
-    if (name=="all" || name=="extra" || name=="unused" || bit==AW_TRUNCATION || bit==AW_OVERFLOW ||
+    if (!disable && !demote && (name=="format=1" || name=="format=2")) {
+        // A specific -Wno-format-nonliteral must preserve the separate
+        // security check, regardless of its position relative to level 2.
+        opts.format_level_two = name=="format=2";
+        bit = AW_FORMAT;
+        uint64_t extra = AW_FORMAT_NONLITERAL | AW_FORMAT_SECURITY;
+        if (opts.format_level_two) bit |= extra;
+        else opts.enabled &= ~(extra & ~named.enabled);
+        blocked.enabled = named.enabled & extra;
+        blocked.errors = named.errors & extra;
+        subgroup.enabled |= bit;
+        if (promote) subgroup.errors |= bit;
+    } else if (name=="all" || name=="extra" || name=="unused" || bit==AW_TRUNCATION || bit==AW_OVERFLOW ||
         bit==AW_ENUM_CONVERSION) {
         blocked = named;
         if (name!="all" && name!="extra") {

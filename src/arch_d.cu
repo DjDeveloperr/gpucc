@@ -6389,7 +6389,8 @@ void gpu_run_backend_arch_d(
                 report(AW_PROTOTYPE,"missing-prototypes","no previous prototype");
                 report(AW_DECLARATION,"missing-declarations","no previous declaration");
                 report(AW_FALLTHROUGH,"implicit-fallthrough","implicit switch fallthrough");
-                report(AW_FORMAT,"format","printf format and arguments do not match");
+                report(AW_FORMAT,"format","invalid printf arguments or ambiguous strftime year");
+                report(AW_FORMAT_NONLITERAL,"format-nonliteral","format is not a string literal");
                 report(AW_UNUSED_FUNCTION,"unused-function","unused static function");
                 report(AW_CAST_FUNCTION,"cast-function-type","cast between incompatible function types");
                 report(AW_ENUM_CONVERSION,"enum-conversion","implicit conversion between distinct enum types");

@@ -84,6 +84,8 @@ The following options can also report warnings and continue compilation.
 | `-Wmissing-prototypes` | Uses the same prior-declaration check. Does not distinguish a prior old-style declaration. |
 | `-Wimplicit-fallthrough` | A switch case has no terminating statement or explicit fallthrough attribute. |
 | `-Wformat` | A direct printf-family call has a narrow string literal with mismatched sequential operands. |
+| `-Wformat=1`, `-Wformat=2` | Level 1 checks ordinary literal formats. Level 2 adds the nonliteral and security checks and warns about two-digit and locale-dependent years in direct strftime calls. |
+| `-Wformat-nonliteral` | A direct printf-family or strftime call uses a lone identifier as its format. A specific suppression leaves the security check enabled. |
 | `-Wformat-security` | A direct printf-family call uses a lone identifier as the format with no values to format. |
 | `-Wmissing-include-dirs` | An explicit `-I` or `-isystem` directory is unavailable. |
 
