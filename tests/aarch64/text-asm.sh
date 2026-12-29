@@ -417,6 +417,36 @@ init:
 .popsection
 SRC
 sed '/\.ltorg/d' pool.S >implicit-pool.S
+cat >notes.S <<'SRC'
+.macro empty flags=0
+.endm
+.macro version kind, value
+    .pushsection .note.version,"a",@note
+    .balign 4
+    .long 2f - 1f
+    .long 4f - 3f
+    .long \kind
+1:  .asciz "Example"
+2:  .balign 4
+3:  .long \value
+4:  .balign 4
+    .popsection
+.endm
+version 1, 0x10000
+version 2, 1234
+empty
+SRC
+cat >records.S <<'SRC'
+.data
+.pushsection .metadata, "a"
+.global data_begin
+.global data_end
+.word 0
+.reloc 0, R_AARCH64_PREL32, data_begin + 0x123
+.word 0
+.reloc 4, R_AARCH64_PREL32, data_end
+.popsection
+SRC
 cat >expressions.S <<'SRC'
 .macro high dst, val
     .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
@@ -818,7 +848,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -850,6 +880,16 @@ for change in 's/\.rept 5/.rept 65/' 's/\.endr/.endr extra/' 's/\.byte 0/.byte 4
               's/\.org 0b + 160/.org 0b + 165/' 's/11b-10b/11b-1b+4/' \
               's/b \. + 4/b . + 6/' 's/\.ltorg/.ltorg 4/' 's/\.rept 5/.rept 0/'; do
     sed "$change" vector-entries.S >bad.S
+    reject
+done
+for change in 's/\.long 2f/.long 5f/' 's/\.asciz/.asciiz/' 's/\.balign 4/.balign 5/' \
+              's/\.popsection/.text/' 's/@note/@unknown/' 's/^empty$/nop/'; do
+    sed "$change" notes.S >bad.S
+    reject
+done
+for change in 's/PREL32/PREL64/' 's/\.reloc 4/.reloc 8/' 's/\.reloc 4/.reloc 1/' \
+              's/\.reloc 4/.reloc 0/' 's/data_begin +/unknown +/' 's/\.word 0/nop/'; do
+    sed "$change" records.S >bad.S
     reject
 done
 cp max-exceptions.S bad.S

@@ -386,6 +386,11 @@ struct Plan {
     char rela_name[133];
     unsigned section_flags;
     bool pushed, popped;
+    // A standalone allocatable data section reuses the code buffer.
+    bool data_prefix, note;
+    unsigned data_bytes, ndiff;
+    struct Difference { unsigned offset, left, right; } differences[128];
+    __device__ bool data_only() const { return data_prefix || note; }
     unsigned invocations;
     RelativePair alternatives[max_alternatives], exceptions[max_exceptions];
     unsigned alt_end[max_alternatives][2];
@@ -442,6 +447,17 @@ struct Plan {
         return true;
     }
     __device__ bool resolve() {
+        if (data_only()) {
+            if (!popped || !data_bytes || (data_bytes&3)) return false;
+            count=data_bytes/4;
+            for (unsigned i=0; i<ndiff; ++i) {
+                auto& d=differences[i];
+                auto& left=symbols[d.left];
+                auto& right=symbols[d.right];
+                if (!left.defined || !right.defined) return false;
+                code[d.offset/4]=left.value-right.value;
+            }
+        }
         if (!pool()) return false;
         if (alt_field || except_field || secondary || (roalign && !rosize)) return false;
         for (unsigned i=0; i<nsecondary/2; ++i) {
@@ -1221,6 +1237,7 @@ struct Parser : Cursor {
 
     __device__ bool label(Token name) {
         if (a.alt_field || a.except_field || (a.secondary && !name.numeric())) return false;
+        if (a.data_only() && (a.popped || !name.numeric())) return false;
         if (name.numeric()) {
             if (name.n>1 && name.s[0]=='0') return false;
             for (unsigned i=0; i<name.n; ++i) if (!is_digit_ch(name.s[i])) return false;
@@ -1239,7 +1256,7 @@ struct Parser : Cursor {
             s->global=s->declared;
         }
         s->secondary=a.secondary;
-        s->value=4*(a.secondary ? a.nsecondary : a.count);
+        s->value=a.data_only() ? a.data_bytes : 4*(a.secondary ? a.nsecondary : a.count);
         s->defined=true;
         return true;
     }
@@ -1386,7 +1403,79 @@ struct Parser : Cursor {
         } while (take(','));
         return true;
     }
+    __device__ bool data_record(Token op) {
+        if (a.popped) {
+            // Reopening a note appends to the original ELF section.
+            if (!op.is(".pushsection") || !word(a.rela_name+5) || !take(',') ||
+                !literal("\"a\"") || !take(',') || !take('@') || !word("note") || !a.note)
+                return false;
+            a.popped=false;
+            return true;
+        }
+        if (op.is(".popsection")) {
+            a.popped=true;
+            return true;
+        }
+        if (op.is(".balign")) {
+            unsigned boundary;
+            if (!integer(boundary) || !boundary || boundary>4096 || (boundary&(boundary-1)))
+                return false;
+            if (boundary>a.alignment) a.alignment=boundary;
+            a.data_bytes=(a.data_bytes+boundary-1)&~(boundary-1);
+            return a.data_bytes<=sizeof(a.code);
+        }
+        if (op.is(".asciz")) {
+            if (!take('"')) return false;
+            while (p<end && *p!='"') {
+                if (a.data_bytes==sizeof(a.code) || *p=='\\') return false;
+                ((uint8_t*)a.code)[a.data_bytes++]=uint8_t(*p++);
+            }
+            if (!take('"') || a.data_bytes==sizeof(a.code)) return false;
+            ++a.data_bytes;
+            return true;
+        }
+        if (op.is(".word") || op.is(".long")) {
+            if ((a.data_bytes&3) || a.data_bytes>sizeof(a.code)-4) return false;
+            Cursor probe=*this;
+            Token ref=probe.token();
+            if (ref.numeric() && ref.n>1 && (ref.s[ref.n-1]=='f' || ref.s[ref.n-1]=='b') &&
+                probe.take('-')) {
+                auto* left=numeric_reference(ref);
+                auto* right=numeric_reference(probe.token());
+                if (!left || !right || a.ndiff==128) return false;
+                a.differences[a.ndiff++]={a.data_bytes,unsigned(left-a.symbols),unsigned(right-a.symbols)};
+                p=probe.p;
+            } else if (!integer(a.code[a.data_bytes/4])) return false;
+            a.data_bytes+=4;
+            return true;
+        }
+        if (op.is(".global") || op.is(".globl")) {
+            Token name=token();
+            auto* s=a.symbol(name,true);
+            if (!s || name.numeric() || name.local() || s->constant) return false;
+            s->declared=s->global=true;
+            return true;
+        }
+        if (op.is(".reloc")) {
+            unsigned offset, addend=0;
+            if (!integer(offset) || (offset&3) || offset>=a.data_bytes || a.nfix==max_fixups ||
+                !take(',') || !word("R_AARCH64_PREL32") || !take(',')) return false;
+            auto* s=a.symbol(token(),false);
+            if (!s || !s->global || (take('+') && (!integer(addend) || addend>0x7fffffff)))
+                return false;
+            if (a.nfix && a.fix[a.nfix-1].pc>=offset/4) return false;
+            a.fix[a.nfix++]={offset/4,unsigned(s-a.symbols),0,a.line,261,int(addend),false};
+            return true;
+        }
+        return false;
+    }
     __device__ bool directive(Token op) {
+        if (op.is(".data")) {
+            if (a.count || a.section_flags || a.data_prefix || a.alignment!=4 || a.nexport)
+                return false;
+            a.data_prefix=true;
+            return true;
+        }
         if (op.is(".section")) {
             Cursor section=*this;
             if (section.word(".rodata") || section.literal("\".rodata\"")) {
@@ -1470,8 +1559,14 @@ struct Parser : Cursor {
             Token flags=token();
             a.section_flags=flags.is("ax") ? 6 : flags.is("aw") ? 3 : flags.is("a") ? 2 : 0;
             if (!a.section_flags || (!a.pushed && a.section_flags!=6) ||
-                flags.s!=start || p==end || *p++!='"' ||
-                (take(',') && (!take('%') || !word("progbits")))) return false;
+                flags.s!=start || p==end || *p++!='"') return false;
+            if (take(',')) {
+                if (take('@')) {
+                    if (!word("note") || a.section_flags!=2 || !a.pushed) return false;
+                    a.note=true;
+                } else if (!take('%') || !word("progbits")) return false;
+            }
+            if (a.data_prefix && (!a.pushed || a.section_flags!=2 || name.is(".data"))) return false;
             for (unsigned i=0; i<5; ++i) a.rela_name[i]=".rela"[i];
             for (unsigned i=0; i<name.n; ++i) a.rela_name[5+i]=name.s[i];
             a.alignment=a.section_flags==6 ? 4 : 1;
@@ -1660,6 +1755,10 @@ struct Parser : Cursor {
     }
     __device__ bool simple(Token op) {
         if (!op.n) return false;
+        if (a.data_only()) {
+            if (!a.section_flags) return op.is(".pushsection") && directive(op);
+            return data_record(op);
+        }
         if (a.roalign) return read_only(op);
         if (a.alt_field) return alternative_field(op);
         if (a.except_field) return exception_field(op);
@@ -1685,7 +1784,7 @@ struct Parser : Cursor {
     }
     __device__ bool statement(Token& op) {
         if (done()) return true;
-        if (a.popped) return false;
+        if (a.popped && !a.data_only()) return false;
         op=token();
         if (!op.n || (a.pool_offset && !op.is(".popsection"))) return false;
         if (take(':')) {
@@ -1776,7 +1875,7 @@ struct Parser : Cursor {
                 }
                 // A one-instruction NOP body, sized by an earlier label range.
                 unsigned length, divisor;
-                if (a.roalign || a.alt_field || a.except_field || !difference(length) || !take('/') || !integer(divisor) ||
+                if (a.data_only() || a.roalign || a.alt_field || a.except_field || !difference(length) || !take('/') || !integer(divisor) ||
                     !divisor || length%divisor || !done()) return false;
                 Cursor body=frame.body.next(ignored), close=frame.body.next(ignored);
                 Token item=body.token();
@@ -1850,7 +1949,7 @@ struct Parser : Cursor {
             if (!op.n) continue;
             Cursor section=*this;
             if (op.is(".section") && section.literal("\".export_symbol\"")) {
-                if (a.roalign || a.alt_field || a.except_field || a.secondary ||
+                if (a.data_only() || a.roalign || a.alt_field || a.except_field || a.secondary ||
                     a.section_flags || !export_record(src,line)) return false;
                 continue;
             }
@@ -1869,9 +1968,10 @@ struct Parser : Cursor {
 __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     auto& names=a.names;
     unsigned str=names.add(".strtab"), text=names.add(".text"), sym=names.add(".symtab");
-    uint16_t codeidx=a.section_flags ? 3 : 2;
+    unsigned data=a.data_prefix ? names.add(".data") : 0;
+    uint16_t codeidx=a.data_prefix ? 4 : a.section_flags ? 3 : 2;
     unsigned code_name=a.section_flags ? names.add(a.rela_name+5) : text;
-    unsigned mapping=names.add("$x");
+    unsigned mapping=names.add(a.data_only() ? "$d" : "$x");
     unsigned rela=a.nrel ? names.add(a.section_flags ? a.rela_name : ".rela.text") : 0;
     unsigned altidx=codeidx+(a.nrel ? 2 : 1);
     unsigned exceptidx=altidx+(a.nalt ? 2 : 0);
@@ -1932,7 +2032,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     auto* sec=(Elf64_Shdr_Dev*)(dst+shoff);
     sec[1]={names.offset[str],3,0,0,stroff,len,0,0,1,0};
     if (a.section_flags) sec[2]={names.offset[text],1,6,0,64,0,0,0,4,0};
-    sec[codeidx]={names.offset[code_name],1,a.section_flags ? a.section_flags : 6,0,
+    if (a.data_prefix) sec[3]={names.offset[data],1,3,0,64,0,0,0,1,0};
+    sec[codeidx]={names.offset[code_name],a.note ? 7u : 1u,a.section_flags ? a.section_flags : 6,0,
                   base,4*a.count,0,0,a.alignment,0};
     if (a.nrel) sec[codeidx+1]={names.offset[rela],4,0x40,0,reloff,relsize,symidx,codeidx,
                                 8,sizeof(Elf64_Rela_Dev)};

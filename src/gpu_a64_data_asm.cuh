@@ -26,7 +26,7 @@ struct Plan {
     char labels[max_labels][128], paths[max_files][1024];
     bool defined[max_labels], global[max_labels];
     unsigned nops, nlabels, nfiles, line, text_size;
-    bool valid;
+    bool valid, use_text_layout;
 };
 
 struct Parser {
@@ -254,7 +254,8 @@ __global__ void parse(const char* src, unsigned n, Image* image) {
         a64_text_asm::Parser text{{},image->text};
         plan.valid=text.parse(cursor,line);
         plan.line=image->text.line;
-        plan.text_size=4*image->text.count;
+        plan.use_text_layout=true;
+        plan.text_size=image->text.data_only() ? 0 : 4*image->text.count;
     }
 }
 
@@ -264,7 +265,7 @@ __device__ unsigned align_up(unsigned v, unsigned a) { return (v+a-1)&~(a-1); }
 // Host zero-initialization of device memory supplies padding and ELF nulls.
 __global__ void layout(Image* image, uint8_t* dst, unsigned cap) {
     auto& plan=image->plan;
-    if (plan.text_size) {
+    if (plan.use_text_layout) {
         image->length=a64_text_asm::layout(image->text,dst,cap);
         return;
     }
@@ -416,7 +417,7 @@ inline bool assemble(const TokenStreamSoA& ts, CompiledObjResult& out,
         CUDA_CHECK(cudaMalloc(&device.inputs,bytes.size()));
         CUDA_CHECK(cudaMemcpy(device.inputs,bytes.data(),bytes.size(),cudaMemcpyHostToDevice));
     }
-    unsigned cap=plan.text_size ? a64_text_asm::capacity : max_payload+metadata;
+    unsigned cap=plan.use_text_layout ? a64_text_asm::capacity : max_payload+metadata;
     CUDA_CHECK(cudaMalloc(&device.output,cap));
     CUDA_CHECK(cudaMemset(device.output,0,cap));
     layout<<<1,1>>>(device.image,device.output,cap);
