@@ -8,6 +8,7 @@
 #include "gpu_a64_jump.cuh"
 #include "gpu_a64_pairs.cuh"
 #include "gpu_a64_atomic.cuh"
+#include "gpu_a64_exclusive.cuh"
 #include "gpu_a64_system.cuh"
 #include "gpu_a64_format.cuh"
 #include "gpu_a64_memory.cuh"
@@ -7904,6 +7905,126 @@ struct FuncCompilerT {
     }
 
 #ifdef GPUCC_ARCH_D_ONLY
+    template<class Decoder>
+    __device__ __noinline__ bool gen_a64_exclusive(const char* text, unsigned len, int depth, Decoder& decode) {
+        A64ExclusiveAsm loop{};
+        loop.text=text;
+        loop.len=len;
+        unsigned count=0;
+        for (unsigned group=0; group<2; ++group) {
+            if (!cur.match(TK_COLON)) return false;
+            do {
+                if (count==5) return false;
+                auto& arg=loop.args[count];
+                if (cur.match(TK_LBRACK)) {
+                    if (cur.kind()!=TK_IDENT) return false;
+                    arg.name=cur.tok_str();
+                    arg.len=cur.tok_len();
+                    for (unsigned j=0; j<count; ++j)
+                        if (loop.args[j].len && dev_streq(arg.name,arg.len,loop.args[j].name,loop.args[j].len))
+                            return false;
+                    ++cur.pos;
+                    if (!cur.match(TK_RBRACK)) return false;
+                }
+                arg.size=decode(arg.constraint,sizeof(arg.constraint));
+                if (!arg.size || !cur.match(TK_LPAREN)) return false;
+                arg.begin=cur.pos;
+                // The structural index pairs braces only. Bound nested
+                // operand parentheses by the end of this asm statement.
+                unsigned level=1;
+                while (level && cur.pos<cur.end) {
+                    if (cur.kind()==TK_LPAREN) ++level;
+                    if (cur.kind()==TK_RPAREN) --level;
+                    ++cur.pos;
+                }
+                arg.end=cur.pos-1;
+                if (level || arg.begin>=arg.end) return false;
+                ++count;
+            } while (cur.match(TK_COMMA));
+            if (!group) loop.outputs=count;
+        }
+        loop.inputs=count-loop.outputs;
+        if (cur.match(TK_COLON) && cur.pos<cur.end) {
+            char clobber[16];
+            unsigned n=decode(clobber,sizeof(clobber));
+            if (!dev_streq_cstr(clobber,n,"memory")) return false;
+            loop.memory=true;
+        }
+        if (cur.pos!=cur.end || !loop.parse()) return false;
+
+        // Early-clobber results must be distinct ordinary integer locals.
+        // The W status register can be bound to an unsigned long.
+        bool cas=loop.op==A64ExclusiveAsm::Cas;
+        unsigned mem=loop.outputs-1, status=cas ? 0 : mem-1;
+        int ids[3];
+        for (unsigned j=0; j<mem; ++j) {
+            const auto& arg=loop.args[j];
+            cur.pos=arg.begin;
+            if (arg.end!=arg.begin+1 || cur.kind()!=TK_IDENT) return false;
+            int id=find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
+            if (id<0) return false;
+            for (unsigned i=0; i<j; ++i) if (ids[i]==id) return false;
+            ids[j]=id;
+            const auto& lv=sc->locals[id];
+            const auto& t=env->types[lv.type_id];
+            if (lv.kind || lv.known_kind>1 || !ty_is_int(t) || t.kind==TY_BOOL || t.is_atomic) return false;
+            if (j==status) {
+                if (t.size!=8 && (t.size!=4 || (cas && loop.width==8))) return false;
+            } else if (t.size!=loop.width) return false;
+        }
+
+        // Evaluate each address/value just once, outside the retry path.
+        for (unsigned j=mem; j<count; ++j) {
+            cur.pos=loop.args[j].begin;
+            cur.end=loop.args[j].end;
+            ExprVal v;
+            if (j!=mem) {
+                v=gen_assign(depth+1);
+            } else if (cur.match(TK_STAR)) {
+                // gen_addr normally recovers a non-pointer dereference as
+                // a byte lvalue. Never allow that recovery for an exclusive.
+                ExprVal ptr=gen_unary(depth+1);
+                const auto& t=env->types[ty_decay(*env,ptr.type_id)];
+                if (t.kind!=TY_PTR) return false;
+                v={t.base,true,0,0,env->types[t.base].addr_space};
+            } else {
+                if (cur.kind()==TK_IDENT) {
+                    int id=find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
+                    if (id<0 && find_global_sym_cached(cur.tok_val(),cur.tok_str(),cur.tok_len())<0)
+                        return false;
+                    if (cur.pos+1==cur.end)
+                        for (unsigned i=0; i<mem; ++i) if (ids[i]==id) return false;
+                }
+                v=gen_addr(depth+1);
+            }
+            const auto& t=env->types[v.type_id];
+            if (cur.pos!=cur.end || err_code || !ty_is_int(t) || t.kind==TY_BOOL) return false;
+            if (j==mem && (!v.is_lval || v.bit_width || v.addr_space)) return false;
+            if (cas && j==loop.outputs) {
+                if (t.size!=8 && (loop.width==8 || t.size!=4)) return false;
+            } else if (t.size!=loop.width) return false;
+            if (j+1<count) a.push(RAX);
+        }
+        if (cas) a.pop(R10);
+        a.pop(RCX);
+        a.asm_barrier();
+        loop.assemble(a);
+        a.asm_barrier();
+        // Publish every register output, including scratch values visible to C.
+        auto save=[&](unsigned j, uint8_t reg) {
+            auto& lv=sc->locals[ids[j]];
+            if (reg!=RAX) a.mov_rr64(RAX,reg);
+            emit_store(lv.type_id,RBP,lv.rbp_off);
+            lv.known_kind=0;
+        };
+        bool fetch=loop.outputs==4;
+        save(cas || fetch ? 1 : 0,RAX);
+        if (fetch) save(0,R10);
+        save(status,R11);
+        ++const_memo_epoch;
+        return true;
+    }
+
     __device__ __noinline__ int a64_call_target(const char* name, unsigned len) {
         int id = tu_find_sym(*env,cur.src,env->sym_hash,fnv1a_hash(name,len),name,len);
         if (id >= 0) {
@@ -8126,6 +8247,13 @@ struct FuncCompilerT {
                         }
                     }
                 }
+            }
+            if (!is_goto && first<tpl_len && cur.kind()==TK_COLON &&
+                (tpl[first]=='1' || (tpl[first]=='/' && first+1<tpl_len && tpl[first+1]=='/') ||
+                 (first+4<=tpl_len && dev_streq_cstr(tpl+first,4,"prfm") && cur.kind(1)!=TK_COLON))) {
+                if (!gen_a64_exclusive(tpl+first,tpl_len-first,depth,decode_strs)) err_code=-102;
+                cur=saved_cur;
+                return;
             }
             if (!is_goto && !(env->compile_flags & CF_NO_SSE) && tpl_len < 4094 &&
                 cur.kind() == TK_COLON && cur.kind(1) == TK_LBRACK) {
