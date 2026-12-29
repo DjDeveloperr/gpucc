@@ -7,6 +7,7 @@ namespace a64_text_asm {
 constexpr unsigned max_words=4096, max_symbols=256, max_fixups=512, max_macros=128;
 constexpr unsigned max_exports=64;
 constexpr unsigned capacity=128*1024;
+constexpr unsigned max_params=16, max_depth=8, max_expanded_statements=16384;
 
 struct Token {
     const char* s;
@@ -95,6 +96,124 @@ struct Fixup {
     unsigned pc, target, width, line;
 };
 struct Macro { Token name; Cursor params, body; };
+// A callee may borrow its arguments from the caller's expanded statement.
+// Keep each statement alive until all calls from it have returned.
+struct Expansion {
+    Cursor body;
+    Token names[max_params], values[max_params];
+    unsigned count, required;
+    char expanded[512];
+
+    __device__ unsigned find(Token name) const {
+        for (unsigned i=0; i<count; ++i)
+            if (dev_streq(name.s,name.n,names[i].s,names[i].n)) return i;
+        return count;
+    }
+    // Both spaces and commas separate arguments. Keep parenthesized
+    // expressions intact for the instruction parser.
+    __device__ static bool argument(Cursor& args, Token& value) {
+        if (args.done() || *args.p==',') {
+            value={};
+            return true;
+        }
+        if (args.take('"')) {
+            const char* start=args.p;
+            while (args.p<args.end && *args.p!='"') ++args.p;
+            if (args.p==args.end) return false;
+            value={start,unsigned(args.p-start)};
+            ++args.p;
+            return args.p==args.end || *args.p==',' || *args.p==' ' || *args.p=='\t' || *args.p=='\r';
+        }
+        const char* start=args.p;
+        unsigned depth=0;
+        while (args.p<args.end) {
+            char c=*args.p;
+            if (!depth && (c==',' || c==' ' || c=='\t' || c=='\r')) break;
+            if (c=='(') ++depth;
+            if (c==')') {
+                if (!depth) return false;
+                --depth;
+            }
+            ++args.p;
+        }
+        value={start,unsigned(args.p-start)};
+        return !depth;
+    }
+    __device__ bool parameters(Cursor params) {
+        count=required=0;
+        if (params.take(',') && params.done()) return false;
+        while (!params.done()) {
+            Token name=params.token();
+            if (!name.n || name.numeric() || count==max_params || find(name)!=count) return false;
+            for (unsigned i=0; i<name.n; ++i) if (!is_ident_cont_ch(name.s[i])) return false;
+            names[count]=name;
+            values[count]={};
+            if (params.take(':')) {
+                if (!params.word("req")) return false;
+                required|=1u<<count;
+            } else if (params.take('=') && !argument(params,values[count])) return false;
+            ++count;
+            if (params.take(',') && params.done()) return false;
+        }
+        return true;
+    }
+    __device__ bool bind(const Macro& macro, Cursor args) {
+        body=macro.body;
+        if (!parameters(macro.params)) return false;
+        unsigned next=0, assigned=0;
+        bool named=false;
+        if (args.done()) return !required;
+        for (;;) {
+            Cursor key=args;
+            Token name=key.token();
+            unsigned i;
+            if (name.n && key.take('=')) {
+                named=true;
+                i=find(name);
+                args=key;
+            } else {
+                if (named) return false;
+                i=next++;
+            }
+            if (i>=count || (assigned&(1u<<i))) return false;
+            assigned|=1u<<i;
+            Token value;
+            if (!argument(args,value)) return false;
+            // An omitted argument selects its default. A quoted empty
+            // string supplies a value even though its length is zero.
+            if (value.s) {
+                values[i]=value;
+                required&=~(1u<<i);
+            }
+            if (args.done()) break;
+            args.take(',');
+        }
+        return !required;
+    }
+    __device__ bool substitute(Cursor stmt, Cursor& out) {
+        unsigned n=0;
+        while (stmt.p<stmt.end) {
+            if (*stmt.p!='\\') {
+                if (n==sizeof(expanded)) return false;
+                expanded[n++]=*stmt.p++;
+                continue;
+            }
+            ++stmt.p;
+            if (stmt.end-stmt.p>=2 && stmt.p[0]=='(' && stmt.p[1]==')') {
+                stmt.p+=2;
+                continue;
+            }
+            const char* start=stmt.p;
+            while (stmt.p<stmt.end && is_ident_cont_ch(*stmt.p)) ++stmt.p;
+            unsigned i=find({start,unsigned(stmt.p-start)});
+            if (i==count || values[i].n>sizeof(expanded)-n) return false;
+            for (unsigned j=0; j<values[i].n; ++j) expanded[n++]=values[i].s[j];
+        }
+        out={expanded,expanded+n};
+        return true;
+    }
+};
+
 struct Plan {
     unsigned code[max_words], count, alignment, nsym, nfix, nrel, nmacro, nalias, line;
     Symbol symbols[max_symbols];
@@ -103,7 +222,7 @@ struct Plan {
     unsigned nexport, export_size;
     Macro macros[max_macros];
     struct Alias { char name[64]; Reg reg; } aliases[64];
-    char expanded[512];
+    Expansion frames[max_depth];
     bool crc;
     a64_layout::NameTable<max_symbols+8> names;
 
@@ -713,7 +832,7 @@ struct Parser : Cursor {
         return nullptr;
     }
     __device__ bool simple(Token op) {
-        if (!op.n || lookup(op)) return false;
+        if (!op.n) return false;
         if (*op.s=='.') return directive(op);
         if (word(".req")) {
             Reg r,old;
@@ -727,30 +846,36 @@ struct Parser : Cursor {
         }
         return instruction(op);
     }
-    // One-level substitution. Expanded statements cannot create macros, nest
-    // repetitions, or retain pointers into the shared expansion buffer.
-    __device__ bool expand(Cursor body, Token param, Token arg) {
-        unsigned ignored=0;
-        while (body.p<body.end) {
-            Cursor stmt=body.next(ignored);
-            unsigned n=0;
-            while (stmt.p<stmt.end) {
-                if (*stmt.p=='\\') {
-                    ++stmt.p;
-                    if (!param.n || unsigned(stmt.end-stmt.p)<param.n ||
-                        !dev_streq(stmt.p,param.n,param.s,param.n)) return false;
-                    stmt.p+=param.n;
-                    if (stmt.p<stmt.end && is_ident_cont_ch(*stmt.p)) return false;
-                    if (arg.n>sizeof(a.expanded)-n) return false;
-                    for (unsigned i=0; i<arg.n; ++i) a.expanded[n++]=arg.s[i];
-                } else {
-                    if (n==sizeof(a.expanded)) return false;
-                    a.expanded[n++]=*stmt.p++;
-                }
+    __device__ bool statement(Token& op) {
+        if (done()) return true;
+        op=token();
+        if (!op.n) return false;
+        if (take(':')) {
+            if (!label(op)) return false;
+            op=token();
+            if (!op.n && !done()) return false;
+        }
+        return true;
+    }
+    // Iterative expansion keeps the device stack bounded. Only original
+    // source may define macros, so the table never points into scratch.
+    __device__ bool expand() {
+        unsigned depth=1, ignored=0, steps=0;
+        while (depth) {
+            auto& frame=a.frames[depth-1];
+            if (frame.body.p==frame.body.end) {
+                --depth;
+                continue;
             }
-            p=a.expanded;
-            end=p+n;
-            if (!done() && (!simple(token()) || !done())) return false;
+            if (++steps>max_expanded_statements || !frame.substitute(frame.body.next(ignored),*this))
+                return false;
+            Token op{};
+            if (!statement(op)) return false;
+            if (!op.n) continue;
+            if (auto* macro=lookup(op)) {
+                if (depth==max_depth || !a.frames[depth].bind(*macro,*this)) return false;
+                ++depth;
+            } else if (!simple(op) || !done()) return false;
         }
         return true;
     }
@@ -770,15 +895,19 @@ struct Parser : Cursor {
             if (stmt.word(".macro") || (repeat && stmt.word(".irp"))) return false;
         }
         if (!repeat) {
-            if (a.nmacro==max_macros || lookup(name)) return false;
+            if (a.nmacro==max_macros || lookup(name) || !a.frames[0].parameters(args)) return false;
             a.macros[a.nmacro++]={name,args,body};
             return true;
         }
         unsigned count=0;
         do {
             if (!args.take(',') || ++count>64) return false;
-            Token arg=args.token();
-            if (!arg.n || !expand(body,name,arg)) return false;
+            auto& frame=a.frames[0];
+            frame.body=body;
+            frame.count=1;
+            frame.names[0]=name;
+            frame.values[0]=args.token();
+            if (!frame.values[0].n || !expand()) return false;
         } while (!args.done());
         return true;
     }
@@ -788,13 +917,9 @@ struct Parser : Cursor {
         while (src.p<src.end) {
             a.line=line;
             static_cast<Cursor&>(*this)=src.next(line);
-            if (done()) continue;
-            Token op=token();
-            if (take(':')) {
-                if (!label(op)) return false;
-                if (done()) continue;
-                op=token();
-            }
+            Token op{};
+            if (!statement(op)) return false;
+            if (!op.n) continue;
             if (op.is(".section") && !done() && *p=='"') {
                 if (!export_record(src,line)) return false;
                 continue;
@@ -802,11 +927,7 @@ struct Parser : Cursor {
             if (op.is(".macro") || op.is(".irp")) {
                 if (!block(op,src,line)) return false;
             } else if (auto* macro=lookup(op)) {
-                Cursor params=macro->params;
-                params.take(',');
-                Token param=params.token(), arg=token();
-                if (!params.done() || !done() || bool(param.n)!=bool(arg.n) ||
-                    !expand(macro->body,param,arg)) return false;
+                if (!a.frames[0].bind(*macro,*this) || !expand()) return false;
             } else if (!simple(op) || !done()) return false;
         }
         return a.resolve();

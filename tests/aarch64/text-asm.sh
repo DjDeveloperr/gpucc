@@ -168,7 +168,53 @@ for width, reg in [(32, 'w'), (64, 'x')]:
                 print(f'mov {reg}4, #{mask:#x}', file=out)
 PYMASK
 cp "$root/tests/aarch64/text-asm-logical.S" logical.S
-for src in stack.S bits.S crc.S loop.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+# Header-style declarations have no effect until called. Statements
+# between definitions, including register aliases and code, still run.
+cat >macros.S <<'SRC'
+.macro dormant a:req b:req c:req d:req e:req f:req g:req h:req i:req j:req
+    .rept 2
+    unsupported \a, \j
+    .endr
+.endm
+.macro define_reg, index:req, prefix=slot
+    \prefix\()\index .req w\index
+    .equ .Lindex_\index,\index
+.endm
+.irp n,0,1,2
+    define_reg \n
+.endr
+nop
+.macro landing kind=c
+    .equ .Lkind_c,34
+    .equ .Lkind_j,36
+    hint #.Lkind_\kind
+.endm
+.macro bump dst:req src=slot0 amount=1
+    add \dst, \src, #\amount
+.endm
+.macro wrapper dst:req, src=slot1, step=2, tail=
+    bump \dst,\src,\step
+    sub \src,\dst,#\step
+    \tail
+.endm
+.macro countdown reg:req
+1:  subs \reg,\reg,#1
+    b.ne 1b
+.endm
+.globl entry
+entry: landing
+    wrapper slot2
+    wrapper slot0,,4,nop
+    wrapper slot1,step=3,src=slot2
+    wrapper slot2,tail="mov w3, w4"
+    bump amount=.Lindex_2,dst=slot0
+    bump slot2 slot1 (1 << 3)
+    countdown slot1
+    countdown slot2
+    landing j
+    ret
+SRC
+for src in stack.S bits.S crc.S loop.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -284,7 +330,15 @@ for stmt in 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq externa
             'stp w0,w2,[x3,#3]' 'mov sp,xzr' 'mov w1,#0x12340001' 'mov x0,#4294967299' \
             'mov x1,#(1 << 64)' 'lsr w1,w2,#32' 'bfi x0,x1,#63,#2' 'tbz w0,#32,1f; 1: nop' 'ret w1' \
             'crc32b w0,w1,w2' '.arch armv8-a+crc; crc32cx w0,w1,w2' \
-            '.macro wrap, a,b; nop; .endm; wrap x0,x1' '.macro f; ret' \
+            '.macro wrap, a,b; nop; .endm; wrap x0,x1,x2' '.macro f; ret' \
+            '.macro f a:req,b=1; nop; .endm; f ,2' '.macro f a:req; nop; .endm; f' \
+            '.macro f a,b; nop; .endm; f c=x0' '.macro f a,b; nop; .endm; f a=x0,x1' \
+            '.macro f a,b; nop; .endm; f x0,a=x1' '.macro f a,a; nop; .endm' \
+            '.macro f a; mov x0,\ab; .endm; f x1' '.macro f a; nop; .endm; f (1' \
+            '.macro f a; nop; .endm; f x0,' '.macro f; nop; .endm; .word 3; f' \
+            '.macro f; nop; .word 3; .endm; f' '.macro f; nop; .endm; f; bad' \
+            '.macro f a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q; nop; .endm' \
+            '.macro f; g; .endm; .macro g; f; .endm; f' \
             '.macro f; f; .endm; f' '.irp x,1,2; nop' 'pmull v0.1q,v1.1d,v2.1d' \
             '.section .data' '.word 7' '.balign 3' '.p2align 13' '.size missing,.-missing'; do
     printf '.text\nnop\n%s\n' "$stmt" >bad.S
@@ -307,6 +361,11 @@ for stmt in 'and x1,x2,#0' 'tst w1,#-1' 'orr x0,x1,#0xffffffffffffffff' \
     printf '.text\nnop\n%s\n' "$stmt" >bad.S
     reject
 done
+printf '.macro m%s; nop; .endm\n' {1..129} >bad.S
+echo ret >>bad.S
+reject
+printf '.macro f arg; \\arg; .endm\nnop\nf "%510snop"\n' '' >bad.S
+reject
 printf 'nop\n%.0s' {1..4097} >bad.S
 reject
 printf 'b .Ltarget\n%.0s' {1..513} >bad.S
