@@ -6436,6 +6436,7 @@ void gpu_run_backend_arch_d(
                                  job.error_code == -108 ? "invalid or missing return value [-Werror=return-type]" :
                                  job.error_code == -111 ? "implicit integer/pointer conversion [-Werror=int-conversion]" :
                                  job.error_code == -112 ? "incompatible pointer types [-Werror=incompatible-pointer-types]" :
+                                 job.error_code == -115 ? "control flow capacity exceeded" :
                                  job.error_code == -114 ? "divisor differs from array element size [-Werror=sizeof-array-div]" :
                                  job.error_code == -110 ? "arithmetic on a void or function pointer [-Werror=pointer-arith]" :
                                  "IR or output buffer error";

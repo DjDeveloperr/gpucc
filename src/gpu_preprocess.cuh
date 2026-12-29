@@ -4152,6 +4152,8 @@ struct PpIfVal {
     bool    is_u;
 };
 
+static __device__ __noinline__ int pp_attribute_probe(const char* s, unsigned n, unsigned& p);
+
 struct PpIfParser {
     const char*        s;
     uint32_t           n;
@@ -4228,6 +4230,12 @@ struct PpIfParser {
             }
             uint32_t nl = p - ns;
             if (!st) {
+                // The VFS constant-folder parses expanded tokens here,
+                // before the per-TU iterative evaluator sees the directive.
+                if (nl==15 && dev_streq_cstr(s+ns,nl,"__has_attribute")) {
+                    int probe=pp_attribute_probe(s,n,p);
+                    if (probe>=0) return {active ? probe : 0, false};
+                }
                 skip_ws();
                 if (p < n && s[p] == '(') {
                     int d = 1; p++;
@@ -4651,6 +4659,7 @@ static __device__ __noinline__ int pp_attribute_probe(const char* s, unsigned n,
            (len==5 && dev_streq_cstr(name,len,"alias")) ||
            (len==6 && dev_streq_cstr(name,len,"packed")) ||
            (len==7 && (dev_streq_cstr(name,len,"aligned") || dev_streq_cstr(name,len,"section"))) ||
+           (len==8 && dev_streq_cstr(name,len,"noreturn")) ||
            (len==10 && dev_streq_cstr(name,len,"visibility")) ||
            (len==11 && dev_streq_cstr(name,len,"fallthrough")) ||
            (len==18 && dev_streq_cstr(name,len,"no_stack_protector"));

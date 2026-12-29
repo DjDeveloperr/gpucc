@@ -1154,7 +1154,7 @@ static __global__ void k_elf_emit_tus(
                 for (uint32_t k = 0u; k < nlen; k++) dst_s[k] = __ldg(nm + k);
                 dst_s[nlen] = '\0';
 
-                uint8_t is_def  = __ldg(&s.is_defined);
+                uint8_t is_def  = s.is_defined;
                 uint8_t is_weak = __ldg(&s.is_weak);
                 uint16_t sec     = __ldg(&s.section);
                 uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);

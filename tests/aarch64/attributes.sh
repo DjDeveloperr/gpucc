@@ -18,6 +18,9 @@ cat >"$tmp/probe.c" <<'SRC'
 #if defined(__has_attribute) && __has_attribute(__aligned__) && !__has_attribute(unknown)
 int probes_work;
 #endif
+#if !__has_attribute(fallthrough) || !__has_attribute(__aligned__)
+#error failed to evaluate attribute in a folded condition
+#endif
 int cascade(int key, int x) {
     switch (key) {
     case 1:
@@ -45,3 +48,6 @@ grep -F 'fallthrough' "$tmp/probe.i"
 if grep -E 'override_failed|still_defined' "$tmp/probe.i"; then exit 1; fi
 "${target[@]}" -Werror=implicit-fallthrough -c "$tmp/probe.c" -o "$tmp/probe.o"
 test -s "$tmp/probe.o"
+# Exercise constant folding too. -Wundef disables the conditional cache.
+"${target[@]:0:3}" -Werror=implicit-fallthrough -c "$tmp/probe.c" -o "$tmp/folded.o"
+cmp "$tmp/probe.o" "$tmp/folded.o"

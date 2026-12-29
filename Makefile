@@ -19,7 +19,7 @@ build/frontend.o: src/frontend.cu src/common.cuh src/compiler_api.hpp src/gpu_pr
 build/arch_abc.o: src/arch_abc.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_elf.cuh src/gpu_a64_dwarf.cuh | build
 	$(NVCC) $(NVCC_FLAGS) -c $< -o $@
 
-build/arch_d.o: src/arch_d.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_ir.cuh src/gpu_aarch64.cuh src/gpu_a64_leaf.cuh src/gpu_a64_count.cuh src/gpu_a64_atomic.cuh src/gpu_a64_system.cuh src/gpu_a64_format.cuh src/gpu_a64_pairs.cuh src/gpu_a64_bug.cuh src/gpu_a64_layout.cuh src/gpu_parse_lean.cuh src/gpu_elf.cuh src/gpu_a64_dwarf.cuh src/host_asm_emit.hpp src/host_mini_x86_asm.hpp src/host_elf_merge.hpp | build
+build/arch_d.o: src/arch_d.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_ir.cuh src/gpu_aarch64.cuh $(wildcard src/gpu_a64_*.cuh) src/gpu_parse_lean.cuh src/gpu_elf.cuh src/host_asm_emit.hpp src/host_mini_x86_asm.hpp src/host_elf_merge.hpp | build
 	$(NVCC) -O3 -Xcompiler -O3,-mavx2 --ptxas-options=-O2 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/main.o: src/main.cu src/common.cuh src/compiler_api.hpp src/host_vfs.hpp | build
@@ -47,3 +47,9 @@ test-aarch64: all
 	./tests/aarch64/run.sh
 	./tests/aarch64/debug.sh
 	./tests/aarch64/diagnostics.sh
+	./tests/aarch64/attributes.sh
+	./tests/aarch64/noreturn.sh
+	./tests/aarch64/fields.sh
+	./tests/aarch64/large-switch.sh
+	./tests/aarch64/maytrap.sh
+	./tests/aarch64/neon32.sh

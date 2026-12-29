@@ -171,6 +171,27 @@ and user-defined wrappers. The switch check does not see source comments.
 For hosted C, reaching the end of main returns zero. With `-ffreestanding`,
 main follows the ordinary function checks.
 
+Direct calls to functions declared with `_Noreturn` or GNU `noreturn`
+end a path for the return check. The switch fallthrough check recognizes
+standalone direct calls, traps and unreachable statements. It accounts for
+`break` and `continue` paths out of a terminal `do` body. An indirect call
+through a function pointer does not inherit a declaration's attribute.
+
+## Parser limits
+
+The ARM64 parser shares 2,048 field slots between active nested aggregate
+declarations. An aggregate that exceeds the scratch space triggers an
+error. The switch parser has 1,024 active case slots shared by nested
+switches. A GNU case range occupies two slots regardless of its width.
+The compiler checks the range using the promoted selector type.
+
+Control flow storage allows 1,025 return patches, 1,024 break patches,
+512 continue patches, 1,024 goto patches and 512 labels. Overflow of these
+tables stops compilation with `control flow capacity exceeded`. Other
+limits, including instruction storage, can be reached first. See
+[the large switch tests](../tests/aarch64/large-switch.sh) for runtime
+checks and examples of rejected functions.
+
 ## Driver checks
 
 | Name | What the check covers |

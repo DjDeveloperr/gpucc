@@ -28,12 +28,13 @@ static constexpr uint32_t FC_MAX_SWITCHES = 32;
 static constexpr uint32_t FC_MAX_LOOPS    = 64;
 static constexpr uint32_t FC_MAX_LABELS   = 512;
 static constexpr uint32_t FC_MAX_GOTOS    = 1024;
-static constexpr uint32_t FC_MAX_RETS     = 512;
+// A generated switch can return from every case and its default.
+static constexpr uint32_t FC_MAX_RETS     = FC_MAX_CASES + 1;
 
 struct SwitchCaseRec {
     int64_t  val;
     uint32_t target_pos;  // code offset of case body
-    uint8_t  is_default;
+    uint8_t  has_upper;   // ARM64 range stores its upper endpoint in the next record
 };
 
 struct SwitchFrame {
@@ -1531,7 +1532,10 @@ struct FuncCompilerT {
 
     // Skip one balanced C statement (for dead-branch elimination on constant `if (0)` / `if (1)`)!
     __device__ __noinline__ void skip_dead_stmt(int depth = 0) {
-        if (depth > 128 || cur.pos >= cur.end) return;
+        if (depth > 128 || cur.pos >= cur.end) {
+            if (depth>128 && (env->compile_flags & CF_AARCH64)) err_code=-115;
+            return;
+        }
         uint8_t k = cur.kind();
         if (k == TK_SEMI) { cur.pos++; return; }
         if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); return; }
@@ -8869,6 +8873,12 @@ struct FuncCompilerT {
     // Outlined `switch (expr) stmt` handler (keeps gen_stmt compact in L1I!)
     __device__ __noinline__ void gen_stmt_switch(int depth) {
         cur.pos++;
+        if ((env->compile_flags & CF_AARCH64) &&
+            (switch_depth>=FC_MAX_SWITCHES || loop_depth>=FC_MAX_LOOPS)) {
+            err_code=-115;
+            cur.pos=cur.end;
+            return;
+        }
         if (cur.kind() == TK_LPAREN) {
             uint32_t cond_s = cur.pos + 1;
             uint32_t save_lp = cur.pos;
@@ -8953,6 +8963,10 @@ struct FuncCompilerT {
         cur.match(TK_RPAREN);
         uint32_t etid = ty_int_promote(*env, ty_decay(*env, ev.type_id));
         emit_cast(ev.type_id, etid);
+        if ((env->compile_flags & CF_AARCH64) && env->types[etid].size==4) {
+            if (env->types[etid].is_unsigned) a.mov_rr32(RAX,RAX);
+            else a.movsxd_rr(RAX,RAX);
+        }
         int32_t slot = alloc_stack(8, 8);
         a.mov_mr64(RBP, slot, RAX);
 
@@ -9037,6 +9051,26 @@ struct FuncCompilerT {
             a.mov_rm64(RAX, RBP, sf.expr_slot);
             for (uint32_t i = sf.case_start; i < sf.case_start + sf.case_count; i++) {
                 const SwitchCaseRec& cr = sc->cases[i];
+#ifdef GPUCC_ARCH_D_ONLY
+                // Unsigned (x - lo) <= span handles signed ranges across
+                // zero as well as unsigned ranges above INT64_MAX.
+                if ((env->compile_flags & CF_AARCH64) && cr.has_upper) {
+                    uint64_t span=uint64_t(sc->cases[++i].val)-uint64_t(cr.val);
+                    a.mov_rr64(RCX,RAX);
+                    if (cr.val) {
+                        a.mov_ri64(R11,uint64_t(cr.val));
+                        a.sub_rr64(RCX,R11);
+                    }
+                    if (span<=INT32_MAX) a.cmp_ri64(RCX,int32_t(span));
+                    else {
+                        a.mov_ri64(R11,span);
+                        a.cmp_rr64(RCX,R11);
+                    }
+                    uint32_t hit=a.jcc_rel32(CC_BE);
+                    a.patch_branch(hit,cr.target_pos);
+                    continue;
+                }
+#endif
                 if (cr.val >= -2147483648LL && cr.val <= 2147483647LL) {
                     a.cmp_ri64(RAX, (int32_t)cr.val);
                 } else {
@@ -9072,7 +9106,10 @@ struct FuncCompilerT {
 
     __device__ __noinline__ void gen_stmt(int depth) {
         stmt_terminated = false;
-        if (depth > 128 || cur.pos >= cur.end) return;
+        if (depth > 128 || cur.pos >= cur.end) {
+            if (depth>128 && (env->compile_flags & CF_AARCH64)) err_code=-115;
+            return;
+        }
         uint8_t k = cur.kind();
 
         if (k == TK_SEMI) { cur.pos++; return; }
@@ -9222,7 +9259,7 @@ struct FuncCompilerT {
                     }
                     if (num_labels < FC_MAX_LABELS) {
                         sc->labels[num_labels++] = {lh, lo, ll, a.pos, cur_inline_id};
-                    }
+                    } else if (env->compile_flags & CF_AARCH64) err_code = -115;
                     if (!dup_lbl) a.clabel(lo, ll, cur_inline_id);
                     // A label may be a backward goto target: invalidate ONLY locals mutated after this label!
                     invalidate_mutated_locals(cur.pos, cur.end);
@@ -9236,10 +9273,30 @@ struct FuncCompilerT {
                     if (cur.match(TK_ELLIPSIS)) {
                         // GNU C case range: `case lo ... hi:` (used in Linux kernel & FFmpeg!)
                         val_hi = parse_const_expr(cur, *env, 0);
-                        if (val_hi - val > 256) val_hi = val + 256;
+                        if (!(env->compile_flags & CF_AARCH64) && val_hi >= val &&
+                            uint64_t(val_hi) - uint64_t(val) > 256) val_hi = val + 256;
                     }
                     cur.match(TK_COLON);
                     if (switch_depth > 0) {
+                        if (env->compile_flags & CF_AARCH64) {
+                            auto& frame=sc->switches[switch_depth-1];
+                            const auto& t=env->types[frame.expr_tid];
+                            // Compare in the promoted type of the selector.
+                            if (t.size==4) {
+                                val=t.is_unsigned ? int64_t(uint32_t(val)) : int64_t(int32_t(val));
+                                val_hi=t.is_unsigned ? int64_t(uint32_t(val_hi)) : int64_t(int32_t(val_hi));
+                            }
+                            if (t.is_unsigned ? uint64_t(val)>uint64_t(val_hi) : val>val_hi) continue;
+                            uint8_t range=val!=val_hi;
+                            if (FC_MAX_CASES-num_cases < 1u+range) {
+                                err_code=-115;
+                                continue;
+                            }
+                            sc->cases[num_cases++]={val,a.pos,range};
+                            if (range) sc->cases[num_cases++]={val_hi,a.pos,0};
+                            frame.case_count+=1u+range;
+                            continue;
+                        }
                         for (int64_t cv = val; cv <= val_hi && num_cases < FC_MAX_CASES; cv++) {
                             sc->cases[num_cases++] = {cv, a.pos, 0};
                             sc->switches[switch_depth - 1].case_count++;
@@ -9464,6 +9521,7 @@ struct FuncCompilerT {
 
             uint32_t b_start = num_breaks, c_start = num_conts;
             if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            else if (env->compile_flags & CF_AARCH64) { err_code=-115; cur.pos=cur.end; return; }
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
@@ -9487,10 +9545,15 @@ struct FuncCompilerT {
             uint32_t loop_top = a.pos;
             uint32_t b_start = num_breaks, c_start = num_conts;
             if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            else if (env->compile_flags & CF_AARCH64) { err_code=-115; cur.pos=cur.end; return; }
             branch_depth++;
             gen_stmt(depth + 1);
             branch_depth--;
             if (loop_depth > 0) loop_depth--;
+            // The body executes at least once. Either a break or a
+            // continue can still reach the successor of a do-while.
+            bool terminal = (env->compile_flags & CF_AARCH64) && stmt_terminated &&
+                            num_breaks==b_start && num_conts==c_start;
 
             uint32_t cont_pos = a.pos;
             for (uint32_t i = c_start; i < num_conts; i++) a.patch_branch(sc->cont_patches[i], cont_pos);
@@ -9509,7 +9572,7 @@ struct FuncCompilerT {
             uint32_t exit_pos = a.pos;
             for (uint32_t i = b_start; i < num_breaks; i++) a.patch_branch(sc->break_patches[i], exit_pos);
             num_breaks = b_start;
-            stmt_terminated = false;
+            stmt_terminated = terminal;
             return;
         }
 
@@ -9547,6 +9610,7 @@ struct FuncCompilerT {
 
             uint32_t b_start = num_breaks, c_start = num_conts;
             if (loop_depth < FC_MAX_LOOPS) sc->loops[loop_depth++] = {b_start, c_start, false, num_locals};
+            else if (env->compile_flags & CF_AARCH64) { err_code=-115; cur.pos=cur.end; return; }
             branch_depth++;
             gen_stmt(depth + 1);
             if (loop_depth > 0) loop_depth--;
@@ -9587,6 +9651,7 @@ struct FuncCompilerT {
                 emit_cleanups_down_to(sc->loops[loop_depth - 1].local_base);
             }
             if (num_breaks < FC_MAX_BREAKS) sc->break_patches[num_breaks++] = a.jmp_rel32();
+            else if (env->compile_flags & CF_AARCH64) err_code = -115;
             stmt_terminated = true;
             return;
         }
@@ -9599,6 +9664,7 @@ struct FuncCompilerT {
                 }
             }
             if (num_conts < FC_MAX_CONTS) sc->cont_patches[num_conts++] = a.jmp_rel32();
+            else if (env->compile_flags & CF_AARCH64) err_code = -115;
             stmt_terminated = true;
             return;
         }
@@ -9607,6 +9673,7 @@ struct FuncCompilerT {
             if (cur.kind() == TK_IDENT) {
                 uint32_t jp = a.jmp_rel32();
                 if (num_gotos < FC_MAX_GOTOS) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, cur_inline_id};
+                else if (env->compile_flags & CF_AARCH64) err_code = -115;
                 cur.pos++;
             }
             cur.match(TK_SEMI);
@@ -9695,6 +9762,7 @@ struct FuncCompilerT {
                 }
             }
             if (num_rets < FC_MAX_RETS) sc->ret_patches[num_rets++] = a.jmp_rel32();
+            else if (env->compile_flags & CF_AARCH64) err_code = -115;
             stmt_terminated = true;
             return;
         }
@@ -9722,10 +9790,26 @@ struct FuncCompilerT {
             }
         }
 
-        // Expression statement
+        // Require a standalone direct call. A call nested in a conditional
+        // expression need not execute on every path through the statement.
+        bool terminal = false;
+#ifdef GPUCC_ARCH_D_ONLY
+        if ((env->compile_flags & CF_AARCH64) &&
+            (k==TK_IDENT || k==TK_BUILTIN_TRAP || k==TK_BUILTIN_UNREACHABLE) &&
+            cur.kind(1)==TK_LPAREN && cur.ts->d_match) {
+            uint32_t end=cur.ts->d_match[cur.pos+1];
+            if (end<cur.end && end+1<cur.end && cur.kinds[end+1]==TK_SEMI) {
+                if (k!=TK_IDENT) terminal=true;
+                else if (find_local(cur.tok_val(),cur.tok_str(),cur.tok_len())<0) {
+                    int sid=tu_find_sym(*env,cur.src,env->sym_hash,cur.tok_val(),cur.tok_str(),cur.tok_len());
+                    terminal=sid>=0 && env->syms[sid].kind==SYM_FUNC && env->syms[sid].no_return;
+                }
+            }
+        }
+#endif
         gen_expr(depth + 1);
         cur.match(TK_SEMI);
-        stmt_terminated = false;
+        stmt_terminated = terminal;
     }
 
     // ---- Top-Level Function Compilation Entry ----

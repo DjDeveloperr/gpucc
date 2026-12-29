@@ -263,6 +263,7 @@ struct DeclAttrInfo {
     uint32_t cleanup_off;
     uint32_t cleanup_len;
     bool no_stack_protector;
+    bool no_return;
     uint8_t  visibility;
     uint8_t  mode_bytes; // 0 = none, 1=QI, 2=HI, 4=SI, 8=DI, 16=TI
 };
@@ -371,6 +372,10 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
     return h;
 }
 
+__device__ __forceinline__ bool is_noreturn_attr(uint64_t h) {
+    return h == decl_fnv1a_cstr("noreturn") || h == decl_fnv1a_cstr("__noreturn__");
+}
+
 __device__ __forceinline__ bool is_no_stack_protector_attr(uint64_t h) {
     return h == decl_fnv1a_cstr("no_stack_protector") || h == decl_fnv1a_cstr("__no_stack_protector__");
 }
@@ -408,6 +413,7 @@ __device__ inline void skip_gnu_attrs(
     while (cur.pos < cur.end) {
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION || k == TK_NORETURN || k == TK_THREAD) {
+            if (k == TK_NORETURN && attr) attr->no_return = true;
             cur.pos++;
             continue;
         }
@@ -426,6 +432,8 @@ __device__ inline void skip_gnu_attrs(
                             flags |= SF_USED;
                         } else if (h == H_WEAK || h == H_PWEAK) {
                             flags |= SF_WEAK;
+                        } else if (is_noreturn_attr(h) && attr) {
+                            attr->no_return = true;
                         } else if (is_no_stack_protector_attr(h) && attr) {
                             attr->no_stack_protector = true;
                         } else if (is_visibility_attr(h) && attr && i+2 < cur.pos &&
@@ -3430,6 +3438,7 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
         uint8_t k = __ldg(kinds + pos);
         switch (k) {
             case TK_EXTENSION: case TK_NORETURN: case TK_THREAD:
+                if (k == TK_NORETURN && attr) attr->no_return = true;
                 pos++; continue;
             case TK_ATTRIBUTE: case TK_ALIGNAS: case TK_ASM:
                 cur.pos = pos;
@@ -5047,6 +5056,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                         sr.elf_visibility = dattr.visibility;
                         sr.no_stack_protector = dattr.no_stack_protector;
+                        sr.no_return = dattr.no_return;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
@@ -5058,6 +5068,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                         if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                         if (dattr.no_stack_protector) env.syms[sid].no_stack_protector = 1;
+                        if (dattr.no_return) env.syms[sid].no_return = 1;
                         if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                     }
 
@@ -5110,6 +5121,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                         sr.elf_visibility = dattr.visibility;
                         sr.no_stack_protector = dattr.no_stack_protector;
+                        sr.no_return = dattr.no_return;
                         sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                         sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -5118,6 +5130,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                         if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                         if (dattr.no_stack_protector) env.syms[sid].no_stack_protector = 1;
+                        if (dattr.no_return) env.syms[sid].no_return = 1;
                         if (dattr.alias_len > 0) {
                             env.syms[sid].is_alias = 1;
                             env.syms[sid].alias_off = dattr.alias_off;
@@ -7636,7 +7649,8 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     auto skip_benign_attrs = [&](uint32_t& pos) -> bool {
         while (pos < semi_p) {
             uint8_t ak = __ldg(kinds + pos);
-            if (ak == TK_EXTENSION || ak == TK_THREAD || ak == TK_NORETURN) { pos++; continue; }
+            if (ak == TK_NORETURN) return false;
+            if (ak == TK_EXTENSION || ak == TK_THREAD) { pos++; continue; }
             if (ak == TK_ATTRIBUTE) {
                 pos++;
                 if (pos >= semi_p || __ldg(kinds + pos) != TK_LPAREN) continue;
@@ -7651,7 +7665,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
                 for (uint32_t i = as; i < ae; i++) {
                     if (__ldg(kinds + i) == TK_IDENT) {
                         uint64_t h = __ldg(tvals + i);
-                        if (is_no_stack_protector_attr(h) || is_visibility_attr(h) || h == H_WEAK || h == H_PWEAK || h == H_ALIAS || h == H_PALIAS ||
+                        if (is_noreturn_attr(h) || is_no_stack_protector_attr(h) || is_visibility_attr(h) || h == H_WEAK || h == H_PWEAK || h == H_ALIAS || h == H_PALIAS ||
                             h == H_MODE || h == H_PMODE || h == H_CLEANUP || h == H_PCLEANUP) return false;
                     }
                 }
@@ -8402,7 +8416,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
             if (active) {
                 if (pd_before < 0) reject = true;
                 else if (pd_before == 0) {
-                    if (k0 == TK_TYPEDEF || k0 == TK_ASSIGN || k0 == TK_COMMA ||
+                    if (k0 == TK_NORETURN || k0 == TK_TYPEDEF || k0 == TK_ASSIGN || k0 == TK_COMMA ||
                         k0 == TK_LBRACK || k0 == TK_ASM || k0 == TK_STATIC_ASSERT) {
                         reject = true;
                     } else if (k0 == TK_LPAREN) {
@@ -8416,7 +8430,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                     if (k0 == TK_LBRACE || k0 == TK_RBRACE) reject = true;
                     else if (pd_before >= 2 && k0 == TK_IDENT) {
                         uint64_t ah = __ldg(tvals + pos);
-                        if (is_no_stack_protector_attr(ah) || is_visibility_attr(ah) || ah == H_ALIAS || ah == H_PALIAS ||
+                        if (is_noreturn_attr(ah) || is_no_stack_protector_attr(ah) || is_visibility_attr(ah) || ah == H_ALIAS || ah == H_PALIAS ||
                             ah == H_MODE || ah == H_PMODE || ah == H_CLEANUP || ah == H_PCLEANUP) {
                             reject = true;
                         }
@@ -9485,7 +9499,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                 if (active) {
                     if (pd_before < 0) reject = true;
                     else if (pd_before == 0) {
-                        if (k0 == TK_TYPEDEF || k0 == TK_ASSIGN || k0 == TK_COMMA ||
+                        if (k0 == TK_NORETURN || k0 == TK_TYPEDEF || k0 == TK_ASSIGN || k0 == TK_COMMA ||
                             k0 == TK_LBRACK || k0 == TK_ASM || k0 == TK_STATIC_ASSERT) {
                             reject = true;
                         } else if (k0 == TK_LPAREN) {
@@ -9499,7 +9513,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                         if (k0 == TK_LBRACE || k0 == TK_RBRACE) reject = true;
                         else if (pd_before >= 2 && k0 == TK_IDENT) {
                             uint64_t ah = __ldg(tvals + pos);
-                            if (is_no_stack_protector_attr(ah) || is_visibility_attr(ah) || ah == H_ALIAS || ah == H_PALIAS ||
+                            if (is_noreturn_attr(ah) || is_no_stack_protector_attr(ah) || is_visibility_attr(ah) || ah == H_ALIAS || ah == H_PALIAS ||
                                 ah == H_MODE || ah == H_PMODE || ah == H_CLEANUP || ah == H_PCLEANUP) {
                                 reject = true;
                             }
@@ -10426,6 +10440,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                                 sr.elf_visibility = dattr.visibility;
                                 sr.no_stack_protector = dattr.no_stack_protector;
+                                sr.no_return = dattr.no_return;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                                 sid = tu_add_sym(env, env.sym_hash, sr);
                             } else {
@@ -10441,6 +10456,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                                 if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                                 if (dattr.no_stack_protector) env.syms[sid].no_stack_protector = 1;
+                                if (dattr.no_return) env.syms[sid].no_return = 1;
                                 if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                                 tu_hot_update_sym(env, nh, nl, sid, SYM_FUNC, decl_tid);
                             }
@@ -10480,6 +10496,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                                 sr.elf_visibility = dattr.visibility;
                                 sr.no_stack_protector = dattr.no_stack_protector;
+                                sr.no_return = dattr.no_return;
                                 sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.alias_off = dattr.alias_off; sr.alias_len = dattr.alias_len;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -10488,6 +10505,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
                                 if (dattr.visibility) env.syms[sid].elf_visibility = dattr.visibility;
                                 if (dattr.no_stack_protector) env.syms[sid].no_stack_protector = 1;
+                                if (dattr.no_return) env.syms[sid].no_return = 1;
                                 if (dattr.alias_len > 0) {
                                     env.syms[sid].is_alias = 1;
                                     env.syms[sid].alias_off = dattr.alias_off;

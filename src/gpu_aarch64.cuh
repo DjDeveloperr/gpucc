@@ -1004,7 +1004,7 @@ struct A64SiblingCall {
 
 // Positions are unused until instruction layout. Use them as an intrusive
 // work list so the return check visits each reachable instruction once.
-static __device__ __noinline__ bool a64_falls_through(const IrOp* ops, unsigned n, unsigned* next) {
+static __device__ __noinline__ bool a64_falls_through(const TuEnv& env, const IrOp* ops, unsigned n, unsigned* next) {
     for (unsigned i=0; i<n; ++i) next[i]=0;
     unsigned head=0;
     auto visit = [&](unsigned i) {
@@ -1020,6 +1020,7 @@ static __device__ __noinline__ bool a64_falls_through(const IrOp* ops, unsigned 
         const auto& op=ops[i];
         if (op.op==IR_A64_FALLTHROUGH) return true;
         if (op.op==IR_UD2 || op.op==IR_RET) continue;
+        if (op.op==IR_CALL_SYM && op.imm<env.num_syms && env.syms[op.imm].no_return) continue;
         if (op.op==IR_JMP || op.op==IR_JCC || op.op==IR_A64_JUMP_LABEL) visit(op.imm);
         if (op.op!=IR_JMP) visit(i+1);
     }
@@ -1157,7 +1158,7 @@ static __global__ void k_arch_d_lower_a64(
         if ((env.warnings.enabled & AW_INDENT) && a64_misleading_indent(ts,job.body_start+1,job.body_end))
             job.warnings |= AW_INDENT;
     }
-    if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(ops,fm.ir_len,off))
+    if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(env,ops,fm.ir_len,off))
         a.error=-108;
     A64SiblingCall tail{};
     bool sibling = !a.error && (env.compile_flags & CF_A64_OPT3) &&

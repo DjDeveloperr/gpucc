@@ -159,7 +159,8 @@ struct SymRec {
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
-    uint8_t  is_defined;
+    uint8_t  is_defined : 1;
+    uint8_t  no_return : 1; // direct calls have no normal successor
     uint8_t  elf_visibility : 3; // zero inherits -fvisibility, nonzero is ELF st_other + 1
     uint8_t  read_only : 1;
     uint8_t  no_stack_protector : 1;
