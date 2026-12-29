@@ -48,8 +48,9 @@ struct LiteralPool {
 
     // LLVM places an anonymous narrow string pool before the globals
     // that first use it. Preserve the payload and all relocation addends.
-    // Require one absolute reference to the start of each complete string,
-    // with no code references, interior pointers or unrelated payload.
+    // Require one absolute pointer or one ADRP/ADD pair to the start
+    // of each complete string. Return 2 for the ordinary pool position
+    // following text, or the first initializer section for data-only use.
     __device__ __noinline__ unsigned llvm_owner(const uint8_t* src, const Section* in, unsigned n,
                                                const TuEnv& env, const Symbol* syms, unsigned ns) {
         if (!in[2].sh_size || ns<=2 || syms[2].st_info!=3 || syms[2].st_shndx!=2 ||
@@ -60,22 +61,38 @@ struct LiteralPool {
             if (rec.target_kind!=REL_RODATA) continue;
             if (rec.addend || ++expected>limit) return 0;
         }
-        if (!expected) return 0;
         for (unsigned i=1; i<n; ++i) {
-            if (in[i].sh_size && (in[i].sh_flags & 4)) return 0;
             if (in[i].sh_type!=4) continue;
             const auto* r=(const Rela*)(src+in[i].sh_offset);
-            for (unsigned j=0; j<in[i].sh_size/sizeof(Rela); ++j) {
-                if ((r[j].r_info>>32) != 2) continue;
+            unsigned entries=in[i].sh_size/sizeof(Rela);
+            for (unsigned j=0; j<entries; ++j) {
+                const Rela& ref=r[j];
+                if ((ref.r_info>>32)!=2) continue;
                 unsigned k=in[i].sh_info;
-                if ((unsigned)r[j].r_info!=257 || k<=2 || k>=n || count>=expected ||
-                    in[k].sh_type!=1 || in[k].sh_size<8 || r[j].r_offset>in[k].sh_size-8) return 0;
-                if (!owner || k<owner) owner=k;
+                if (!k || k==2 || k>=n || count>=limit || in[k].sh_type!=1 ||
+                    in[k].sh_size<8 || ref.r_offset>in[k].sh_size-8) return 0;
+                if (in[k].sh_flags & 4) {
+                    // Only accept the adjacent, register-matched page
+                    // materialization emitted for anonymous addresses.
+                    if (k!=1 || (unsigned)ref.r_info!=275 || (ref.r_offset&3) ||
+                        ++j>=entries || r[j].r_info!=((2ull<<32)|277) ||
+                        r[j].r_offset!=ref.r_offset+4 || r[j].r_addend!=ref.r_addend) return 0;
+                    uint32_t words[2];
+                    memcpy(words,src+in[k].sh_offset+ref.r_offset,sizeof(words));
+                    unsigned rd=words[0]&31;
+                    if (rd==31 || words[0]!=(0x90000000u|rd) ||
+                        words[1]!=(0x91000000u|rd<<5|rd)) return 0;
+                    owner=2;
+                } else {
+                    if ((unsigned)ref.r_info!=257 || !expected) return 0;
+                    --expected;
+                    if (!owner || k<owner) owner=k;
+                }
                 order[count]=count;
-                refs[count++]=r+j;
+                refs[count++]=&ref;
             }
         }
-        return count==expected && complete_strings(src+in[2].sh_offset,in) ? owner : 0;
+        return count && !expected && complete_strings(src+in[2].sh_offset,in) ? owner : 0;
     }
 
     __device__ bool complete_strings(const uint8_t* data, const Section* in) {
@@ -381,8 +398,8 @@ struct Writer {
         };
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
-            if (owner && i==2) continue;
-            if (owner && i==owner) append(2);
+            if (owner>2 && i==2) continue;
+            if (owner>2 && i==owner) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i)) append(i);

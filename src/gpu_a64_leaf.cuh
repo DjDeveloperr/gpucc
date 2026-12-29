@@ -12,9 +12,16 @@ struct A64Leaf {
     uint32_t code[20];
     unsigned count;
     a64_lookup::Plan lookup;
+    const IrOp* literal;
 
     __device__ void emit(A64Emitter& a) const {
         if (lookup.table) return lookup.emit(a);
+        if (literal) {
+            a.reloc(*literal,275);
+            a.emit(0x90000000); // adrp x0, literal
+            a.reloc(*literal,277);
+            a.emit(0x91000000); // add x0, x0, :lo12:literal
+        }
         for (unsigned i=0; i<count; ++i) a.emit(code[i]);
         a.emit(0xd65f03c0);
     }
@@ -133,6 +140,31 @@ struct A64Leaf {
         return false;
     }
 
+    // A direct address return needs no frame. Keep the exact relocation
+    // target even for embedded NULs that cannot use a mergeable section.
+    __device__ bool literal_return(const TuEnv& env, const IrOp* ops, unsigned n) {
+        if (n<6 || n>32 || (env.compile_flags & (CF_A64_TINY | CF_A64_COFF)) ||
+            ops[0].op!=IR_PUSH || ops[0].r1!=RBP || ops[1].op!=IR_MOV_RR64 ||
+            ops[1].r1!=RBP || ops[1].r2!=RSP || ops[2].op!=IR_PROLOGUE_SUB_RSP) return false;
+        for (unsigned i=3; i<n; ++i) {
+            const IrOp& op=ops[i];
+            if (op.flags & 0x30) return false;
+            if (op.op==IR_NOP) continue;
+            if (!literal && op.op==IR_LEA_RIP_RELOC && op.r1==RAX && op.r2==REL_RODATA &&
+                !op.aux && op.imm<env.rodata_size) {
+                literal=&op;
+                continue;
+            }
+            if (!literal) return false;
+            if (op.op==IR_JMP && op.imm>i && op.imm<n) {
+                i=op.imm-1;
+                continue;
+            }
+            return op.op==IR_LEAVE && i+1<n && ops[i+1].op==IR_RET;
+        }
+        return false;
+    }
+
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                        const IrOp* ops, unsigned n) {
         if (n==1 && ops[0].op==IR_A64_SUB_COUNT) {
@@ -187,6 +219,7 @@ struct A64Leaf {
         }
         if (n>64 || ft.is_variadic || ft.members_count>1) return false;
         unsigned ret = env.types[ft.base].kind;
+        if (ret==TY_PTR && !ft.members_count) return literal_return(env,ops,n);
         if (ret<TY_I8 || ret>TY_U32) return false;
         unsigned bits = env.types[ft.base].size * 8u;
         if (bits!=8 && bits!=16 && bits!=32) return false;
