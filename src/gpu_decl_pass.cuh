@@ -248,6 +248,8 @@ enum SpecFlags : uint16_t {
     SF_VOLATILE = 1 << 9,
     SF_SEG_GS   = 1 << 10,
     SF_SEG_FS   = 1 << 11,
+    SF_PTR_DECL = 1 << 12,
+    SF_PTR_CONST = 1 << 13,
 };
 
 struct DeclAttrInfo {
@@ -3563,9 +3565,13 @@ static __device__ __noinline__ uint32_t parse_declarator(
     uint32_t cur_tid = base_tid;
     while (cur.match(TK_STAR)) {
         cur_tid = tu_make_ptr(env, cur_tid);
+        // A pointer declarator replaces the pointee's qualifiers. This also
+        // applies when an array wraps these pointers, e.g. const char *a[].
+        rf = (rf & ~SF_PTR_CONST) | SF_PTR_DECL;
         while (true) {
             uint8_t pk = cur.kind();
-            if (pk == TK_CONST || pk == TK_VOLATILE || pk == TK_RESTRICT) cur.pos++;
+            if (pk == TK_CONST) { rf |= SF_PTR_CONST; cur.pos++; }
+            else if (pk == TK_VOLATILE || pk == TK_RESTRICT) cur.pos++;
             else if (pk == TK_ATTRIBUTE || pk == TK_EXTENSION || pk == TK_NORETURN || pk == TK_ALIGNAS) {
                 skip_gnu_attrs(cur, env, rf, ra, io_attr ? &io_attr->asm_off : nullptr, io_attr ? &io_attr->asm_len : nullptr, io_attr);
             }
@@ -5105,7 +5111,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         uint32_t sz = vt.size ? vt.size : 8;
                         if (vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, env, decl_tid);
                         env.syms[sid].object_align = al;
-                        env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
+                        env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                         uint8_t vsec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                             : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
@@ -5137,7 +5143,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                         uint32_t sz = vt.size ? vt.size : 8;
                         env.syms[sid].object_align = al;
-                        env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
+                        env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                         uint8_t vsec = (dattr.sec_len > 0)
                             ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
                             : SEC_BSS;
@@ -10472,7 +10478,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 const TypeRec& vt = env.types[decl_tid];
                                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                                 env.syms[sid].object_align = al;
-                                env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
+                                env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                                 uint8_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                                     : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
@@ -10797,7 +10803,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                                 uint32_t sz = vt.size ? vt.size : 8;
                                 env.syms[sid].object_align = al;
-                                env.syms[sid].read_only = (dflags & SF_CONST) && vt.kind != TY_PTR;
+                                env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                                 uint8_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
                                     : SEC_BSS;

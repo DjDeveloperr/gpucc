@@ -258,3 +258,41 @@ cmp "$tmp/expected" "$tmp/exports"
 aarch64-linux-gnu-readelf -Wr "$tmp/export.o" >"$tmp/export.reloc"
 grep '0000000000000010 .*R_AARCH64_ABS64.*first + 0' "$tmp/export.reloc"
 grep '0000000000000020 .*R_AARCH64_ABS64.*second + 0' "$tmp/export.reloc"
+cat >"$tmp/const-check.c" <<'SRC'
+extern const int *mutable_slots[];
+extern const int aligned;
+extern int lookup(void);
+int main(void) {
+    int other = 2;
+    if (((unsigned long)&aligned & 63) || lookup() != 60) return 1;
+    mutable_slots[0] = &other;
+    return lookup() != 49;
+}
+SRC
+for mode in -fno-pic -fPIC; do
+    for layout in -fno-data-sections -fdata-sections; do
+        "${target[@]}" "$mode" "$layout" -c tests/aarch64/const.c -o "$tmp/const.o"
+        aarch64-linux-gnu-nm "$tmp/const.o" >"$tmp/const.nm"
+        grep ' R table$' "$tmp/const.nm"
+        grep ' R blank$' "$tmp/const.nm"
+        grep ' D mutable_slots$' "$tmp/const.nm"
+        if [[ $mode == -fPIC ]]; then
+            aarch64-linux-gnu-readelf -Wr "$tmp/const.o" >"$tmp/const.rel"
+            grep '\.rela\.data\.rel\.ro' "$tmp/const.rel"
+        else
+            grep ' R fixed_slots$' "$tmp/const.nm"
+            grep ' R fixed$' "$tmp/const.nm"
+        fi
+        aarch64-linux-gnu-gcc -static "$tmp/const-check.c" "$tmp/const.o" -o "$tmp/const"
+        qemu-aarch64-static "$tmp/const"
+    done
+done
+for flags in "-fno-pie" "-fPIC -mstack-protector-guard=global" "-fPIC -mcmodel=tiny"; do
+    read -ra mode <<< "$flags"
+    "${target[@]}" "${mode[@]}" -fstack-protector-strong -O2 -c tests/aarch64/guard.c -o "$tmp/global.o"
+    aarch64-linux-gnu-readelf -Wr "$tmp/global.o" >"$tmp/global.reloc"
+    grep __stack_chk_guard "$tmp/global.reloc"
+    test "$(grep -c 'R_AARCH64_CALL26.*__stack_chk_fail' "$tmp/global.reloc")" = 1
+    aarch64-linux-gnu-gcc -nostdlib -static tests/aarch64/guard-global.S "$tmp/global.o" -o "$tmp/global"
+    qemu-aarch64-static "$tmp/global"
+done

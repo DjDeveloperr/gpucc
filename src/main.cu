@@ -229,6 +229,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fstack-protector-strong") stack_strong = true;
         else if (a == "-fno-stack-protector") stack_strong = false;
         else if (a == "-mstack-protector-guard=sysreg") sysreg = true;
+        else if (a == "-mstack-protector-guard=global") sysreg = false;
         else if (a == "-mstack-protector-guard-reg=sp_el0") sp_el0 = true;
         else if (a.rfind("-mstack-protector-guard-offset=", 0) == 0) {
             const char* begin = a.c_str() + sizeof("-mstack-protector-guard-offset=") - 1;
@@ -290,9 +291,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     }
     if (opt.compile_flags & CF_AARCH64) {
         if (stack_strong) {
-            if (!sysreg || !sp_el0 || guard_offset < 0)
-                unsupported_arm = "stack protector requires sysreg, sp_el0 and an aligned kernel guard offset";
-            else opt.compile_flags |= CF_STACK_STRONG | (uint32_t(guard_offset) << 16);
+            if (!sysreg && !sp_el0 && guard_offset < 0)
+                opt.compile_flags |= CF_STACK_GLOBAL;
+            else if (sysreg && sp_el0 && guard_offset >= 0)
+                opt.compile_flags |= CF_STACK_SYSREG | (uint32_t(guard_offset) << 16);
+            else unsupported_arm = "incomplete or incompatible stack protector guard options";
         }
         if (lto || fat_lto) unsupported_arm = lto ? "-flto" : "-ffat-lto-objects";
         for (const auto& path : opt.inputs)

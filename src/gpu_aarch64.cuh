@@ -7,10 +7,11 @@ struct A64Emitter {
     uint32_t* code;
     RelocRec* rel;
     uint32_t pos, nr;
-    bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict;
+    bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic;
     __device__ void entry(unsigned flags, bool nonleaf) {
         optimize = flags & CF_A64_OPT;
         tiny = flags & CF_A64_TINY;
+        pic = flags & CF_A64_PIC;
         strict = flags & CF_STRICT_ALIGN;
         speed = flags & CF_A64_OPT3;
         if (flags & CF_A64_PATCH_4_2)
@@ -246,14 +247,29 @@ struct A64Emitter {
             emit((k == IR_A64_LDAR ? 0x08dffd08u : 0x089ffc68u) | (size << 30));
             break;
         }
-        case IR_A64_GUARD_SAVE:
-            emit(0xd5384109); // mrs x9,sp_el0
-            emit(0xf9400129 | ((unsigned)o.imm >> 3) << 10);
-            emit(0xf81f83a9); // stur x9,[x29,#-8]
-            break;
-        case IR_A64_GUARD_CHECK: {
-            emit(0xd5384109);
-            emit(0xf9400129 | (o.aux >> 3) << 10);
+        case IR_A64_GUARD_SAVE: case IR_A64_GUARD_CHECK: {
+            if (o.aux & 0x80000000u) {
+                IrOp guard{};
+                guard.imm = o.aux & 0x7fffffffu;
+                guard.r2 = REL_SYM;
+                if (tiny) {
+                    reloc(guard, pic ? 309 : 274);
+                    emit(pic ? 0x58000009 : 0x10000009); // ldr literal / adr x9
+                } else {
+                    reloc(guard, pic ? 311 : 275);
+                    emit(0x90000009); // adrp x9
+                    reloc(guard, pic ? 312 : 277);
+                    emit(pic ? 0xf9400129 : 0x91000129); // GOT load / add :lo12:
+                }
+                emit(0xf9400129); // ldr x9,[x9]
+            } else {
+                emit(0xd5384109); // mrs x9,sp_el0
+                emit(0xf9400129 | (o.aux >> 3) << 10);
+            }
+            if (k == IR_A64_GUARD_SAVE) {
+                emit(0xf81f83a9); // stur x9,[x29,#-8]
+                break;
+            }
             emit(0xf85f83ac); // ldur x12,[x29,#-8]
             emit(0xeb09019f); // cmp x12,x9
             emit(0x54000040); // b.eq past the noreturn call
@@ -430,23 +446,60 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     auto fail = [&]() { atomicMin(failed, blockIdx.x); };
     if (env.num_syms > env.max_syms || env.num_data_relocs > env.max_data_relocs ||
         env.num_custom_secs > env.max_custom_secs) { fail(); return; }
+    bool keep_data = false, keep_bss = false;
+    const bool split = env.compile_flags & CF_DATA_SECTIONS;
     for (unsigned id = 0; id < env.num_syms; ++id) {
         SymRec& symbol = env.syms[id];
         if (!symbol.is_defined || symbol.is_alias || symbol.linkage == LINK_LOCAL) continue;
         bool code = symbol.kind == SYM_FUNC;
         bool bss = symbol.section == SEC_BSS;
+        unsigned size = 0, begin = UINT32_MAX;
+        bool relro = false;
+        unsigned align = env.compile_flags & CF_ALIGN_8 ? 8u : 16u;
         if (code) {
             if (!(env.compile_flags & CF_FUNC_SECTIONS) || symbol.section != SEC_TEXT) continue;
         } else {
-            if (!(env.compile_flags & CF_DATA_SECTIONS) || symbol.kind != SYM_VAR ||
-                (!bss && symbol.section != SEC_DATA)) continue;
-            if (env.num_cdata_items >= env.max_cdata_items || symbol.type_id >= env.num_types) {
-                fail(); return;
+            if (symbol.kind != SYM_VAR || (!bss && symbol.section != SEC_DATA)) continue;
+            if (!split && !symbol.read_only) {
+                if (bss) keep_bss = true;
+                else keep_data = true;
+                continue;
             }
+            if (symbol.type_id >= env.num_types) { fail(); return; }
+            const TypeRec& type = env.types[symbol.type_id];
+            align = symbol.object_align ? symbol.object_align : (type.align ? type.align : 1u);
+            size = type.size;
+            bool reloc = false;
+            if (!bss) {
+                begin = (unsigned)symbol.val;
+                if (begin > env.data_size || size > env.data_size-begin) { fail(); return; }
+                for (unsigned r=0; r<env.num_data_relocs; ++r) {
+                    const RelocRec& rr = env.data_relocs[r];
+                    if (rr.src_sec < SEC_FIRST_CUSTOM && rr.offset >= begin && rr.offset-begin < size) {
+                        reloc = true;
+                        break;
+                    }
+                }
+            }
+            // The fixed .rodata section is 16-byte aligned and has no
+            // relocation table. Use custom sections for the other cases.
+            if (!split && !reloc && align <= 16) {
+                unsigned dest = (env.rodata_size + align - 1) & ~(align - 1);
+                if (dest > env.rodata_cap || size > env.rodata_cap-dest) { fail(); return; }
+                for (unsigned i=env.rodata_size; i<dest; ++i) env.rodata[i] = 0;
+                for (unsigned i=0; i<size; ++i) env.rodata[dest+i] = bss ? 0 : env.data[begin+i];
+                env.rodata_size = dest + size;
+                symbol.val = dest;
+                symbol.section = SEC_RODATA;
+                continue;
+            }
+            if (env.num_cdata_items >= env.max_cdata_items) { fail(); return; }
+            relro = symbol.read_only && reloc && (env.compile_flags & CF_A64_PIC);
         }
-        const char* prefix = code ? ".text." : bss ? ".bss." : symbol.read_only ? ".rodata." : ".data.";
+        const char* prefix = code ? ".text." : relro ? (split ? ".data.rel.ro." : ".data.rel.ro") :
+                             symbol.read_only ? ".rodata." : bss ? ".bss." : ".data.";
         unsigned n = dev_strlen(prefix);
-        unsigned len = symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len;
+        unsigned len = relro && !split ? 0 : (symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len);
         const char* nm = tu_str_ptr(env,src,symbol.asm_name_len ? symbol.asm_name_off : symbol.name_off);
         unsigned off = tu_alloc_synth(env, n + len + 1);
         if (off == UINT32_MAX) { fail(); return; }
@@ -454,16 +507,11 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         for (unsigned i=0; i<n; ++i) dst[i] = prefix[i];
         for (unsigned i=0; i<len; ++i) dst[n+i] = nm[i];
         dst[n+len] = 0;
-        unsigned align = code ? (env.compile_flags & CF_ALIGN_8 ? 8u : 16u) :
-                         symbol.object_align ? symbol.object_align : env.types[symbol.type_id].align;
         unsigned sec = tu_get_or_add_custom_sec(env,src,off|0x80000000u,n+len,code,symbol.read_only,bss,align);
         if (sec < SEC_FIRST_CUSTOM) { fail(); return; }
         symbol.section = sec;
         if (code) continue;
-        unsigned size = env.types[symbol.type_id].size;
-        unsigned begin = bss ? UINT32_MAX : (unsigned)symbol.val;
         if (!bss) {
-            if (begin > env.data_size || size > env.data_size-begin) { fail(); return; }
             for (unsigned r=0; r<env.num_data_relocs; ++r) {
                 RelocRec& rr = env.data_relocs[r];
                 if (rr.src_sec < SEC_FIRST_CUSTOM && rr.offset >= begin && rr.offset-begin < size)
@@ -472,6 +520,16 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         }
         tu_upsert_cdata_item(env,id,begin,size,align,sec,true);
     }
+    // Initializers use .data as staging storage, including custom sections.
+    // Keep the backing buffer for the ELF writer but omit unused sections'
+    // payloads. Anonymous compound literals have section-relative references.
+    for (unsigned r=0; r<env.num_data_relocs; ++r) {
+        const RelocRec& rr = env.data_relocs[r];
+        if (rr.target_kind == REL_DATA || rr.src_sec < SEC_FIRST_CUSTOM) keep_data = true;
+        if (rr.target_kind == REL_BSS) keep_bss = true;
+    }
+    if (!keep_data) env.data_size = 0;
+    if (!keep_bss) env.bss_size = 0;
 }
 
 static __global__ void k_arch_d_lower_a64(

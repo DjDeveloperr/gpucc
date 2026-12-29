@@ -1564,6 +1564,22 @@ struct FuncCompilerT {
         }
     }
 
+    // The default AArch64 guard is a data object supplied by the runtime.
+    __device__ __noinline__ int32_t stack_guard_symbol() {
+        const char* name = "__stack_chk_guard";
+        constexpr unsigned len = sizeof("__stack_chk_guard") - 1;
+        uint64_t hash = fnv1a_hash(name, len);
+        int32_t id = tu_find_sym(*env, cur.src, env->sym_hash, hash, name, len);
+        if (id >= 0) return id;
+        unsigned off = tu_alloc_synth(*env, len+1);
+        if (off == UINT32_MAX) return -1;
+        for (unsigned i=0; i<=len; ++i) env->synth_names[off+i] = name[i];
+        SymRec sr{};
+        sr.name_hash = hash; sr.name_off = off | 0x80000000u; sr.name_len = len;
+        sr.kind = SYM_VAR; sr.type_id = TID_U64; sr.linkage = LINK_EXTERN; sr.section = SEC_UNDEF;
+        return tu_add_sym(*env, env->sym_hash, sr);
+    }
+
     // Find or synthesize an extern function symbol by C-string name (for __builtin_memcpy etc.)
     __device__ __noinline__ int32_t find_or_add_extern_func(const char* cname, uint32_t clen, uint32_t ret_t) {
         uint64_t h = fnv1a_hash(cname, clen);
@@ -8618,8 +8634,14 @@ struct FuncCompilerT {
 #ifdef GPUCC_ARCH_D_ONLY
         if (protect && needs_guard) {
             int32_t fail = find_or_add_extern_func("__stack_chk_fail", 16, TID_VOID);
-            if (fail < 0) err_code = -99;
-            else a.stack_guard(guard_at, (env->compile_flags >> 16) & 0x7ff8u, (uint32_t)fail);
+            bool sysreg = env->compile_flags & CF_STACK_SYSREG;
+            int32_t guard = sysreg ? 0 : stack_guard_symbol();
+            if (fail < 0 || guard < 0) err_code = -99;
+            else {
+                uint32_t source = sysreg ? (env->compile_flags >> 16) & 0x7ff8u :
+                                           (uint32_t)guard | 0x80000000u;
+                a.stack_guard(guard_at, source, (uint32_t)fail);
+            }
         }
 #endif
         a.leave();

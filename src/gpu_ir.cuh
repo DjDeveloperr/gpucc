@@ -161,12 +161,14 @@ struct X64IrRec {
     __device__ void a64_atomic(bool store, unsigned width) {
         emit_ir(store ? IR_A64_STLR : IR_A64_LDAR, RAX, store ? RCX : RAX, width);
     }
-    __device__ void stack_guard(uint32_t prologue, uint32_t offset, uint32_t fail_sym) {
+    // source is either an SP_EL0 byte offset or a tagged guard symbol ID.
+    __device__ void stack_guard(uint32_t prologue, uint32_t source, uint32_t fail_sym) {
         if (prologue < cap) {
             ops[prologue].op = IR_A64_GUARD_SAVE;
-            ops[prologue].imm = offset;
+            ops[prologue].imm = source & 0x7fffffffu;
+            ops[prologue].aux = source;
         }
-        emit_ir(IR_A64_GUARD_CHECK, 0, REL_SYM, fail_sym, offset);
+        emit_ir(IR_A64_GUARD_CHECK, 0, REL_SYM, fail_sym, source);
     }
     __device__ __forceinline__ void checked_arithmetic(uint32_t spec) { emit_ir(IR_A64_OVERFLOW, RAX, R11, spec); }
     __device__ __forceinline__ void fcvt_sh() { emit_ir(IR_A64_FCVT_SH); }

@@ -70,7 +70,11 @@ enum CompileFlags : uint32_t {
     CF_A64_PIC       = 1u << 10,
     CF_AUTO_ZERO     = 1u << 11,
     CF_SHORT_WCHAR   = 1u << 13,
-    CF_STACK_STRONG  = 1u << 12, // aligned sysreg guard offset in bits 19..30
+    // With SYSREG set, bits 19..30 hold the aligned guard offset / 8.
+    // Otherwise zero means disabled and one selects __stack_chk_guard.
+    CF_STACK_SYSREG  = 1u << 12,
+    CF_STACK_GLOBAL  = 1u << 19,
+    CF_STACK_STRONG  = CF_STACK_SYSREG | CF_STACK_GLOBAL,
     CF_A64_OPT       = 1u << 14,
     CF_A64_TINY      = 1u << 15,
     CF_A64_OPT3      = 1u << 16,

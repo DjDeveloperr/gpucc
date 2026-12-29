@@ -4526,7 +4526,8 @@ __global__ void k_post_ir_scan(
         for (uint32_t k = lane; k < fm.ir_len; k += 32u) {
             const IrOp o = ops[k];
             if (o.op == IR_INLINE_ASM) my_asm = 1u;
-            if (o.op == IR_CALL_SYM || o.op == IR_A64_GUARD_CHECK || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
+            if ((o.op == IR_A64_GUARD_SAVE && (o.aux & 0x80000000u)) ||
+                o.op == IR_CALL_SYM || o.op == IR_A64_GUARD_CHECK || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
                 (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
                 uint32_t tsid = (uint32_t)o.imm;
                 if (need_remap && tsid >= pch_ns) {
@@ -6479,7 +6480,7 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D4: Parallel GPU ELF64 `.o` Construction
     // ========================================================
-    if (arm64 && (compile_flags & (CF_FUNC_SECTIONS | CF_DATA_SECTIONS))) {
+    if (arm64) {
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
         k_a64_split_sections<<<num_tus, 1>>>(d_envs,ts.d_src,d_bumps+40);
         uint32_t bad;
