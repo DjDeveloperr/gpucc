@@ -72,6 +72,7 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
+    IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR,
     IR_A64_GUARD_SAVE, IR_A64_GUARD_CHECK,
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
@@ -150,6 +151,10 @@ struct X64IrRec {
 
     __device__ __forceinline__ void nop()   { emit_ir(IR_NOP); }
     __device__ __forceinline__ void ud2()   { emit_ir(IR_UD2); }
+    __device__ void a64_system(uint32_t word) { emit_ir(IR_A64_SYSTEM, 0, 0, word); }
+    __device__ void a64_atomic(bool store, unsigned width) {
+        emit_ir(store ? IR_A64_STLR : IR_A64_LDAR, RAX, store ? RCX : RAX, width);
+    }
     __device__ void stack_guard(uint32_t prologue, uint32_t offset, uint32_t fail_sym) {
         if (prologue < cap) {
             ops[prologue].op = IR_A64_GUARD_SAVE;
@@ -404,7 +409,8 @@ __device__ inline void opt_regalloc_warp(
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
-        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
+        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_A64_SYSTEM ||
+            op == IR_A64_LDAR || op == IR_A64_STLR || op == IR_RAW_BYTES) my_asm = 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
             if (sid < nsyms) {

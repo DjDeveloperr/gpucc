@@ -2766,6 +2766,46 @@ struct FuncCompilerT {
             uint64_t h = cur.tok_val();
             const char* nm = cur.tok_str();
             uint32_t nl = cur.tok_len();
+#ifdef GPUCC_ARCH_D_ONLY
+            if ((env->compile_flags & CF_AARCH64) && cur.kind(1) == TK_LPAREN &&
+                (h == decl_fnv1a_cstr("__atomic_load_n") || h == decl_fnv1a_cstr("__atomic_store_n"))) {
+                const bool store = h == decl_fnv1a_cstr("__atomic_store_n");
+                cur.pos += 2;
+                ExprVal ptr = gen_assign(depth + 1);
+                uint32_t pt = ty_decay(*env, ptr.type_id);
+                uint32_t tid = env->types[pt].kind == TY_PTR ? env->types[pt].base : TID_VOID;
+                const TypeRec& t = env->types[tid];
+                if ((!ty_is_int(t) && t.kind != TY_PTR) || !t.size || t.size > 8 || !cur.match(TK_COMMA)) {
+                    err_code = -102;
+                    return {TID_VOID, false, 0, 0};
+                }
+                if (store) {
+                    a.push(RAX);
+                    ExprVal v = gen_assign(depth + 1);
+                    emit_cast(ty_decay(*env, v.type_id), tid);
+                    if (!cur.match(TK_COMMA)) err_code = -102;
+                }
+                // A nonconstant order is evaluated for side effects and upgraded
+                // to seq_cst. AArch64 RCsc acquire/release also implement seq_cst.
+                bool relaxed = cur.kind() == TK_INT && !cur.tok_val() && cur.kind(1) == TK_RPAREN;
+                if (cur.kind() == TK_INT && cur.kind(1) == TK_RPAREN) cur.pos++;
+                else {
+                    a.push(RAX);
+                    gen_assign(depth + 1);
+                    a.pop(RAX);
+                }
+                if (!cur.match(TK_RPAREN)) err_code = -102;
+                a.asm_barrier();
+                if (store) a.pop(RCX);
+                if (!relaxed) {
+                    a.a64_atomic(store, t.size);
+                    if (!store && !t.is_unsigned && t.kind != TY_PTR) emit_cast(TID_U64, tid);
+                } else if (store) emit_store(tid, RCX, 0);
+                else emit_load(tid, RAX, 0);
+                a.asm_barrier();
+                return {store ? TID_VOID : tid, false, 0, 0};
+            }
+#endif
             // Compare the operand with itself once. Unordered means NaN.
             if (h == decl_fnv1a_cstr("__builtin_isnan") && cur.kind(1) == TK_LPAREN &&
                 dev_streq_cstr(nm, nl, "__builtin_isnan")) {
@@ -6462,6 +6502,44 @@ struct FuncCompilerT {
             // one float output and one integer input in SIMD registers.
             char out_c[8], in_c[8];
             if (tpl_len && tpl[tpl_len-1] == '\n') --tpl_len;
+            for (uint32_t j = 0; j < tpl_len; ++j) if (tpl[j] == '\t') tpl[j] = ' ';
+            if (!is_goto && dev_streq_cstr(tpl, tpl_len, "mrs %x0, ctr_el0") &&
+                cur.match(TK_COLON) && decode_strs(out_c, sizeof(out_c)) == 2 &&
+                out_c[0] == '=' && out_c[1] == 'r' && cur.match(TK_LPAREN)) {
+                ExprVal dst = gen_addr(depth + 1);
+                const TypeRec& t = env->types[dst.type_id];
+                if (dst.is_lval && ty_is_int(t) && (t.size == 4 || t.size == 8) &&
+                    cur.match(TK_RPAREN) && cur.pos == asm_end) {
+                    a.mov_rr64(RCX, RAX);
+                    a.a64_system(0xd53b0028); // mrs x8, ctr_el0
+                    emit_store(dst.type_id, RCX, 0);
+                    cur = saved_cur;
+                    return;
+                }
+            }
+            bool invalidate = dev_streq_cstr(tpl, tpl_len, "dc civac, %0");
+            bool clean = dev_streq_cstr(tpl, tpl_len, "dc cvac, %0");
+            bool sync = dev_streq_cstr(tpl, tpl_len, "dsb sy");
+            if (!is_goto && (clean || invalidate || sync)) {
+                bool ok = sync;
+                if (!sync && cur.match(TK_COLON) && cur.match(TK_COLON) &&
+                    decode_strs(in_c, sizeof(in_c)) == 1 && in_c[0] == 'r' && cur.match(TK_LPAREN)) {
+                    ExprVal src = gen_assign(depth + 1);
+                    const TypeRec& t = env->types[ty_decay(*env, src.type_id)];
+                    ok = (t.kind == TY_PTR || (ty_is_int(t) && t.size == 8)) && cur.match(TK_RPAREN);
+                }
+                if (sync && cur.kind() == TK_COLON) ok = cur.match(TK_COLON) && cur.match(TK_COLON);
+                if (cur.match(TK_COLON)) {
+                    char clobber[16];
+                    uint32_t n = decode_strs(clobber, sizeof(clobber));
+                    ok = ok && dev_streq_cstr(clobber, n, "memory");
+                }
+                if (ok && cur.pos == asm_end) {
+                    a.a64_system(sync ? 0xd5033f9f : invalidate ? 0xd50b7e28 : 0xd50b7a28);
+                    cur = saved_cur;
+                    return;
+                }
+            }
             if (!is_goto && dev_streq_cstr(tpl, tpl_len, "fcvt %s0, %h1") &&
                 cur.match(TK_COLON) && decode_strs(out_c, sizeof(out_c)) == 2 &&
                 out_c[0] == '=' && out_c[1] == 'w' && cur.match(TK_LPAREN)) {

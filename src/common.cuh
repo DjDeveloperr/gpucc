@@ -362,6 +362,8 @@ enum TokFlags : uint16_t {
 struct VfsFileEntry {
     uint32_t path_off;      // offset in vfs_paths
     uint32_t path_len;
+    uint32_t macro_off;     // escaped __FILE__ spelling, independent of lookup key
+    uint32_t macro_len;
     uint32_t dir_off;       // parent directory offset in vfs_paths
     uint32_t dir_len;
     uint32_t data_off;      // offset in vfs_data (NUL-terminated)

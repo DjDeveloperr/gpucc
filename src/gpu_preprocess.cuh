@@ -1758,7 +1758,7 @@ __device__ __noinline__ void pp_expand_buffer(
                     const GpuVfs& vfs = *ctx.vfs;
                     if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
                         const VfsFileEntry& f = vfs.d_files[ctx.file_id];
-                        out.puts(vfs.d_paths + f.path_off, f.path_len);
+                        out.puts(vfs.d_paths + f.macro_off, f.macro_len);
                     }
                     out.putc('"'); i = j; continue;
                 }
@@ -2395,7 +2395,7 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
         const GpuVfs& vfs = *ctx.vfs;
         if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
             const VfsFileEntry& f = vfs.d_files[ctx.file_id];
-            out.puts(vfs.d_paths + f.path_off, f.path_len);
+            out.puts(vfs.d_paths + f.macro_off, f.macro_len);
         }
         out.putc('"');
         return true;

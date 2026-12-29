@@ -1691,7 +1691,8 @@ struct HostVfsBuilder {
         bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
-        DaemonVfsCache* dcache = nullptr)
+        DaemonVfsCache* dcache = nullptr,
+        const std::vector<std::string>& macro_maps = {})
     {
         daemon_cache = dcache;
         close_inc_dir_fds();
@@ -1726,7 +1727,8 @@ struct HostVfsBuilder {
         std::string pd;
         pd.reserve(4096);
         pd += "#define __STDC__ 1\n";
-        pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
+        if (!(compile_flags & CF_AARCH64))
+            pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
         pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
         pd +=
             "#define __GPUCC__ 1\n";
@@ -1734,7 +1736,6 @@ struct HostVfsBuilder {
             if (compile_flags & CF_STACK_STRONG) pd += "#define __SSP_STRONG__ 2\n";
             pd += (compile_flags & CF_SHORT_WCHAR) ? "#define __ARM_SIZEOF_WCHAR_T 2\n" : "#define __ARM_SIZEOF_WCHAR_T 4\n";
             pd += "#define __WCHAR_MIN__ 0\n";
-            if (compile_flags & CF_A64_PIC) pd += "#define __PIC__ 2\n#define __pic__ 2\n";
             pd += "#define __aarch64__ 1\n#define __AARCH64EL__ 1\n"
                   "#define __ARM_ARCH 8\n#define __ARM_ARCH_ISA_A64 1\n"
                   "#define __ARM_64BIT_STATE 1\n#define __ARM_PCS_AAPCS64 1\n"
@@ -1887,6 +1888,38 @@ struct HostVfsBuilder {
 
         if (out_pch_plan && max_pchs > 0) {
             plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan);
+        }
+
+        // Remap only the macro spelling. Includes, dependency tracking, and
+        // daemon validation must continue to use the real filesystem paths.
+        for (auto& f : files) {
+            f.macro_off = f.path_off;
+            f.macro_len = f.path_len;
+            std::string_view path(paths_buf.data() + f.path_off, f.path_len);
+            std::string mapped;
+            for (auto it = macro_maps.rbegin(); it != macro_maps.rend(); ++it) {
+                auto eq = it->find('=');
+                if (path.compare(0, eq, *it, 0, eq) != 0) continue;
+                mapped = it->substr(eq + 1);
+                mapped.append(path.substr(eq));
+                path = mapped;
+                break;
+            }
+            if (path.data() == paths_buf.data() + f.path_off &&
+                path.find_first_of("\\\"\n\r") == std::string_view::npos) continue;
+            std::string escaped;
+            for (char c : path) {
+                if (c == '\n') escaped += "\\n";
+                else if (c == '\r') escaped += "\\r";
+                else {
+                    if (c == '\\' || c == '"') escaped += '\\';
+                    escaped += c;
+                }
+            }
+            f.macro_off = (uint32_t)paths_buf.size();
+            f.macro_len = (uint32_t)escaped.size();
+            paths_buf.append(escaped);
+            paths_buf.push_back('\0');
         }
 
         // Build open-addressing hash table

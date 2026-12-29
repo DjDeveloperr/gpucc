@@ -162,6 +162,13 @@ struct A64Emitter {
         }
         switch (k) {
         case IR_NOP: case IR_ASM_BARRIER: case IR_CLABEL: break;
+        case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;
+        case IR_A64_LDAR: case IR_A64_STLR: {
+            // Acquire into x8 from [x8], or release x8 to [x3].
+            unsigned size = o.imm == 8 ? 3 : o.imm == 4 ? 2 : o.imm == 2 ? 1 : 0;
+            emit((k == IR_A64_LDAR ? 0x08dffd08u : 0x089ffc68u) | (size << 30));
+            break;
+        }
         case IR_A64_GUARD_SAVE:
             emit(0xd5384109); // mrs x9,sp_el0
             emit(0xf9400129 | ((unsigned)o.imm >> 3) << 10);

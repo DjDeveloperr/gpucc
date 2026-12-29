@@ -45,6 +45,7 @@ struct CliOpts {
     std::vector<std::string> inc_dirs;
     std::vector<std::string> defines;
     std::vector<std::string> force_includes;
+    std::vector<std::string> macro_maps;
     std::string out_file;
     std::string out_dir;
     std::string emit_archive;
@@ -132,6 +133,8 @@ static bool has_suffix(const std::string& s, const char* suf) {
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool char_set = false;
+    bool freestanding = false;
+    std::string pic_mode;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false;
     bool stack_strong = false, sysreg = false, sp_el0 = false;
@@ -172,7 +175,19 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
-        else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; opt.compile_flags &= ~CF_A64_PIC; }
+        else if (a.rfind("-fmacro-prefix-map=", 0) == 0 || a.rfind("-ffile-prefix-map=", 0) == 0) {
+            auto map = a.substr(a.find('=') + 1);
+            if (map.find('=') == std::string::npos) {
+                fprintf(stderr, "gpucc: expected OLD=NEW in '%s'\n", a.c_str());
+                return false;
+            }
+            opt.macro_maps.push_back(map);
+        }
+        else if (a == "-ffreestanding" || a == "-fhosted") freestanding = a == "-ffreestanding";
+        else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") {
+            opt.compile_flags |= CF_KERNEL_MODEL;
+            pic_mode.clear();
+        }
         else if (a == "-mno-sse" || a == "-mno-sse2" || a == "-mgeneral-regs-only") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-fshort-wchar") opt.compile_flags |= CF_SHORT_WCHAR;
         else if (a == "-fno-short-wchar") opt.compile_flags &= ~CF_SHORT_WCHAR;
@@ -192,8 +207,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-ftrivial-auto-var-init=zero") opt.compile_flags |= CF_AUTO_ZERO;
         else if (a == "-ftrivial-auto-var-init=uninitialized") opt.compile_flags &= ~CF_AUTO_ZERO;
         else if (a.rfind("-ftrivial-auto-var-init=", 0) == 0) unsupported_arm = a;
-        else if (a == "-fPIC") opt.compile_flags |= CF_A64_PIC;
-        else if (a == "-fno-PIC" || a == "-fno-pic") opt.compile_flags &= ~CF_A64_PIC;
+        else if (a == "-fPIC" || a == "-fpic" || a == "-fpie" || a == "-fPIE") pic_mode = a;
+        else if (a == "-fno-PIC" || a == "-fno-pic") pic_mode.clear();
         else if (a == "-mbranch-protection=pac-ret") opt.compile_flags |= CF_A64_PAC_RET;
         else if (a == "-mbranch-protection=none") opt.compile_flags &= ~CF_A64_PAC_RET;
         else if (a == "-fpatchable-function-entry=4,2") opt.compile_flags |= CF_A64_PATCH_4_2;
@@ -257,7 +272,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             fprintf(stderr, "gpucc: AArch64 requires --arch=D\n");
             return false;
         }
-        if (opt.compile_flags & CF_A64_PIC) opt.compile_flags &= ~CF_KERNEL_MODEL;
+        if (!pic_mode.empty()) {
+            opt.compile_flags &= ~CF_KERNEL_MODEL;
+            const char* level = (pic_mode[2] == 'P') ? "=2" : "=1";
+            opt.defines.push_back(std::string("__PIC__") + level);
+            opt.defines.push_back(std::string("__pic__") + level);
+            if (pic_mode == "-fpie" || pic_mode == "-fPIE") {
+                opt.defines.push_back(std::string("__PIE__") + level);
+                opt.defines.push_back(std::string("__pie__") + level);
+            } else opt.compile_flags |= CF_A64_PIC;
+        }
+        opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
         opt.compile_flags &= ~(CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO);
@@ -506,6 +531,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
+        for (const auto& s : opt.macro_maps) { env_key.append("M:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
 
         req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
@@ -545,7 +571,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr);
+            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);

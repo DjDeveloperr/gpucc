@@ -53,7 +53,8 @@ def target_flags(args):
              '-std=c17', '-ffunction-sections', '-fno-function-sections', '-fdata-sections',
              '-fno-data-sections', '-fshort-wchar', '-fno-short-wchar',
              '-fstack-protector-strong', '-fno-stack-protector',
-             '-fPIC', '-fno-PIC', '-fno-pic', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
+             '-fPIC', '-fpic', '-fpie', '-fPIE', '-ffreestanding', '-fhosted',
+             '-fno-PIC', '-fno-pic', '-flto', '-fno-lto', '-ffat-lto-objects', '-fno-fat-lto-objects'}
     prefixes = ('-mstack-protector-', '-ftrivial-auto-var-init=', '-mbranch-protection=', '-falign-functions=', '-fvisibility=',
                 '-fpatchable-function-entry=', '-flto=')
     return [a for a in args if a in exact or a.startswith(prefixes)]

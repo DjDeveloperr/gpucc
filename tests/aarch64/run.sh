@@ -134,3 +134,38 @@ for width in -fshort-wchar -fno-short-wchar; do
     aarch64-linux-gnu-gcc "$width" -static tests/aarch64/wchar-check.c "$tmp/wchar.o" -o "$tmp/wchar"
     qemu-aarch64-static "$tmp/wchar"
 done
+"${target[@]}" -fPIC -ffunction-sections -c tests/aarch64/cache.c -o "$tmp/cache.o"
+aarch64-linux-gnu-objdump -dr "$tmp/cache.o" >"$tmp/cache.asm"
+for insn in 'mrs.*ctr_el0' 'dc.*cvac,' 'dc.*civac,' 'dsb.*sy' ldarb ldarh stlrb stlrh; do
+    grep -i "$insn" "$tmp/cache.asm"
+done
+aarch64-linux-gnu-gcc -static tests/aarch64/cache-check.c "$tmp/cache.o" -o "$tmp/cache"
+qemu-aarch64-static "$tmp/cache"
+# The same canonical path still resolves headers even when __FILE__ is remapped.
+mkdir -p "$tmp/source"
+echo 'const char *header_name = __FILE__;' >"$tmp/source/name.h"
+cat >"$tmp/source/pi.c" <<'SRC'
+#include "name.h"
+#if __PIC__ == 1 && __pie__ == 1 && __STDC_HOSTED__ == 0
+const char *source_name = __FILE__;
+int local_value = 7;
+extern int other_value;
+int sum_pi(void) { return local_value + other_value; }
+#endif
+SRC
+cat >"$tmp/pi-check.c" <<'SRC'
+#include <string.h>
+extern const char *source_name, *header_name;
+extern int sum_pi(void);
+int other_value = 11;
+int main(void) {
+    return strcmp(source_name, "pi.c") || strcmp(header_name, "name.h") || sum_pi() != 18;
+}
+SRC
+"${target[@]}" -fno-PIE -fpie -ffreestanding "-fmacro-prefix-map=$tmp/source/=" \
+    -c "$tmp/source/pi.c" -o "$tmp/pi.o"
+aarch64-linux-gnu-readelf -Wr "$tmp/pi.o" >"$tmp/pi.reloc"
+grep 'R_AARCH64_ADR_PREL_PG_HI21.*local_value' "$tmp/pi.reloc"
+grep 'R_AARCH64_ADR_GOT_PAGE.*other_value' "$tmp/pi.reloc"
+aarch64-linux-gnu-gcc -fpie -pie "$tmp/pi-check.c" "$tmp/pi.o" -o "$tmp/pi"
+qemu-aarch64-static -L "$(aarch64-linux-gnu-gcc -print-sysroot)" "$tmp/pi"
