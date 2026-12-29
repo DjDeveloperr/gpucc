@@ -103,6 +103,7 @@ struct RelativePair {
 };
 struct Fixup {
     unsigned pc, target, width, line, relocation;
+    int addend;
     bool secondary;
 };
 struct Macro { Token name; Cursor params, body; };
@@ -159,6 +160,17 @@ struct Expansion {
             if (probe.take('/')) {
                 unsigned divisor;
                 if (!probe.integer(divisor) || !divisor) return false;
+                args=probe;
+            }
+        } else if (!depth) {
+            // A whitespace-delimited +/- integer belongs to the symbol
+            // preceding it, including when the operator touches the symbol.
+            Cursor probe=args;
+            unsigned offset;
+            if ((args.p[-1]=='+' || args.p[-1]=='-' || probe.take('+') || probe.take('-')) &&
+                probe.integer(offset)) {
+                if (probe.p<probe.end && *probe.p!=',' && *probe.p!=' ' &&
+                    *probe.p!='\t' && *probe.p!='\r') return false;
                 args=probe;
             }
         }
@@ -299,11 +311,11 @@ struct Expression {
     unsigned depth;
 
     __device__ static unsigned priority(char c) {
-        if (c=='~' || c=='_') return 7;
+        if (c=='~' || c=='_' || c=='N') return 7;
         if (c=='*' || c=='<' || c=='>') return 6;
         if (c=='&' || c=='|' || c=='^') return 5;
         if (c=='+' || c=='-') return 4;
-        if (c=='=' || c=='!') return 3;
+        if (c=='=' || c=='!' || c=='L' || c=='G') return 3;
         if (c=='A') return 2;
         if (c=='O') return 1;
         return 0;
@@ -320,6 +332,7 @@ struct Expression {
         switch (c) {
             case '_': v=0-v; break;
             case '~': v=~v; break;
+            case 'N': v=!v; break;
             case '*': v=l*v; break;
             case '<': if (v>=64) return false; v=l<<v; break;
             case '>': if (v>=64) return false; v=l>>v; break;
@@ -328,6 +341,8 @@ struct Expression {
             case '^': v=l^v; break;
             case '+': v=l+v; break;
             case '-': v=l-v; break;
+            case 'L': v=0-uint64_t(int64_t(l)<int64_t(v)); break;
+            case 'G': v=0-uint64_t(int64_t(l)>int64_t(v)); break;
             case '=': v=0-uint64_t(l==v); break;
             case '!': v=0-uint64_t(l!=v); break;
             case 'A': v=l && v; break;
@@ -487,7 +502,7 @@ struct Parser : Cursor {
     }
     __device__ bool starts_immediate() {
         spaces();
-        return p<end && (is_digit_ch(*p) || *p=='#' || *p=='(' || *p=='.' || *p=='-' || *p=='~');
+        return p<end && (is_digit_ch(*p) || *p=='#' || *p=='(' || *p=='.' || *p=='-' || *p=='~' || *p=='!');
     }
     __device__ __noinline__ bool expression(uint64_t& result) {
         auto& stack=a.expression;
@@ -499,9 +514,9 @@ struct Parser : Cursor {
             if (operand) {
                 if (p==end) return false;
                 if (take('+')) continue;
-                if (*p=='(' || *p=='~' || *p=='-') {
+                if (*p=='(' || *p=='~' || *p=='-' || *p=='!') {
                     char c=*p++;
-                    if (!stack.push(c=='-' ? '_' : c,0)) return false;
+                    if (!stack.push(c=='-' ? '_' : c=='!' ? 'N' : c,0)) return false;
                     continue;
                 }
                 if (*p=='.') {
@@ -522,7 +537,8 @@ struct Parser : Cursor {
                 continue;
             }
             if (c=='<' || c=='>') {
-                if (p==end || *p++!=c) return false;
+                if (p<end && *p==c) ++p;
+                else c=c=='<' ? 'L' : 'G';
             } else if (c=='=' || c=='!') {
                 if (p==end || *p++!='=') return false;
             } else if ((c=='&' || c=='|') && p<end && *p==c) {
@@ -569,7 +585,7 @@ struct Parser : Cursor {
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : 0; // CALL26 or JUMP26
         a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
-                         width,a.line,type,a.secondary};
+                         width,a.line,type,0,a.secondary};
         return a.emit(op);
     }
     // ADRP and low-page operands retain relocations even for globals
@@ -581,7 +597,14 @@ struct Parser : Cursor {
         auto* s=a.symbol(name,true);
         if (!s || s->constant || (s->defined && !s->global)) return false;
         if (!name.local()) s->global=true;
-        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type,false};
+        int addend=0;
+        bool negative=take('-');
+        if (negative || take('+')) {
+            unsigned magnitude;
+            if (!integer(magnitude) || magnitude>0x7fffffff) return false;
+            addend=negative ? -int(magnitude) : int(magnitude);
+        }
+        a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),0,a.line,type,addend,false};
         return a.emit(op);
     }
     __device__ bool memory_offset(int& offset) {
@@ -719,9 +742,13 @@ struct Parser : Cursor {
         if (!reg(n,d.bits,true) || !take(',')) return false;
         if (cmp) d={31,n.bits,false};
         unsigned bits=d.sf()|(unsigned(sub)<<30)|(unsigned(flags)<<29)|(n.id<<5)|d.id;
-        if (take(':'))
+        Cursor modifier=*this;
+        modifier.take('#');
+        if (modifier.take(':')) {
+            p=modifier.p;
             return op.is("add") && !d.zero() && !n.zero() && word("lo12") && take(':') &&
                    relocated(bits|0x11000000,277); // R_AARCH64_ADD_ABS_LO12_NC
+        }
         spaces();
         if (starts_immediate()) {
             unsigned imm;
@@ -1054,13 +1081,15 @@ struct Parser : Cursor {
             unsigned base=op.is("ubfm") ? 0x53000000 : op.is("sbfm") ? 0x13000000 : 0x33000000;
             return a.emit(bits|base|(d.bits==64 ? 1<<22 : 0)|(imm<<16)|(high<<10));
         }
-        if (op.is("bfi") || op.is("ubfx")) {
+        if (op.is("bfi") || op.is("ubfx") || op.is("ubfiz")) {
             unsigned width;
             if (!immediate(imm) || imm>=d.bits || !take(',') || !immediate(width) ||
                 !width || width>d.bits-imm) return false;
             bits|=d.bits==64 ? 1<<22 : 0;
-            if (op.is("bfi"))
-                return a.emit(bits|0x33000000|(((d.bits-imm)%d.bits)<<16)|((width-1)<<10));
+            if (!op.is("ubfx")) {
+                unsigned base=op.is("bfi") ? 0x33000000 : 0x53000000;
+                return a.emit(bits|base|(((d.bits-imm)%d.bits)<<16)|((width-1)<<10));
+            }
             return a.emit(bits|0x53000000|(imm<<16)|((imm+width-1)<<10));
         }
         if (op.is("lsl") || op.is("lsr") || op.is("asr")) {
@@ -1814,8 +1843,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     for (unsigned i=0; i<a.nfix; ++i) {
         auto& f=a.fix[i];
         auto& s=a.symbols[f.target];
-        if (s.rodata) *rel++={f.pc*4,(uint64_t(rosym)<<32)|f.relocation,s.value};
-        else if (s.global) *rel++={f.pc*4,(uint64_t(s.index)<<32)|f.relocation,0};
+        if (s.rodata) *rel++={f.pc*4,(uint64_t(rosym)<<32)|f.relocation,int64_t(s.value)+f.addend};
+        else if (s.global) *rel++={f.pc*4,(uint64_t(s.index)<<32)|f.relocation,f.addend};
     }
     for (unsigned i=0; i<a.count; ++i) ((uint32_t*)(dst+base))[i]=a.code[i];
     return length;

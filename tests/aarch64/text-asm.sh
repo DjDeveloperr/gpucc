@@ -654,6 +654,14 @@ cat >address.S <<'SRC'
 .global entry
 entry:
     page_load x16, slot
+    page_load x17, slot + 8
+    page_load x18, slot- 16
+    add x0, x0, #:lo12:entry+1
+    ubfiz w1, w2, #2, #8
+    ubfiz x3, x4, #60, #4
+    .inst (0xd503201f | ((!!1) << 8))
+    mov x5,#(-1 < 0)
+    mov x6,#(3 > (1 << 3))
     bl work
     page_load w1, count, x2
     adrp x0, entry
@@ -884,7 +892,7 @@ done
 for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,:abs_g3:1' 'movz w0,:abs_g1_s:2' \
             'movz x0,:abs_g2_s:missing' 'movk x0,:abs_g0_nc:3,lsl 16' 'mov x0,0b123' \
             '.inst 0x100000000' '.inst 1+2 extra' 'add x0,x1,#(4 +)' 'mov x0,#(1 >> 64)' \
-            'mov x1,#(1 < 3)' 'mov x2,#(0 && )' 'mov x2,#((2 << 1)' 'mov x2,#(2 << 1))' \
+            'mov x1,#(1 < )' 'mov x2,#(0 && )' 'mov x2,#((2 << 1)' 'mov x2,#(2 << 1))' \
             '.type undefined STT_NOTYPE' 'x: nop; y: ret; .org . - (y - x) + 8' \
             'msr ctr_el0, x0' 'msr MPIDR_EL1, x2' 'mrs w0, ctr_el0' 'mrs x0, oslar_el1' \
             'msr sctlr_el1, sp' 'msr S3_8_C2_C0_3, x0' 'ic iallu, x1' 'dc civac, w1' \
@@ -896,7 +904,7 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             '.arch_extension mops; .arch_extension nomops; sete [x0]!, x1!, x2' \
             'mrs w0, dczid_el0' 'dc zva, w1' 'tst x0, #((1 << 14) - 1' \
             'adrp w0, target' 'adrp sp, target' 'adrp x4, .Llocal' 'adrp x0, 5f' \
-            'adrp x0, sym+8' 'ldr x0,[x0,:lo12:slot]!' 'ldr x0,[x0,:got_lo12:slot]' \
+            'adrp x0, sym+missing' 'adrp x0, sym+-8' 'ubfiz w1,w2,#25,#8' 'ubfiz x2,x1,#8,#0' 'ldr x0,[x0,:lo12:slot]!' 'ldr x0,[x0,:got_lo12:slot]' \
             'ldp w1,w2,[x3,:lo12:slot]' 'ldur x1,[x2,:lo12:slot]' 'str x1,[x2,:lo12:]' \
             'sub x0,x0,:lo12:slot' 'add xzr,x0,:lo12:slot' 'add x0,x1,:lo12:.Llocal' \
             '.macro bad; .ifb; ret; .endm; bad' '.macro bad; .endif; .endm; bad' \
