@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_a64_spills.cuh"
+#include "gpu_a64_logical.cuh"
 
 // Arch D's recorder uses AMD64 register names. Translate those virtual
 // registers here. x0..7 carry scalar arguments, x8 is the accumulator,
@@ -8,7 +9,7 @@ struct A64Emitter {
     uint32_t* code;
     RelocRec* rel;
     uint32_t pos, nr;
-    bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic;
+    bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic, logical_immediates;
     A64ExpressionSpills spills;
     A64FrameInfo* unwind;
     const TuEnv* env;
@@ -18,6 +19,8 @@ struct A64Emitter {
         pic = flags & CF_A64_PIC;
         strict = flags & CF_STRICT_ALIGN;
         speed = flags & CF_A64_OPT3;
+        // COFF validates a fixed call-frame sequence including AND x15,x15,x9.
+        logical_immediates = speed && !(flags & CF_A64_COFF);
         if (flags & CF_A64_PATCH_4_2)
             for (int k = 0; k < 4; ++k) emit(0xd503201f); // two NOPs on each side of the symbol
         sign_return = nonleaf && (flags & CF_A64_PAC_RET);
@@ -224,6 +227,16 @@ struct A64Emitter {
                 fp_cmp = false;
                 add_flags = op == 0;
                 return;
+            }
+            if (logical_immediates && op>=2 && op<=4 && d!=31) {
+                // The IR sign-extends imm32 for 64-bit ALU operations.
+                unsigned bits=a64_logical::encode((uint64_t)(int64_t)v,k<IR_ADD_RI32,op-2,d,d);
+                if (bits) {
+                    emit(bits);
+                    if (d==15) sync_sp();
+                    fp_cmp=add_flags=false;
+                    return;
+                }
             }
             imm(9,(uint64_t)(int64_t)v);
             alu(op,d,9,k<IR_ADD_RI32);

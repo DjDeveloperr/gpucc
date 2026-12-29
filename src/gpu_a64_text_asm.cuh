@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu_a64_logical.cuh"
 #include "gpu_elf_format.cuh"
 #include "gpu_a64_system.cuh"
 
@@ -757,28 +758,9 @@ struct Parser : Cursor {
         }
         return !n.sp && !d.sp && m.bits==d.bits && a.emit(bits|0x0b000000|(m.id<<16));
     }
-    // A logical immediate repeats a rotated, nonempty run of ones. Find the
-    // smallest element, then rotate its 0-to-1 boundary to bit zero.
     __device__ bool logical_mask(Reg d, unsigned opc, unsigned rn, uint64_t v) {
-        unsigned size=d.bits;
-        if (!v || v==d.mask()) return false;
-        while (size>2) {
-            unsigned half=size/2;
-            if ((v>>half)!=(v&((uint64_t(1)<<half)-1))) break;
-            v>>=half;
-            size=half;
-        }
-        unsigned start=0, len=0;
-        while (!(v&1) || (v>>(size-1))) {
-            v=(v>>1)|((v&1)<<(size-1));
-            ++start;
-        }
-        if (v&(v+1)) return false;
-        while (v) { ++len; v>>=1; }
-        // imms prefixes the run length minus one with the element size code.
-        unsigned immr=(-start)&(size-1), imms=(-(size*2)|(len-1))&63;
-        unsigned bits=d.sf()|(opc<<29)|(rn<<5)|d.id;
-        return a.emit(bits|0x12000000|(size==64 ? 1<<22 : 0)|(immr<<16)|(imms<<10));
+        unsigned bits=a64_logical::encode(v,d.bits==64,opc,rn,d.id);
+        return bits && a.emit(bits);
     }
     __device__ bool mov_immediate(Reg d) {
         uint64_t v;
