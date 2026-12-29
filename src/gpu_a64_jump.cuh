@@ -5,6 +5,7 @@
 // Keep the instruction and its alternate edge together through lowering.
 struct A64JumpSite {
     uint32_t key, addend, pc, target, next;
+    uint32_t capability; // 0 for a static key, otherwise ARM64_CB_BIT | capability
 };
 
 __device__ inline A64JumpSite& a64_jump_site(const TuEnv& env, unsigned id) {
@@ -14,7 +15,7 @@ __device__ inline A64JumpSite& a64_jump_site(const TuEnv& env, unsigned id) {
 // Require the complete arm64 jump-label template. Do not accept additional
 // instructions, alternate expressions, a second label or different flags.
 static __device__ __noinline__ bool a64_parse_jump(const char* text, unsigned length,
-                                                  const char* name, unsigned size, bool& branch) {
+                                                  const char* name, unsigned size, bool& branch, bool alternative = false) {
     unsigned i=0;
     auto space = [&]() {
         while (i<length && (text[i]==' ' || text[i]=='\t')) ++i;
@@ -31,6 +32,26 @@ static __device__ __noinline__ bool a64_parse_jump(const char* text, unsigned le
         for (unsigned j=0; j<size; ++j) if (text[i++]!=name[j]) return false;
         return text[i++]==']';
     };
+    // Linux arm64 callback alternative. The original instruction is a
+    // branch and the callback replaces it with a NOP if the cap is set.
+    // This template has no replacement instruction bytes.
+    if (alternative) {
+        branch = true;
+        if (!accept("661:") || !accept("\n") || !accept("b") || !label() ||
+            !accept("\n") || !accept("662:") || !accept("\n") ||
+            !accept(".pushsection") || !accept(".altinstructions") || !accept(",") ||
+            !accept("\"a\"") || !accept("\n") ||
+            !accept(".word") || !accept("661b") || !accept("-") || !accept(".") || !accept("\n") ||
+            !accept(".word") || !accept("alt_cb_patch_nops") || !accept("-") || !accept(".") || !accept("\n") ||
+            !accept(".hword") || !accept("(1 << 15) | (%[cpucap])") || !accept("\n") ||
+            !accept(".byte") || !accept("662b-661b") || !accept("\n") ||
+            !accept(".byte") || !accept("664f-663f") || !accept("\n") ||
+            !accept(".popsection") || !accept("\n") || !accept("663:") ||
+            !accept("\n") || !accept("664:")) return false;
+        accept("\n");
+        space();
+        return i==length;
+    }
     if (!accept("1:")) return false;
     branch=accept("b");
     if (branch ? !label() : !accept("nop")) return false;

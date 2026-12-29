@@ -7657,8 +7657,11 @@ struct FuncCompilerT {
             for (uint32_t j = 0; j < tpl_len; ++j) if (tpl[j] == '\t') tpl[j] = ' ';
             unsigned first = 0;
             while (first < tpl_len && tpl[first] == ' ') ++first;
-            if (is_goto && tpl_len<4094 && cur.match(TK_COLON) && cur.match(TK_COLON) &&
-                decode_strs(in_c,sizeof(in_c))==1 && in_c[0]=='i' && cur.match(TK_LPAREN)) {
+            bool jump = is_goto && tpl_len<4094 && cur.match(TK_COLON) && cur.match(TK_COLON);
+            bool alternative = jump && cur.kind()==TK_LBRACK && cur.kind(1)==TK_IDENT &&
+                               cur.tok_val(1)==decl_fnv1a_cstr("cpucap") && cur.kind(2)==TK_RBRACK;
+            if (alternative) cur.pos+=3;
+            if (jump && decode_strs(in_c,sizeof(in_c))==1 && in_c[0]=='i' && cur.match(TK_LPAREN)) {
                 unsigned begin=cur.pos, end=cur.ts->d_match[begin-1];
                 if (begin<end && end<asm_end && asm_end-end==4 && cur.kinds[end+1]==TK_COLON &&
                     cur.kinds[end+2]==TK_COLON && cur.kinds[end+3]==TK_IDENT && num_gotos<FC_MAX_GOTOS) {
@@ -7666,13 +7669,25 @@ struct FuncCompilerT {
                     bool branch=false;
                     unsigned sid=0;
                     int64_t add=0;
-                    if (a64_parse_jump(tpl,tpl_len,cur.tok_str(),cur.tok_len(),branch) &&
-                        try_extract_global_sym_expr(begin,end,false,sid,add) && add>=0 && add<=INT32_MAX &&
-                        sid<env->num_syms && env->syms[sid].kind==SYM_VAR) {
+                    unsigned capability=0;
+                    bool valid=a64_parse_jump(tpl,tpl_len,cur.tok_str(),cur.tok_len(),branch,alternative);
+                    if (valid && alternative) {
+                        const char* cb="alt_cb_patch_nops";
+                        unsigned len=dev_strlen(cb);
+                        sid=tu_find_sym(*env,cur.src,env->sym_hash,fnv1a_hash(cb,len),cb,len);
+                        int64_t cap=0;
+                        valid=sid<env->num_syms && env->syms[sid].kind==SYM_FUNC &&
+                              try_eval_fast_const(begin,end,cap)==1 && cap>=0 && cap<32768;
+                        if (valid) capability=0x8000u | (unsigned)cap;
+                    } else if (valid) {
+                        valid=try_extract_global_sym_expr(begin,end,false,sid,add) && add>=0 && add<=INT32_MAX &&
+                              sid<env->num_syms && env->syms[sid].kind==SYM_VAR;
+                    }
+                    if (valid) {
                         unsigned base=tu_alloc_asm_text(*env,sizeof(A64JumpSite)+3);
                         if (base!=UINT32_MAX) {
                             unsigned id=((base+3)&~3u)+1;
-                            a64_jump_site(*env,id)={sid,(unsigned)add,UINT32_MAX,UINT32_MAX,0};
+                            a64_jump_site(*env,id)={sid,(unsigned)add,UINT32_MAX,UINT32_MAX,0,capability};
                             unsigned jp=a.a64_jump_label(branch,id);
                             sc->gotos[num_gotos++]={cur.tok_val(),tag_cur_off(cur.tok_off()),
                                                     cur.tok_len(),jp,cur_inline_id};
