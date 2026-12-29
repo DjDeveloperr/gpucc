@@ -32,6 +32,15 @@ static const unsigned offsets[4] = { 3, 6, 9, 12 };
 static const unsigned char tags[5] = { 2, 3, 5, 7, 11 };
 const struct index entries = { tags, points, offsets };
 SRC
+cat >"$tmp/strings.c" <<'SRC'
+struct entry { const char *name, *description; unsigned id; };
+const struct entry names[] = {
+    [2] = { "gamma", "a repeated description", 7 },
+    [0] = { "alpha", "first", 1 },
+    [3] = { "delta", "last", 2 },
+    [1] = { "beta", "a repeated description", 4 },
+};
+SRC
 cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
 float normal(double d) { return convert(d, 0); }
@@ -50,7 +59,7 @@ with (root/'dense.c').open('w') as f:
         print(f'    K{i},', file=f)
     print('};', file=f)
     print('struct entry { char name[256]; unsigned version; };', file=f)
-    for name in ('short_table', 'long_table'):
+    for name in ('long_table', 'short_table'):
         print(f'extern const struct entry {name}[];', file=f)
     for name, count in [('short_table', 43), ('long_table', 439)]:
         print(f'const struct entry {name}[{count}] = {{', file=f)
@@ -72,6 +81,7 @@ for stem, command in [
                '-ffunction-sections', '-fdata-sections']),
     ('pointers', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
+    ('strings', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden'])
 ]:
     source = stem + '.c'

@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+target=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu --elf-layout=gnu
+        -O3 -fPIC -fdata-sections -c)
+cat >"$tmp/data.c" <<'SRC'
+const char *labels[] = { "second", "a mutable pointer" };
+const char *const words[] = {
+    [4] = "more than eight", [0] = "first", [3] = "", [2] = "second", [1] = "second",
+};
+SRC
+cat >"$tmp/embedded.c" <<'SRC'
+const char *const embedded[] = { "abc\0xyz", "plain" };
+SRC
+cat >"$tmp/interior.c" <<'SRC'
+const char *const suffix[] = { "different" + 3, "ordinary" };
+SRC
+cat >"$tmp/check.c" <<'SRC'
+#include <string.h>
+extern const char *labels[];
+extern const char *const words[], *const embedded[], *const suffix[];
+int main(void) {
+    if (strcmp(labels[0], "second") || strcmp(labels[1], "a mutable pointer")) return 4;
+    labels[0] = "changed";
+    if (strcmp(words[0], "first") || strcmp(words[1], "second") ||
+        strcmp(words[2], "second") || words[3][0] || strcmp(words[4], "more than eight")) return 1;
+    if (memcmp(embedded[0], "abc\0xyz", 8) || strcmp(embedded[1], "plain")) return 2;
+    if (strcmp(suffix[0], "ferent") || strcmp(suffix[1], "ordinary")) return 3;
+}
+SRC
+for unit in data embedded interior; do
+    "${target[@]}" "$tmp/$unit.c" -o "$tmp/$unit.o"
+    aarch64-linux-gnu-readelf -SW "$tmp/$unit.o" >"$tmp/sections"
+    if [[ $unit == data ]]; then
+        grep -F '.rodata.str1.8' "$tmp/sections"
+        grep -F '.data.rel.local.labels' "$tmp/sections"
+    elif grep -F '.rodata.str1.8' "$tmp/sections"; then exit 1; fi
+done
+aarch64-linux-gnu-gcc -O2 -static "$tmp/check.c" "$tmp/"*.o -o "$tmp/test"
+timeout 15 qemu-aarch64-static "$tmp/test"

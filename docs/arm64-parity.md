@@ -214,11 +214,21 @@ direct tail branch. Use `GPUCC_DUMP_A64_IR=0` to print the first job's
 post-allocation IR to stderr. Job indices are zero-based.
 
 In optimized GNU layout with `-fdata-sections`, separate array constants
-use target alignment and reverse declaration order. The writer preserves
-explicit alignment. For a read-only PIC table that points only to local
+use target alignment and reverse definition order, including definitions
+with earlier extern declarations. The writer preserves explicit alignment. For a read-only PIC table that points only to local
 objects it uses `.data.rel.ro.local.*`. It can resolve absolute 64-bit
 references to individual constant arrays through their section symbols.
-The relocation addends remain intact.
+The relocation addends remain intact for these array references.
+Writable PIC tables with local references use `.data.rel.local.*`.
+
+In optimized GNU layout, a data-only object with up to 4,096 absolute
+pointers to anonymous narrow string literals can use `.rodata.str1.8`.
+The writer checks that each input string is referenced at its beginning
+and that the strings account for every byte of the pool. It sorts pointers
+by section and destination offset, merges identical strings, aligns each
+string to eight bytes and adjusts the relocation addends. Interior pointers,
+embedded NULs and mixed relocation kinds keep the original layout. Run
+`tests/aarch64/literals.sh` for checks of both paths.
 
 With LLVM layout and `-fpatchable-function-entry=4,2`, the writer splits
 the primary text section's patch table into link-order sections, one per
@@ -250,7 +260,7 @@ Run `GPUCC=./build/gpucc tests/aarch64/byte-parity.sh` on a CUDA host
 with Clang and `aarch64-linux-gnu-gcc` on the path. The test compiles a
 bit-field expression, leading and trailing zero counts through inline
 helpers, two patchable functions, two floating-point wrappers, aligned arrays, pointers to static
-tables and a generated source with 9,001 enumerators and two arrays
+tables, a table of duplicate string literals and a generated source with 9,001 enumerators and two arrays
 of records containing strings. It captures two
 additional reference builds and compares three GPU builds of each input
 from source. It prints the JSON records, including both compiler versions
