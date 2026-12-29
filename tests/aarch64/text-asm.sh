@@ -222,7 +222,26 @@ entry: landing
     landing j
     ret
 SRC
-for src in stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+cat >arith.S <<'SRC'
+.text
+.global entry
+entry:
+    cmp x3, 4096 - 16
+    beq 1f
+    subs x1, x2, 128 + 16
+    bne 1f
+    neg x0, x1, lsl 3
+    sub w3, w5, w6, asr 22
+    lsr x0, x0, 56
+    stp x3, x4, [x0, #160 + 16]
+    svc #1
+    hvc 0x1234
+    smc #0
+1:  ret
+.type entry STT_NOTYPE
+.size entry, .-entry
+SRC
+for src in arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -332,7 +351,8 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
+for stmt in 'neg w0,w1,lsl 32' 'cmp x1,1-2' 'add x0,x0,4294967295+2' \
+            'smc #65536' 'svc -1' 'hvc #4 extra' 'bne .Lmissing' 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
             'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4096' \
             'add x1,x2,#1 junk' 'ldp x0,x0,[sp]' 'ldr x2,[x2],#8' 'str w1,[xzr]' \
             'stp w0,w2,[x3,#3]' 'mov sp,xzr' 'mov w1,#0x12340001' 'mov x0,#4294967299' \

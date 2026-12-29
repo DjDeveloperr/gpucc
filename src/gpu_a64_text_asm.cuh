@@ -367,9 +367,10 @@ struct Parser : Cursor {
         unsigned value;
         if (!integer(value) || value>32760) return false;
         offset=negative ? -int(value) : int(value);
-        if (take('-')) {
+        bool subtract=take('-');
+        if (subtract || take('+')) {
             if (!integer(value) || value>32760) return false;
-            offset-=int(value);
+            offset+=subtract ? -int(value) : int(value);
         }
         return true;
     }
@@ -467,16 +468,23 @@ struct Parser : Cursor {
         if (cmp) d={31,n.bits,false};
         unsigned bits=d.sf()|(unsigned(sub)<<30)|(unsigned(flags)<<29)|(n.id<<5)|d.id;
         spaces();
-        if (p<end && *p=='#') {
+        if (starts_immediate()) {
             unsigned imm;
-            if (n.zero() || (flags ? d.sp : d.zero()) || !immediate(imm) || imm>=4096) return false;
+            if (n.zero() || (flags ? d.sp : d.zero()) || !immediate(imm,true)) return false;
+            bool subtract=take('-');
+            if (subtract || take('+')) {
+                unsigned rhs;
+                if (!integer(rhs) || (subtract ? rhs>imm : rhs>UINT32_MAX-imm)) return false;
+                imm=subtract ? imm-rhs : imm+rhs;
+            }
+            if (imm>=4096) return false;
             return a.emit(bits|0x11000000|(imm<<10));
         }
         if (n.sp || d.sp || !reg(m,d.bits)) return false;
         if (take(',')) {
             Token shift=token();
             unsigned amount;
-            if (!immediate(amount) || amount>=d.bits) return false;
+            if (!immediate(amount,true) || amount>=d.bits) return false;
             if (shift.is("lsr")) bits|=1<<22;
             else if (shift.is("asr")) bits|=2<<22;
             else if (!shift.is("lsl")) return false;
@@ -591,6 +599,9 @@ struct Parser : Cursor {
         Reg d,n,m;
         unsigned imm;
         if (op.is("nop")) return a.emit(0xd503201f);
+        if (op.is("svc") || op.is("hvc") || op.is("smc"))
+            return immediate(imm,true) && imm<65536 &&
+                   a.emit(0xd4000000|(imm<<5)|(op.is("svc") ? 1 : op.is("hvc") ? 2 : 3));
         if (op.is("isb")) return a.emit(0xd5033fdf);
         if (op.is("dsb")) return word("sy") && a.emit(0xd5033f9f);
         if (op.is("hint")) return immediate(imm) && imm<128 && a.emit(0xd503201f|(imm<<5));
@@ -606,9 +617,9 @@ struct Parser : Cursor {
             return reg(n,64) && a.emit(bits|(n.id<<5));
         }
         if (op.is("b") || op.is("bl")) return branch(op.n==1 ? 0x14000000 : 0x94000000,26);
-        if (op.n==4 && op.s[0]=='b' && op.s[1]=='.') {
-            int cond=condition({op.s+2,2});
-            return cond>=0 && branch(0x54000000|cond,19);
+        if (op.s[0]=='b' && (op.n==3 || (op.n==4 && op.s[1]=='.'))) {
+            int cond=condition({op.s+op.n-2,2});
+            if (cond>=0) return branch(0x54000000|cond,19);
         }
         if (op.is("cbz") || op.is("cbnz"))
             return reg(d) && take(',') && branch(d.sf()|0x34000000|(op.n==4 ? 1<<24 : 0)|d.id,19);
@@ -646,7 +657,18 @@ struct Parser : Cursor {
         }
         if (!reg(d) || !take(',') || !reg(n,d.bits)) return false;
         unsigned bits=d.sf()|(n.id<<5)|d.id;
-        if (op.is("neg")) return a.emit(d.sf()|0x4b0003e0|(n.id<<16)|d.id);
+        if (op.is("neg")) {
+            unsigned word=d.sf()|0x4b0003e0|(n.id<<16)|d.id;
+            if (take(',')) {
+                Token shift=token();
+                if (!immediate(imm,true) || imm>=d.bits) return false;
+                if (shift.is("lsr")) word|=1<<22;
+                else if (shift.is("asr")) word|=2<<22;
+                else if (!shift.is("lsl")) return false;
+                word|=imm<<10;
+            }
+            return a.emit(word);
+        }
         if (op.is("rbit")) return a.emit(bits|0x5ac00000);
         if (op.is("rev")) return a.emit(bits|(d.bits==64 ? 0x5ac00c00 : 0x5ac00800));
         if (op.is("clz")) return a.emit(bits|0x5ac01000);
@@ -662,8 +684,8 @@ struct Parser : Cursor {
         }
         if (op.is("lsl") || op.is("lsr") || op.is("asr")) {
             spaces();
-            if (p<end && *p=='#') {
-                if (!immediate(imm) || imm>=d.bits) return false;
+            if (starts_immediate()) {
+                if (!immediate(imm,true) || imm>=d.bits) return false;
                 bits|=(d.bits==64 ? 1<<22 : 0)|(op.is("asr") ? 0x13000000 : 0x53000000);
                 unsigned r=op.is("lsl") ? (d.bits-imm)%d.bits : imm;
                 unsigned hi=op.is("lsl") ? d.bits-1-imm : d.bits-1;
@@ -759,6 +781,7 @@ struct Parser : Cursor {
         if (!s || !s->global || s->weak) return false;
         if (op.is(".type")) {
             take(',');
+            if (word("STT_NOTYPE")) return !s->function;
             s->function=word("STT_FUNC") || (take('%') && word("function"));
             return s->function;
         }
