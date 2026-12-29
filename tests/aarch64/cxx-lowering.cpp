@@ -113,6 +113,43 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    const std::string terminal = R"cpp(namespace fatal {
+#pragma GCC visibility push(default)
+extern "C++" __attribute__((__noreturn__, __always_inline__))
+inline void exit_now() noexcept {
+    void panic() noexcept __attribute__((__noreturn__, __cold__));
+    panic();
+}
+#pragma GCC visibility pop
+}
+extern "C" void launch() { fatal::exit_now(); }
+)cpp";
+    assert(lower(terminal,
+                 "_ZN5fatal5panicEv _ZN5fatalL8exit_nowEv _ZN5fatal5panicEv launch _ZN5fatal5panicEv",
+                 gpu_cxx::source_tail, false, false, "\"default\""));
+    for (const char* bad : {
+        "void f() { fatal::panic(); }", "namespace fatal { void f() { panic(); } }",
+        "namespace fatal { void panic(int); }", "namespace fatal { void exit_now() noexcept; }",
+        "void f() { fatal::exit_now(1); }", "int f() { return fatal::exit_now(); }"
+    }) assert(!lower(terminal + bad));
+    const std::string header =
+        "extern \"C++\" __attribute__((__always_inline__)) __attribute__((__noreturn__)) "
+        "inline void quit() noexcept { ";
+    const std::string prototype = "void stop() noexcept __attribute__((__noreturn__)); ";
+    assert(lower(header + prototype + "stop(); } void run() { quit(); }",
+                 "_Z4stopv _ZL4quitv _Z4stopv _Z3runv _Z4stopv"));
+    for (const char* bad : {
+        "void stop() __attribute__((__noreturn__)); stop(); }",
+        "void stop() noexcept __attribute__((__cold__)); stop(); }",
+        "void stop() noexcept __attribute__((__noreturn__,__unknown__)); stop(); }",
+        "void stop() noexcept __attribute__((__noreturn__,__noreturn__)); stop(); }",
+        "int stop() noexcept __attribute__((__noreturn__)); stop(); }",
+        "void quit() noexcept __attribute__((__noreturn__)); quit(); }",
+        "void stop(int) noexcept __attribute__((__noreturn__)); stop(1); }",
+        "void stop() noexcept __attribute__((__noreturn__)); stop(1); }"
+    }) assert(!lower(header + bad));
+    for (const char* bad : { "quit(); }", "other(); }", "stop(); stop(); }", "return; }", "}" })
+        assert(!lower(header + prototype + bad));
     auto preserved = [](const std::string& input, bool cxx) {
         char text[128];
         uint32_t n = 0, k = 0, first = 0;

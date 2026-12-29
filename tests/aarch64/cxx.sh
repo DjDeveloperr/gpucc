@@ -88,6 +88,36 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/terminal.cc" <<'SRC'
+namespace fatal {
+#pragma GCC visibility push(default)
+extern "C++" __attribute__((__noreturn__, __always_inline__))
+inline void exit_now() noexcept {
+    void panic() noexcept __attribute__((__noreturn__, __cold__));
+    panic();
+}
+#pragma GCC visibility pop
+}
+extern "C" void launch() { fatal::exit_now(); }
+SRC
+cat >"$tmp/terminal-main.cc" <<'SRC'
+extern "C" void launch();
+extern "C" __attribute__((__noreturn__)) void _Exit(int);
+namespace fatal {
+    __attribute__((__noreturn__)) void panic() noexcept { _Exit(0); }
+}
+int main() { launch(); return 1; }
+SRC
+"${cc[@]}" -std=c++17 -fvisibility=hidden -c "$tmp/terminal.cc" -o "$tmp/terminal.o"
+aarch64-linux-gnu-nm "$tmp/terminal.o" >"$tmp/terminal.nm"
+grep -Eq ' T launch$' "$tmp/terminal.nm"
+grep -Eq ' U _ZN5fatal5panicEv$' "$tmp/terminal.nm"
+if grep -q 'exit_now' "$tmp/terminal.nm"; then exit 1; fi
+aarch64-linux-gnu-readelf -Wr "$tmp/terminal.o" >"$tmp/terminal.rel"
+grep -Eq 'R_AARCH64_CALL26 .*_ZN5fatal5panicEv' "$tmp/terminal.rel"
+aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/terminal-main.cc" "$tmp/terminal.o" -o "$tmp/terminal"
+timeout 15 qemu-aarch64-static "$tmp/terminal"
+
 cat >"$tmp/visibility.cc" <<'SRC'
 #if 0
 #pragma GCC visibility push(unsupported)
@@ -461,6 +491,7 @@ reject 'int f() asm("bad-label");'
 reject $'#pragma GCC visibility push(default)\nint missing_pop();'
 reject $'#pragma GCC visibility pop\nint missing_push();'
 reject $'#pragma GCC visibility push(unsupported)\nint bad();\n#pragma GCC visibility pop'
+reject 'extern "C++" __attribute__((__noreturn__,__always_inline__)) inline void f() noexcept { void g() noexcept; g(); }'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'

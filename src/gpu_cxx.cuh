@@ -10,7 +10,7 @@
 // An unrecognized declaration or expression fails the entire translation unit.
 namespace gpu_cxx {
 using a64_mangle::Kind;
-enum Role : uint8_t { Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback, Namespace };
+enum Role : uint8_t { Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback, Namespace, BlockFunction };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
     bool is_const;
@@ -122,7 +122,10 @@ struct Parser {
 
     __device__ Symbol* lookup() {
         Symbol* s = lookup_in(scope_id);
-        return s || !scope_id ? s : lookup_in(0);
+        if ((!s || s->role == BlockFunction) && scope_id) s = lookup_in(0);
+        // A block-scope prototype reserves an ABI identity but introduces
+        // no name visible in the enclosing namespace.
+        return s && s->role != BlockFunction ? s : nullptr;
     }
 
     __device__ Symbol* resolve() {
@@ -699,6 +702,10 @@ struct Parser {
                         if (!s->scope_id && dev_streq_cstr(ts.d_src + s->off, s->len, "main")) return false;
                         if (s->type.kind == Kind::Void) {
                             if (use == NeedValue || qualified_start != start) return false;
+                            // Keep a standalone call as the first token of its
+                            // statement for the backend's noreturn analysis.
+                            if (use == Discard)
+                                for (uint32_t i = start; i < callee; ++i) ts.d_kind[i] = TK_SEMI;
                             void_call = true;
                         }
                         if (!take(TK_LPAREN)) return false;
@@ -708,7 +715,7 @@ struct Parser {
                             return qualified_start == start && record_call(*s, use, target);
                         if (s->alternate)
                             return qualified_start == start && overload_call(*s, callee, use, target);
-                        if (s->cxx) use_name(callee, s->name);
+                        if (s->cxx) use_name(callee, s->inline_callee[0] ? s->inline_callee[0] : s->name);
                         if (s->first.kind == Kind::NullPtr) {
                             if (!null_literal()) return false;
                         } else if (s->arity) {
@@ -1139,6 +1146,84 @@ struct Parser {
         return mangle(local, name, name, params);
     }
 
+    // The declaration pass indexes external functions at file scope. Move
+    // the block prototype before the private inline body while keeping the
+    // target hidden from C++ lookup. These ranges have no literal tokens.
+    __device__ void reverse_header(uint32_t begin, uint32_t end) {
+        while (begin < end && begin < --end) {
+            uint8_t k = ts.d_kind[begin];
+            uint16_t flags = ts.d_flags[begin];
+            uint32_t off = ts.d_off[begin], len = ts.d_len[begin];
+            uint64_t val = k == TK_IDENT ? ts.d_val[begin] : 0;
+            ts.d_kind[begin] = ts.d_kind[end];
+            ts.d_flags[begin] = ts.d_flags[end];
+            ts.d_off[begin] = ts.d_off[end];
+            ts.d_len[begin] = ts.d_len[end];
+            ts.d_val[begin] = ts.d_kind[end] == TK_IDENT ? ts.d_val[end] : 0;
+            ts.d_kind[end] = k;
+            ts.d_flags[end] = flags;
+            ts.d_off[end] = off;
+            ts.d_len[end] = len;
+            ts.d_val[end] = val;
+            ++begin;
+        }
+    }
+
+    __device__ bool terminal_attributes(bool wrapper) {
+        bool noreturn = false, always = false, cold = false;
+        while (take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
+            do {
+                if (!noreturn && spelling("__noreturn__")) noreturn = true;
+                else if (!always && spelling("__always_inline__")) always = true;
+                else if (!cold && spelling("__cold__")) cold = true;
+                else return false;
+                ++pos;
+            } while (take(TK_COMMA));
+            if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+        }
+        return noreturn && always == wrapper;
+    }
+
+    __device__ bool terminal_signature(Role role) {
+        Scalar result{};
+        result.kind = Kind::Void;
+        if (!take(TK_VOID) || (!scope_id && spelling("main")) || !add(role, result) ||
+            !take(TK_LPAREN) || !take(TK_RPAREN) || !spelling("noexcept") || !take(TK_IDENT)) return false;
+        ts.d_kind[pos-1] = TK_EXTENSION;
+        Symbol& fn = symbols[count-1];
+        fn.cxx = fn.nothrow = true;
+        fn.internal = role == Definition;
+        fn.visibility = visibility;
+        return mangle(fn, fn.name, fn.name, nullptr);
+    }
+
+    // A direct, argument-free, always-inline tail call has no conversions
+    // or cleanup. Both functions must be noreturn and noexcept so forwarding
+    // the checked call cannot bypass an exception boundary.
+    __device__ bool terminal_forwarder() {
+        const uint32_t start = pos - 1; // reuse the linkage string token
+        if (!terminal_attributes(true) || !take(TK_INLINE) ||
+            !terminal_signature(Definition) || !take(TK_LBRACE)) return false;
+        Symbol& fn = symbols[count-1];
+        const uint32_t prototype = pos;
+        if (!terminal_signature(BlockFunction) || !terminal_attributes(false) || !take(TK_SEMI)) return false;
+        Symbol& target = symbols[count-1];
+        const uint32_t call = pos;
+        if (lookup_in(scope_id) != &target || !take(TK_IDENT) || !take(TK_LPAREN) ||
+            !take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        ts.d_kind[start] = TK_STATIC;
+        mark_visibility(prototype, visibility);
+        use_name(call, target.name);
+        reverse_header(start, prototype);
+        reverse_header(prototype, call);
+        reverse_header(start, call);
+        target.name -= prototype - start;
+        fn.name += call - prototype;
+        fn.inline_callee[0] = target.name;
+        return true;
+    }
+
     enum Linkage { Inherit, C, Cxx };
     __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal) {
         bool inlined = external && take(TK_INLINE);
@@ -1171,6 +1256,7 @@ struct Parser {
         Symbol* prior = lookup_in(scope_id);
         if (prior) {
             if (prior->role != Function && prior->role != Definition) return false;
+            if (prior->cxx && prior->inline_callee[0] && !prior->alternate) return false;
             if (linkage != Inherit && (linkage == Cxx) != prior->cxx) return false;
             if (internal && !prior->internal) return false;
             ++pos;
@@ -1399,6 +1485,10 @@ struct Parser {
                     ts.d_kind[pos++] = TK_SEMI;
                     continue;
                 }
+            }
+            if (single && linkage == Cxx && kind() == TK_ATTRIBUTE) {
+                if (!terminal_forwarder()) return false;
+                continue;
             }
             bool internal = !external && linkage != C && take(TK_STATIC);
             if (internal) take(TK_INLINE);
