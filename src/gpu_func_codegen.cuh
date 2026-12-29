@@ -2321,6 +2321,16 @@ struct FuncCompilerT {
                         int64_t cv = 0;
                         uint32_t gsid = 0; int64_t gadd = 0;
                         if (!ty_is_agg(pt) && is_range_const_bool(arg_s[i], arg_e[i], cv)) {
+                            // Propagate the parameter's converted value, including
+                            // when a wider caller constant wraps on assignment.
+                            if ((env->compile_flags & CF_AARCH64) && ty_is_int(pt)) {
+                                if (pt.kind == TY_BOOL) cv = cv != 0;
+                                else if (pt.size && pt.size < 8) {
+                                    unsigned shift = 64u - 8u * pt.size;
+                                    uint64_t high = (uint64_t)cv << shift;
+                                    cv = pt.is_unsigned ? (int64_t)(high >> shift) : (int64_t)high >> shift;
+                                }
+                            }
                             a.mov_ri64(RAX, (uint64_t)cv);
                             emit_store(pr.type_id, RBP, pslot[i]);
                             pknown[i] = 1;

@@ -1191,9 +1191,18 @@ __global__ void k_classify_trivial(
                 phash[pi] = 0ULL;
             }
         }
+        // A static inline integer predicate can depend on the caller's
+        // constant even inside another inlined helper. Keep its standalone
+        // body available for address-taken and non-inlined calls.
+        bool checks_param = false, has_static = false;
         bool has_asm = false, asm_uses_param = false, must_inline = param_has_as;
         for (uint32_t ap = body_s; ap <= body_e; ap++) {
             uint8_t ak = __ldg(f_kind + ap);
+            if (ak == TK_STATIC) has_static = true;
+            if (ak == TK_BUILTIN_CONSTANT_P && np == 1 && ap+3 <= body_e &&
+                __ldg(f_kind+ap+1) == TK_LPAREN && __ldg(f_kind+ap+2) == TK_IDENT &&
+                __ldg(f_val+ap+2) == phash[0] && __ldg(f_kind+ap+3) == TK_RPAREN)
+                checks_param = true;
             if (ak == TK_BUILTIN_CONSTANT_P || ak == TK_IF) {
                 must_inline = true;
             } else if (ak == TK_ASM) {
@@ -1251,7 +1260,14 @@ __global__ void k_classify_trivial(
                 }
             }
         }
-        if (has_asm && must_inline) {
+        const TypeRec& fn = env.types[decl_tid];
+        bool predicate = checks_param && !has_static && !has_asm &&
+            (env.compile_flags & CF_AARCH64) && (env.compile_flags & CF_A64_OPT) &&
+            (env.compile_flags & CF_KERNEL_MODEL) && !fn.is_variadic &&
+            fn.base < env.num_types && ty_is_int(env.types[fn.base]) &&
+            ms < env.num_params && env.params[ms].type_id < env.num_types &&
+            ty_is_int(env.types[env.params[ms].type_id]);
+        if ((has_asm && must_inline) || predicate) {
             env.syms[sid].is_inline_asm = 1;
             env.syms[sid].body_start = body_s | pch_body_bit;
             env.syms[sid].body_end   = body_e;
