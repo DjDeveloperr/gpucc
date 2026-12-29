@@ -255,3 +255,33 @@ __device__ inline unsigned a64_barrier(const char* text, unsigned n, bool v85) {
     }
     return a64_data_barrier(text,n);
 }
+
+// Parse a single BL to a bare identifier or assembler-local .L label.
+// The caller has normalized tabs to spaces and stripped one final newline.
+__device__ inline unsigned a64_bl_target(const char* s, unsigned n) {
+    if (n < 4 || s[0]!='b' || s[1]!='l' || s[2]!=' ') return 0;
+    unsigned start=3;
+    while (start<n && s[start]==' ') ++start;
+    unsigned i=start;
+    if (i+2<=n && s[i]=='.' && s[i+1]=='L') i+=2;
+    if (i==n) return 0;
+    for (; i<n; ++i) {
+        char c=s[i];
+        if (c!='_' && !(c>='a' && c<='z') && !(c>='A' && c<='Z') &&
+            !(i>start && c>='0' && c<='9')) return 0;
+    }
+    return start;
+}
+
+__device__ inline bool a64_top_label(const TuEnv& env, const char* name, unsigned len) {
+    for (unsigned i=0; i<env.num_top_asms; ++i) {
+        const char* s=env.asm_text+env.top_asm_offs[i];
+        unsigned n=env.top_asm_lens[i];
+        for (unsigned p=0; p<n;) {
+            while (p<n && (s[p]==' ' || s[p]=='\t')) ++p;
+            if (len<n-p && s[p+len]==':' && dev_streq(s+p,len,name,len)) return true;
+            while (p<n && s[p++]!='\n') {}
+        }
+    }
+    return false;
+}

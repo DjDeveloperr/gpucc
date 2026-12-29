@@ -1644,11 +1644,10 @@ struct FuncCompilerT {
         uint64_t h = fnv1a_hash(cname, clen);
         int32_t sid = tu_find_sym(*env, cur.src, env->sym_hash, h, cname, clen);
         if (sid >= 0) return sid;
-        uint32_t soff = atomicAdd(&env->synth_used, clen + 1);
-        if (soff + clen < env->synth_cap) {
-            for (uint32_t i = 0; i < clen; i++) env->synth_names[soff + i] = cname[i];
-            env->synth_names[soff + clen] = '\0';
-        }
+        uint32_t soff = tu_alloc_synth(*env, clen + 1);
+        if (soff == UINT32_MAX) return -1;
+        for (uint32_t i = 0; i < clen; i++) env->synth_names[soff + i] = cname[i];
+        env->synth_names[soff + clen] = '\0';
         TypeRec ft{};
         ft.kind = TY_FUNC; ft.is_complete = 1; ft.size = 8; ft.align = 8; ft.base = ret_t;
         uint32_t ftid = tu_alloc_type(*env, ft);
@@ -7118,6 +7117,15 @@ struct FuncCompilerT {
         }
     }
 
+    __device__ static unsigned a64_xreg(const char* name, unsigned len) {
+        if ((len!=2 && len!=3) || name[0]!='x' || name[1]<'0' || name[1]>'9') return UINT32_MAX;
+        unsigned reg=name[1]-'0';
+        if (len==2) return reg;
+        if (!reg || name[2]<'0' || name[2]>'9') return UINT32_MAX;
+        reg=10*reg+(name[2]-'0');
+        return reg<=30 ? reg : UINT32_MAX;
+    }
+
     __device__ __noinline__ void gen_local_decl(int depth) {
 #ifdef GPUCC_ARCH_D_ONLY
         if (par_in_chunk && scope_depth <= par_root_scope_depth) {
@@ -7484,9 +7492,10 @@ struct FuncCompilerT {
                         // AArch64 register variables constrain operands at
                         // the asm boundary. Keep their values in stack slots.
                         if (env->compile_flags & CF_AARCH64) {
-                            if (rl == 2 && rn[0] == 'x' && rn[1] >= '0' && rn[1] <= '8') {
+                            unsigned reg = a64_xreg(rn,rl);
+                            if (reg<=8 || (reg>=19 && reg<=23)) {
                                 l_kk = 5;
-                                l_ksym = rn[1] - '0';
+                                l_ksym = reg;
                             }
                         } else if (rr >= 0) { l_kk = 3; l_ksym = (int32_t)rr; }
                     }
@@ -7582,6 +7591,33 @@ struct FuncCompilerT {
         }
         cur.match(TK_SEMI);
     }
+
+#ifdef GPUCC_ARCH_D_ONLY
+    __device__ __noinline__ int a64_call_target(const char* name, unsigned len) {
+        int id = tu_find_sym(*env,cur.src,env->sym_hash,fnv1a_hash(name,len),name,len);
+        if (id >= 0) {
+            const SymRec& sym = env->syms[id];
+            return sym.kind==SYM_FUNC && !sym.asm_name_len ? id : -1;
+        }
+        // A .L label must be defined here. A file-scope asm definition
+        // still goes through the independent whole-TU assembly check.
+        if (name[0]=='.' && !a64_top_label(*env,name,len)) {
+            // Only visit published symbols. Other threads can be adding
+            // synthetic names and static locals during function parsing.
+            for (unsigned h=0; h<TU_SYM_HASH_CAP; ++h) {
+                int i=env->sym_hash[h];
+                for (unsigned n=0; (unsigned)i<env->max_syms && n<env->max_syms; ++n) {
+                    const SymRec& sym=env->syms[i];
+                    if (sym.kind==SYM_FUNC && sym.is_defined && sym.asm_name_len==len &&
+                        dev_streq(tu_str_ptr(*env,cur.src,sym.asm_name_off),len,name,len)) return i;
+                    i=sym.next_hash;
+                }
+            }
+            return -1;
+        }
+        return find_or_add_extern_func(name,len,TID_VOID);
+    }
+#endif
 
     // ---- Full GNU Extended Inline Assembly (`asm` / `asm volatile` / `asm goto`) ----
     __device__ __noinline__ void gen_inline_asm(int depth) {
@@ -7735,6 +7771,7 @@ struct FuncCompilerT {
                 return;
             }
             char out_c[8], in_c[8];
+            bool complete_template = tpl_len < 4094;
             if (tpl_len && tpl[tpl_len-1] == '\n') --tpl_len;
             for (uint32_t j = 0; j < tpl_len; ++j) if (tpl[j] == '\t') tpl[j] = ' ';
             unsigned first = 0;
@@ -7840,9 +7877,9 @@ struct FuncCompilerT {
                 cur = saved_cur;
                 return;
             }
-            if (!is_goto && dev_streq_cstr(tpl+first, tpl_len-first, "svc #0")) {
-                // Linux syscall ABI. Only accept explicitly bound local
-                // operands, one x0 output and the memory clobber.
+            unsigned target = !is_goto && complete_template ? a64_bl_target(tpl+first,tpl_len-first) : 0;
+            bool svc = !is_goto && dev_streq_cstr(tpl+first, tpl_len-first, "svc #0");
+            if (target || svc) {
                 auto local_reg = [&](bool output) -> int {
                     char constraint[8];
                     unsigned n = decode_strs(constraint, sizeof(constraint));
@@ -7857,6 +7894,43 @@ struct FuncCompilerT {
                         (t.size != 4 && t.size != 8)) return -1;
                     return id;
                 };
+                if (target) {
+                    // One fixed 64-bit input, no outputs. Require LR and
+                    // memory, and allow only caller-saved scratch clobbers.
+                    int id = cur.match(TK_COLON) && cur.match(TK_COLON) ? local_reg(false) : -1;
+                    unsigned reg = id<0 ? 0 : sc->locals[id].known_sym_id;
+                    bool ok = reg>=19 && reg<=23 && env->types[sc->locals[id].type_id].size==8 &&
+                              cur.match(TK_COLON);
+                    bool memory=false, lr=false;
+                    while (ok) {
+                        char name[16];
+                        unsigned n=decode_strs(name,sizeof(name));
+                        if (dev_streq_cstr(name,n,"memory")) memory=true;
+                        else if (dev_streq_cstr(name,n,"x30") || dev_streq_cstr(name,n,"lr")) lr=true;
+                        else if (!dev_streq_cstr(name,n,"cc") && a64_xreg(name,n)>17) ok=false;
+                        if (!cur.match(TK_COMMA)) break;
+                    }
+                    unsigned start=first+target;
+                    int sid = ok && memory && lr && cur.pos==asm_end ?
+                        a64_call_target(tpl+start,tpl_len-start) : -1;
+                    if (sid>=0) {
+                        const uint8_t regs[] = {RBX,R12,R13,R14,R15};
+                        a.asm_barrier(1u << (reg-19));
+                        // Preserve the expression stack even inside a GNU
+                        // statement expression with an outstanding push.
+                        a.mov_rr64(R11,RSP);
+                        a.sub_ri64(RSP,16);
+                        a.and_ri64(RSP,-16);
+                        a.mov_mr64(RSP,0,R11);
+                        a.mov_rm64(regs[reg-19],RBP,sc->locals[id].rbp_off);
+                        a.call_sym((uint32_t)sid);
+                        a.mov_rm64(RSP,RSP,0);
+                    } else err_code=-102;
+                    cur=saved_cur;
+                    return;
+                }
+                // Linux syscall ABI. Only accept explicitly bound local
+                // operands, one x0 output and the memory clobber.
                 int dst = cur.match(TK_COLON) ? local_reg(true) : -1;
                 bool ok = dst >= 0 && sc->locals[dst].known_sym_id == 0 && cur.match(TK_COLON);
                 unsigned mask = 0;

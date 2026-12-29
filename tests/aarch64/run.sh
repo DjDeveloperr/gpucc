@@ -15,6 +15,11 @@ qemu-aarch64-static "$tmp/link"
 for code in 'long double f(int x, ...) { __builtin_va_list ap; __builtin_va_start(ap, x); return __builtin_va_arg(ap, long double); }' \
             '__asm__("nop");' \
             'void f(void) { __asm__ volatile("invalid_insn"); }' \
+            'void f(long p) { asm("bl fn" :: "r"(p) : "x30","memory"); }' \
+            'void f(long p) { register long v asm("x19")=p; asm("bl fn" :: "r"(v) : "memory"); }' \
+            'void f(long p) { register long v asm("x19")=p; asm("bl .Lmissing" :: "r"(v) : "x30","memory"); }' \
+            'void f(long p) { register long v asm("x19")=p; asm("bl fn; nop" :: "r"(v) : "x30","memory"); }' \
+            'void f(long p) { register long v asm("x19")=p; asm("bl fn" :: "r"(v) : "x19","x30","memory"); }' \
             'union S { float i; }; int f(union S s) { return s.i; }' \
             'long double f(long double d) { return d; }'; do
     echo "$code" > "$tmp/bad.c"
@@ -349,6 +354,12 @@ if grep -q '\.eh_frame' "$tmp/plain.sections"; then exit 1; fi
 "${target[@]}" -O2 -mgeneral-regs-only -c tests/aarch64/sysreg.c -o "$tmp/sysreg.o"
 aarch64-linux-gnu-gcc -static tests/aarch64/sysreg-check.c "$tmp/sysreg.o" -o "$tmp/sysreg"
 qemu-aarch64-static "$tmp/sysreg"
+"${target[@]}" -O2 -fPIC -fasynchronous-unwind-tables -c tests/aarch64/fixed-call.c -o "$tmp/fixed-call.o"
+aarch64-linux-gnu-readelf -wf "$tmp/fixed-call.o" >"$tmp/fixed-call.frames"
+grep -E 'DW_CFA_offset: r?19 .*cfa-' "$tmp/fixed-call.frames"
+grep -E 'DW_CFA_offset: r?23 .*cfa-' "$tmp/fixed-call.frames"
+aarch64-linux-gnu-gcc -static tests/aarch64/fixed-call-check.c "$tmp/fixed-call.o" -o "$tmp/fixed-call"
+qemu-aarch64-static "$tmp/fixed-call"
 mkdir -p "$tmp/deps/system" "$tmp/deps/user"
 cat >"$tmp/deps/unit.c" <<'SRC'
 #include "outer.h"

@@ -69,7 +69,7 @@ enum IrOpcode : uint8_t {
     // Frame placeholder (patched with aligned frame size!)
     IR_PROLOGUE_SUB_RSP,
     // Inline assembly & symbolic C labels for asm goto
-    IR_ASM_BARRIER,
+    IR_ASM_BARRIER,  // r1 = callee-save mask for fixed AArch64 inputs
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
     IR_A64_COPY_PARAM, IR_A64_FP_UNARY, IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR, IR_A64_RMW,
@@ -209,7 +209,7 @@ struct X64IrRec {
     }
     __device__ __forceinline__ void checked_arithmetic(uint32_t spec) { emit_ir(IR_A64_OVERFLOW, RAX, R11, spec); }
     __device__ __forceinline__ void fcvt_sh() { emit_ir(IR_A64_FCVT_SH); }
-    __device__ __forceinline__ void asm_barrier() { emit_ir(IR_ASM_BARRIER); }
+    __device__ __forceinline__ void asm_barrier(uint8_t saves = 0) { emit_ir(IR_ASM_BARRIER, saves); }
     __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len) {
         emit_ir(IR_INLINE_ASM, 0, 0, ((uint64_t)len << 32) | (uint64_t)off);
     }
@@ -378,6 +378,19 @@ struct IrFuncMeta {
     int32_t  callee_save_base; // negative rbp offset where callee-saved regs are stored
 };
 
+// Fixed-register asm and promoted locals use the same frame and unwind layout.
+__device__ inline uint32_t ir_reserve_callee_saves(IrOp* ops, IrFuncMeta& fm, uint32_t mask) {
+    for (uint32_t i = 0; i < 8u && i < fm.ir_len; ++i) {
+        if (ops[i].op != IR_PROLOGUE_SUB_RSP) continue;
+        uint32_t orig_frame = (uint32_t)ops[i].imm;
+        ops[i].imm = orig_frame + ((__popc(mask) * 8u + 15u) & ~15u);
+        fm.callee_save_base = -(int32_t)(orig_frame + 8);
+        fm.used_callee_mask = (uint8_t)mask;
+        return mask;
+    }
+    return 0;
+}
+
 __device__ __forceinline__ bool ir_is_load_local(uint8_t op) {
     return op == IR_MOV_RM64 || op == IR_MOV_RM32 || op == IR_MOVSXD_RM;
 }
@@ -456,8 +469,9 @@ __device__ inline void opt_regalloc_warp(
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
-        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_A64_SYSTEM || op == IR_A64_JUMP_LABEL ||
-            op == IR_A64_LDAR || op == IR_A64_STLR || op == IR_A64_RMW || (op >= IR_A64_PMULL && op <= IR_A64_STR_Q) || op == IR_RAW_BYTES) my_asm = 1u;
+        if (op == IR_ASM_BARRIER) my_asm |= 1u | ((uint32_t)ops[i].r1 << 1);
+        else if (op == IR_INLINE_ASM || op == IR_A64_SYSTEM || op == IR_A64_JUMP_LABEL ||
+            op == IR_A64_LDAR || op == IR_A64_STLR || op == IR_A64_RMW || (op >= IR_A64_PMULL && op <= IR_A64_STR_Q) || op == IR_RAW_BYTES) my_asm |= 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
             if (sid < nsyms) {
@@ -487,7 +501,17 @@ __device__ inline void opt_regalloc_warp(
         }
     }
     __syncwarp();
-    if (has_asm) return;
+    if (has_asm) {
+        // No local promotion across asm. Still preserve every explicitly
+        // bound callee-saved input, even if different lanes saw the calls.
+        if (__any_sync(0xffffffffu, my_asm > 1u)) {
+            uint32_t saves = my_asm >> 1;
+            for (int delta = 16; delta; delta >>= 1)
+                saves |= __shfl_down_sync(0xffffffffu, saves, delta);
+            if (!lane) ir_reserve_callee_saves(ops, fm, saves);
+        }
+        return;
+    }
 
     // Partition [0, n) into L1-friendly tiled chunks (256 ops/lane per tile = 128 KB/tile!) for Step 1 & Step 3
     auto is_tgt_c = [&](uint32_t idx) -> bool { return (ops[idx].flags & 1u) != 0; };
@@ -833,17 +857,7 @@ __device__ inline void opt_regalloc_warp(
 
     uint32_t used_mask = 0u;
     if (lane == 0) {
-        for (uint32_t i = 0; i < 8u && i < n; i++) {
-            if (ops[i].op == IR_PROLOGUE_SUB_RSP) {
-                uint32_t orig_frame = (uint32_t)ops[i].imm;
-                uint32_t save_bytes = ((uint32_t)nprom * 8u + 15u) & ~15u;
-                ops[i].imm = orig_frame + save_bytes;
-                fm.callee_save_base = -(int32_t)(orig_frame + 8);
-                used_mask = (1u << nprom) - 1u;
-                fm.used_callee_mask = (uint8_t)used_mask;
-                break;
-            }
-        }
+        used_mask = ir_reserve_callee_saves(ops, fm, (1u << nprom) - 1u);
     }
     used_mask = __shfl_sync(0xFFFFFFFFu, used_mask, 0);
     if (used_mask == 0u) return;
