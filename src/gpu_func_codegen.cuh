@@ -1211,6 +1211,19 @@ struct FuncCompilerT {
         return false;
     }
 
+    // The pre-scan runs before emitting any side effects. A preceding
+    // operand can store through a local's address, invalidating its initial
+    // value. Let normal expression generation revisit that read in order.
+    __device__ bool a64_reads_known_local(uint32_t begin, uint32_t end) {
+        if (!(env->compile_flags & CF_AARCH64) || !has_any_const_local) return false;
+        for (unsigned p=begin; p<end; ++p) {
+            if (cur.kinds[p]!=TK_IDENT) continue;
+            int li=find_local(cur.vals[p],cur.src+cur.offs[p],cur.lens[p]);
+            if (li>=0 && sc->locals[li].known_kind==1) return true;
+        }
+        return false;
+    }
+
     // Short-circuit constant-boolean evaluator for `if (cond)` dead-branch elimination:
     // Handles `0 && runtime()`, `runtime() && 0`, `1 || runtime()`, `runtime() || 1`,
     // `likely(0 && ...)`, `flags & 0`, `!1`, and constant-return `static inline`!
@@ -1371,6 +1384,8 @@ struct FuncCompilerT {
         if (qpos != UINT32_MAX && cpos != UINT32_MAX) {
             int64_t cv = 0; bool cse = false;
             if (is_range_const_bool(s, qpos, cv, bdep + 1, out_has_se ? &cse : nullptr)) {
+                if (cse && a64_reads_known_local(qpos+1,e))
+                    return memo_bstore(false, 0, false, false);
                 if (cv != 0) {
                     if (qpos + 1 == cpos) { if (out_has_se && cse) *out_has_se = true; out_val = 1; return memo_bstore(true, 1, cse, false); }
                     bool tse = false;
@@ -1396,6 +1411,8 @@ struct FuncCompilerT {
             int pd = 0, bd = 0, sd = 0;
             while (true) {
                 int64_t sv = 0; bool sse = false;
+                if (any_se && a64_reads_known_local(seg_s,p))
+                    return memo_bstore(false, 0, false, false);
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
                 if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
                     if (sse) any_se = true;
@@ -1442,6 +1459,8 @@ struct FuncCompilerT {
             int pd = 0, bd = 0, sd = 0;
             while (true) {
                 int64_t sv = 0; bool sse = false;
+                if (any_se && a64_reads_known_local(seg_s,p))
+                    return memo_bstore(false, 0, false, false);
                 bool try_seg = all_const || is_kern || (p - seg_s <= 4u);
                 if (try_seg && is_range_const_bool(seg_s, p, sv, bdep + 1, out_has_se ? &sse : nullptr)) {
                     if (sse) any_se = true;
