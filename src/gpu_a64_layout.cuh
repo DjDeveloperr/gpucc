@@ -418,12 +418,34 @@ struct Writer {
         // objects after the most recently introduced section's first
         // object. Keep each symbol's own section index.
         if (llvm) {
+            // A global-only section also introduces a mapping symbol. The
+            // custom initializer list preserves order across the local and
+            // global partitions of the ELF symbol table. Defer the next
+            // returning local until after that mapping symbol.
+            unsigned* after=names.offset;
+            for (unsigned j=0; j<first_nonlocal; ++j) after[j]=0;
+            unsigned pending=0;
+            if (env.num_cdata_items>env.max_cdata_items) return 0;
+            for (unsigned i=0; i<env.num_cdata_items; ++i) {
+                const auto& item=env.cdata_items[i];
+                unsigned k=SEC_FIRST_CUSTOM+item.sec_idx;
+                if (k>=h.e_shnum || !new_sec[k] || !item.size ||
+                    item.sym_id>=env.num_syms || item.sym_id>=env.max_syms ||
+                    in[k].sh_type!=1 || (in[k].sh_flags & 4) || named(k,".export_symbol")) continue;
+                unsigned j=sym_map[item.sym_id];
+                if (!j || j>=ns || syms[j].st_shndx!=k) continue;
+                if (j<first_nonlocal) {
+                    if (first_local[k]!=j && pending && new_sec[pending]>new_sec[k]) after[j]=pending;
+                    pending=0;
+                } else if (!first_local[k] && first_global[k]==j && !syms[j].st_value) pending=k;
+            }
             unsigned last=0;
             for (unsigned j=1; j<first_nonlocal; ++j) {
                 unsigned k=syms[j].st_shndx;
                 if (!k || k>=h.e_shnum || !new_sec[k] || syms[j].st_info==3 ||
                     (in[k].sh_flags & 4) || in[k].sh_type==7 || named(k,".export_symbol")) continue;
-                if (first_local[k]!=j && last) next_sym[last]=j;
+                if (after[j] && !first_local[after[j]]) first_local[after[j]]=j;
+                else if (first_local[k]!=j && last) next_sym[last]=j;
                 next_sym[j]=0;
                 last=j;
             }
@@ -462,6 +484,10 @@ struct Writer {
             if (!llvm || (section_sym && needed[section_sym] && !new_sym[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
             bool mapped = patch && old==1;
+            if (llvm && first_local[old] && syms[first_local[old]].st_shndx!=old && sec[i].sh_size) {
+                symbol("$d", {0,0,0,(uint16_t)i,0,0});
+                mapped=true;
+            }
             for (unsigned j = first_local[old]; j; j = next_sym[j]) {
                 if (new_sym[j]) continue;
                 Symbol s = syms[j];
@@ -518,22 +544,53 @@ struct Writer {
             symbol(nullptr, {0, 3, 0, (uint16_t)attr, 0, 0});
         }
         sec[tab].sh_info = nsym;
-        // LLVM first sees exported globals in module assembly. A header
-        // can declare them in a different order from these references.
+        // LLVM first sees exported globals in module assembly. For
+        // data-only units the assembler encounters an object's label
+        // before any references in its initializer. Header declarations
+        // alone do not fix the order of the undefined symbols.
         if (llvm) {
+            auto intern = [&](unsigned j) {
+                if (j>=ns) return false;
+                if (j<first_nonlocal || new_sym[j]) return true;
+                Symbol s=syms[j];
+                if (s.st_shndx) {
+                    if (s.st_shndx>=h.e_shnum || !new_sec[s.st_shndx]) return false;
+                    s.st_shndx=new_sec[s.st_shndx];
+                }
+                symbol(str+s.st_name,s,j);
+                return true;
+            };
+            bool data_only=true;
             for (unsigned i=2; i<comment; ++i) {
                 unsigned old=old_sec[i];
+                if ((sec[i].sh_flags & 4) && sec[i].sh_size) data_only=false;
                 if (sec[i].sh_type!=4 || !named(in[old].sh_info, ".export_symbol")) continue;
                 const auto* rel=(const Rela*)(src+in[old].sh_offset);
-                for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k) {
-                    unsigned j=rel[k].r_info>>32;
-                    if (j<first_nonlocal || j>=ns || new_sym[j]) continue;
-                    Symbol s=syms[j];
-                    if (s.st_shndx) {
-                        if (s.st_shndx>=h.e_shnum || !new_sec[s.st_shndx]) return 0;
-                        s.st_shndx=new_sec[s.st_shndx];
+                for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k)
+                    if (!intern(rel[k].r_info>>32)) return 0;
+            }
+            if (data_only) {
+                // Track the next initializer relocation in each section
+                // even when the source switches back and forth.
+                unsigned* cursor=names.temp;
+                for (unsigned i=0; i<h.e_shnum; ++i) cursor[i]=0;
+                for (unsigned i=0; i<env.num_cdata_items; ++i) {
+                    const auto& item=env.cdata_items[i];
+                    unsigned k=SEC_FIRST_CUSTOM+item.sec_idx;
+                    if (k>=h.e_shnum || !new_sec[k] || item.sym_id>=env.num_syms ||
+                        item.sym_id>=env.max_syms || named(k,".export_symbol")) continue;
+                    unsigned j=sym_map[item.sym_id];
+                    if (!j || j>=ns || syms[j].st_shndx!=k) continue;
+                    if (!intern(j)) return 0;
+                    unsigned id=first_rela[k];
+                    if (!id) continue;
+                    const auto* rel=(const Rela*)(src+in[id].sh_offset);
+                    auto& pos=cursor[k];
+                    while (pos<in[id].sh_size/sizeof(Rela) &&
+                           rel[pos].r_offset<syms[j].st_value+item.size) {
+                        if (!intern(rel[pos].r_info>>32)) return 0;
+                        ++pos;
                     }
-                    symbol(str+s.st_name,s,j);
                 }
             }
         }

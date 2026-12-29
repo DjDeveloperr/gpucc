@@ -19,6 +19,14 @@ static void * __attribute__((used,section(".discard.addressable"))) target =
 static const char author[] __attribute__((used,section(".meta"),aligned(1))) = "team";
 static const char mode[] __attribute__((__used__,section(".meta"),aligned(1))) = "test";
 SRC
+cat >"$tmp/ordered.c" <<'SRC'
+extern void stop(void), start(void);
+static const char first[] __attribute__((used,section(".tags"),aligned(1))) = "first";
+struct hooks { char name[8]; void (*start)(void); void (*stop)(void); };
+struct hooks callbacks __attribute__((section(".hooks"),aligned(64))) = {"driver", start, stop};
+static const char second[] __attribute__((used,section(".tags"),aligned(1))) = "second";
+static const char third[] __attribute__((used,section(".tags"),aligned(1))) = "third";
+SRC
 cat >"$tmp/metadata.c" <<'SRC'
 extern void notify(void);
 static const char before[] __attribute__((used,section(".meta"),aligned(1))) = "first";
@@ -94,6 +102,8 @@ db = []
 for stem, command in [
     ('field', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mbranch-protection=pac-ret', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('ordered', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
+                 '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('metadata', ['clang', '--target=aarch64-linux-gnu', '-O2', '-mgeneral-regs-only',
                   '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('retained', ['clang', '--target=aarch64-linux-gnu', '-O2', '-mgeneral-regs-only',
