@@ -139,10 +139,35 @@ declaration slots from the plugin's resolution file. The symbol names,
 attributes and order are specified independently in the test.
 
 The serializer requires resolved symbols in stream order and indices into
-GCC's declaration stream. gpucc still lacks that stream, GIMPLE bodies,
-interprocedural summaries and the remaining LTO sections. The serializer
-is isolated from object generation and the AArch64 driver still rejects
-`-flto` and `-ffat-lto-objects`.
+GCC's declaration stream.
+
+### GCC 16 LTO options and format header
+
+`src/gpu_a64_lto_options.cuh` generates the NUL-terminated `.gnu.lto_.opts`
+payload and the eight-byte `.gnu.lto_.lto.<id>` header on device. Supply
+`a64_lto::Options` with unquoted switches in driver order, the default PIE
+setting and the LTO compression algorithm. `measure_options` returns the
+option payload size including its terminator. `write_options` checks both
+buffer capacities before writing. The header records the compression
+algorithm used for other streams. Both of these payloads are uncompressed.
+
+The supported input is a subset of valid, joined C switches for little-endian
+AArch64 Linux LP64. It includes LTO, PIC/PIE, optimization, debug levels,
+Armv8/Armv9 architecture, tuning, selected code generation flags, warning
+promotion, parameters and comma-separated assembler switches. The device
+applies defaults, removes superseded flags, orders groups and escapes each
+word. The caller validates option values and omits input/output arguments.
+Unrecognized switches, split arguments and disabled LTO fail serialization.
+See `opts::select` for the supported spellings.
+
+Run `python3 tests/aarch64/test_lto_options.py -v` for the CPU harness.
+With AArch64 GCC 16 installed, it feeds the same switches independently to
+the writer and the reference compiler and compares both complete sections.
+The writer receives no object data. Set `AARCH64_GCC` to select the compiler.
+
+These serializers remain isolated from object generation. gpucc still lacks
+the declaration stream, GIMPLE bodies, interprocedural summaries and other
+LTO sections. The AArch64 driver still rejects `-flto` and `-ffat-lto-objects`.
 
 ## Selecting a complete thin archive
 
