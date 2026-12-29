@@ -390,6 +390,33 @@ destination:
 1:  .org 1b
     ret
 SRC
+cat >pool.S <<'SRC'
+.pushsection .trampoline, "ax"
+.global init
+init:
+    ldr x0, =first
+    ldr x1, =second
+    ldr x2, =first
+    b.hs outer
+    tbz x1, #21, handler
+    cbnz w0, handler
+    bl helper
+    mrs x3, id_aa64mmfr0_el1
+    mrs x4, id_aa64pfr1_el1
+    mrs x5, id_aa64isar1_el1
+    mrs x6, hpfar_el2
+    msr hstr_el2, xzr
+    msr ttbr0_el2, x2
+    msr SPsel, #1
+    sbfx x5, x4, #24, 4
+    bfi x7, x5, 0, 6
+    tlbi alle1
+    tlbi alle2
+    br x0
+    .ltorg
+.popsection
+SRC
+sed '/\.ltorg/d' pool.S >implicit-pool.S
 cat >expressions.S <<'SRC'
 .macro high dst, val
     .if (((\val) >> 31) == 0 || ((\val) >> 31) == 0x1ffffffff)
@@ -404,6 +431,7 @@ cat >expressions.S <<'SRC'
 vectors:
     high x2, (((~0 << 17) & (~0 >> (64 - 19))) | (1 << 11))
     high x3, -0x12345678
+    high x4, (1 << 19) | (1 << 23) | (1 << 25)
     high x4, 0x123456789abc
     high x5, -0x123456789abc
     movz x6, :abs_g3:0x8123456789abcdef
@@ -790,7 +818,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1016,7 +1044,10 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             '.macro bad; .ifnb yes; invalid; .endif; .endm; bad' \
             '.macro bad; .ifnb; .if undefined; .endif; .endif; .endm; bad' \
             'neg w0,w1,lsl 32' 'cmp x1,1-2' 'add x0,x0,4294967295+2' \
-            'smc #65536' 'svc -1' 'hvc #4 extra' 'bne .Lmissing' 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
+            'smc #65536' 'svc -1' 'hvc #4 extra' 'bne .Lmissing' 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq .Lmissing' \
+            'ldr x1, =123' 'ldr x2, =.Lmissing' 'ldr w3, =bare' 'ldr x0, =foo; .ltorg; ret' \
+            'msr id_aa64mmfr1_el1,x0' 'msr oslsr_el1,x2' 'msr spsel,#2' 'sbfx w1,w2,1,32' \
+            'sbfx x0,x1,#3,0' 'ldr x0, =foo+4' 'ldr x0, =foo; foo: ret' \
             'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4097' 'add x0,x1,#1,lsl 13' 'sub x0,x1,#16777216' \
             'add x1,x2,#1 junk' 'ldp x0,x0,[sp]' 'ldr x2,[x2],#8' 'str w1,[xzr]' \
             'stp w0,w2,[x3,#3]' 'mov sp,xzr' 'mov w1,#0x12340001' 'mov x0,#4294967299' \
@@ -1058,7 +1089,7 @@ reject
 printf '.macro m%s; nop; .endm\n' {1..129} >bad.S
 echo ret >>bad.S
 reject
-printf '.macro f arg; \\arg; .endm\nnop\nf "%1022snop"\n' '' >bad.S
+printf '.macro f arg; \\arg; .endm\nnop\nf "%2046snop"\n' '' >bad.S
 reject
 printf 'nop\n%.0s' {1..4097} >bad.S
 reject

@@ -8,6 +8,7 @@
 namespace a64_text_asm {
 constexpr unsigned max_words=4096, max_symbols=640, max_fixups=512, max_macros=128;
 constexpr unsigned max_exports=64, max_alternatives=160, max_exceptions=128;
+constexpr unsigned max_literals=64, max_literal_loads=128;
 constexpr unsigned capacity=128*1024;
 constexpr unsigned max_params=16, max_depth=8, max_expanded_statements=16384;
 
@@ -119,7 +120,7 @@ struct Expansion {
     Cursor repeat_args;
     const char* repeat_start;
     unsigned iterations, remaining;
-    char expanded[1024];
+    char expanded[2048];
 
     __device__ unsigned find(Token name) const {
         for (unsigned i=0; i<count; ++i)
@@ -145,7 +146,13 @@ struct Expansion {
         unsigned depth=0;
         while (args.p<args.end) {
             char c=*args.p;
-            if (!depth && (c==',' || c==' ' || c=='\t' || c=='\r')) break;
+            if (!depth && c==',') break;
+            if (!depth && (c==' ' || c=='\t' || c=='\r')) {
+                Cursor probe=args;
+                if (*start!='(' || (args.p[-1]!='|' && !probe.take('|')) || probe.done()) break;
+                args=probe;
+                continue;
+            }
             if (c=='(') ++depth;
             if (c==')') {
                 if (!depth) return false;
@@ -160,10 +167,6 @@ struct Expansion {
             if (probe.take('/')) {
                 unsigned divisor;
                 if (!probe.integer(divisor) || !divisor) return false;
-                args=probe;
-            } else if (probe.take('|')) {
-                unsigned rhs;
-                if (!probe.integer(rhs)) return false;
                 args=probe;
             }
         } else if (!depth) {
@@ -369,6 +372,9 @@ struct Plan {
     unsigned code[max_words], count, alignment, nsym, nfix, nrel, nmacro, nalias, line;
     Symbol symbols[max_symbols];
     Fixup fix[max_fixups];
+    struct Literal { char name[128]; unsigned n; } literals[max_literals];
+    struct LiteralLoad { unsigned pc, slot; } literal_loads[max_literal_loads];
+    unsigned nliterals, nloads, pool_offset;
     Export exports[max_exports];
     unsigned nexport, export_size;
     Macro macros[max_macros];
@@ -413,7 +419,30 @@ struct Plan {
         for (unsigned i=0; i<name.n; ++i) s.name[i]=name.s[i];
         return &s;
     }
+    // A single terminal literal pool belongs to subsection zero. Reserve
+    // symbols at pool emission, so intervening global references keep order.
+    __device__ bool pool() {
+        if (!nliterals || pool_offset) return true;
+        if (secondary || roalign || nexport || nexcept) return false;
+        if (alignment<8) alignment=8;
+        if ((count&1) && !emit(0)) return false;
+        pool_offset=count*4;
+        for (unsigned i=0; i<nloads; ++i) {
+            auto& load=literal_loads[i];
+            code[load.pc]|=(count+2*load.slot-load.pc)<<5;
+        }
+        for (unsigned i=0; i<nliterals; ++i) {
+            auto& item=literals[i];
+            auto* s=symbol({item.name,item.n},true);
+            if (!s || (s->defined && !s->global) || s->constant || nfix==max_fixups) return false;
+            s->global=true;
+            fix[nfix++]={count,unsigned(s-symbols),0,line,257,0,false}; // ABS64
+            if (!emit(0) || !emit(0)) return false;
+        }
+        return true;
+    }
     __device__ bool resolve() {
+        if (!pool()) return false;
         if (alt_field || except_field || secondary || (roalign && !rosize)) return false;
         for (unsigned i=0; i<nsecondary/2; ++i) {
             unsigned lo=max_words-nsecondary+i, hi=max_words-1-i;
@@ -617,7 +646,8 @@ struct Parser : Cursor {
         auto* s=target.numeric() ? numeric_reference(target) : a.symbol(target,true);
         if (!s || a.nfix==max_fixups) return false;
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
-        unsigned type=width==26 ? (op>>31 ? 283 : 282) : 0; // CALL26 or JUMP26
+        // CALL26/JUMP26, CONDBR19, or TSTBR14 for global targets.
+        unsigned type=width==26 ? (op>>31 ? 283 : 282) : width==19 ? 280 : 279;
         a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
                          width,a.line,type,int(offset),a.secondary};
         return a.emit(op);
@@ -708,6 +738,21 @@ struct Parser : Cursor {
         bool pair=pair_word || non_temporal || op.is("ldp") || op.is("stp");
         Reg t,u{},base;
         if (!reg(t,pair_word ? 64 : 0) || !take(',')) return false;
+        if (op.is("ldr") && take('=')) {
+            Token name=token();
+            if (!name.n || name.n>=sizeof(a.literals[0].name) || name.numeric() ||
+                *name.s=='.' || t.bits!=64 || a.secondary || a.nloads==max_literal_loads) return false;
+            unsigned slot=0;
+            while (slot<a.nliterals && !name.is(a.literals[slot].name)) ++slot;
+            if (slot==a.nliterals) {
+                if (slot==max_literals) return false;
+                auto& item=a.literals[a.nliterals++];
+                item.n=name.n;
+                for (unsigned i=0; i<name.n; ++i) item.name[i]=name.s[i];
+            }
+            a.literal_loads[a.nloads++]={a.count,slot};
+            return a.emit(0x58000000|t.id);
+        }
         if (pair && (!reg(u,t.bits) || !take(',') || (load && u.id==t.id))) return false;
         if (!take('[') || !reg(base,64,true) || base.zero()) return false;
 
@@ -968,6 +1013,8 @@ struct Parser : Cursor {
                 lower[i]=c>='A' && c<='Z' ? c+('a'-'A') : c;
             }
             Token sys{lower,name.n};
+            if (write && sys.is("spsel"))
+                return take(',') && immediate(imm) && imm<=1 && a.emit(0xd50040bf|(imm<<8));
             if (write && (sys.is("daifset") || sys.is("daifclr"))) {
                 unsigned mask;
                 if (!take(',') || !immediate(mask) || mask>15) return false;
@@ -1011,7 +1058,11 @@ struct Parser : Cursor {
             return offset>=0 && offset%8==0 && take(']') &&
                    a.emit(0xf9800000|((unsigned(offset)/8)<<10)|(n.id<<5)|value);
         }
-        if (op.is("tlbi")) return word("vmalle1") && a.emit(0xd508871f);
+        if (op.is("tlbi")) {
+            if (word("alle2")) return a.emit(0xd50c871f);
+            if (word("alle1")) return a.emit(0xd50c879f);
+            return word("vmalle1") && a.emit(0xd508871f);
+        }
         if (op.is("dmb") || op.is("dsb")) {
             Token opt=token();
             unsigned code=a64_data_barrier_option(op.is("dmb") ? 0xd50330bf : 0xd503309f,opt.s,opt.n);
@@ -1141,16 +1192,17 @@ struct Parser : Cursor {
             unsigned base=op.is("ubfm") ? 0x53000000 : op.is("sbfm") ? 0x13000000 : 0x33000000;
             return a.emit(bits|base|(d.bits==64 ? 1<<22 : 0)|(imm<<16)|(high<<10));
         }
-        if (op.is("bfi") || op.is("ubfx") || op.is("ubfiz")) {
+        if (op.is("bfi") || op.is("ubfx") || op.is("sbfx") || op.is("ubfiz")) {
             unsigned width;
-            if (!immediate(imm) || imm>=d.bits || !take(',') || !immediate(width) ||
+            if (!immediate(imm,true) || imm>=d.bits || !take(',') || !immediate(width,true) ||
                 !width || width>d.bits-imm) return false;
             bits|=d.bits==64 ? 1<<22 : 0;
-            if (!op.is("ubfx")) {
+            if (op.is("bfi") || op.is("ubfiz")) {
                 unsigned base=op.is("bfi") ? 0x33000000 : 0x53000000;
                 return a.emit(bits|base|(((d.bits-imm)%d.bits)<<16)|((width-1)<<10));
             }
-            return a.emit(bits|0x53000000|(imm<<16)|((imm+width-1)<<10));
+            unsigned base=op.is("sbfx") ? 0x13000000 : 0x53000000;
+            return a.emit(bits|base|(imm<<16)|((imm+width-1)<<10));
         }
         if (op.is("lsl") || op.is("lsr") || op.is("asr")) {
             spaces();
@@ -1359,8 +1411,7 @@ struct Parser : Cursor {
             a.secondary=false;
             return true;
         }
-        // No accepted pseudo-instruction creates a pending literal.
-        if (op.is(".ltorg")) return done();
+        if (op.is(".ltorg")) return done() && a.pool();
         if (op.is(".org")) {
             Cursor probe=*this;
             if (!probe.word(".")) {
@@ -1636,7 +1687,7 @@ struct Parser : Cursor {
         if (done()) return true;
         if (a.popped) return false;
         op=token();
-        if (!op.n) return false;
+        if (!op.n || (a.pool_offset && !op.is(".popsection"))) return false;
         if (take(':')) {
             if (!label(op)) return false;
             op=token();
@@ -1838,7 +1889,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         exceptrela=names.add(a.kvm_exceptions ? ".rela__kvm_ex_table" : ".rela__ex_table");
     }
     unsigned pairs=a.nalt+a.nexcept;
-    unsigned data_mapping=(pairs || a.nexport || a.romapped) ? names.add("$d") : 0;
+    unsigned data_mapping=(pairs || a.nexport || a.romapped || a.pool_offset) ? names.add("$d") : 0;
     unsigned exp=0, exprela=0;
     if (a.nexport) {
         exp=names.add(".export_symbol");
@@ -1851,7 +1902,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     for (unsigned i=0; i<a.nexport; ++i) names.add(a.symbols[a.exports[i].label].name);
     unsigned nlocal=(a.nexport ? 3+a.nexport : 2)+(first_export-first_local)
                     +unsigned(pairs!=0)+unsigned(a.nalt!=0)+unsigned(a.nexcept!=0)
-                    +unsigned(a.roreferenced)+unsigned(a.romapped);
+                    +unsigned(a.roreferenced)+unsigned(a.romapped)+unsigned(a.pool_offset!=0);
     unsigned first_global=names.count, nsyms=nlocal;
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
@@ -1924,6 +1975,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         auto& s=a.symbols[i];
         tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,codeidx,s.value,s.size};
     }
+    if (a.pool_offset) tab[local++]={names.offset[data_mapping],0,0,codeidx,a.pool_offset,0};
     unsigned rosym=local;
     if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
     if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};

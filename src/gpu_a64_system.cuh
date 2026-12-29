@@ -135,6 +135,17 @@ struct A64SysReg {
         if (reg("spsr_el2")) return 0xe200;
         if (reg("esr_el2")) return 0xe290;
         if (reg("elr_el2")) return 0xe201;
+        if (reg("vpidr_el2")) return 0xe000;
+        if (reg("vmpidr_el2")) return 0xe005;
+        if (reg("cptr_el2")) return 0xe08a;
+        if (reg("hstr_el2")) return 0xe08b;
+        if (reg("ttbr0_el2")) return 0xe100;
+        if (reg("tcr_el2")) return 0xe102;
+        if (reg("far_el2")) return 0xe300;
+        if (reg("hpfar_el2")) return 0xe304;
+        if (reg("mair_el2")) return 0xe510;
+        if (reg("cntvoff_el2")) return 0xe703;
+        if (reg("cnthctl_el2")) return 0xe708;
         if (reg("mdcr_el2")) return 0xe089;
         if (reg("sp_el1")) return 0xe208;
         if (reg("hcr_el2")) return 0xe088;
@@ -159,6 +170,8 @@ struct A64SysReg {
         if (reg("pmovsclr_el0")) return 0xdce3;
         if (reg("pmuserenr_el0")) return 0xdcf0;
         if (!write && reg("isr_el1")) return 0xc608;
+        if (!write && reg("oslsr_el1")) return 0x808c;
+        if (!write && reg("id_aa64isar1_el1")) return 0xc031;
         if (!write && reg("ctr_el0")) return 0xd801;
         if (!write && reg("clidr_el1")) return 0xc801;
         if (!write && reg("ccsidr_el1")) return 0xc800;
@@ -169,6 +182,10 @@ struct A64SysReg {
         if (!write && reg("currentel")) return 0xc212;
         if (!write && reg("cntvct_el0")) return 0xdf02;
         if (!write && reg("cntpct_el0")) return 0xdf01;
+        if (!write && reg("id_aa64pfr0_el1")) return 0xc020;
+        if (!write && reg("id_aa64pfr1_el1")) return 0xc021;
+        if (!write && reg("id_aa64mmfr0_el1")) return 0xc038;
+        if (!write && reg("id_aa64mmfr1_el1")) return 0xc039;
         if (!write && reg("id_aa64dfr0_el1")) return 0xc028;
         if (!write && reg("id_aa64dfr1_el1")) return 0xc029;
         if (!write && reg("pmceid0_el0")) return 0xdce6;
