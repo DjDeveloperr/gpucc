@@ -241,6 +241,61 @@ entry:
 .type entry STT_NOTYPE
 .size entry, .-entry
 SRC
+# Repeated numeric labels, a forward branch, both PREL32 addends per
+# record, a .text call relocation and a later export in the same object.
+cat >alternatives.S <<'SRC'
+.macro record feature
+    .pushsection .altinstructions, "a"
+    .word 11f - .
+    .word 13f - .
+    .hword (\feature)
+    .byte 12f-11f
+    .byte 14f-13f
+    .popsection
+11:
+.endm
+.macro pad words
+    .rept \words
+    nop
+    .endr
+.endm
+.macro finish
+12:
+    .if .Lmode==0
+        .subsection 1
+    .else
+        .previous
+    .endif
+13:
+    pad (12b-11b) / 4
+14:
+    .org . - (14b-13b) + (12b-11b)
+    .org . - (12b-11b) + (14b-13b)
+    .previous
+.endm
+.set .Lmode, 0
+.global service
+service:
+    bti c
+    record 0x1234
+    b .Ldone
+    nop
+    finish
+    bl library
+    record 77
+    yield
+    finish
+.Ldone:
+    ret
+.type service, %function
+.size service, .-service
+.section ".export_symbol","a"
+__export_symbol_service: .asciz ""
+.asciz ""
+.balign 8
+.quad service
+.previous
+SRC
 cat >mops.S <<'SRC'
 .arch_extension mops
 helper:
@@ -340,7 +395,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -356,6 +411,17 @@ reject() {
     test ! -s actual.o
     grep -Eq 'rejected at line|unsupported or invalid' error.log
 }
+# Refuse malformed records, incomplete subsections, invalid .org changes
+# and unsupported repetition bodies instead of shortening the section.
+for change in 's/\.word 13f/\.word 15f/' 's/\.byte 14f-13f/\.byte 14f-11f/' \
+              's/\.byte 12f-11f/.byte 12f-11f+1/' 's/record 77/record 65536/' \
+              's/\.word 11f - \./.word 11f/' 's/\.popsection/.text/' \
+              's/\.subsection 1/.subsection 2/' 's/12b-11b) \/ 4/12b-11b) \/ 2/' \
+              's/12b-11b) \/ 4/12b-11b) \/ 0/' 's/^    nop$/    wfe/' \
+              's/\.org \./.org . + 4/' 's/\.previous/.align 2/'; do
+    sed "$change" alternatives.S >bad.S
+    reject
+done
 # A single instruction stream must never merge multiple sections.
 for stmt in '.popsection' '.pushsection .x,"ax"; nop' '.pushsection .x,"az"; ret; .popsection' \
             '.pushsection .x,"ax"; ret; .popsection; nop' '.pushsection .x,"ax"; .text; nop; .popsection' \

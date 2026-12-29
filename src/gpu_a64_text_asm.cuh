@@ -5,7 +5,7 @@
 // lives in the zeroed device allocation, including the two-pass fixup table.
 namespace a64_text_asm {
 constexpr unsigned max_words=4096, max_symbols=256, max_fixups=512, max_macros=128;
-constexpr unsigned max_exports=64;
+constexpr unsigned max_exports=64, max_alternatives=64;
 constexpr unsigned capacity=128*1024;
 constexpr unsigned max_params=16, max_depth=8, max_expanded_statements=16384;
 
@@ -87,11 +87,14 @@ struct Symbol {
     unsigned value, size, index;
     unsigned alias_of;
     bool global, declared, defined, function, constant, sized, weak, export_label;
-    bool named_label, alias;
+    bool named_label, alias, secondary;
 };
 struct Export {
     unsigned label, target, offset, size;
     char data[128]; // License and namespace, including their terminators and padding.
+};
+struct Alternative {
+    unsigned start[2], end[2], capability;
 };
 struct Fixup {
     unsigned pc, target, width, line, relocation;
@@ -139,6 +142,16 @@ struct Expansion {
                 --depth;
             }
             ++args.p;
+        }
+        // Parenthesized differences are often scaled by a divisor,
+        // with whitespace on either side of the division operator.
+        if (*start=='(' && !depth) {
+            Cursor probe=args;
+            if (probe.take('/')) {
+                unsigned divisor;
+                if (!probe.integer(divisor) || !divisor) return false;
+                args=probe;
+            }
         }
         value={start,unsigned(args.p-start)};
         return !depth;
@@ -234,11 +247,16 @@ struct Plan {
     char rela_name[133];
     unsigned section_flags;
     bool popped;
-    a64_layout::NameTable<max_symbols+9> names;
+    Alternative alternatives[max_alternatives];
+    unsigned nalt, alt_field, nsecondary;
+    bool secondary;
+    a64_layout::NameTable<max_symbols+12> names;
 
     __device__ bool emit(unsigned op) {
-        if (count==max_words) return false;
-        code[count++]=op;
+        if (count+nsecondary==max_words) return false;
+        // Subsection 1 grows from the other end until .text is complete.
+        if (secondary) code[max_words-1-nsecondary++]=op;
+        else code[count++]=op;
         return true;
     }
     // Numeric labels may repeat. Forward references share the next definition.
@@ -257,11 +275,30 @@ struct Plan {
         return &s;
     }
     __device__ bool resolve() {
+        if (alt_field || secondary) return false;
+        for (unsigned i=0; i<nsecondary/2; ++i) {
+            unsigned lo=max_words-nsecondary+i, hi=max_words-1-i;
+            unsigned tmp=code[lo];
+            code[lo]=code[hi];
+            code[hi]=tmp;
+        }
+        for (unsigned i=0; i<nsecondary; ++i) code[count+i]=code[max_words-nsecondary+i];
         // .set aliases inherit the final size of the defining function.
         for (unsigned i=0; i<nsym; ++i) {
             auto& s=symbols[i];
+            if (s.secondary) s.value+=count*4;
             if (s.weak && !s.alias) return false;
             if (s.alias) s.size=symbols[s.alias_of].size;
+        }
+        count+=nsecondary;
+        for (unsigned i=0; i<nalt; ++i) {
+            auto& alt=alternatives[i];
+            for (unsigned j=0; j<2; ++j) {
+                auto& start=symbols[alt.start[j]];
+                auto& end=symbols[alt.end[j]];
+                if (!start.defined || !end.defined || start.secondary!=end.secondary ||
+                    end.value<start.value || end.value-start.value>255) return false;
+            }
         }
         for (unsigned i=0; i<nfix; ++i) {
             auto& f=fix[i];
@@ -360,18 +397,18 @@ struct Parser : Cursor {
         }
         return true;
     }
+    __device__ Symbol* numeric_reference(Token target) {
+        if (!target.numeric()) return nullptr;
+        char direction=target.s[--target.n];
+        if (direction!='b' && direction!='f') return nullptr;
+        if (!target.n || (target.n>1 && target.s[0]=='0')) return nullptr;
+        for (unsigned i=0; i<target.n; ++i) if (!is_digit_ch(target.s[i])) return nullptr;
+        return a.symbol(target,direction=='f',direction=='b');
+    }
     __device__ bool branch(unsigned op, unsigned width) {
         Token target=token();
-        bool back=false;
-        if (target.numeric()) {
-            char direction=target.s[--target.n];
-            if (direction!='b' && direction!='f') return false;
-            back=direction=='b';
-            if (!target.n || (target.n>1 && target.s[0]=='0')) return false;
-            for (unsigned i=0; i<target.n; ++i) if (!is_digit_ch(target.s[i])) return false;
-        }
-        auto* s=a.symbol(target,!back,back);
-        if (!s || a.nfix==max_fixups) return false;
+        auto* s=target.numeric() ? numeric_reference(target) : a.symbol(target,true);
+        if (a.secondary || !s || a.nfix==max_fixups) return false;
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : 0; // CALL26 or JUMP26
         a.fix[a.nfix++]={a.count,unsigned(s-a.symbols),width,a.line,type};
@@ -382,7 +419,7 @@ struct Parser : Cursor {
     // a different symbol table entry and are rejected here.
     __device__ bool relocated(unsigned op, unsigned type) {
         Token name=token();
-        if (name.numeric() || name.local() || a.nfix==max_fixups) return false;
+        if (a.secondary || name.numeric() || name.local() || a.nfix==max_fixups) return false;
         auto* s=a.symbol(name,true);
         if (!s || s->constant || (s->defined && !s->global)) return false;
         s->global=true;
@@ -781,6 +818,7 @@ struct Parser : Cursor {
     }
 
     __device__ bool label(Token name) {
+        if (a.alt_field || (a.secondary && !name.numeric())) return false;
         if (name.numeric()) {
             if (name.n>1 && name.s[0]=='0') return false;
             for (unsigned i=0; i<name.n; ++i) if (!is_digit_ch(name.s[i])) return false;
@@ -788,16 +826,81 @@ struct Parser : Cursor {
         auto* s=a.symbol(name,true);
         if (!s || s->weak || s->defined) return false;
         if (!name.local() && !name.numeric()) {
-            if (!s->declared && a.nexport) return false;
+            if (!s->declared && (a.nexport || a.nalt)) return false;
             s->named_label=true;
             s->global=s->declared;
         }
-        s->value=4*a.count;
+        s->secondary=a.secondary;
+        s->value=4*(a.secondary ? a.nsecondary : a.count);
         s->defined=true;
         return true;
     }
+    // One Linux alternative record: two PC-relative words, a capability
+    // and two lengths expressed as differences of numeric labels.
+    __device__ bool alternative_field(Token op) {
+        auto& rec=a.alternatives[a.nalt];
+        unsigned field=a.alt_field++;
+        if (field<=2) {
+            if (!op.is(".word")) return false;
+            auto* start=numeric_reference(token());
+            if (!start || !take('-') || !word(".")) return false;
+            rec.start[field-1]=unsigned(start-a.symbols);
+            return true;
+        }
+        if (field==3) {
+            bool paren=take('(');
+            return op.is(".hword") && integer(rec.capability) && rec.capability<=65535 &&
+                   (!paren || take(')'));
+        }
+        if (field<=5) {
+            if (!op.is(".byte")) return false;
+            auto* last=numeric_reference(token());
+            if (!last || !take('-') || numeric_reference(token())!=&a.symbols[rec.start[field-4]])
+                return false;
+            rec.end[field-4]=unsigned(last-a.symbols);
+            return true;
+        }
+        if (!op.is(".popsection")) return false;
+        ++a.nalt;
+        a.alt_field=0;
+        return true;
+    }
+    __device__ bool difference(unsigned& length) {
+        if (!take('(')) return false;
+        auto* last=numeric_reference(token());
+        if (!last || !last->defined || !take('-')) return false;
+        auto* first=numeric_reference(token());
+        if (!first || !first->defined || last->secondary!=first->secondary ||
+            last->value<first->value || !take(')')) return false;
+        length=last->value-first->value;
+        return true;
+    }
     __device__ bool directive(Token op) {
+        if (op.is(".subsection")) {
+            if (!a.nalt || a.secondary || !word("1")) return false;
+            a.secondary=true;
+            return true;
+        }
+        if (op.is(".previous")) {
+            if (!a.secondary) return false;
+            a.secondary=false;
+            return true;
+        }
+        if (op.is(".org")) {
+            // Equal-size checks only. Never ignore a real change of location.
+            unsigned left,right;
+            return word(".") && take('-') && difference(left) && take('+') &&
+                   difference(right) && left==right;
+        }
+        if (a.secondary)
+            return (op.is(".align") || op.is(".p2align")) && word("2");
         if (op.is(".pushsection")) {
+            if (word(".altinstructions")) {
+                if (!a.count || a.alignment<4 || a.nalt==max_alternatives || a.nexport ||
+                    !take(',') || !literal("\"a\"")) return false;
+                a.alt_field=1;
+                return true;
+            }
             if (a.count || a.section_flags || a.alignment!=4 || a.nexport) return false;
             for (unsigned i=0; i<a.nsym; ++i)
                 if (a.symbols[i].defined && !a.symbols[i].constant) return false;
@@ -981,6 +1084,7 @@ struct Parser : Cursor {
     }
     __device__ bool simple(Token op) {
         if (!op.n) return false;
+        if (a.alt_field) return alternative_field(op);
         if (*op.s=='.') return directive(op);
         if (word(".req")) {
             Reg r,old;
@@ -1021,10 +1125,18 @@ struct Parser : Cursor {
                 return false;
             Cursor probe=*this;
             Token control=probe.token();
-            if (control.is(".ifb") || control.is(".ifnb")) {
+            if (control.is(".ifb") || control.is(".ifnb") || control.is(".if")) {
                 if (frame.nesting==32) return false;
                 unsigned bit=1u<<frame.nesting++;
-                if (probe.done()!=control.is(".ifb")) frame.inactive|=bit;
+                bool selected;
+                if (control.is(".if")) {
+                    auto* constant=a.symbol(probe.token(),false);
+                    unsigned rhs;
+                    if (!constant || !constant->constant || !probe.literal("==") ||
+                        !probe.integer(rhs) || !probe.done()) return false;
+                    selected=constant->value==rhs;
+                } else selected=probe.done()==control.is(".ifb");
+                if (!selected) frame.inactive|=bit;
                 continue;
             }
             if (control.is(".else") || control.is(".endif")) {
@@ -1049,6 +1161,18 @@ struct Parser : Cursor {
             Token op{};
             if (!statement(op)) return false;
             if (!op.n) continue;
+            if (op.is(".rept")) {
+                // A one-instruction NOP body, sized by an earlier label range.
+                unsigned length, divisor;
+                if (a.alt_field || !difference(length) || !take('/') || !integer(divisor) ||
+                    !divisor || length%divisor || !done()) return false;
+                Cursor body=frame.body.next(ignored), close=frame.body.next(ignored);
+                Token item=body.token();
+                if (!item.is("nop") || lookup(item) || !body.done() ||
+                    !close.word(".endr") || !close.done()) return false;
+                for (unsigned i=0; i<length/divisor; ++i) if (!a.emit(0xd503201f)) return false;
+                continue;
+            }
             if (auto* macro=lookup(op)) {
                 if (depth==max_depth || !a.frames[depth].bind(*macro,*this)) return false;
                 ++depth;
@@ -1098,7 +1222,7 @@ struct Parser : Cursor {
             if (!statement(op)) return false;
             if (!op.n) continue;
             if (op.is(".section") && !done() && *p=='"') {
-                if (a.section_flags || !export_record(src,line)) return false;
+                if (a.alt_field || a.secondary || a.section_flags || !export_record(src,line)) return false;
                 continue;
             }
             if (op.is(".macro") || op.is(".irp")) {
@@ -1120,19 +1244,25 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned code_name=a.section_flags ? names.add(a.rela_name+5) : text;
     unsigned mapping=names.add("$x");
     unsigned rela=a.nrel ? names.add(a.section_flags ? a.rela_name : ".rela.text") : 0;
-    unsigned expidx=codeidx+(a.nrel ? 2 : 1), symidx=expidx+(a.nexport ? 2 : 0);
-    unsigned exp=0, exprela=0, data_mapping=0;
+    unsigned altidx=codeidx+(a.nrel ? 2 : 1);
+    unsigned expidx=altidx+(a.nalt ? 2 : 0), symidx=expidx+(a.nexport ? 2 : 0);
+    unsigned alt=0, altrela=0;
+    if (a.nalt) {
+        alt=names.add(".altinstructions");
+        altrela=names.add(".rela.altinstructions");
+    }
+    unsigned data_mapping=(a.nalt || a.nexport) ? names.add("$d") : 0;
+    unsigned exp=0, exprela=0;
     if (a.nexport) {
         exp=names.add(".export_symbol");
         exprela=names.add(".rela.export_symbol");
-        data_mapping=names.add("$d");
     }
     unsigned first_local=names.count;
     for (unsigned i=0; i<a.nsym; ++i)
         if (a.symbols[i].named_label && !a.symbols[i].global) names.add(a.symbols[i].name);
     unsigned first_export=names.count;
     for (unsigned i=0; i<a.nexport; ++i) names.add(a.symbols[a.exports[i].label].name);
-    unsigned nlocal=(a.nexport ? 3+a.nexport : 2)+(first_export-first_local);
+    unsigned nlocal=(a.nexport ? 3+a.nexport : 2)+(first_export-first_local)+(a.nalt ? 2 : 0);
     unsigned first_global=names.count, nsyms=nlocal;
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
@@ -1141,10 +1271,12 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         names.add(s.name);
     }
     unsigned base=(64+a.alignment-1)&~(a.alignment-1);
-    unsigned expoff=(base+a.count*4+7)&~7u;
+    unsigned altoff=base+a.count*4, altsize=a.nalt*12;
+    unsigned expoff=(altoff+altsize+7)&~7u;
     unsigned symoff=expoff+a.export_size, symsize=nsyms*sizeof(Elf64_Sym_Dev);
     unsigned reloff=symoff+symsize, relsize=a.nrel*sizeof(Elf64_Rela_Dev);
-    unsigned expreloff=reloff+relsize, exprelsize=a.nexport*sizeof(Elf64_Rela_Dev);
+    unsigned altreloff=reloff+relsize, altrelsize=a.nalt*2*sizeof(Elf64_Rela_Dev);
+    unsigned expreloff=altreloff+altrelsize, exprelsize=a.nexport*sizeof(Elf64_Rela_Dev);
     unsigned stroff=expreloff+exprelsize;
     if (stroff>=cap) return 0;
     unsigned len=names.write((char*)dst+stroff,cap-stroff,0,names.count,true);
@@ -1159,6 +1291,11 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
                   base,4*a.count,0,0,a.alignment,0};
     if (a.nrel) sec[codeidx+1]={names.offset[rela],4,0x40,0,reloff,relsize,symidx,codeidx,
                                 8,sizeof(Elf64_Rela_Dev)};
+    if (a.nalt) {
+        sec[altidx]={names.offset[alt],1,2,0,altoff,altsize,0,0,1,0};
+        sec[altidx+1]={names.offset[altrela],4,0x40,0,altreloff,altrelsize,
+                       symidx,altidx,8,sizeof(Elf64_Rela_Dev)};
+    }
     if (a.nexport) {
         sec[expidx]={names.offset[exp],1,2,0,expoff,a.export_size,0,0,8,0};
         sec[expidx+1]={names.offset[exprela],4,0x40,0,expreloff,exprelsize,
@@ -1168,6 +1305,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     auto* tab=(Elf64_Sym_Dev*)(dst+symoff);
     // LLVM inserts $x when the first instruction is encountered.
     unsigned local=1;
+    if (a.nalt) tab[local++]={0,3,0,codeidx,0,0}; // STT_SECTION
     bool mapped=false;
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
@@ -1179,6 +1317,22 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,codeidx,s.value,s.size};
     }
     if (!mapped) tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
+    if (a.nalt) {
+        tab[local++]={names.offset[data_mapping],0,0,uint16_t(altidx),0,0};
+        auto* rel=(Elf64_Rela_Dev*)(dst+altreloff);
+        for (unsigned i=0; i<a.nalt; ++i) {
+            auto& rec=a.alternatives[i];
+            uint8_t* out=dst+altoff+12*i;
+            out[8]=uint8_t(rec.capability);
+            out[9]=uint8_t(rec.capability>>8);
+            for (unsigned j=0; j<2; ++j) {
+                unsigned start=a.symbols[rec.start[j]].value;
+                out[10+j]=uint8_t(a.symbols[rec.end[j]].value-start);
+                // R_AARCH64_PREL32 against the code section with a byte addend.
+                rel[2*i+j]={12*i+4*j,(uint64_t(1)<<32)|261,start};
+            }
+        }
+    }
     // The first export label precedes the section's single $d mapping symbol.
     auto* exprel=(Elf64_Rela_Dev*)(dst+expreloff);
     for (unsigned i=0; i<a.nexport; ++i) {
