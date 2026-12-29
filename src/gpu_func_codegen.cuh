@@ -2227,6 +2227,7 @@ struct FuncCompilerT {
                 const SymRec& hs = env->syms[direct_sym];
                 const TypeRec& hft = env->types[hs.type_id];
                 uint32_t nparams = (hft.kind == TY_FUNC) ? hft.members_count : 0;
+                if (nparams > 16 || hft.is_variadic) return false;
                 uint32_t arg_s[16], arg_e[16];
                 int nargs = 0;
                 uint32_t save_call_pos = cur.pos;
@@ -2243,7 +2244,8 @@ struct FuncCompilerT {
                         else if (tk == TK_COMMA && pd == 0 && bd == 0) break;
                         cur.pos++;
                     }
-                    if (nargs < 16) { arg_s[nargs] = as; arg_e[nargs] = cur.pos; nargs++; }
+                    if (nargs == 16) { cur.pos = save_call_pos; return false; }
+                    arg_s[nargs] = as; arg_e[nargs] = cur.pos; nargs++;
                     if (!cur.match(TK_COMMA)) break;
                 }
                 cur.match(TK_RPAREN);
@@ -2522,7 +2524,11 @@ struct FuncCompilerT {
 
         // Parse and evaluate arguments right-to-left? No, evaluate left-to-right into temp stack slots
         // so nested calls inside arguments NEVER collide!
+#ifdef GPUCC_ARCH_D_ONLY
+        static constexpr int MAX_CALL_ARGS = A64_MAX_ARGS;
+#else
         static constexpr int MAX_CALL_ARGS = 32;
+#endif
         struct ArgSlot {
             uint32_t tid;
             int32_t  rbp_off;
@@ -2651,7 +2657,7 @@ struct FuncCompilerT {
                 }
             }
 
-            if (nargs == MAX_CALL_ARGS && (env->compile_flags & CF_AARCH64)) err_code = -101;
+            if (nargs == MAX_CALL_ARGS && (env->compile_flags & CF_AARCH64)) err_code = -116;
             if (nargs < MAX_CALL_ARGS) {
                 ArgSlot& as = args[nargs++];
                 as.tid = atid;

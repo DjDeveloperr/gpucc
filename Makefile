@@ -57,6 +57,7 @@ test-aarch64: all
 	./tests/aarch64/compound.sh
 	./tests/aarch64/nested-abi.sh
 	./tests/aarch64/empty-abi.sh
+	./tests/aarch64/many-args.sh
 	./tests/aarch64/alternatives.sh
 	./tests/aarch64/generic-call.sh
 	./tests/aarch64/maytrap.sh

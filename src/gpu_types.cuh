@@ -83,6 +83,8 @@ struct FieldRec {
     uint32_t count_field; // one-based index in env.fields for counted_by
 };
 
+static constexpr uint32_t A64_MAX_ARGS = 64;
+
 struct FuncParamRec {
     uint64_t name_hash;
     uint32_t name_off;
@@ -236,6 +238,7 @@ struct TuEnv {
 
     uint32_t      bss_size;
     uint32_t      field_scratch_exhausted;
+    uint32_t      param_scratch_exhausted;
     uint32_t      num_compound_literals;
     uint32_t      storage_exhausted; // sticky failure across parallel initializer allocations
 

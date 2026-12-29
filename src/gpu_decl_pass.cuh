@@ -810,10 +810,10 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                         if (dsh->deferred_arr) {
                             uint32_t didx = (uint32_t)env.syms[sid].val;
                             const DeferredFuncDecl& df = dsh->deferred_arr[didx];
-                            FuncParamRec local_fp[24];
+                            FuncParamRec local_fp[A64_MAX_ARGS];
                             DeclScratchHdr fdsh{};
                             fdsh.pbuf         = dsh->pbuf ? dsh->pbuf : local_fp;
-                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : 24u;
+                            fdsh.param_cap    = dsh->pbuf ? dsh->param_cap : A64_MAX_ARGS;
                             fdsh.param_sp     = dsh->pbuf ? dsh->param_sp : 0u;
                             fdsh.fbuf         = dsh->fbuf;
                             fdsh.field_cap    = dsh->field_cap;
@@ -3716,13 +3716,13 @@ static __device__ __noinline__ uint32_t parse_declarator(
             uint32_t pmark = ds ? ds->param_sp : 0;
             uint32_t pcap_tot = ds ? (ds->param_cap ? ds->param_cap : (ds->is_hdr_only ? 0u : 256u)) : 0u;
             uint32_t pcap  = (ds && pmark < pcap_tot) ? (pcap_tot - pmark) : 0u;
-            uint32_t max_lp = (pcap < 32u) ? pcap : 32u;
+            uint32_t limit = (env.compile_flags & CF_AARCH64) ? A64_MAX_ARGS : 32u;
+            uint32_t max_lp = (pcap < limit) ? pcap : limit;
             FuncParamRec* pbase_ptr = ds ? (ds->pbuf ? ds->pbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->param_stack)) : nullptr;
             FuncParamRec* lp = pbase_ptr ? (pbase_ptr + pmark) : nullptr;
             // Nested callback declarations share this scratch buffer.
             // Reserve only initialized entries. Reserving max_lp here
-            // leaves no space for the inner signature in the 24-slot
-            // deferred declaration parser.
+            // leaves no space for the inner signature in the deferred parser.
             int np = 0;
             bool variadic = false;
 
@@ -3850,6 +3850,10 @@ static __device__ __noinline__ uint32_t parse_declarator(
                         }
                         lp[np++] = pr;
                         ds->param_sp = pmark + (uint32_t)np;
+                    } else if ((env.compile_flags & CF_AARCH64) && pbase_ptr) {
+                        // Never silently change the ABI of a declaration.
+                        if (env.single_threaded) env.param_scratch_exhausted = 1;
+                        else atomicExch(&env.param_scratch_exhausted,1u);
                     }
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -8876,7 +8880,7 @@ __device__ inline bool run_deferred_struct_layout_dev(
     return false;
 }
 
-// Phase 3B Slow Fallback: handles complex signatures (>8 params, fn-ptr params, array params, typeof!) with 24-param stack buffer
+// Phase 3B Slow Fallback: handles complex signatures (>8 params, fn-ptr params, array params, typeof!) with private parameter storage
 static __device__ __noinline__ void run_deferred_func_decl_slow(
     const TokenStreamSoA& ts,
     const DeferredFuncDecl& df,
@@ -8884,12 +8888,12 @@ static __device__ __noinline__ void run_deferred_func_decl_slow(
     FuncJob* my_jobs,
     DeferredFuncDecl* all_deferred = nullptr)
 {
-    FuncParamRec local_p[24];
+    FuncParamRec local_p[A64_MAX_ARGS];
     DeclScratchHdr dsh{};
     dsh.field_sp     = 0;
     dsh.param_sp     = 0;
     dsh.pbuf         = local_p;
-    dsh.param_cap    = 24u;
+    dsh.param_cap    = A64_MAX_ARGS;
     dsh.deferred_arr = all_deferred;
     dsh.is_hdr_only  = 1u;
     TokCursor cur{&ts, df.start_pos, df.end_pos, &dsh};

@@ -5459,6 +5459,10 @@ void gpu_run_backend_arch_d(
     CUDA_CHECK(cudaMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
     auto report_capacity = [&](uint32_t tu, const TuEnv& e) {
         out.failed = true;
+        if (e.param_scratch_exhausted) {
+            fprintf(stderr,"gpucc: AArch64: TU %u function parameter capacity exceeded\n",tu);
+            return;
+        }
         if (e.field_scratch_exhausted) {
             fprintf(stderr,"gpucc: AArch64: TU %u aggregate field scratch capacity exceeded\n",tu);
             return;
@@ -6437,6 +6441,7 @@ void gpu_run_backend_arch_d(
                                  job.error_code == -108 ? "invalid or missing return value [-Werror=return-type]" :
                                  job.error_code == -111 ? "implicit integer/pointer conversion [-Werror=int-conversion]" :
                                  job.error_code == -112 ? "incompatible pointer types [-Werror=incompatible-pointer-types]" :
+                                 job.error_code == -116 ? "call argument capacity exceeded" :
                                  job.error_code == -115 ? "control flow capacity exceeded" :
                                  job.error_code == -114 ? "divisor differs from array element size [-Werror=sizeof-array-div]" :
                                  job.error_code == -110 ? "arithmetic on a void or function pointer [-Werror=pointer-arith]" :
