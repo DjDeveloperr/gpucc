@@ -485,3 +485,34 @@ generic headers and AArch64 configuration headers in the cross toolchain
 or Debian multiarch tree. Use `-nostdinc++` to disable this search, or
 `-nostdinc` to disable all implicit includes. Resolving a header does
 not imply support for its C++ syntax or library ABI.
+
+## Replaying compatible source files together
+
+Start with a small set of representative command IDs. Use the same capture
+for the full comparison once the representative inputs pass. Each report
+and output directory must be new.
+
+```sh
+python3 scripts/arm64_parity.py check /tmp/arm-inputs /tmp/pilot.jsonl \
+    --source-db /path/to/compile_commands.json --gpucc ./build/gpucc \
+    --match-elf --resident --source-batch-size 4 --repeat 3 --ids 0 1 2 3
+```
+
+Remove `--ids` to include all commands. A pilot reports other commands as
+`not-run` and exits nonzero for incomplete coverage. Use `--resident` to
+keep a private CUDA process alive across requests and repeats, or `--socket`
+to select an existing daemon. For a cold-process stability check omit both
+options and unset `GPUCC_DAEMON`.
+
+`--source-batch-size N` groups up to N compatible C inputs with a common
+working directory, toolchain, layout, include search and target options.
+It defaults to one. Memory use increases with the number and size of
+preprocessed inputs. A failed shared invocation records `batch-rejected`
+for all members. Replay its `batch_ids` with size one to isolate failures.
+Every object still needs its own reference and consistent repeated bytes.
+
+The driver accepts repeated `--input-define=INDEX:NAME[=VALUE]` arguments
+for distinct Linux ARM64 C input paths. Indices start at zero in the
+original input order. Definitions apply before forced includes, even when
+a definition changes which header gets included. Use a shared `-D` for
+`__KERNEL__` and function-like macros.

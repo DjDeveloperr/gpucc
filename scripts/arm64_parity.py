@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 from typing import Optional
 
 
@@ -927,7 +928,46 @@ def compare_rows(rows, root, compiler, work, options, db, selected, objects, bat
         yield from compare_group(group, root, work, options.repeat, objects)
 
 
+def resident_check(options):
+    """One private driver instance for the entire database, including repeats."""
+    driver = options.gpucc.resolve()
+    fingerprint = digest(driver.read_bytes())
+    started = time.monotonic()
+    with tempfile.TemporaryDirectory() as tmp:
+        sock = Path(tmp) / 'gpucc.sock'
+        server = subprocess.Popen([driver, '--daemon', '--daemon-sock', sock])
+        try:
+            deadline = started + 30
+            while not sock.is_socket():
+                if server.poll() is not None or time.monotonic() >= deadline:
+                    raise RuntimeError('gpucc daemon did not start')
+                time.sleep(0.02)
+            if digest(driver.read_bytes()) != fingerprint:
+                raise RuntimeError('gpucc driver changed during startup')
+            client = argparse.Namespace(**vars(options))
+            client.socket = sock
+            client.resident = False
+            result = check(client)
+            if server.poll() is not None:
+                raise RuntimeError('gpucc daemon stopped during replay')
+            subprocess.run([driver, '--daemon-stop', '--daemon-sock', sock], check=True, timeout=10)
+            if server.wait(timeout=10):
+                raise RuntimeError('gpucc daemon failed at shutdown')
+            print(f'gpucc resident replay {time.monotonic() - started:.3f}s including startup and shutdown')
+            return result
+        finally:
+            if server.poll() is None:
+                server.terminate()
+                try:
+                    server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+
+
 def check(options):
+    if getattr(options, 'resident', False):
+        return resident_check(options)
     root = options.root.resolve()
     rows = [json.loads(line) for line in (root / 'manifest.jsonl').read_text().splitlines()]
     if not rows or [r['id'] for r in rows] != list(range(int((root / 'count').read_text()))):
@@ -1005,7 +1045,9 @@ if __name__ == '__main__':
     run.add_argument('root', type=Path)
     run.add_argument('report', type=Path)
     run.add_argument('--gpucc', type=Path, required=True)
-    run.add_argument('--socket', type=Path, help='connect to a running gpucc daemon')
+    mode = run.add_mutually_exclusive_group()
+    mode.add_argument('--resident', action='store_true', help='start a private gpucc daemon for this replay')
+    mode.add_argument('--socket', type=Path, help='connect to a running gpucc daemon')
     run.add_argument('--match-elf', action='store_true', help='use experimental ELF layout and .comment from compiler version')
     run.add_argument('--repeat', type=int, default=2)
     run.add_argument('--max-bytes', type=int, help='record larger inputs as not-run')
