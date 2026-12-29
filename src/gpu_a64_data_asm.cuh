@@ -32,6 +32,8 @@ struct Plan {
 struct Parser {
     const char *p, *end;
     Plan& plan;
+    a64_text_asm::Parser& macros;
+    bool previous=false;
 
     __device__ void spaces() {
         while (p<end && (*p==' ' || *p=='\t' || *p=='\r')) ++p;
@@ -111,6 +113,28 @@ struct Parser {
         return true;
     }
     __device__ bool statement() {
+        if (take(".previous")) {
+            if (!plan.nsections || previous) return false;
+            previous=true;
+            return true;
+        }
+        a64_text_asm::Cursor c{p,end};
+        if (auto* m=macros.lookup(c.token())) {
+            auto body=m->body;
+            while (body.p<body.end) {
+                unsigned line=0;
+                if (!body.next(line).done()) return false;
+            }
+            auto args=m->params;
+            if (!args.done()) {
+                args.take(',');
+                unsigned v;
+                if (!args.token().n || !args.take('=') || !args.integer(v) || !args.done()) return false;
+            }
+            p=c.p;
+            return true;
+        }
+        if (previous) return false;
         if (word(".section")) return section();
         unsigned id;
         if (word(".global") || word(".globl")) {
@@ -125,7 +149,10 @@ struct Parser {
         bool exponent=!quad && (word(".align") || word(".p2align"));
         if (exponent || word(".balign")) {
             op.kind=Align;
-            if (!number(op.arg)) return false;
+            if (!exponent && take("(")) {
+                if (!take("1") || !take("<<") || !number(op.arg) || !take(")")) return false;
+                exponent=true;
+            } else if (!number(op.arg)) return false;
             if (exponent) {
                 if (op.arg>16) return false;
                 op.arg=1u<<op.arg;
@@ -187,18 +214,38 @@ struct Image {
 __global__ void parse(const char* src, unsigned n, Image* image) {
     auto& plan=image->plan;
     if (src[n]) return;
-    Parser data{src,src+n,plan};
+    a64_text_asm::Parser pre{{},image->text};
+    a64_text_asm::Cursor cursor{src,src+n};
+    unsigned line=1;
+    while (cursor.p<cursor.end) {
+        auto start=cursor.p;
+        static_cast<a64_text_asm::Cursor&>(pre)=cursor.next(line);
+        if (pre.done()) continue;
+        auto op=pre.token();
+        if (op.is(".macro") || op.is(".irp")) {
+            if (!pre.block(op,cursor,line)) return;
+        } else if (op.is(".equ") || (op.n && *op.s!='.' && pre.p<pre.end &&
+                   a64_text_asm::Cursor{pre.p,pre.end}.word(".req"))) {
+            if (!pre.simple(op) || !pre.done()) return;
+        } else {
+            cursor.p=start;
+            break;
+        }
+    }
+    Parser data{cursor.p,src+n,plan,pre};
     data.spaces();
     while (data.p<data.end && *data.p=='\n') { ++data.p; data.spaces(); }
     if (data.word(".section") || data.word(".globl") || data.word(".global")) {
-        data.p=src;
+        data.p=cursor.p;
+        if (pre.a.count || pre.a.nfix) return;
+        for (unsigned i=0; i<pre.a.nsym; ++i) if (!pre.a.symbols[i].constant) return;
         plan.valid=data.parse();
         if (plan.valid || plan.nsections) return;
         plan.nfiles=0;
     }
     {
         a64_text_asm::Parser text{{},image->text};
-        plan.valid=text.parse({src,src+n});
+        plan.valid=text.parse(cursor);
         plan.line=image->text.line;
         plan.text_size=4*image->text.count;
     }
