@@ -286,6 +286,7 @@ struct PpTuState {
     uint32_t*   pragma_once;
     uint32_t    epoch;
     int32_t     err_code;
+    uint32_t    undef_dir; // first active directive using an undefined name, one-based
 };
 
 // ftlc-style Per-Header Pass-1 Macro-Batch Replay Log (16B uint4 actions, persists across waves!)
@@ -4628,10 +4629,35 @@ __device__ __noinline__ int pp_if_eval_special_func(
     return 0;
 }
 
+// Direct attribute probes in conditional directives. Honor an explicit
+// macro definition first and accept both GNU spellings of an attribute.
+static __device__ __noinline__ int pp_attribute_probe(const char* s, unsigned n, unsigned& p) {
+    unsigned i=p;
+    while (i<n && is_space_ch((unsigned char)s[i])) ++i;
+    if (i==n || s[i++]!='(') return -1;
+    while (i<n && is_space_ch((unsigned char)s[i])) ++i;
+    unsigned start=i;
+    while (i<n && is_ident_cont_ch((unsigned char)s[i])) ++i;
+    unsigned len=i-start;
+    while (i<n && is_space_ch((unsigned char)s[i])) ++i;
+    if (!len || i==n || s[i]!=')') return -1;
+    p=i+1;
+    if (len>4 && s[start]=='_' && s[start+1]=='_' &&
+        s[start+len-2]=='_' && s[start+len-1]=='_') { start+=2; len-=4; }
+    const char* name=s+start;
+    return (len==4 && (dev_streq_cstr(name,len,"used") || dev_streq_cstr(name,len,"weak"))) ||
+           (len==5 && dev_streq_cstr(name,len,"alias")) ||
+           (len==6 && dev_streq_cstr(name,len,"packed")) ||
+           (len==7 && (dev_streq_cstr(name,len,"aligned") || dev_streq_cstr(name,len,"section"))) ||
+           (len==10 && dev_streq_cstr(name,len,"visibility")) ||
+           (len==11 && dev_streq_cstr(name,len,"fallthrough")) ||
+           (len==18 && dev_streq_cstr(name,len,"no_stack_protector"));
+}
+
 // Compact, L0 I-cache-resident (<4KB SASS!), register-cursor shunting-yard C99 #if evaluator!
 __device__ __noinline__ bool pp_eval_if_iterative(
     const PpTuState* st, const PpVfsShared* sh,
-    const char* expr, uint32_t expr_len, int64_t& out_val)
+    const char* expr, uint32_t expr_len, int64_t& out_val, bool& undefined)
 {
     int64_t  vals[24];
     uint32_t is_u_mask = 0u;
@@ -4741,7 +4767,17 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                     expect_val = false;
                     continue;
                 }
+                if (!dead_depth && nl==15 && dev_streq_cstr(s+ns,nl,"__has_attribute") &&
+                    (!st || pp_if_lookup_active(st,sh,s+ns,nl,h)<0)) {
+                    int probe=pp_attribute_probe(s,n,p);
+                    if (probe>=0) {
+                        if (!push_val(probe,false)) return false;
+                        expect_val=false;
+                        continue;
+                    }
+                }
                 if (!st || dead_depth > 0) {
+                    if (!st && !dead_depth) undefined=true;
                     while (p < n && is_space_ch((unsigned char)s[p])) p++;
                     if (p < n && s[p] == '(') {
                         int d = 1; p++;
@@ -4758,6 +4794,7 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                     return false;
                 }
                 int32_t mid = pp_if_lookup_active(st, sh, s + ns, nl, h);
+                if (mid<0) undefined=true;
                 if (mid >= 0) {
                     bool hidden = (cur_mid == mid);
                     for (int k = 1; !hidden && k < csp; k++) if (cstk[k].mid == mid) hidden = true;
@@ -5267,10 +5304,11 @@ __device__ __noinline__ bool pp_bc_eval_kcfg_ni(
 
 // Ultra-fast Pre-Compiled #if/#elif Bytecode VM (compact ~10KB SASS -> fits 100% in 32KB L0 I-cache!)
 __device__ __noinline__ bool pp_eval_if_bc(
-    const PpTuState& st, const PpVfsShared& sh, const char* vfs_data,
+    PpTuState& st, const PpVfsShared& sh, const char* vfs_data,
     PpIfFastCache& fc, uint32_t bc_off, int64_t& out_val,
-    int64_t* __restrict__ vals)
+    int64_t* __restrict__ vals, uint32_t directive)
 {
+    bool undefined=false;
     const IfBcInst* bc = sh.if_bc + bc_off;
     uint32_t is_u = 0u;
     int sp = 0;
@@ -5306,6 +5344,7 @@ __device__ __noinline__ bool pp_eval_if_bc(
                 if (sp >= 16) return false;
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
                 if (mid < 0) {
+                    undefined=true;
                     vals[sp] = 0; is_u &= ~(1u << sp); sp++;
                 } else {
                     const VfsMacroDef& dm = sh.defs[st.macros[mid].def_id];
@@ -5371,6 +5410,9 @@ __device__ __noinline__ bool pp_eval_if_bc(
                 if (sp >= 16) return false;
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
                 if (mid < 0) {
+                    // The bytecode stores only the name. Re-evaluate the
+                    // full expression to recover the attribute argument.
+                    if (inst.len==15 && dev_streq_cstr(vfs_data+inst.aux,15,"__has_attribute")) return false;
                     vals[sp] = 0; is_u &= ~(1u << sp); sp++;
                 } else {
                     const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
@@ -5465,12 +5507,13 @@ __device__ __noinline__ bool pp_eval_if_bc(
         }
     }
     if (sp != 1) return false;
+    if (undefined && !st.undef_dir) st.undef_dir=directive;
     out_val = vals[0];
     return true;
 }
 
 __device__ __noinline__ int64_t pp_eval_if_expr(
-    const PpTuState& st, const PpVfsShared& sh, const GpuVfs& vfs,
+    PpTuState& st, uint32_t directive, const PpVfsShared& sh, const GpuVfs& vfs,
     int32_t file_id, uint32_t line_no,
     const char* expr, uint32_t expr_len, PpScratch& scr,
     uint32_t* p_dir_cnt = nullptr, uint32_t* p_fb_cnt = nullptr, uint64_t* p_fb_clk = nullptr)
@@ -5499,6 +5542,9 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
                     mid = pp_find_macro_epoch(st, sh, expr + ns, nl, h, st.epoch);
                 }
                 if (mid < 0) {
+                    if (!st.undef_dir && !(nl==8 && (dev_streq_cstr(expr+ns,8,"__LINE__") ||
+                        dev_streq_cstr(expr+ns,8,"__FILE__"))) &&
+                        !(nl==11 && dev_streq_cstr(expr+ns,11,"__COUNTER__"))) st.undef_dir=directive;
                     if (p_dir_cnt) (*p_dir_cnt)++;
                     return neg ? 1 : 0;
                 }
@@ -5515,7 +5561,9 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     }
     // Direct non-recursive, zero-alloc macro-aware evaluation (handles 99%+ of #if/#elif with ZERO recursion!)
     int64_t fast_val = 0;
-    if (pp_eval_if_iterative(&st, &sh, expr, expr_len, fast_val)) {
+    bool undefined=false;
+    if (pp_eval_if_iterative(&st, &sh, expr, expr_len, fast_val, undefined)) {
+        if (undefined && !st.undef_dir) st.undef_dir=directive;
         if (p_dir_cnt) (*p_dir_cnt)++;
         return fast_val;
     }
@@ -5529,7 +5577,10 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
     uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
     int64_t res = 0;
-    if (!pp_eval_if_iterative(nullptr, nullptr, exp_buf, actual, res)) {
+    undefined=false;
+    if (pp_eval_if_iterative(nullptr, nullptr, exp_buf, actual, res, undefined)) {
+        if (undefined && !st.undef_dir) st.undef_dir=directive;
+    } else {
         PpIfParser p{exp_buf, actual, 0, nullptr, nullptr, false};
         res = p.parse_expr().val;
     }
@@ -7650,7 +7701,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint64_t prev_fk = t_if_fb;
                     int64_t bc_val = 0;
                     if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
-                        pp_eval_if_bc(st, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals)) {
+                        pp_eval_if_bc(st, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals, b_idx+1)) {
                         cond = (bc_val != 0);
                         if (p_dc) (*p_dc)++;
                         if (rec_this_if) {
@@ -7700,7 +7751,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     } else if (bd._pad[0] != 0) {
                         if (rec_this_if) rec_ok = false;
                         // Clean single-line #if/#elif (no comments, no \\\n): ZERO scr.alloc, ZERO pp_strip_comments_and_splice!
-                        int64_t ev = pp_eval_if_expr(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,
+                        int64_t ev = pp_eval_if_expr(st, b_idx+1, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1,
                                                      vfs.d_data + bd.arg_off, bd.arg_len, scr, p_dc, p_fc, p_fk);
                         cond = (ev != 0);
                         if (!is_template_build && iffb.state) {
@@ -7732,7 +7783,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                         char* cl = scr.alloc(rlen + 32, cap);
                         uint32_t cln = 0;
                         pp_strip_comments_and_splice(s + dp, rlen, cl, cap, cln);
-                        int64_t ev = pp_eval_if_expr(st, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, p_dc, p_fc, p_fk);
+                        int64_t ev = pp_eval_if_expr(st, b_idx+1, sh, vfs, fr.file_id, (bd.global_nl - fr.base_nl) + 1, cl, cln, scr, p_dc, p_fc, p_fk);
                         cond = (ev != 0);
                         if (!is_template_build && iffb.state) {
                             bool already = false;
@@ -8395,6 +8446,7 @@ __global__ void k_pp_clone_template(
         dst.num_macros = src.num_macros;
         dst.epoch      = src.epoch;
         dst.err_code   = src.err_code;
+        dst.undef_dir  = src.undef_dir;
     }
 }
 
@@ -8431,6 +8483,7 @@ __global__ void k_pp_save_pch_states(
         dst.num_macros = nm;
         dst.epoch      = src.epoch;
         dst.err_code   = src.err_code;
+        dst.undef_dir  = src.undef_dir;
     }
 }
 
@@ -9607,7 +9660,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 bool rec_this_if = (rec_ok && inc_sp - 1 == rec_sp);
                                 int64_t bc_val = 0;
                                 if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
-                                    pp_eval_if_bc(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals)) {
+                                    pp_eval_if_bc(lst, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals, b_idx+1)) {
                                     cond = (bc_val != 0);
                                     if (d_p1_prof) n_if_dir++;
                                     if (rec_this_if) {
@@ -9691,6 +9744,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             d_states[tu].num_macros = lst.num_macros;
             d_states[tu].epoch      = lst.epoch;
             d_states[tu].err_code   = lst.err_code;
+            d_states[tu].undef_dir  = lst.undef_dir;
             if (d_p1_prof) {
                 uint32_t dt_kclk = (uint32_t)((clock64() - t_tu0) >> 10);
                 uint32_t old_mx = atomicMax(d_p1_prof + 0, dt_kclk);
@@ -9817,6 +9871,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
             d_states[tu].num_macros = lst.num_macros;
             d_states[tu].epoch      = lst.epoch;
             d_states[tu].err_code   = lst.err_code;
+            d_states[tu].undef_dir  = lst.undef_dir;
         }
         __syncwarp();
 
@@ -11677,6 +11732,7 @@ struct GpuPpCache {
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
     uint32_t    cached_predefs_len = 0;
+    bool        cached_undef = false;
 
     // Pass 0 VFS-wide artifacts (built ONCE per process!)
     uint32_t total_dirs = 0;
@@ -11777,7 +11833,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     GpuPpCache& C = g_pp_cache;
     uint32_t want_hash_cap = linux_hdrs ? 8192u : 4096u;
     if (C.cached_vfs_data == vfs.d_data && C.cached_num_files == vfs.num_files &&
-        C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap) {
+        C.cached_predefs_len == vfs.predefs_len && C.tmpl_hash_cap == want_hash_cap &&
+        C.cached_undef == bool(vfs.undef_severity)) {
         return; // Pass 0 + Template ALREADY CACHED!
     }
     bool tr0 = (getenv("GPUCC_TRACE") != nullptr);
@@ -12075,7 +12132,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             uint32_t fw = (h_num_ifs < max_fw) ? h_num_ifs : max_fw;
             const uint32_t fscr_sz = 16384u;
             char* d_fscr = C.skel_scr.ensure<char>((size_t)fw * fscr_sz);
-            k_vfs_fold_tmpl_ifs<<<fw, 1>>>(
+            // Conditionals are evaluated in the active macro environment
+            // when collecting warnings. A folded bool loses that information.
+            if (!vfs.undef_severity) k_vfs_fold_tmpl_ifs<<<fw, 1>>>(
                 vfs, sh, d_tstate, d_dirs, d_owner_fid, d_fbase_nl, d_gbloom, d_mbloom,
                 d_if_list, h_num_ifs, d_cnts + 13, d_fscr, fscr_sz, d_cnts + 14);
             // Pass 0.5d: Pre-compile remaining unfolded #if/#elif into 16B bytecode!
@@ -12198,6 +12257,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     C.cached_vfs_data    = vfs.d_data;
     C.cached_num_files   = vfs.num_files;
     C.cached_predefs_len = vfs.predefs_len;
+    C.cached_undef = bool(vfs.undef_severity);
 }
 
 // ============================================================
@@ -12301,6 +12361,11 @@ inline bool run_gpu_preprocessor(
         C.if_fb_deps_cap,
         (const uint32_t*)C.global_bloom.ptr
     };
+    // Cached header actions and fallback results omit diagnostic events.
+    if (vfs.undef_severity) {
+        p1h.state=nullptr;
+        iffb.state=nullptr;
+    }
     uint32_t* d_fb_tus = C.fb_tus.ensure<uint32_t>(num_tus + 1);
 
     // Pass 1: Lean ~30KB SASS k_pp_skeleton_fast (32-lane warp-parallel p1hdr replay) + exact fallback for rare TUs!
@@ -12372,6 +12437,8 @@ inline bool run_gpu_preprocessor(
         CUDA_CHECK(cudaMemcpy(h_states.data(), d_states, num_tus * sizeof(PpTuState), cudaMemcpyDeviceToHost));
         for (uint32_t tu = 0; tu < num_tus; ++tu) {
             int code = (C.tmpl_failed & 2) ? -15 : C.tmpl_failed ? -12 : h_states[tu].err_code;
+            bool undefined=!code && vfs.undef_severity && h_states[tu].undef_dir;
+            if (undefined) code=h_states[tu].undef_dir;
             if (!code) continue;
             if (code > 0 && (uint32_t)code <= C.total_dirs) {
                 VfsDirEntry dir{};
@@ -12385,7 +12452,9 @@ inline bool run_gpu_preprocessor(
                 // source file only on the diagnostic path.
                 std::vector<VfsFileEntry> files(vfs.num_files);
                 CUDA_CHECK(cudaMemcpy(files.data(), vfs.d_files, files.size() * sizeof(VfsFileEntry), cudaMemcpyDeviceToHost));
-                fprintf(stderr, "gpucc: TU %u: ", tu);
+                if (undefined)
+                    fprintf(stderr, "gpucc: AArch64: %s: TU %u: ", a64_severity(vfs.undef_severity==2,vfs.diagnostic_color), tu);
+                else fprintf(stderr, "gpucc: TU %u: ", tu);
                 for (uint32_t fid = 0; fid < files.size(); ++fid) {
                     const auto& file = files[fid];
                     if (dir.global_hash - file.data_off >= file.data_len) continue;
@@ -12396,7 +12465,11 @@ inline bool run_gpu_preprocessor(
                     fprintf(stderr, "%s:%u: ", name.data(), dir.global_nl - base + 1);
                     break;
                 }
-                fprintf(stderr, "%s: %s\n", dir.kind == DIR_ERROR ? "active #error" : "unresolved include", msg);
+                if (undefined) {
+                    fprintf(stderr, "undefined identifier evaluates to zero in %s [-W%sundef]\n",
+                            msg, vfs.undef_severity==2 ? "error=" : "");
+                    if (vfs.undef_severity==1) continue;
+                } else fprintf(stderr, "%s: %s\n", dir.kind == DIR_ERROR ? "active #error" : "unresolved include", msg);
             } else {
                 const char* reason = code == -11 ? "macro table full" :
                                      code == -12 ? "forced header expansion overflow" :

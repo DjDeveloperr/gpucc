@@ -245,7 +245,10 @@ class ParityTest(TestCase):
         self.assertEqual(parity.unreplayed_errors(args), args[-2:])
 
     def test_warning_replay(self):
-        options = ['-Wimplicit-fallthrough', '-Wformat', '-Wformat-security',
+        options = ['-Wunused-variable', '-Wno-unused-but-set-variable', '-Wno-unused-parameter',
+                   '-Wenum-conversion', '-Wcast-function-type', '-Wno-pointer-sign',
+                   '-Wmisleading-indentation', '-Wno-misleading-indentation',
+                   '-Wno-unused-function', '-Wold-style-definition', '-Wundef', '-Werror=undef', '-Wno-undef', '-Wimplicit-fallthrough', '-Wformat', '-Wformat-security',
                    '-Wno-format-security', '-Wmissing-include-dirs', '-Wmissing-prototypes',
                    '-Wmissing-declarations', '-Werror=missing-declarations',
                    '-Wframe-larger-than=2048', '-Werror=frame-larger-than=0',
@@ -257,11 +260,20 @@ class ParityTest(TestCase):
         self.assertEqual(parity.unreplayed_warnings(args), invalid)
         self.assertEqual(parity.unreplayed_errors(args), [])
 
+    def test_diagnostic_options(self):
+        args = ['clang', '-fdiagnostics-show-inlining-chain', '-fdiagnostics-color=always',
+                '-fno-diagnostics-show-inlining-chain', '-fdiagnostics-color=never',
+                '-fdiagnostics-color=unexpected', '-fdiagnostics-future',
+                '--warning-suppression-mappings=/build/path.txt', '-Xclang']
+        self.assertEqual(parity.source_flags(args), args[1:5])
+        self.assertEqual(parity.unreplayed_flags(args), args[5:])
+
     def test_warning_report(self):
         line = b'gpucc: AArch64: warning: no previous prototype in f (TU 0) [-Wmissing-prototypes]'
         def compile_object(cmd, **kwargs):
             Path(cmd[cmd.index('-o') + 1]).write_bytes(self.ref)
-            return subprocess.CompletedProcess(cmd, 0, b'', (line + b'\n') * 20)
+            colored = line.replace(b'warning', b'\033[1;35mwarning\033[0m')
+            return subprocess.CompletedProcess(cmd, 0, b'', (colored + b'\n') * 20)
         with mock.patch.object(subprocess, 'run', side_effect=compile_object):
             self.assertEqual(parity.check(self.options), 0)
         row = json.loads(self.options.report.read_text())
@@ -269,7 +281,7 @@ class ParityTest(TestCase):
         self.assertEqual(row['warnings'], [line.decode()] * 16)
 
     def test_warning_audit(self):
-        args = ['gcc', '-Wall', '-Wextra', '-Wno-unused-variable', '-Werror=other',
+        args = ['gcc', '-Wall', '-Wextra', '-Wno-unknown-pragmas', '-Werror=other',
                 '-Werror=vla', '-Wa,-march=armv8-a', '-Wp,-MD,file.d', '-Wl,-z,now']
         self.assertEqual(parity.unreplayed_warnings(args), args[1:4])
         row = dict(id=0, compiler='gcc', status='exact', unreplayed_warnings=['-Wall'])

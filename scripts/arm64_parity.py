@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import struct
 import subprocess
@@ -16,6 +17,10 @@ import tempfile
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def plain_diagnostics(data):
+    return re.sub(r'\x1b\[[0-9;]*m', '', data.decode(errors='replace'))
 
 
 def is_arm_object(data):
@@ -201,14 +206,16 @@ def target_flags(args):
 def unreplayed_flags(args):
     """Identify code generation and language flags missing from the GPU invocation."""
     replayed = Counter(target_flags(args))
-    # File macros were expanded during preprocessing. Diagnostics do not
-    # participate in object generation.
-    excluded = ('-fmacro-prefix-map=', '-ffile-prefix-map=', '-fdiagnostics-')
+    # File macros were expanded during preprocessing. Known diagnostic
+    # options are replayed alongside warnings in source mode.
+    excluded = ('-fmacro-prefix-map=', '-ffile-prefix-map=')
     missing = []
     for a in args:
         if replayed[a]:
             replayed[a] -= 1
-        elif a.startswith(('-O', '-f', '-m', '-std=', '-g', '-Wa,', '-Xassembler')) and not a.startswith(excluded):
+        elif (a.startswith(('-O', '-f', '-m', '-std=', '-g', '-Wa,', '-Xassembler',
+                            '--warning-suppression-mappings', '-Xclang'))
+              and not a.startswith(excluded) and a not in DIAGNOSTIC_FORMAT):
             missing.append(a)
     return missing
 
@@ -323,8 +330,15 @@ def capture(options):
     print(counts)
 
 
+DIAGNOSTIC_FORMAT = {'-fdiagnostics-color', '-fno-diagnostics-color',
+                     '-fdiagnostics-color=auto', '-fdiagnostics-color=always',
+                     '-fdiagnostics-color=never', '-fdiagnostics-show-inlining-chain',
+                     '-fno-diagnostics-show-inlining-chain'}
 WARNING_OPTIONS = {'missing-prototypes', 'missing-declarations', 'implicit-fallthrough',
-                   'format', 'format-security', 'missing-include-dirs'}
+                   'format', 'format-security', 'missing-include-dirs', 'undef',
+                   'misleading-indentation', 'old-style-definition', 'unused-function',
+                   'enum-conversion', 'cast-function-type', 'pointer-sign',
+                   'unused-variable', 'unused-but-set-variable', 'unused-parameter'}
 ERROR_OPTIONS = WARNING_OPTIONS | {'implicit-function-declaration', 'return-type',
                  'vla', 'date-time', 'strict-prototypes', 'empty-body', 'pointer-arith',
                  'sizeof-array-div', 'int-conversion', 'incompatible-pointer-types', 'implicit-int', 'ignored-qualifiers',
@@ -337,7 +351,7 @@ DIAGNOSTICS.update({'-Wno-frame-larger-than', '-Wno-error=frame-larger-than'})
 
 
 def is_diagnostic(arg):
-    if arg in DIAGNOSTICS:
+    if arg in DIAGNOSTICS or arg in DIAGNOSTIC_FORMAT:
         return True
     if arg.startswith(('-Wframe-larger-than=', '-Werror=frame-larger-than=')):
         limit = arg.partition('frame-larger-than=')[2]
@@ -423,6 +437,7 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
             return dict(row, status='unsupported-command', error=str(error))
         row = dict(row, source_sha256=digest((cwd / source).read_bytes()),
                    diagnostics=[a for a in flags if is_diagnostic(a)],
+                   unreplayed_flags=unreplayed_flags(args),
                    unreplayed_errors=unreplayed_errors(args),
                    unreplayed_warnings=unreplayed_warnings(args))
     first = None
@@ -433,14 +448,14 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
                '-c', str(source), '-o', str(output)]
         result = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=90)
         if result.returncode or not output.is_file():
-            log = (result.stderr + result.stdout).decode(errors='replace')
+            log = plain_diagnostics(result.stderr + result.stdout)
             if (result.returncode < 0 or 'cuda error' in log.lower()
                     or (result.returncode and not log.strip()) or 'cannot connect to daemon' in log):
                 raise RuntimeError(f"GPU failure on {source}: {log[-1024:]}")
             return dict(row, status='rejected' if first is None else 'unstable',
                         exit=result.returncode, error=log[:1024])
         if i == 0 and result.stderr:
-            warnings = [line for line in result.stderr.decode(errors='replace').splitlines()
+            warnings = [line for line in plain_diagnostics(result.stderr).splitlines()
                         if line.startswith('gpucc: AArch64: warning:')]
             if warnings:
                 row = dict(row, warning_count=len(warnings), warnings=warnings[:16])

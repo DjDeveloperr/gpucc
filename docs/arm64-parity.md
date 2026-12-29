@@ -54,7 +54,9 @@ apply only to the command gpucc actually receives, so the report fails
 if flags were skipped even when the reduced command passes all checks.
 Preprocessed mode omits these checks. For successful invocations, the report
 keeps the first run's ARM64 warning count and up to 16 warning lines if
-present on stderr. Neither mode compares warning text or dependency files.
+present on stderr. Source mode replays supported diagnostic formatting
+options and removes ANSI colors in the report. Unknown diagnostic options
+block acceptance. Neither mode compares warning text or dependency files.
 Re-capture after changing the supported options. Matching a command-line
 spelling does not imply identical optimization passes.
 
@@ -166,7 +168,8 @@ kernel address records. Use `-fno-addrsig` to omit that table.
 
 Run `GPUCC=./build/gpucc tests/aarch64/byte-parity.sh` on a CUDA host
 with Clang and `aarch64-linux-gnu-gcc` on the path. The test compiles a
-bit-field expression and two floating-point wrappers. It captures two
+bit-field expression, leading and trailing zero counts through inline
+helpers, and two floating-point wrappers. It captures two
 additional reference builds and compares three GPU builds of each input
 from source. It prints the JSON records, including both compiler versions
 and requested producer comments. Unbranded GCC's `(GCC)` version prefix

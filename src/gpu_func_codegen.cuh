@@ -326,6 +326,7 @@ struct FuncCompilerT {
     uint32_t     cache_epoch;         // epoch for field_cache & sym_cache (zero per-func clears!)
     int32_t      err_code;
     uint32_t     warnings;
+    A64InlineTrace* inline_trace;
     FuncProf*    prof;
 #ifdef GPUCC_ARCH_D_ONLY
     ParFuncDesc*             par_desc;
@@ -1744,6 +1745,33 @@ struct FuncCompilerT {
     // Type conversion: convert value currently in RAX / XMM0 from `from_tid` to `to_tid`
     // Keep diagnostics at assignment-like conversions. Explicit C casts
     // and compiler-generated representation changes go through emit_cast.
+    // Function pointer casts allow pointer substitutions, equally wide
+    // integers, and the generic void (*)(void) callback type.
+    __device__ __noinline__ bool incompatible_callback(unsigned from, unsigned to) {
+        const TypeRec& src=env->types[from];
+        const TypeRec& dst=env->types[to];
+        if (src.kind!=TY_PTR || dst.kind!=TY_PTR || src.base==dst.base) return false;
+        const TypeRec& f=env->types[src.base];
+        const TypeRec& t=env->types[dst.base];
+        if (f.kind!=TY_FUNC || t.kind!=TY_FUNC ||
+            (!f.members_count && f.base==TID_VOID) || (!t.members_count && t.base==TID_VOID)) return false;
+        if (f.members_count!=t.members_count && !(f.is_variadic || t.is_variadic)) return true;
+        unsigned n=f.members_count<t.members_count ? f.members_count : t.members_count;
+        if (f.members_start>env->max_params || n>env->max_params-f.members_start ||
+            t.members_start>env->max_params || n>env->max_params-t.members_start) return false;
+        for (unsigned i=0; i<=n; ++i) {
+            unsigned a=i ? env->params[f.members_start+i-1].type_id : f.base;
+            unsigned b=i ? env->params[t.members_start+i-1].type_id : t.base;
+            if (a==b) continue;
+            const TypeRec& x=env->types[a];
+            const TypeRec& y=env->types[b];
+            if (x.kind==TY_PTR && y.kind==TY_PTR) continue;
+            if (ty_is_int(x) && ty_is_int(y) && x.size==y.size) continue;
+            if (x.kind!=y.kind || x.kind==TY_STRUCT || x.kind==TY_UNION) return true;
+        }
+        return false;
+    }
+
     __device__ __noinline__ void check_conversion(unsigned from, unsigned to) {
         const TypeRec& f = env->types[from];
         const TypeRec& t = env->types[to];
@@ -1755,7 +1783,11 @@ struct FuncCompilerT {
                     err_code=-111;
             }
         }
-        if (!(env->compile_flags & CF_ERR_POINTER_TYPES) || f.kind!=TY_PTR || t.kind!=TY_PTR) return;
+        if (f.kind==TY_ENUM && t.kind==TY_ENUM && from!=to)
+            warnings |= env->warnings.enabled & AW_ENUM_CONVERSION;
+        if (f.kind!=TY_PTR || t.kind!=TY_PTR) return;
+        bool check_types = env->compile_flags & CF_ERR_POINTER_TYPES;
+        if (!check_types && !(env->warnings.enabled & AW_POINTER_SIGN)) return;
         unsigned x=f.base, y=t.base;
         if (env->types[x].kind==TY_VOID || env->types[y].kind==TY_VOID) return;
         for (unsigned i=0; x!=y && i<16; ++i) {
@@ -1768,7 +1800,12 @@ struct FuncCompilerT {
             }
             // GCC treats a signedness-only difference as -Wpointer-sign.
             if (i==0 && ty_is_int(l) && ty_is_int(r) && l.size==r.size &&
-                l.kind!=TY_BOOL && r.kind!=TY_BOOL) return;
+                l.kind!=TY_BOOL && r.kind!=TY_BOOL) {
+                if (l.is_unsigned!=r.is_unsigned && l.kind!=TY_ENUM && r.kind!=TY_ENUM)
+                    warnings |= env->warnings.enabled & AW_POINTER_SIGN;
+                return;
+            }
+            if (!check_types) return;
             if (l.kind!=r.kind || ((l.kind==TY_STRUCT || l.kind==TY_UNION) &&
                                    l.is_complete && r.is_complete && l.members_start!=r.members_start))
                 err_code=-112;
@@ -1776,7 +1813,8 @@ struct FuncCompilerT {
         }
     }
     __device__ __forceinline__ void implicit_cast(unsigned from, unsigned to) {
-        if (from!=to && (env->compile_flags & (CF_ERR_INT_CONVERSION | CF_ERR_POINTER_TYPES)))
+        if (from!=to && ((env->compile_flags & (CF_ERR_INT_CONVERSION | CF_ERR_POINTER_TYPES)) ||
+                         (env->warnings.enabled & (AW_ENUM_CONVERSION | AW_POINTER_SIGN))))
             check_conversion(from,to);
         emit_cast(from,to);
     }
@@ -2266,6 +2304,7 @@ struct FuncCompilerT {
                         sret_rbp_off = sret_ptr_slot;
                     }
                 }
+                bool trace_error = inline_trace && !err_code;
                 inline_depth++;
 
                 if (callee_in_pch && pch_ts) {
@@ -2282,6 +2321,11 @@ struct FuncCompilerT {
                 const_memo_epoch++;
                 const_local_gen++;
 
+                if (trace_error && err_code && inline_depth<=8) {
+                    inline_trace->symbols[inline_depth-1] = (uint16_t)direct_sym;
+                    if (inline_trace->depth < inline_depth)
+                        inline_trace->depth = (uint8_t)inline_depth;
+                }
                 inline_depth--;
                 uint32_t inline_end = a.pos;
                 for (uint32_t ri = saved_ret_base; ri < num_rets; ri++) {
@@ -4257,6 +4301,8 @@ struct FuncCompilerT {
                         }
                         ExprVal v = gen_unary(depth + 1);
                         uint32_t from = ty_decay(*env, v.type_id);
+                        if ((env->warnings.enabled & AW_CAST_FUNCTION) && incompatible_callback(from,tid))
+                            warnings |= AW_CAST_FUNCTION;
                         emit_cast(from, tid);
                         return {tid, false, 0, 0};
                     }
@@ -6496,6 +6542,32 @@ struct FuncCompilerT {
         return true;
     }
 
+    // Inspect original tokens even if constant propagation eliminated
+    // the read. Only diagnose when we can see the entire remaining
+    // scope. A conservative token limit bounds work on generated files.
+    __device__ __noinline__ void check_local_use(uint64_t hash, unsigned start, bool parameter) {
+        if (inline_depth || start>=cur.end || !hash) return;
+        bool assigned=false;
+        unsigned braces=0;
+        for (unsigned i=start; i<cur.end && i-start<2048; ++i) {
+            unsigned k=cur.kinds[i];
+            if (k==TK_LBRACE) ++braces;
+            if (k==TK_RBRACE) {
+                if (braces) { --braces; continue; }
+                unsigned bit=parameter ? AW_UNUSED_PARAM : assigned ? AW_UNUSED_SET : AW_UNUSED_VARIABLE;
+                warnings |= env->warnings.enabled & bit;
+                return;
+            }
+            if (k!=TK_IDENT || cur.vals[i]!=hash) continue;
+            if (i && (cur.kinds[i-1]==TK_DOT || cur.kinds[i-1]==TK_ARROW)) continue;
+            if (!parameter && i+1<cur.end && cur.kinds[i+1]==TK_ASSIGN) {
+                assigned=true;
+                continue;
+            }
+            return;
+        }
+    }
+
     __device__ __noinline__ void gen_local_decl(int depth) {
 #ifdef GPUCC_ARCH_D_ONLY
         if (par_in_chunk && scope_depth <= par_root_scope_depth) {
@@ -6547,6 +6619,9 @@ struct FuncCompilerT {
             }
             if (ftid != UINT32_MAX && fp + 1u < cur.end && __ldg(cur.kinds + fp) == TK_IDENT) {
                 uint8_t fk_after = __ldg(cur.kinds + fp + 1u);
+                if ((env->warnings.enabled & (AW_UNUSED_VARIABLE | AW_UNUSED_SET)) &&
+                    (fk_after==TK_SEMI || fk_after==TK_ASSIGN))
+                    check_local_use(cur.vals[fp], fp+1, false);
                 if (fk_after == TK_SEMI) {
                     const TypeRec& vt = env->types[ftid];
                     int32_t slot = alloc_stack(vt.size ? vt.size : 8, vt.align ? vt.align : 8);
@@ -9351,6 +9426,13 @@ struct FuncCompilerT {
             }
 
             if (pr.name_len > 0) {
+                if ((env->warnings.enabled & AW_UNUSED_PARAM) && cur.kind()==TK_LBRACE) {
+                    bool annotated=false;
+                    for (unsigned j=cur.pos; j && cur.kinds[j-1]!=TK_SEMI && cur.kinds[j-1]!=TK_RBRACE; --j) {
+                        if (cur.kinds[j-1]==TK_ATTRIBUTE) { annotated=true; break; }
+                    }
+                    if (!annotated) check_local_use(pr.name_hash,cur.pos+1,true);
+                }
                 add_local(pr.name_hash, pr.name_off, pr.name_len, pr.type_id, slot, 0);
             }
         }

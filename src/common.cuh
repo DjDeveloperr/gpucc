@@ -423,6 +423,8 @@ struct GpuVfs {
     uint32_t       data_size;
     bool           strict_pp;
     bool           error_date_time;
+    bool           diagnostic_color;
+    uint8_t        undef_severity; // 0 disabled, 1 warning, 2 error
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     char*          d_paths;         // all file paths
     uint32_t       paths_size;
@@ -517,10 +519,33 @@ enum A64Warning : uint32_t {
     AW_FORMAT_SECURITY = 1u << 4,
     AW_FRAME = 1u << 5,
     AW_INCLUDE_DIR = 1u << 6,
+    AW_UNDEF = 1u << 7,
+    AW_INDENT = 1u << 8,
+    AW_OLD_STYLE = 1u << 9,
+    AW_UNUSED_FUNCTION = 1u << 10,
+    AW_CAST_FUNCTION = 1u << 11,
+    AW_ENUM_CONVERSION = 1u << 12,
+    AW_POINTER_SIGN = 1u << 13,
+    AW_UNUSED_VARIABLE = 1u << 14,
+    AW_UNUSED_SET = 1u << 15,
+    AW_UNUSED_PARAM = 1u << 16,
 };
 
 struct A64Warnings {
     uint32_t enabled, errors, frame_limit;
+    bool color, show_inlining;
+};
+
+inline const char* a64_severity(bool error, bool color) {
+    if (!color) return error ? "error" : "warning";
+    return error ? "\033[1;31merror\033[0m" : "\033[1;35mwarning\033[0m";
+}
+
+// Only the first parser error has a diagnostic. Capture its actual
+// inline stack as the parser unwinds, including nested asm helpers.
+struct A64InlineTrace {
+    uint16_t symbols[8]; // at most 65536 symbols per TU
+    uint8_t depth;
 };
 
 struct FuncJob {
@@ -539,6 +564,7 @@ struct FuncJob {
     uint32_t func_flags;    // bit 0: static inline candidate for dead-function elimination
     A64FrameInfo frame;
     uint32_t warnings, frame_bytes;
+    A64InlineTrace inline_trace;
     uint32_t debug_file, debug_line;
     uint32_t bug_head;     // first lowered arm64 BUG site, one-based byte offset
 };

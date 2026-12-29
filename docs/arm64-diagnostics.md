@@ -9,6 +9,16 @@ The following options can also report warnings and continue compilation.
 
 | Option | Check |
 | --- | --- |
+| `-Wcast-function-type` | Explicit casts between function pointers with incompatible results, arities or parameters. Allows the generic void callback, equal-width integer substitutions and pointer substitutions. |
+| `-Wenum-conversion` | Implicit scalar conversions between distinct enum types when both types survive expression parsing. |
+| `-Wpointer-sign` | Pointers to integers of the same width with different signedness in assignments, arguments and returns. |
+| `-Wold-style-definition` | A definition uses an empty parameter list. K&R identifier lists are outside this check. |
+| `-Wmisleading-indentation` | Two simple statements at the same indentation follow an unbraced control statement. Checks preprocessed lines with eight-column tab stops. |
+| `-Wunused-function` | Unreachable static functions after call-graph pruning, excluding inline and retained definitions. |
+| `-Wunused-variable` | Unreferenced simple scalar locals on the primitive declaration path. |
+| `-Wunused-but-set-variable` | The only later uses of a simple scalar local are direct assignments. |
+| `-Wunused-parameter` | A named parameter of a function without attributes has no use in its body. |
+| `-Wundef` | The first active `#if` or `#elif` in each translation unit that evaluates an undefined identifier as zero. |
 | `-Wframe-larger-than=N` | The fixed ARM64 stack frame exceeds N bytes after register allocation. Includes aligned locals and saved registers. Excludes dynamic stack allocations and temporary pushes. |
 | `-Wmissing-declarations` | A global function definition has no prior declaration. |
 | `-Wmissing-prototypes` | Uses the same prior-declaration check. Does not distinguish a prior old-style declaration. |
@@ -20,8 +30,32 @@ The following options can also report warnings and continue compilation.
 Use `-Wno-NAME` to disable a warning. `-Wno-error=NAME` removes promotion
 without enabling a disabled warning. For example,
 `-Werror=frame-larger-than=2048 -Wno-error=frame-larger-than` warns when a
-frame exceeds 2,048 bytes. Each GPU check reports once per affected
-function. Warning severity does not affect the emitted instructions.
+frame exceeds 2,048 bytes. Function checks report once per affected function.
+The preprocessor checks active branches, including forced headers. It
+can miss identifiers inside nested macros and complex expressions.
+Enabling `-Wundef` bypasses header and conditional caches that omit diagnostics.
+Direct `__has_attribute(name)` probes in conditional directives recognize
+selected attributes, including `aligned`, `section`, `packed` and `weak`.
+An explicit macro definition takes priority. This does not implement
+general feature introspection.
+Warning severity does not affect the emitted instructions.
+
+The variable and parameter checks use a token scan through the end of
+the current block, limited to 2,048 tokens per declaration. They can miss
+shadowed names and compound assignments. They skip inlined bodies, and
+the local variable checks skip complex declarations and static objects.
+
+## Diagnostic presentation
+
+Use `-fdiagnostics-color=always`, `never` or `auto` for severity labels on
+function and include warnings, undefined preprocessor identifiers and
+selected driver errors. Automatic color requires a terminal and a usable
+`TERM` setting. Some earlier compiler errors still use plain text.
+
+`-fdiagnostics-show-inlining-chain` reports the innermost function and up
+to eight callers for a parser error in an inlined helper. This uses the
+GPU parser's actual inlining decisions. It does not reconstruct macro
+expansions or record call sites for later optimization passes.
 
 ## Error-only GPU checks
 

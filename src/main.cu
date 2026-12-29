@@ -214,7 +214,12 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts) {
     static constexpr struct { const char* name; unsigned bit; } checks[] = {
         {"missing-prototypes", AW_PROTOTYPE}, {"missing-declarations", AW_DECLARATION},
         {"implicit-fallthrough", AW_FALLTHROUGH}, {"format", AW_FORMAT},
-        {"format-security", AW_FORMAT_SECURITY}, {"missing-include-dirs", AW_INCLUDE_DIR}
+        {"format-security", AW_FORMAT_SECURITY}, {"missing-include-dirs", AW_INCLUDE_DIR},
+        {"undef", AW_UNDEF}, {"misleading-indentation", AW_INDENT},
+        {"old-style-definition", AW_OLD_STYLE}, {"unused-function", AW_UNUSED_FUNCTION},
+        {"cast-function-type", AW_CAST_FUNCTION}, {"enum-conversion", AW_ENUM_CONVERSION},
+        {"pointer-sign", AW_POINTER_SIGN}, {"unused-variable", AW_UNUSED_VARIABLE},
+        {"unused-but-set-variable", AW_UNUSED_SET}, {"unused-parameter", AW_UNUSED_PARAM}
     };
     unsigned bit=0;
     for (const auto& check : checks)
@@ -351,6 +356,14 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mcmodel=small") opt.compile_flags &= ~CF_A64_TINY;
         else if (a.rfind("-mcmodel=", 0) == 0) unsupported_arm = a;
         else if (a == "-g" || a == "-gdwarf-4" || a == "-g0") dwarf = a != "-g0";
+        else if (a=="-fdiagnostics-color=always" || a=="-fdiagnostics-color")
+            opt.warnings.color = true;
+        else if (a=="-fdiagnostics-color=never" || a=="-fno-diagnostics-color")
+            opt.warnings.color = false;
+        else if (a=="-fdiagnostics-color=auto")
+            opt.warnings.color = isatty(STDERR_FILENO) && getenv("TERM") && strcmp(getenv("TERM"),"dumb");
+        else if (a=="-fdiagnostics-show-inlining-chain" || a=="-fno-diagnostics-show-inlining-chain")
+            opt.warnings.show_inlining = a=="-fdiagnostics-show-inlining-chain";
         else if (parse_a64_warning(a,opt.warnings)) {}
         else if (a.rfind("-Wframe-larger-than",0)==0) unsupported_arm = a;
         else if (a.rfind("-Werror=",0)==0 || a.rfind("-Wno-",0)==0) {
@@ -541,7 +554,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (tune_x3 && !(opt.compile_flags & CF_A64_OPT)) ignored_optimize="-mtune=cortex-x3";
         auto driver_error = [&](uint64_t bit, const std::string& arg, const char* category) {
             if (!(error_flags & bit) || arg.empty()) return false;
-            fprintf(stderr,"gpucc: AArch64: '%s' [-Werror=%s]\n",arg.c_str(),category);
+            fprintf(stderr,"gpucc: AArch64: %s: '%s' [-Werror=%s]\n",
+                    a64_severity(true,opt.warnings.color),arg.c_str(),category);
             return true;
         };
         if (driver_error(unknown_warning,unknown_warn,"unknown-warning-option") ||
@@ -557,7 +571,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                     if (std::filesystem::is_directory(path,ec)) continue;
                     missing = true;
                     fprintf(stderr,"gpucc: AArch64: %s: include directory '%s' unavailable [-W%smissing-include-dirs]\n",
-                            error ? "error" : "warning", path.c_str(), error ? "error=" : "");
+                            a64_severity(error,opt.warnings.color), path.c_str(), error ? "error=" : "");
                 }
             }
             if (missing && error) return false;
@@ -1244,6 +1258,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         CompileProfile wp{};
         std::vector<uint32_t> dependencies;
         vfs.strict_pp = (opt.compile_flags & CF_AARCH64) != 0;
+        vfs.diagnostic_color = opt.warnings.color;
+        vfs.undef_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNDEF)
+            ? ((opt.warnings.errors & AW_UNDEF) ? 2 : 1) : 0;
         bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.deps ? &dependencies : nullptr, opt.preprocess_only);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }

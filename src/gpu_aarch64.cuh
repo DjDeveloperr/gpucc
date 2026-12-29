@@ -813,6 +813,49 @@ static __device__ __noinline__ bool a64_falls_through(const IrOp* ops, unsigned 
     return false;
 }
 
+// Return the visual column of a token that starts its line, expanding
+// tabs at eight-column stops. Macro expansion can change this layout.
+static __device__ int a64_indent(const TokenStreamSoA& ts, unsigned i) {
+    unsigned at=ts.d_off[i], start=at;
+    while (start && ts.d_src[start-1]!='\n' && ts.d_src[start-1]!='\0') {
+        char c=ts.d_src[start-1];
+        if (c!=' ' && c!='\t') return -1;
+        --start;
+    }
+    unsigned col=0;
+    while (start<at) col=ts.d_src[start++]=='\t' ? (col+8)&~7u : col+1;
+    return col;
+}
+
+static __device__ __noinline__ bool a64_misleading_indent(const TokenStreamSoA& ts,
+                                                            unsigned start, unsigned end) {
+    for (unsigned i=start; i+3<end; ++i) {
+        unsigned kind=ts.d_kind[i];
+        if (kind!=TK_IF && kind!=TK_ELSE && kind!=TK_WHILE && kind!=TK_FOR) continue;
+        unsigned body=i+1;
+        if (kind!=TK_ELSE) {
+            if (ts.d_kind[body]!=TK_LPAREN) continue;
+            unsigned close=ts.d_match[body];
+            if (close<=body || close>=end) continue;
+            body=close+1;
+        }
+        // Limit the check to adjacent, unbraced, simple statements.
+        unsigned semi=body;
+        while (semi<end && semi-body<96) {
+            unsigned k=ts.d_kind[semi];
+            if (k==TK_LBRACE || k==TK_RBRACE || k==TK_IF || k==TK_FOR ||
+                k==TK_WHILE || k==TK_DO || k==TK_SWITCH || k==TK_SEMI) break;
+            ++semi;
+        }
+        if (semi==body || semi+1>=end || ts.d_kind[semi]!=TK_SEMI) continue;
+        unsigned next=ts.d_kind[semi+1];
+        if (next==TK_ELSE || next==TK_RBRACE || next==TK_CASE || next==TK_DEFAULT) continue;
+        int outer=a64_indent(ts,i), inner=a64_indent(ts,body);
+        if (outer>=0 && inner>outer && a64_indent(ts,semi+1)==inner) return true;
+    }
+    return false;
+}
+
 static __global__ void k_arch_d_lower_a64(
     FuncJob* jobs, unsigned count, const TuEnv* envs, const IrOp* ir,
     const IrFuncMeta* meta, uint32_t* positions, uint8_t* code, uint32_t* bumps,
@@ -822,8 +865,16 @@ static __global__ void k_arch_d_lower_a64(
     if (j>=count) return;
     FuncJob& job = jobs[j];
     job.code_len = job.reloc_count = job.bug_head = 0;
-    if ((job.func_flags & (16u|64u)) != 0) { job.warnings=0; return; }
     const TuEnv& env = envs[job.tu_id];
+    if (job.func_flags & (16u|64u)) {
+        job.warnings=0;
+        if ((env.warnings.enabled & AW_UNUSED_FUNCTION) && (job.func_flags & 16u) &&
+            !(job.func_flags & (1u|32u|64u)) && !env.syms[job.sym_id].is_referenced) {
+            job.warnings=AW_UNUSED_FUNCTION;
+            atomicMin(bumps+41,j);
+        }
+        return;
+    }
     const uint8_t* kinds = ts.d_kind;
     if (env.compile_flags & CF_A64_DWARF4) {
         job.debug_file = tus[job.tu_id].vfs_file_id;
@@ -860,6 +911,14 @@ static __global__ void k_arch_d_lower_a64(
     if (fn.linkage==LINK_GLOBAL && !fn.prior_declaration &&
         ((env.compile_flags & CF_FREESTANDING) || fn.name_hash!=decl_fnv1a_cstr("main")))
         job.warnings |= env.warnings.enabled & (AW_PROTOTYPE | AW_DECLARATION);
+    if (!(job.func_flags & 256u) && job.body_end<ts.total_tokens) {
+        if ((env.warnings.enabled & AW_OLD_STYLE) && job.body_start>=3 &&
+            kinds[job.body_start-1]==TK_RPAREN && kinds[job.body_start-2]==TK_LPAREN &&
+            kinds[job.body_start-3]==TK_IDENT && ts.d_val[job.body_start-3]==fn.name_hash)
+            job.warnings |= AW_OLD_STYLE;
+        if ((env.warnings.enabled & AW_INDENT) && a64_misleading_indent(ts,job.body_start+1,job.body_end))
+            job.warnings |= AW_INDENT;
+    }
     if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(ops,fm.ir_len,off))
         a.error=-108;
     A64SiblingCall tail{};

@@ -196,4 +196,148 @@ for opt in -Werror=frame-larger-than=2048 -Werror=missing-include-dirs \
     grep -F -- "$opt" "$tmp/err"
     test ! -e "$tmp/bad.o"
 done
+cat >"$tmp/dispatch.c" <<'SRC'
+#include <math.h>
+int dispatch(float x, int n) {
+    switch (n) {
+    case 1: return !!signbit(x);
+    case 2: return !!__builtin_signbitl((double)x);
+    default: do { __builtin_unreachable(); } while (0);
+    }
+}
+SRC
+"${target[@]}" -O2 -Werror=implicit-function-declaration -Werror=return-type \
+    -c "$tmp/dispatch.c" -o "$tmp/dispatch.o"
+test -z "$(aarch64-linux-gnu-nm -u "$tmp/dispatch.o")"
+reject return-type 'int f(int n) { if (n) __builtin_unreachable(); }'
+reject undef $'#if ABSENT_FLAG\nint fallback;\n#endif'
+reject undef $'#if 0\n#elif !MISSING\nint fallback;\n#endif'
+reject undef $'#define FLAG 1\n#undef FLAG\n#if FLAG\n#endif'
+cat >"$tmp/conditions.c" <<'SRC'
+#define YES 1
+#define NO 0
+#if defined(ABSENT) && ABSENT
+#error short circuit failed
+#endif
+#if YES || OTHER
+int present;
+#elif INACTIVE
+#error skipped elif
+#endif
+#if NO
+#if HIDDEN
+#endif
+#endif
+#ifndef OPTIONAL
+int fallback;
+#endif
+SRC
+"${target[@]}" -Werror=undef -c "$tmp/conditions.c" -o "$tmp/conditions.o"
+echo '#if OTHER' >"$tmp/options.h"
+echo '#endif' >>"$tmp/options.h"
+"${target[@]}" -Wundef -include "$tmp/options.h" -E -P "$tmp/conditions.c" >"$tmp/out" 2>"$tmp/err"
+grep -F -- '[-Wundef]' "$tmp/err" | grep -F -- 'options.h:1:'
+grep -F 'int present;' "$tmp/out"
+"${target[@]}" -Werror=undef -Wno-undef -include "$tmp/options.h" -c "$tmp/conditions.c" -o "$tmp/disabled.o"
+cmp "$tmp/conditions.o" "$tmp/disabled.o"
+reject old-style-definition 'int f() { return 0; }'
+reject unused-function 'static int gone(void) { return 0; } int f(void) { return 1; }'
+reject misleading-indentation $'int f(int x) {\n if (x)\n    ++x;\n    ++x;\n return x;\n}'
+reject misleading-indentation $'int f(int x) {\n while (x)\n\t--x;\n        ++x;\n return x;\n}'
+cat >"$tmp/indent.c" <<'SRC'
+static int helper(int x) { return x + 1; }
+int f(int x) {
+    if (x)
+        x = helper(x);
+    else
+        x = 2;
+    for (int i=0; i<x; ++i) {
+        --x;
+    }
+    return x;
+}
+SRC
+"${target[@]}" -Werror=old-style-definition -Werror=unused-function -Werror=misleading-indentation \
+    -O2 -c "$tmp/indent.c" -o "$tmp/indent.o"
+driver_reject option-ignored -fdiagnostics-color=invalid
+for mode in always never auto; do
+    "${target[@]}" -Werror=option-ignored -fdiagnostics-color=always "-fdiagnostics-color=$mode" \
+        -Wmissing-prototypes -c "$tmp/indent.c" -o "$tmp/$mode.o" 2>"$tmp/$mode.log"
+    grep -F '[-Wmissing-prototypes]' "$tmp/$mode.log"
+done
+grep -F $'\033[1;35mwarning\033[0m' "$tmp/always.log"
+if grep -F $'\033' "$tmp/never.log" "$tmp/auto.log"; then exit 1; fi
+cmp "$tmp/always.o" "$tmp/never.o"
+cat >"$tmp/inline.c" <<'SRC'
+static inline int leaf(int n) {
+    asm volatile("" :: "i"(n));
+    return undeclared(n);
+}
+static inline int wrapper(int n) {
+    asm volatile("" :: "i"(n));
+    return leaf(n);
+}
+int caller(void) { return wrapper(2); }
+SRC
+for mode in show hide; do
+    flags=(-fdiagnostics-show-inlining-chain)
+    if [[ $mode == hide ]]; then flags+=(-fno-diagnostics-show-inlining-chain); fi
+    if "${target[@]}" -fno-PIE -O2 -Werror=implicit-function-declaration -Werror=option-ignored \
+        "${flags[@]}" -c "$tmp/inline.c" -o "$tmp/bad.o" 2>"$tmp/$mode.log"; then exit 1; fi
+    grep -F '[-Werror=implicit-function-declaration]' "$tmp/$mode.log"
+done
+grep -F 'in leaf (TU' "$tmp/show.log"
+grep -F 'inlined into wrapper' "$tmp/show.log"
+grep -F 'inlined into caller' "$tmp/show.log"
+grep -F 'in caller (TU' "$tmp/hide.log"
+if grep -F 'inlined into' "$tmp/hide.log"; then exit 1; fi
+reject enum-conversion 'enum A { A0 }; enum B { B0 }; enum A f(enum B b) { return b; }'
+reject pointer-sign 'unsigned int *f(int *p) { return p; }'
+reject cast-function-type 'typedef int (*callback)(double); callback f(int (*p)(int)) { return (callback)p; }'
+reject cast-function-type 'typedef void (*callback)(int); callback f(int (*p)(int)) { return (callback)p; }'
+cat >"$tmp/conversions.c" <<'SRC'
+enum A { A0 }; enum B { B0 };
+enum A f(enum B b) { return (enum A)b; }
+enum A g(enum A a) { return a; }
+unsigned int *convert(int *p) { return (unsigned int *)p; }
+typedef void (*any)(void);
+typedef unsigned (*callback)(void *);
+any generic(int (*p)(double)) { return (any)p; }
+callback typed(int (*p)(int *)) { return (callback)p; }
+SRC
+"${target[@]}" -Werror=unknown-warning-option -Werror=enum-conversion -Werror=pointer-sign \
+    -Werror=cast-function-type -c "$tmp/conversions.c" -o "$tmp/conversions.o"
+reject unused-variable 'int f(void) { int i=42; return 0; }'
+reject unused-variable 'int f(int x) { if (x) { int i; } return 0; }'
+reject unused-but-set-variable 'int f(void) { int x; x=3; return 0; }'
+reject unused-parameter 'int f(int x, int y) { return y; }'
+cat >"$tmp/uses.c" <<'SRC'
+int f(int x, int y) {
+    int first = x;
+    int second;
+    second = y;
+    if (first) {
+        int result = first + second;
+        return result;
+    }
+    return 0;
+}
+int g(int x __attribute__((unused))) { return 1; }
+SRC
+"${target[@]}" -Werror=unused-variable -Werror=unused-but-set-variable -Werror=unused-parameter \
+    -Werror=unknown-warning-option -c "$tmp/uses.c" -o "$tmp/uses.o"
+cat >"$tmp/attribute.c" <<'SRC'
+#if __has_attribute(__copy__)
+#error unexpected support
+#endif
+#if !__has_attribute(__aligned__) || !__has_attribute(section)
+#error missing support
+#endif
+#define __has_attribute(x) 0
+#if __has_attribute(weak)
+#error explicit override lost
+#endif
+int x;
+SRC
+"${target[@]}" -Werror=undef -c "$tmp/attribute.c" -o "$tmp/attribute.o"
 echo 'ARM64 diagnostics passed'

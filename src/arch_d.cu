@@ -4142,6 +4142,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (d_trace) local_prof = {};
         FuncJob& fj = d_jobs[jid];
 
+        fj.inline_trace.depth = 0;
         uint32_t est_ir = fj.tok_len * 6u + 1536u;
         if (est_ir > 512 * 1024u) est_ir = 512 * 1024u;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
@@ -4174,6 +4175,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         fc.tu_id        = fj.tu_id;
         fc.prof         = d_trace ? &local_prof : nullptr;
         fc.par_desc     = pdesc;
+        if (fc.env->warnings.show_inlining) fc.inline_trace = &fj.inline_trace;
+
         fc.d_def_static     = d_def_static;
         fc.d_def_static_cnt = d_def_static_cnt;
 
@@ -6318,13 +6321,22 @@ void gpu_run_backend_arch_d(
                     if (!(job.warnings & bit)) return;
                     bool error = warnings.errors & bit;
                     fprintf(stderr,"gpucc: AArch64: %s: %s in %s (TU %u) [-W%s%s]\n",
-                            error ? "error" : "warning",reason,name,job.tu_id,error ? "error=" : "",option);
+                            a64_severity(error,warnings.color),reason,name,job.tu_id,error ? "error=" : "",option);
                     if (error) out.failed=true;
                 };
                 report(AW_PROTOTYPE,"missing-prototypes","no previous prototype");
                 report(AW_DECLARATION,"missing-declarations","no previous declaration");
                 report(AW_FALLTHROUGH,"implicit-fallthrough","implicit switch fallthrough");
                 report(AW_FORMAT,"format","printf format and arguments do not match");
+                report(AW_UNUSED_FUNCTION,"unused-function","unused static function");
+                report(AW_CAST_FUNCTION,"cast-function-type","cast between incompatible function types");
+                report(AW_ENUM_CONVERSION,"enum-conversion","implicit conversion between distinct enum types");
+                report(AW_POINTER_SIGN,"pointer-sign","pointee types differ in signedness");
+                report(AW_UNUSED_VARIABLE,"unused-variable","unused local variable");
+                report(AW_UNUSED_SET,"unused-but-set-variable","local variable written but never read");
+                report(AW_UNUSED_PARAM,"unused-parameter","unused function parameter");
+                report(AW_INDENT,"misleading-indentation","unguarded statement indented as part of control body");
+                report(AW_OLD_STYLE,"old-style-definition","empty parameter list on function definition");
                 report(AW_FORMAT_SECURITY,"format-security","nonliteral format without arguments");
                 if (job.warnings & AW_FRAME) {
                     char reason[96], option[48];
@@ -6353,9 +6365,20 @@ void gpu_run_backend_arch_d(
                                  job.error_code == -110 ? "arithmetic on a void or function pointer [-Werror=pointer-arith]" :
                                  "IR or output buffer error";
             char name[96] = "?";
-            get_name(job,name);
-            fprintf(stderr, "gpucc: AArch64: %s in %s (TU %u, code %d)\n",
-                    reason, name, job.tu_id, job.error_code);
+            unsigned depth = warnings.show_inlining && job.inline_trace.depth<=8
+                           ? job.inline_trace.depth : 0;
+            FuncJob frame = job;
+            if (depth) frame.sym_id = job.inline_trace.symbols[depth-1];
+            get_name(frame,name);
+            fprintf(stderr, "gpucc: AArch64: %s%s in %s (TU %u, code %d)\n",
+                    warnings.color ? "\033[1;31merror\033[0m: " : "", reason, name, job.tu_id, job.error_code);
+            while (depth) {
+                --depth;
+                frame.sym_id = depth ? job.inline_trace.symbols[depth-1] : job.sym_id;
+                char caller[96] = "?";
+                get_name(frame,caller);
+                fprintf(stderr, "gpucc: AArch64: note: inlined into %s\n", caller);
+            }
             out.failed = true;
             return;
         }
