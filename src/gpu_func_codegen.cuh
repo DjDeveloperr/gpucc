@@ -24,14 +24,15 @@
 
 static constexpr uint32_t FC_MAX_LOCALS   = 2048;
 static constexpr uint32_t FC_MAX_SCOPES   = 64;
-static constexpr uint32_t FC_MAX_BREAKS   = 1024;
+// Generated dispatchers can contain more than a thousand distinct arms.
+// Budget for a break or a return from every arm, including the default.
+static constexpr uint32_t FC_MAX_CASES    = 1536;
+static constexpr uint32_t FC_MAX_BREAKS   = FC_MAX_CASES + 1;
 static constexpr uint32_t FC_MAX_CONTS    = 512;
-static constexpr uint32_t FC_MAX_CASES    = 1024;
 static constexpr uint32_t FC_MAX_SWITCHES = 32;
 static constexpr uint32_t FC_MAX_LOOPS    = 64;
 static constexpr uint32_t FC_MAX_LABELS   = 512;
 static constexpr uint32_t FC_MAX_GOTOS    = 1024;
-// A generated switch can return from every case and its default.
 static constexpr uint32_t FC_MAX_RETS     = FC_MAX_CASES + 1;
 
 struct SwitchCaseRec {
