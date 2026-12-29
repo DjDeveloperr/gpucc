@@ -63,6 +63,21 @@ For sub-second repeat builds (avoiding ~150 ms CUDA startup), see [Daemon Mode](
 
 ---
 
+## Experimental Windows ARM64 objects
+
+Arch D can write an ordinary ARM64 COFF object on the GPU for a single small C input.
+
+```bash
+./build/gpucc --target=aarch64-w64-mingw32 -O3 -ffreestanding -c tests/aarch64/coff/fixture.c -o fixture.obj
+llvm-readobj -h -r -s fixture.obj
+```
+
+The device writer consumes lowered instructions, symbols, data and relocations. It accepts selected frameless integer leaves, simple floating-point tail calls at `-O3`, scalar globals and pointers. Only `BRANCH26` and `ADDR64` fixups are supported. The limits are 8,192 tokens, 64 functions, 256 symbols, 256 initializer relocations, 32 KiB per section and 128 KiB per object.
+
+This is a restricted C subset with no system include paths. ARM64EC, stack frames, aggregates, variadic functions, TLS, attributes, assembly, identifiers starting with an underscore and all `long` declarations are outside the subset. The shared frontend still uses LP64 internally. Unsupported options and object records fail compilation. There is no host compiler or assembler fallback.
+
+Run `tests/aarch64/coff.sh` to check synthetic compiler records on the CPU against Clang and LLD. Pass `./build/gpucc` as its argument to also exercise compilation and rejection cases on a CUDA machine.
+
 ## Experimental Linux AArch64 target
 
 On an x86-64 CUDA host, Arch D can emit little-endian AArch64 ELF64 objects directly on the GPU. Use the AArch64 GNU toolchain for linking and QEMU user mode for testing.

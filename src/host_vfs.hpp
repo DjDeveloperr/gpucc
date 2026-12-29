@@ -1751,7 +1751,22 @@ struct HostVfsBuilder {
         else pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
         pd +=
             "#define __GPUCC__ 1\n";
-        if (compile_flags & CF_AARCH64) {
+        if (compile_flags & CF_A64_COFF) {
+            // Only expose the common Windows ARM64 subset. The device writer
+            // rejects actual long types before LP64 storage can escape.
+            // Clang advertises ARM_SIZEOF_WCHAR_T=4 on this target even
+            // though the actual Windows wchar_t width below is 16 bits.
+            pd += "#define _WIN32 1\n#define _WIN64 1\n#define __aarch64__ 1\n"
+                  "#define __AARCH64EL__ 1\n#define __ARM_ARCH 8\n#define __ARM_64BIT_STATE 1\n"
+                  "#define __ARM_SIZEOF_WCHAR_T 4\n#define __WCHAR_MIN__ 0\n#define __SIZEOF_WINT_T__ 2\n"
+                  "#define __SIZEOF_LONG__ 4\n#define __LONG_WIDTH__ 32\n#define __LONG_MAX__ 2147483647L\n"
+                  "#define __SIZEOF_LONG_DOUBLE__ 8\n#define __SIZEOF_LONG_LONG__ 8\n"
+                  "#define __SIZEOF_POINTER__ 8\n#define __SIZEOF_SIZE_T__ 8\n#define __SIZEOF_PTRDIFF_T__ 8\n"
+                  "#define __SIZEOF_INT__ 4\n#define __SIZEOF_SHORT__ 2\n#define __CHAR_BIT__ 8\n"
+                  "#define __INT_MAX__ 2147483647\n#define __SIZEOF_FLOAT__ 4\n#define __SIZEOF_DOUBLE__ 8\n"
+                  "#define __ORDER_LITTLE_ENDIAN__ 1234\n#define __ORDER_BIG_ENDIAN__ 4321\n"
+                  "#define __BYTE_ORDER__ 1234\n#define __WINT_TYPE__ unsigned short\n";
+        } else if (compile_flags & CF_AARCH64) {
             if (compile_flags & CF_STACK_STRONG) pd += "#define __SSP_STRONG__ 2\n";
             pd += (compile_flags & CF_SHORT_WCHAR) ? "#define __ARM_SIZEOF_WCHAR_T 2\n" : "#define __ARM_SIZEOF_WCHAR_T 4\n";
             pd += "#define __WCHAR_MIN__ 0\n";
@@ -1774,7 +1789,7 @@ struct HostVfsBuilder {
             "#define __amd64__ 1\n"
             "#define __amd64 1\n";
         }
-        pd +=
+        if (!(compile_flags & CF_A64_COFF)) pd +=
             "#define __LP64__ 1\n"
             "#define _LP64 1\n"
             "#define __linux__ 1\n"
@@ -1824,7 +1839,7 @@ struct HostVfsBuilder {
             "#define __TIME__ \"00:00:00\"\n"
             "#define _Pragma(x)\n"
             "#define static_assert _Static_assert\n";
-        if (compile_flags & CF_AARCH64) {
+        if ((compile_flags & CF_AARCH64) && !(compile_flags & CF_A64_COFF)) {
             // Publish the probe to #ifdef and defined(). A self-referential
             // expansion preserves the argument for the conditional evaluator
             // while ordinary macro redefinition can override the probe.
@@ -1864,7 +1879,7 @@ struct HostVfsBuilder {
                   "#define __GNUC_STDC_INLINE__ 1\n"
                   "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
                   "#define __NO_INLINE__ 1\n";
-        } else if (compile_flags & CF_AARCH64) {
+        } else if ((compile_flags & CF_AARCH64) && !(compile_flags & CF_A64_COFF)) {
             // GNU C compatibility level for system header selection. In
             // particular glibc can use __builtin_isnan for float/double
             // instead of generating a long double dispatch expression.

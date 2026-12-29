@@ -102,7 +102,8 @@ enum CompileFlags : uint64_t {
     CF_STRICT_ALIGN  = 1u << 17,
     CF_NO_MATH_ERRNO = 1u << 18,
     CF_NO_BUILTIN    = 1u << 31,
-    CF_AARCH64       = 1u << 3, // ELF64 little-endian Linux AAPCS64
+    CF_AARCH64       = 1u << 3, // little-endian AArch64 (Linux ELF by default)
+    CF_A64_COFF      = 1ull << 61, // bounded Windows ARM64 object output
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
 };
 

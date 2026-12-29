@@ -10,6 +10,7 @@
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
 #include "gpu_a64_layout.cuh"
+#include "gpu_a64_coff.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
@@ -5284,6 +5285,14 @@ void gpu_run_backend_arch_d(
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (num_tus >= 200);
     const bool arm64 = (compile_flags & CF_AARCH64) != 0;
+    const bool coff = (compile_flags & CF_A64_COFF) != 0;
+    if (coff && (num_tus!=1 || use_pch || layout.kind || ts.total_tokens>a64_coff::max_tokens ||
+                 (compile_flags & a64_coff::required)!=a64_coff::required ||
+                 (compile_flags & ~a64_coff::allowed))) {
+        fprintf(stderr,"gpucc: ARM64 COFF requires one small TU, supported flags and no ELF layout or PCH\n");
+        out.failed=true;
+        return;
+    }
     // Generated headers can consume a symbol every two tokens (enum
     // constants). Grow declaration storage independently of code/data
     // arenas, and only for small batches where the extra memory is bounded.
@@ -6728,6 +6737,38 @@ void gpu_run_backend_arch_d(
             out.failed = true;
             return;
         }
+    }
+    if (coff) {
+        auto* bytes=P.elf_buf.ensure<uint8_t>(a64_coff::capacity);
+        auto* result=P.elf_out.ensure<a64_coff::Result>(1);
+        CUDA_CHECK(cudaEventRecord(P.ev0));
+        a64_coff::emit<<<1,1>>>(d_envs,ts,d_jobs,total_funcs,d_code_arena,CODE_ARENA_CAP,
+                                d_reloc_arena,RELOC_ARENA_CAP,bytes,result);
+        CUDA_CHECK(cudaEventRecord(P.ev1));
+        a64_coff::Result info{};
+        CUDA_CHECK(cudaMemcpy(&info,result,sizeof(info),cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaEventElapsedTime(&fms,P.ev0,P.ev1));
+        prof.gpu_elf_build_ms=fms;
+        if (info.error || !info.bytes || info.bytes>a64_coff::capacity) {
+            const char* reason=info.error==a64_coff::abi ? "unsupported C type, attribute or ABI" :
+                               info.error==a64_coff::frame ? "requires a frameless leaf or tail call" :
+                               info.error==a64_coff::symbol ? "unsupported symbol or section" :
+                               info.error==a64_coff::relocation ? "unsupported or invalid relocation" :
+                               "object capacity exceeded";
+            fprintf(stderr,"gpucc: ARM64 COFF: %s\n",reason);
+            out.failed=true;
+            return;
+        }
+        auto start=std::chrono::high_resolution_clock::now();
+        out.elf_buf.resize(info.bytes);
+        CUDA_CHECK(cudaMemcpy(out.elf_buf.data(),bytes,info.bytes,cudaMemcpyDeviceToHost));
+        prof.d2h_ms=std::chrono::duration<double,std::milli>(std::chrono::high_resolution_clock::now()-start).count();
+        out.total_bytes=info.bytes;
+        out.tu_off={0};
+        out.tu_size={info.bytes};
+        out.tu_text_size={info.text};
+        prof.total_code_bytes=info.text;
+        return;
     }
     ElfOutputDesc* d_elf_out  = P.elf_out.ensure<ElfOutputDesc>(num_tus);
     uint32_t*      d_elf_szs  = P.elf_szs.ensure<uint32_t>(num_tus + 1);

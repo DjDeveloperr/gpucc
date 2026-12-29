@@ -136,6 +136,7 @@ static void print_usage(FILE* fp) {
         "Advanced & daemon options:\n"
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
         "  -x c|c++|none           Input language (ARM64 C++17 subset, one input)\n"
+        "  --target=aarch64-w64-mingw32  Experimental ARM64 COFF (-c, one small C input)\n"
         "  --elf-layout=llvm|gnu  Experimental AArch64 ELF layout for small objects\n"
         "  --elf-ident=<text>     Set .comment in an explicit ELF layout (default gpucc)\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
@@ -451,7 +452,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
     bool optimize_size = false, no_markers = false, explicit_addrsig = false;
     std::string pic_mode;
-    std::string unsupported_arm;
+    std::string unsupported_arm, unsupported_coff;
+    bool windows = false, mingw = false;
+    unsigned targets = 0;
     bool lto = false, fat_lto = false, unwind_explicit = false;
     uint64_t error_flags = 0;
     WarningSelection named_warnings, warning_subgroups;
@@ -481,7 +484,18 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "--target" || a == "-target" || a.rfind("--target=", 0) == 0) {
             std::string target = a.rfind("--target=", 0) == 0 ? a.substr(9) :
                                  (++i < argc ? argv[i] : "");
-            if (target == "aarch64-linux-gnu" || target == "aarch64" || target == "arm64")
+            ++targets;
+            if (target.rfind("arm64ec", 0) == 0) {
+                fprintf(stderr, "gpucc: ARM64EC is unsupported (requires a distinct ABI and relocations)\n");
+                return false;
+            }
+            mingw = target == "aarch64-w64-mingw32" || target == "aarch64-w64-windows-gnu" ||
+                    target == "aarch64-windows-gnu";
+            if (mingw || target == "aarch64-windows" || target == "aarch64-windows-msvc" ||
+                target == "aarch64-pc-windows-msvc" || target == "arm64-pc-windows-msvc") {
+                windows = true;
+                opt.compile_flags |= CF_AARCH64 | CF_A64_COFF | CF_SHORT_WCHAR;
+            } else if (target == "aarch64-linux-gnu" || target == "aarch64" || target == "arm64")
                 opt.compile_flags |= CF_AARCH64;
             else if (target == "x86_64-linux-gnu" || target == "x86_64")
                 opt.compile_flags &= ~CF_AARCH64;
@@ -491,6 +505,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             }
             continue;
         }
+        // Record before consuming arguments, including options preceding --target.
+        // The Linux driver accepts some options as no-ops. COFF must opt in.
+        if (unsupported_coff.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
+            a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" && a!="-pipe" &&
+            a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" && a!="-g0" &&
+            a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" &&
+            a!="-nostdinc" && a!="-fshort-wchar" && a!="-fsigned-char" &&
+            a!="-std=c11" && a!="-std=c17" && a!="-std=gnu11" && a!="-std=gnu17" &&
+            a!="-fno-addrsig" && a!="-march=armv8-a" && a!="-ffixed-x18" &&
+            a!="--no-default-config" && a.rfind("-I",0)!=0)
+            unsupported_coff = a;
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
@@ -784,6 +809,20 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         return false;
     }
     if (!(opt.compile_flags & CF_AARCH64)) opt.data_asm = false;
+    if (windows) {
+        if (opt.cxx || !unsupported_coff.empty() || targets!=1 || !opt.compile_only || opt.inputs.size()!=1 ||
+            !has_suffix(opt.inputs[0], ".c") || !opt.link_inputs.empty()) {
+            fprintf(stderr, "gpucc: ARM64 COFF requires one target and -c with one .c input%s%s\n",
+                    unsupported_coff.empty() ? "" : ", unsupported argument ", unsupported_coff.c_str());
+            return false;
+        }
+        opt.nostdinc = true; // no Linux or LP64 compiler resource headers
+        char_set = true;     // Windows ARM64 defaults to signed char
+        if (mingw) {
+            opt.defines.emplace_back("__MINGW32__=1");
+            opt.defines.emplace_back("__MINGW64__=1");
+        } else opt.defines.emplace_back("_M_ARM64=1");
+    }
     if (opt.compile_flags & CF_AARCH64) {
         if (opt.preprocess_only || opt.compile_only) {
             if (!opt.link_inputs.empty()) unused_arg=opt.link_inputs.front();

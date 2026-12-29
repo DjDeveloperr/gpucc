@@ -1249,7 +1249,7 @@ static __global__ void k_arch_d_lower_a64(
     bool sibling = !a.error && (env.compile_flags & CF_A64_OPT3) &&
         !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);
     A64Leaf leaf{};
-    bool simple = !a.error && (env.compile_flags & CF_A64_OPT) && !sibling &&
+    bool simple = !a.error && (env.compile_flags & (CF_A64_OPT | CF_A64_COFF)) && !sibling &&
         leaf.match(env,ft,ops,fm.ir_len);
     // The shared IR does not track volatile qualifiers on stack spills.
     // Retain the ordinary frame if any explicit access might be volatile.
@@ -1316,6 +1316,8 @@ static __global__ void k_arch_d_lower_a64(
             a.code = (uint32_t*)(code+co);
             a.rel = relocs+ro;
             a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
+            // Windows can omit unwind records only for verified frameless paths.
+            if (env.compile_flags & CF_A64_COFF) job.frame.frameless = sibling || simple;
             if (env.compile_flags & CF_A64_UNWIND) {
                 job.frame = {};
                 job.frame.pac = a.sign_return;
