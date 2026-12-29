@@ -611,12 +611,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.defines.emplace_back("__ARM_FEATURE_CRC32=1");
             if (!(opt.compile_flags & CF_NO_SSE)) opt.defines.emplace_back("__ARM_FEATURE_QRDMX=1");
         }
+        if (!(opt.compile_flags & CF_NO_SSE)) {
+            opt.defines.emplace_back("__ARM_NEON=1");
+            opt.defines.emplace_back("__ARM_NEON_FP=0xE");
+        }
         if ((opt.compile_flags & CF_A64_CRYPTO) && !(opt.compile_flags & CF_NO_SSE)) {
-            for (const char* feature : {"__ARM_NEON=1", "__ARM_NEON_FP=0xE", "__ARM_FEATURE_CRYPTO=1",
+            for (const char* feature : {"__ARM_FEATURE_CRYPTO=1",
                                         "__ARM_FEATURE_AES=1", "__ARM_FEATURE_SHA2=1"})
                 opt.defines.emplace_back(feature);
         }
-        if (opt.compile_flags & (CF_A64_CRYPTO | CF_A64_V82)) {
+        if (!(opt.compile_flags & CF_NO_SSE) || (opt.compile_flags & CF_A64_V82)) {
             // Use gpucc's intrinsic definitions ahead of foreign compiler
             // resource headers, preserving explicit -I overrides and -nostdinc.
             bool resource = !opt.nostdinc;

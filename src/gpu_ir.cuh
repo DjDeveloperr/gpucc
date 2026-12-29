@@ -75,7 +75,7 @@ enum IrOpcode : uint8_t {
     IR_A64_COPY_PARAM, IR_A64_FP_UNARY, IR_A64_SYSTEM, IR_A64_LDAR, IR_A64_STLR, IR_A64_RMW,
     IR_A64_GUARD_SAVE, IR_A64_GUARD_CHECK,
     IR_A64_OVERFLOW, // checked integer arithmetic, x8/x11 -> x8 (value), w3 (overflow)
-    IR_A64_PMULL, IR_A64_EOR_Q, IR_A64_LDR_Q, IR_A64_STR_Q,
+    IR_A64_PMULL, IR_A64_EOR_Q, IR_A64_LD4, IR_A64_ST4, IR_A64_LDR_Q, IR_A64_STR_Q,
     IR_A64_FALLTHROUGH,
     IR_A64_COUNT, // whole-function bit count: r1 width, r2 trailing, aux input width
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
@@ -160,8 +160,11 @@ struct X64IrRec {
     __device__ void a64_fp_unary(uint8_t op, bool single) {
         emit_ir(IR_A64_FP_UNARY, op, single);
     }
-    __device__ void a64_vector_mem(bool store, unsigned q) {
-        emit_ir(store ? IR_A64_STR_Q : IR_A64_LDR_Q, q, R10);
+    __device__ void a64_vector_mem(bool store, unsigned q, unsigned count = 1) {
+        emit_ir(store ? IR_A64_STR_Q : IR_A64_LDR_Q, q, R10, count);
+    }
+    __device__ void a64_interleave(bool store) {
+        emit_ir(store ? IR_A64_ST4 : IR_A64_LD4, R10, RAX);
     }
     __device__ void a64_vector_op(bool multiply) {
         emit_ir(multiply ? IR_A64_PMULL : IR_A64_EOR_Q);

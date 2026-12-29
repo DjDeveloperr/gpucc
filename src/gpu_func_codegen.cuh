@@ -2297,7 +2297,7 @@ struct FuncCompilerT {
                 if (inl_is_agg) {
                     inl_ret_slot = alloc_stack(inl_rt.size, inl_rt.align);
                     inl_rc = classify_sysv_agg(*env, hft.base);
-                    if (inl_rc.n_eightbytes == 0) {
+                    if (inl_rc.n_eightbytes == 0 && !a64_vector_count(*env, inl_rt)) {
                         int32_t sret_ptr_slot = alloc_stack(8, 8);
                         a.lea(RAX, RBP, inl_ret_slot, inl_rt.size);
                         a.mov_mr64(RBP, sret_ptr_slot, RAX);
@@ -2333,9 +2333,9 @@ struct FuncCompilerT {
                 }
                 if (inl_is_agg) {
 #ifdef GPUCC_ARCH_D_ONLY
-                    if (a64_vector(*env, inl_rt)) {
-                        a.lea(R10, RBP, inl_ret_slot, 16);
-                        a.a64_vector_mem(true, 0);
+                    if (unsigned nq = a64_vector_count(*env, inl_rt)) {
+                        a.lea(R10, RBP, inl_ret_slot, inl_rt.size);
+                        a.a64_vector_mem(true, 0, nq);
                     } else
 #endif
                     if (inl_rc.n_eightbytes > 0) {
@@ -2424,7 +2424,8 @@ struct FuncCompilerT {
         bool is_var = (ft.kind == TY_FUNC && ft.is_variadic != 0);
         uint32_t nparams = unary_param != TID_VOID ? 1 : (ft.kind == TY_FUNC) ? ft.members_count : 0;
 
-        bool ret_mem = (ty_is_agg(env->types[rtid]) && classify_sysv_agg(*env, rtid).n_eightbytes == 0 && env->types[rtid].size > 0);
+        bool ret_mem = (ty_is_agg(env->types[rtid]) && classify_sysv_agg(*env, rtid).n_eightbytes == 0 &&
+                        env->types[rtid].size > 0 && !a64_vector_count(*env, env->types[rtid]));
         int32_t ret_slot = 0;
         if (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0) {
             ret_slot = alloc_stack(env->types[rtid].size, env->types[rtid].align);
@@ -2535,7 +2536,7 @@ struct FuncCompilerT {
                 as.is_agg_mem = false;
                 if (ty_is_agg(env->types[atid])) {
                     uint32_t sz = env->types[atid].size;
-                    as.rbp_off = alloc_stack(sz ? sz : 8, a64_vector(*env, env->types[atid]) ? 16 : 8);
+                    as.rbp_off = alloc_stack(sz ? sz : 8, a64_vector_count(*env, env->types[atid]) ? 16 : 8);
                     emit_store(atid, RBP, as.rbp_off);
                     if ((env->compile_flags & CF_AARCH64) && a64_indirect_struct(*env, env->types[atid])) {
                         // B.4 replaces a caller-owned copy with a pointer.
@@ -2588,11 +2589,12 @@ struct FuncCompilerT {
         for (int i = 0; i < nargs; i++) {
             on_stack[i] = false;
             const TypeRec& at = env->types[args[i].tid];
-            if (a64_vector(*env, at)) {
-                if (fp_idx < 8) ++fp_idx;
+            if (int nq = a64_vector_count(*env, at)) {
+                if (fp_idx + nq <= 8) fp_idx += nq;
                 else {
+                    fp_idx = 8;
                     on_stack[i] = true;
-                    stack_qwords = ((stack_qwords + 1) & ~1) + 2;
+                    stack_qwords = ((stack_qwords + 1) & ~1) + 2*nq;
                 }
             } else if (ty_is_agg(at)) {
                 if (args[i].is_agg_mem) {
@@ -2639,7 +2641,7 @@ struct FuncCompilerT {
         for (int i = 0; i < nargs; i++) {
             if (!on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
-            if (a64_vector(*env, at)) stk_off = (stk_off + 15) & ~15;
+            if (a64_vector_count(*env, at)) stk_off = (stk_off + 15) & ~15;
             if (ty_is_agg(at)) {
                 int nq = (int)((at.size + 7) / 8);
                 for (int q = 0; q < nq; q++) {
@@ -2664,9 +2666,10 @@ struct FuncCompilerT {
             if (on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
 #ifdef GPUCC_ARCH_D_ONLY
-            if (a64_vector(*env, at)) {
-                a.lea(R10, RBP, args[i].rbp_off, 16);
-                a.a64_vector_mem(false, fp_idx++);
+            if (int nq = a64_vector_count(*env, at)) {
+                a.lea(R10, RBP, args[i].rbp_off, at.size);
+                a.a64_vector_mem(false, fp_idx, nq);
+                fp_idx += nq;
             } else
 #endif
             if (ty_is_agg(at)) {
@@ -2707,9 +2710,9 @@ struct FuncCompilerT {
         // Handle struct return values (copy from rax:rdx / xmm0:xmm1 into ret_slot and return addr in RAX!)
         if (ty_is_agg(env->types[rtid]) && env->types[rtid].size > 0) {
 #ifdef GPUCC_ARCH_D_ONLY
-            if (a64_vector(*env, env->types[rtid])) {
-                a.lea(R10, RBP, ret_slot, 16);
-                a.a64_vector_mem(true, 0);
+            if (unsigned nq = a64_vector_count(*env, env->types[rtid])) {
+                a.lea(R10, RBP, ret_slot, env->types[rtid].size);
+                a.a64_vector_mem(true, 0, nq);
             } else
 #endif
             if (!ret_mem) {
@@ -3110,7 +3113,24 @@ struct FuncCompilerT {
                         return {TID_VOID,false,0,0};
                     }
                 }
+                if (h == decl_fnv1a_cstr("__builtin_gpucc_ld4q_u8") ||
+                    h == decl_fnv1a_cstr("__builtin_gpucc_st4q_u8")) {
+                    cur.pos += 2;
+                    ExprVal bytes = gen_assign(depth + 1);
+                    a.push(RAX);
+                    if (!cur.match(TK_COMMA)) err_code = -102;
+                    ExprVal vectors = gen_assign(depth + 1);
+                    a.pop(R10);
+                    const TypeRec& bp = env->types[bytes.type_id];
+                    const TypeRec& vp = env->types[vectors.type_id];
+                    if (!cur.match(TK_RPAREN) || bp.kind != TY_PTR || bp.base != TID_U8 ||
+                        vp.kind != TY_PTR || a64_vector_count(*env, env->types[vp.base]) != 4)
+                        err_code = -102;
+                    a.a64_interleave(h == decl_fnv1a_cstr("__builtin_gpucc_st4q_u8"));
+                    return {TID_VOID, false, 0, 0};
+                }
                 if (h == decl_fnv1a_cstr("__builtin_gpucc_pmull64")) {
+                    if (!(env->compile_flags & CF_A64_CRYPTO)) err_code = -102;
                     cur.pos += 2;
                     ExprVal left = gen_assign(depth + 1);
                     a.push(RAX);
@@ -3612,7 +3632,8 @@ struct FuncCompilerT {
                     err_code = -101;
                     return {vtid, false, 0, 0};
                 }
-                bool fp = ty_is_float(vt) || a64_vector(*env, vt), indirect = a64_indirect_struct(*env, vt);
+                unsigned nq = a64_vector_count(*env, vt);
+                bool fp = ty_is_float(vt) || nq, indirect = a64_indirect_struct(*env, vt);
                 int step = indirect ? 8 : (vt.size + 7u) & ~7u;
                 int slot = fp ? 28 : 24;
                 // A negative signed offset counts back from the register
@@ -3620,7 +3641,7 @@ struct FuncCompilerT {
                 a.movsxd_rm(RCX, R10, slot);
                 a.cmp_ri32(RCX, 0);
                 uint32_t exhausted = a.jcc_rel32(CC_GE);
-                a.lea(R11, RCX, fp ? 16 : step);
+                a.lea(R11, RCX, ty_is_float(vt) ? 16 : step);
                 a.mov_mr32(R10, slot, R11);
                 a.cmp_ri32(R11, 0);
                 uint32_t spill = a.jcc_rel32(CC_G);
@@ -3630,7 +3651,7 @@ struct FuncCompilerT {
                 a.patch_branch(exhausted, a.pos);
                 a.patch_branch(spill, a.pos);
                 a.mov_rm64(RDX, R10, 0);
-                if (a64_vector(*env, vt)) {
+                if (nq) {
                     a.add_ri64(RDX, 15);
                     a.and_ri64(RDX, -16);
                 }
@@ -9197,9 +9218,9 @@ struct FuncCompilerT {
                         if (!ty_is_agg(env->types[rvt])) {
                             // Already scalar value in RAX (e.g. cast/bit-pattern return of <=8B struct) — do NOT deref!
 #ifdef GPUCC_ARCH_D_ONLY
-                        } else if (a64_vector(*env, env->types[ret_tid])) {
+                        } else if (unsigned nq = a64_vector_count(*env, env->types[ret_tid])) {
                             a.mov_rr64(R10, RAX);
-                            a.a64_vector_mem(false, 0);
+                            a.a64_vector_mem(false, 0, nq);
 #endif
                         } else if (sret_rbp_off != 0) {
                             // Copy struct at [RAX] to hidden sret ptr at [rbp + sret_rbp_off] and return sret ptr in RAX!
@@ -9343,14 +9364,18 @@ struct FuncCompilerT {
         }
 #endif
 
-        // For AAPCS64 save x0..x7 in eight-byte slots and scalar FP
-        // arguments in the low halves of sixteen-byte v0..v7 slots.
+        // Save the entire SIMD register for vector varargs and HVAs.
         if (ft.is_variadic && (env->compile_flags & CF_AARCH64)) {
             static const uint8_t regs[] = {RDI, RSI, RDX, RCX, R8, R9, 16, 17};
             bool fp = !(env->compile_flags & CF_NO_SSE);
             rsa_rbp_off = alloc_stack(fp ? 192 : 64, 16);
             for (int i=0; i<8; ++i) a.mov_mr64(RBP, rsa_rbp_off + i*8, regs[i]);
-            if (fp) for (int i=0; i<8; ++i) a.movsd_mx(RBP, rsa_rbp_off + 64 + i*16, i);
+#ifdef GPUCC_ARCH_D_ONLY
+            if (fp) {
+                a.lea(R10, RBP, rsa_rbp_off + 64, 128);
+                a.a64_vector_mem(true, 0, 8);
+            }
+#endif
         } else if (ft.is_variadic) {
             rsa_rbp_off = alloc_stack(176, 16);
             a.mov_mr64(RBP, rsa_rbp_off + 0,  RDI);
@@ -9372,7 +9397,7 @@ struct FuncCompilerT {
 
         // Hidden sret pointer in RDI if returning >16B struct
         if (ty_is_agg(env->types[ret_tid]) && env->types[ret_tid].size > 0 &&
-            classify_sysv_agg(*env, ret_tid).n_eightbytes == 0) {
+            classify_sysv_agg(*env, ret_tid).n_eightbytes == 0 && !a64_vector_count(*env, env->types[ret_tid])) {
             sret_rbp_off = alloc_stack(8, 8);
             a.mov_mr64(RBP, sret_rbp_off, (env->compile_flags & CF_AARCH64) ? RAX : GP_REGS[gp_idx++]);
         }
@@ -9387,17 +9412,19 @@ struct FuncCompilerT {
                            alloc_stack(pt.size ? pt.size : 8, pt.align ? pt.align : 8);
 
 #ifdef GPUCC_ARCH_D_ONLY
-            if (a64_vector(*env, pt)) {
-                if (fp_idx < 8) {
-                    a.lea(R10, RBP, slot, 16);
-                    a.a64_vector_mem(true, fp_idx++);
+            if (int nq = a64_vector_count(*env, pt)) {
+                if (fp_idx + nq <= 8) {
+                    a.lea(R10, RBP, slot, pt.size);
+                    a.a64_vector_mem(true, fp_idx, nq);
+                    fp_idx += nq;
                 } else {
+                    fp_idx = 8;
                     caller_stk_off = (caller_stk_off + 15) & ~15;
-                    a.lea(R10, RBP, caller_stk_off, 16);
-                    a.a64_vector_mem(false, 16);
-                    a.lea(R10, RBP, slot, 16);
-                    a.a64_vector_mem(true, 16);
-                    caller_stk_off += 16;
+                    a.lea(R10, RBP, caller_stk_off, pt.size);
+                    a.a64_vector_mem(false, 16, nq);
+                    a.lea(R10, RBP, slot, pt.size);
+                    a.a64_vector_mem(true, 16, nq);
+                    caller_stk_off += pt.size;
                 }
             } else if ((env->compile_flags & CF_AARCH64) && a64_indirect_struct(*env, pt)) {
                 if (gp_idx < gp_limit) a.mov_rr64(R10, GP_REGS[gp_idx++]);

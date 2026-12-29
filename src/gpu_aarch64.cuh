@@ -249,7 +249,17 @@ struct A64Emitter {
             emit((x ? 0x1e21c000 : 0x1e20c000) | (y ? 0 : 0x400000)); // fsqrt/fabs s0 or d0
             break;
         case IR_A64_LDR_Q: case IR_A64_STR_Q:
-            emit((k == IR_A64_LDR_Q ? 0x3dc00140 : 0x3d800140) | x); // qN,[x10]
+            for (unsigned j=0; j<unsigned(o.imm); ++j)
+                emit((k == IR_A64_LDR_Q ? 0x3dc00140 : 0x3d800140) |
+                     (j << 10) | (x+j)); // qN,[x10,#16*j]
+            break;
+        case IR_A64_LD4:
+            emit(0x4c400150); // ld4 {v16.16b-v19.16b},[x10]
+            emit(0x4c002110); // st1 {v16.16b-v19.16b},[x8]
+            break;
+        case IR_A64_ST4:
+            emit(0x4c402110); // ld1 {v16.16b-v19.16b},[x8]
+            emit(0x4c000150); // st4 {v16.16b-v19.16b},[x10]
             break;
         case IR_A64_PMULL:
             emit(0x9e670110); // fmov d16,x8
