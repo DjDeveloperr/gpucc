@@ -1,5 +1,6 @@
 #!/bin/bash
 set -euo pipefail
+"$(dirname "$0")/dwarf-line.sh"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 target=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu)
