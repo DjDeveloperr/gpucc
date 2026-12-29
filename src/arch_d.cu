@@ -9,6 +9,7 @@
 #include "gpu_a64_count.cuh"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
+#include "gpu_a64_data_order.cuh"
 #include "gpu_a64_layout.cuh"
 #include "gpu_a64_coff.cuh"
 #include "gpu_a64_export_regions.cuh"
@@ -7014,6 +7015,12 @@ static void run_arch_d_pipeline(
     if (tr) CUDA_CHECK(cudaEventRecord(ee_0));
     A64DebugInput debug_input{layout.files,layout.paths,ts.d_src};
     k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs, debug_input);
+    if (arm64 && layout.kind==1 && num_tus) {
+        unsigned slots=num_tus<8 ? num_tus : 8;
+        auto* scratch=P.cub_tmp.ensure<RelocRec>((size_t)slots*MAX_DRELOC_TU);
+        a64_data_order::order<<<slots,256>>>(d_envs,num_tus,scratch,MAX_DRELOC_TU);
+        CUDA_CHECK(cudaGetLastError());
+    }
     if (tr) CUDA_CHECK(cudaEventRecord(ee_1));
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
