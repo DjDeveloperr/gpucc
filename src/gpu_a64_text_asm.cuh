@@ -46,7 +46,8 @@ struct Cursor {
         if (p<end && *p++=='\n') ++line;
         return stmt;
     }
-    __device__ bool integer(unsigned& v) {
+    template<class T>
+    __device__ bool integer(T& v) {
         spaces();
         if (p==end || !is_digit_ch(*p)) return false;
         unsigned base=10;
@@ -58,7 +59,7 @@ struct Cursor {
         v=0;
         while (p<end && is_xdigit_ch(*p)) {
             unsigned d=is_digit_ch(*p) ? *p-'0' : (*p|32)-'a'+10;
-            if (d>=base || v>(~0u-d)/base) return false;
+            if (d>=base || v>(~T(0)-d)/base) return false;
             v=v*base+d;
             ++p;
         }
@@ -70,6 +71,7 @@ struct Reg {
     unsigned id, bits;
     bool sp;
     __device__ bool zero() const { return id==31 && !sp; }
+    __device__ uint64_t mask() const { return ~uint64_t(0)>>(64-bits); }
     __device__ unsigned sf() const { return bits==64 ? 0x80000000u : 0; }
 };
 
@@ -160,12 +162,16 @@ struct Parser : Cursor {
             if (t.is(a.aliases[i].name)) { r=a.aliases[i].reg; ok=true; }
         return ok && (sp || !r.sp) && (!width || r.bits==width);
     }
-    __device__ bool immediate(unsigned& v) {
-        if (!take('#')) return false;
+    __device__ bool starts_immediate() {
+        spaces();
+        return p<end && (is_digit_ch(*p) || *p=='#' || *p=='(' || *p=='.' || *p=='-' || *p=='~');
+    }
+    template<class T>
+    __device__ bool value(T& v) {
         if (take('(')) {
             unsigned shift;
             if (!integer(v) || !take('<') || !take('<') || !integer(shift) ||
-                !take(')') || shift>=32 || v>(~0u>>shift)) return false;
+                !take(')') || shift>=8*sizeof(T) || v>(~T(0)>>shift)) return false;
             v<<=shift;
             return true;
         }
@@ -176,6 +182,26 @@ struct Parser : Cursor {
             return true;
         }
         return integer(v);
+    }
+    __device__ bool immediate(unsigned& v, bool optional_hash=false) {
+        return (take('#') || optional_hash) && value(v);
+    }
+    __device__ bool mask_value(uint64_t& v, unsigned width) {
+        take('#');
+        bool neg=take('-'), invert=!neg && take('~');
+        if (!value(v)) return false;
+        if (neg) v=0-v;
+        if (invert) v=~v;
+        if (take('-')) {
+            uint64_t rhs;
+            if (!integer(rhs)) return false;
+            v-=rhs;
+        }
+        if (width==32) {
+            if ((v>>32)!=0 && (v>>32)!=0xffffffffu) return false;
+            v=uint32_t(v);
+        }
+        return true;
     }
     __device__ bool branch(unsigned op, unsigned width) {
         Token target=token();
@@ -258,27 +284,108 @@ struct Parser : Cursor {
         }
         return a.emit(bits|0x0b000000|(m.id<<16));
     }
-    __device__ bool logical(Token op) {
-        bool test=op.is("tst");
-        Reg d{},n,m;
-        if (!test && (!reg(d) || !take(','))) return false;
-        if (!reg(n,d.bits) || !take(',')) return false;
-        if (test) d={31,n.bits,false};
-        unsigned opc=op.is("and") ? 0 : op.is("orr") ? 1 : op.is("eor") ? 2 : 3;
-        unsigned bits=d.sf()|(opc<<29)|(n.id<<5)|d.id;
-        spaces();
-        if (p<end && *p=='#') {
-            // One contiguous run of ones, without repetition or wraparound.
-            unsigned v;
-            if (!immediate(v) || !v || (d.bits==32 && v==~0u) || (opc!=3 && d.zero())) return false;
-            unsigned start=0,len=0;
-            while (!(v&1)) { ++start; v>>=1; }
-            while (v&1) { ++len; v>>=1; }
-            if (v) return false;
-            return a.emit(bits|0x12000000|(d.bits==64 ? 1<<22 : 0)|
-                          (((d.bits-start)%d.bits)<<16)|((len-1)<<10));
+    // A logical immediate repeats a rotated, nonempty run of ones. Find the
+    // smallest element, then rotate its 0-to-1 boundary to bit zero.
+    __device__ bool logical_mask(Reg d, unsigned opc, unsigned rn, uint64_t v) {
+        unsigned size=d.bits;
+        if (!v || v==d.mask()) return false;
+        while (size>2) {
+            unsigned half=size/2;
+            if ((v>>half)!=(v&((uint64_t(1)<<half)-1))) break;
+            v>>=half;
+            size=half;
         }
-        return reg(m,d.bits) && a.emit(bits|0x0a000000|(m.id<<16));
+        unsigned start=0, len=0;
+        while (!(v&1) || (v>>(size-1))) {
+            v=(v>>1)|((v&1)<<(size-1));
+            ++start;
+        }
+        if (v&(v+1)) return false;
+        while (v) { ++len; v>>=1; }
+        // imms prefixes the run length minus one with the element size code.
+        unsigned immr=(-start)&(size-1), imms=(-(size*2)|(len-1))&63;
+        unsigned bits=d.sf()|(opc<<29)|(rn<<5)|d.id;
+        return a.emit(bits|0x12000000|(size==64 ? 1<<22 : 0)|(immr<<16)|(imms<<10));
+    }
+    __device__ bool mov_immediate(Reg d) {
+        uint64_t v;
+        if (!mask_value(v,d.bits)) return false;
+        // Prefer MOVZ, then MOVN, to the ORR alias when encodings overlap.
+        if (!d.sp) {
+            for (unsigned inv=0; inv<2; ++inv) {
+                uint64_t half=inv ? v^d.mask() : v;
+                unsigned shift=0;
+                while (half && !(half&65535)) { half>>=16; ++shift; }
+                if (half<=65535)
+                    return a.emit(d.sf()|(inv ? 0x12800000 : 0x52800000)|
+                                  (shift<<21)|(unsigned(half)<<5)|d.id);
+            }
+        }
+        return !d.zero() && logical_mask(d,1,31,v);
+    }
+    __device__ bool logical(Token op) {
+        bool test=op.is("tst"), mvn=op.is("mvn");
+        bool inv=op.is("bic") || op.is("bics") || op.is("orn") || op.is("eon") || mvn;
+        unsigned opc=op.is("and") || op.is("bic") ? 0 : op.is("orr") || op.is("orn") || mvn ? 1 :
+                     op.is("eor") || op.is("eon") ? 2 : 3;
+        Reg d{},n,m;
+        if (!test && (!reg(d,0,opc!=3) || !take(','))) return false;
+        if (mvn) n={31,d.bits,false};
+        else if (!reg(n,d.bits) || !take(',')) return false;
+        if (test) d={31,n.bits,false};
+        if (starts_immediate()) {
+            uint64_t v;
+            if (mvn || (opc!=3 && d.zero()) || !mask_value(v,d.bits)) return false;
+            return logical_mask(d,opc,n.id,inv ? v^d.mask() : v);
+        }
+        if (d.sp || !reg(m,d.bits)) return false;
+        unsigned bits=d.sf()|(opc<<29)|(n.id<<5)|d.id;
+        if (take(',')) {
+            Token shift=token();
+            unsigned amount;
+            if (!immediate(amount,true) || amount>=d.bits) return false;
+            if (shift.is("lsr")) bits|=1<<22;
+            else if (shift.is("asr")) bits|=2<<22;
+            else if (shift.is("ror")) bits|=3<<22;
+            else if (!shift.is("lsl")) return false;
+            bits|=amount<<10;
+        }
+        return a.emit(bits|0x0a000000|(unsigned(inv)<<21)|(m.id<<16));
+    }
+    __device__ bool conditional_compare(Token op) {
+        Reg n,m;
+        if (!reg(n) || !take(',')) return false;
+        unsigned bits=n.sf()|(op.is("ccmp") ? 0x7a400000 : 0x3a400000)|(n.id<<5);
+        if (starts_immediate()) {
+            unsigned imm;
+            if (!immediate(imm,true) || imm>31) return false;
+            bits|=(imm<<16)|(1<<11);
+        } else {
+            if (!reg(m,n.bits)) return false;
+            bits|=m.id<<16;
+        }
+        unsigned nzcv;
+        if (!take(',') || !immediate(nzcv,true) || nzcv>15 || !take(',')) return false;
+        int cond=condition(token());
+        return cond>=0 && a.emit(bits|(cond<<12)|nzcv);
+    }
+    __device__ bool conditional_select(Token op) {
+        bool set=op.is("cset") || op.is("csetm");
+        bool alias=set || op.is("cinc") || op.is("cinv") || op.is("cneg");
+        bool inc=op.is("csinc") || op.is("cinc") || op.is("cset");
+        bool inv=op.is("csinv") || op.is("cinv") || op.is("csetm");
+        bool neg=op.is("csneg") || op.is("cneg");
+        Reg d,n,m;
+        if (!reg(d) || !take(',')) return false;
+        if (set) n={31,d.bits,false};
+        else if (!reg(n,d.bits) || !take(',')) return false;
+        if (alias) m=n;
+        else if (!reg(m,d.bits) || !take(',')) return false;
+        int cond=condition(token());
+        if (cond<0 || (alias && cond>=14)) return false;
+        if (alias) cond^=1;
+        unsigned bits=(unsigned(inv || neg)<<30)|(unsigned(inc || neg)<<10);
+        return a.emit(d.sf()|0x1a800000|bits|(m.id<<16)|(cond<<12)|(n.id<<5)|d.id);
     }
     __device__ bool instruction(Token op) {
         Reg d,n,m;
@@ -312,21 +419,16 @@ struct Parser : Cursor {
             op.is("ldrb") || op.is("strb") || op.is("ldrh") || op.is("strh")) return memory(op);
         if (op.is("add") || op.is("sub") || op.is("adds") || op.is("subs") || op.is("cmp"))
             return arithmetic(op);
-        if (op.is("and") || op.is("orr") || op.is("eor") || op.is("ands") || op.is("tst"))
+        if (op.is("and") || op.is("orr") || op.is("eor") || op.is("ands") || op.is("tst") ||
+            op.is("bic") || op.is("orn") || op.is("eon") || op.is("bics") || op.is("mvn"))
             return logical(op);
+        if (op.is("ccmp") || op.is("ccmn")) return conditional_compare(op);
+        if (op.is("csel") || op.is("csinc") || op.is("csinv") || op.is("csneg") ||
+            op.is("cset") || op.is("csetm") || op.is("cinc") || op.is("cinv") || op.is("cneg"))
+            return conditional_select(op);
         if (op.is("mov")) {
             if (!reg(d,0,true) || !take(',')) return false;
-            spaces();
-            if (p<end && *p=='#') {
-                if (d.sp || !immediate(imm)) return false;
-                unsigned shift=0;
-                if (imm>65535) {
-                    if (imm&65535) return false;
-                    imm>>=16;
-                    shift=1<<21;
-                }
-                return a.emit(d.sf()|0x52800000|shift|(imm<<5)|d.id);
-            }
+            if (starts_immediate()) return mov_immediate(d);
             if (!reg(n,d.bits,true)) return false;
             if (d.sp || n.sp)
                 return !n.zero() && !d.zero() && a.emit(d.sf()|0x11000000|(n.id<<5)|d.id);
@@ -370,16 +472,7 @@ struct Parser : Cursor {
             unsigned type=op.is("lsl") ? 0 : op.is("lsr") ? 1 : 2;
             return reg(m,d.bits) && a.emit(bits|0x1ac02000|(type<<10)|(m.id<<16));
         }
-        if (op.is("ccmp")) {
-            if (!immediate(imm) || imm>15 || !take(',')) return false;
-            int cond=condition(token());
-            return cond>=0 && a.emit(d.sf()|0x7a400000|(n.id<<16)|(cond<<12)|(d.id<<5)|imm);
-        }
-        if (!reg(m,d.bits)) return false;
-        if (op.is("mul")) return a.emit(bits|0x1b007c00|(m.id<<16));
-        if (!op.is("csel") || !take(',')) return false;
-        int cond=condition(token());
-        return cond>=0 && a.emit(bits|0x1a800000|(m.id<<16)|(cond<<12));
+        return op.is("mul") && reg(m,d.bits) && a.emit(bits|0x1b007c00|(m.id<<16));
     }
 
     __device__ bool label(Token name) {

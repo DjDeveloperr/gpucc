@@ -145,7 +145,30 @@ scan:
     csel x0,x4,xzr,eq
     ret
 SRC
-for src in stack.S bits.S crc.S loop.S; do
+# Enumerate all 1,302 W and 5,334 X bitmasks by element, run and rotation.
+# Keep each complete object below the 4096-word plan limit.
+python3 - <<'PYMASK'
+for width, reg in [(32, 'w'), (64, 'x')]:
+    masks = []
+    for size in (2, 4, 8, 16, 32, 64):
+        if size > width:
+            break
+        element = (1 << size) - 1
+        repeat = ((1 << width) - 1) // element
+        for length in range(1, size):
+            run = (1 << length) - 1
+            for r in range(size):
+                rotated = ((run >> r) | (run << (size - r))) & element
+                masks.append(rotated * repeat)
+    assert len(set(masks)) == (1302 if width == 32 else 5334)
+    for start in range(0, len(masks), 1800):
+        with open(f'masks-{reg}-{start}.S', 'w') as out:
+            for mask in masks[start:start+1800]:
+                print(f'and {reg}3, {reg}7, #{mask:#x}', file=out)
+                print(f'mov {reg}4, #{mask:#x}', file=out)
+PYMASK
+cp "$root/tests/aarch64/text-asm-logical.S" logical.S
+for src in stack.S bits.S crc.S loop.S logical.S masks-*.S; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -164,12 +187,29 @@ reject() {
 for stmt in 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq external' \
             'add x1,x2,w3' 'sub x3,sp,x0' 'add x0,xzr,#3' 'add w3,w5,#4096' \
             'add x1,x2,#1 junk' 'ldp x0,x0,[sp]' 'ldr x2,[x2],#8' 'str w1,[xzr]' \
-            'stp w0,w2,[x3,#3]' 'mov sp,xzr' 'mov w1,#0x10001' 'mov x0,#4294967296' \
-            'lsr w1,w2,#32' 'bfi x0,x1,#63,#2' 'tbz w0,#32,1f; 1: nop' 'ret w1' \
+            'stp w0,w2,[x3,#3]' 'mov sp,xzr' 'mov w1,#0x12340001' 'mov x0,#4294967299' \
+            'mov x1,#(1 << 64)' 'lsr w1,w2,#32' 'bfi x0,x1,#63,#2' 'tbz w0,#32,1f; 1: nop' 'ret w1' \
             'crc32b w0,w1,w2' '.arch armv8-a+crc; crc32cx w0,w1,w2' \
             '.macro wrap, a,b; nop; .endm; wrap x0,x1' '.macro f; ret' \
             '.macro f; f; .endm; f' '.irp x,1,2; nop' 'pmull v0.1q,v1.1d,v2.1d' \
             '.section .data' '.word 7' '.balign 3' '.p2align 13' '.size missing,.-missing'; do
+    printf '.text\nnop\n%s\n' "$stmt" >bad.S
+    reject
+done
+for stmt in 'and x1,x2,#0' 'tst w1,#-1' 'orr x0,x1,#0xffffffffffffffff' \
+            'bic w0,w1,#0' 'eor x0,x1,#0x101' 'ands w3,w4,#0x83838381' \
+            'and w1,w2,#0x100000001' 'orr x1,x2,#0x10000000000000001' \
+            'mov x1,#18446744073709551616' 'mov x1,#(1 << )' 'mov sp,#0' \
+            'mov xzr,#0x0101010101010101' 'and xzr,x1,#7' 'ands sp,x1,#7' \
+            'orr sp,x0,x1' 'bic x0,sp,#7' 'tst wsp,#1' 'mvn x0,#1' \
+            'bics x0,x1,w2' 'orn w0,w1,w2,lsl #32' 'eon x0,x1,x2,ror 64' \
+            'tst x0,x1,rol #1' 'and x0,x1,#1,lsl #2' 'and x0,x1,##1' \
+            'ccmp x0,#32,#0,eq' 'ccmn w0,#-1,#1,mi' 'ccmp w0,w1,#16,eq' \
+            'ccmn x0,x1,-1,ne' 'ccmp x0,w1,0,eq' 'ccmp sp,x0,0,eq' \
+            'ccmn x0,sp,0,eq' 'ccmp x0,#1,#0,xx' 'ccmp x0,#1,eq' \
+            'csinc x1,w2,x3,eq' 'csinv x1,x2,w3,ne' 'csneg sp,x1,x2,cc' \
+            'csel x1,x2,sp,lo' 'cset w0,al' 'csetm x1,nv' 'cneg w0,w1,al' \
+            'cinv x0,x1,nv' 'cinc w1,w2,bad' 'cneg x0,w1,eq' 'cset w1,eq,ne'; do
     printf '.text\nnop\n%s\n' "$stmt" >bad.S
     reject
 done
