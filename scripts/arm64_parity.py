@@ -297,6 +297,7 @@ def target_flags(args):
              '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
              '-fno-strict-aliasing', '-fno-strict-overflow', '-fno-delete-null-pointer-checks',
              '-fno-stack-check', '-fno-stack-clash-protection', '-fno-addrsig',
+             '-fno-builtin-memcpy', '-fno-builtin-memset',
              '-fno-builtin-wcslen', '-fno-builtin', '-fzero-init-padding-bits=unions',
              '-mgeneral-regs-only', '-funsigned-char', '-fsigned-char',
              '-fno-PIE', '-fno-pie', '-std=gnu11', '-std=c11', '-std=gnu17',

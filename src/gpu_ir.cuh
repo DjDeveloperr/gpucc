@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "gpu_x86_enc.cuh"
+#include "gpu_a64_memory.cuh"
 
 // ============================================================
 // Architecture D: Compact Typed Micro-Op IR (16 bytes/op)
@@ -81,6 +82,7 @@ enum IrOpcode : uint8_t {
     IR_A64_COUNT, // whole-function bit count: r1 width, r2 trailing, aux input width
     IR_A64_FCVT_SH,  // fcvt s0,h0, AArch64 only
     IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    IR_A64_MEMORY, // r1 = a64_memory::Kind, imm = byte count, x0/x1 -> x8
     IR_A64_DIGIT_LOOP // r1 accumulator shift, r2 bit stride, aux first input entering loop
 };
 
@@ -156,6 +158,40 @@ struct X64IrRec {
 
     __device__ __forceinline__ void nop()   { emit_ir(IR_NOP); }
     __device__ __forceinline__ void ud2()   { emit_ir(IR_UD2); }
+    // Consume only a complete, side-effect-free size expression. sizeof(T)
+    // can be either operand of a multiplication by an integer constant.
+    __device__ bool take_a64_memory_size(unsigned start, unsigned& bytes) {
+        if (overflow || pos>cap || pos<=start || pos-start>5) return false;
+        const IrOp& first = ops[start];
+        if (first.op!=IR_MOV_RI64 || first.r1!=RAX || first.flags) return false;
+        uint64_t value = first.imm;
+        for (unsigned i=start+1; i<pos; ++i) {
+            const IrOp& op = ops[i];
+            if (op.flags) return false;
+            if (op.op==IR_IMUL_RRI64 && op.r1==RAX && op.r2==RAX)
+                value *= op.imm;
+            else if (op.op==IR_ADD_RI64 && op.r1==RAX) value += op.imm;
+            else if (op.op==IR_SUB_RI64 && op.r1==RAX) value -= op.imm;
+            else if (op.op==IR_MOV_RI64 && op.r1==RCX) {
+                uint64_t factor = op.imm;
+                ++i;
+                if (i<pos && !ops[i].flags && ops[i].op==IR_MOVSXD_RR && ops[i].r1==RCX && ops[i].r2==RCX) {
+                    factor = (int64_t)(int32_t)factor;
+                    ++i;
+                }
+                if (i>=pos || ops[i].flags || ops[i].op!=IR_IMUL_RR64 || ops[i].r1!=RAX || ops[i].r2!=RCX)
+                    return false;
+                value *= factor;
+            } else return false;
+        }
+        if (value>a64_memory::MaxBytes) return false;
+        bytes = (unsigned)value;
+        pos = start;
+        return true;
+    }
+    __device__ void a64_memory_op(a64_memory::Kind kind, unsigned bytes) {
+        emit_ir(IR_A64_MEMORY, kind, 0, bytes);
+    }
     __device__ void a64_copy_param(unsigned size) {
         emit_ir(IR_A64_COPY_PARAM, R10, R11, size);
     }

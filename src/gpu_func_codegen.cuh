@@ -10,6 +10,7 @@
 #include "gpu_a64_atomic.cuh"
 #include "gpu_a64_system.cuh"
 #include "gpu_a64_format.cuh"
+#include "gpu_a64_memory.cuh"
 #endif
 
 // ============================================================
@@ -2484,6 +2485,27 @@ struct FuncCompilerT {
         cur.pos=end;
         return {TID_I32,false,0,0};
     }
+
+    __device__ a64_memory::Kind a64_memory_library(int32_t id, const TypeRec& ft) const {
+        using namespace a64_memory;
+        uint64_t flags = env->compile_flags;
+        if (!(flags & CF_AARCH64) || !(flags & CF_A64_OPT) ||
+            (flags & (CF_FREESTANDING | CF_NO_BUILTIN)) || id<0 || (unsigned)id>=env->num_syms ||
+            ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count!=3 || ft.base!=TID_VOIDPTR)
+            return None;
+        const SymRec& fn = env->syms[id];
+        bool fill = fn.name_hash==decl_fnv1a_cstr("memset");
+        if ((!fill && fn.name_hash!=decl_fnv1a_cstr("memcpy")) ||
+            (flags & (fill ? CF_NO_BUILTIN_MEMSET : CF_NO_BUILTIN_MEMCPY)) ||
+            fn.kind!=SYM_FUNC || fn.linkage!=LINK_EXTERN || fn.is_defined || fn.is_weak ||
+            fn.is_alias || fn.asm_name_len || fn.no_return || fn.name_len!=6 ||
+            !dev_streq_cstr(tu_str_ptr(*env,cur.src,fn.name_off),fn.name_len,fill ? "memset" : "memcpy"))
+            return None;
+        const FuncParamRec* p = env->params+ft.members_start;
+        if (p[0].type_id!=TID_VOIDPTR || p[1].type_id!=(fill ? TID_I32 : TID_VOIDPTR) ||
+            p[2].type_id!=TID_U64) return None;
+        return fill ? Fill : Copy;
+    }
 #endif
 
     // ---- Expression Parser & Codegen (Precedence Climbing!) ----
@@ -2567,6 +2589,7 @@ struct FuncCompilerT {
         };
         ArgSlot args[MAX_CALL_ARGS];
 #ifdef GPUCC_ARCH_D_ONLY
+        a64_memory::Kind memory = a64_memory_library(direct_sym,ft);
         int fmt_idx=-1;
         const char* literal_fmt=nullptr;
         bool nonliteral_fmt=false, time_fmt=false;
@@ -2591,6 +2614,9 @@ struct FuncCompilerT {
         while (cur.pos < cur.end && cur.kind() != TK_RPAREN && cur.kind() != TK_EOF) {
             uint32_t arg_before = cur.pos;
             int32_t f_pre_arg = frame_used;
+#ifdef GPUCC_ARCH_D_ONLY
+            unsigned arg_ir = a.pos;
+#endif
             ExprVal av;
             uint8_t ak0 = cur.kind();
             uint8_t ak1 = cur.kind(1);
@@ -2687,6 +2713,24 @@ struct FuncCompilerT {
                 }
             }
 
+#ifdef GPUCC_ARCH_D_ONLY
+            // Keep the normal argument evaluation, conversions and diagnostics.
+            // The first two slots survive nested calls while evaluating the size.
+            if (memory!=a64_memory::None) {
+                int64_t fill;
+                if (nargs==1 && memory==a64_memory::Fill && a.try_get_single_imm(arg_ir,fill) &&
+                    !(fill & 255)) memory = a64_memory::Zero;
+                unsigned bytes;
+                if (nargs==2 && cur.kind()==TK_RPAREN && a.take_a64_memory_size(arg_ir,bytes)) {
+                    cur.pos++;
+                    a.mov_rm64(RDI,RBP,args[0].rbp_off);
+                    if (bytes && memory!=a64_memory::Zero) a.mov_rm64(RSI,RBP,args[1].rbp_off);
+                    a.a64_memory_op(memory,bytes);
+                    if (!any_arg_expr_alloc) frame_used = f_before_args;
+                    return {rtid,false,0,0};
+                }
+            }
+#endif
             if (nargs == MAX_CALL_ARGS && (env->compile_flags & CF_AARCH64)) err_code = -116;
             if (nargs < MAX_CALL_ARGS) {
                 ArgSlot& as = args[nargs++];
@@ -4308,9 +4352,21 @@ struct FuncCompilerT {
             if (k == TK_BUILTIN_MEMSET) emit_cast(ty_decay(*env, fill.type_id), TID_I32);
             a.push(RAX);
             if (!cur.match(TK_COMMA)) err_code = -102;
+#ifdef GPUCC_ARCH_D_ONLY
+            unsigned size_ir = a.pos;
+#endif
             ExprVal size = gen_assign(depth + 1);
             emit_cast(ty_decay(*env, size.type_id), TID_U64);
             if (!cur.match(TK_RPAREN)) err_code = -102;
+#ifdef GPUCC_ARCH_D_ONLY
+            unsigned bytes;
+            if ((env->compile_flags & CF_A64_OPT) && a.take_a64_memory_size(size_ir,bytes)) {
+                a.pop(RSI);
+                a.pop(RDI);
+                a.a64_memory_op(k==TK_BUILTIN_MEMSET ? a64_memory::Fill : a64_memory::Copy,bytes);
+                return {TID_VOIDPTR,false,0,0};
+            }
+#endif
             a.mov_rr64(RCX, RAX);
             a.pop(k == TK_BUILTIN_MEMSET ? RAX : RSI);
             a.pop(RDI);

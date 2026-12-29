@@ -275,6 +275,11 @@ class ParityTest(TestCase):
         self.assertEqual(parity.target_flags(args), args[1:3])
         self.assertEqual(parity.unreplayed_flags(args), args[3:5])
 
+    def test_memory_builtin_flags(self):
+        args = ['clang', '-fno-builtin-memset', '-fno-builtin-memcpy', '-fno-builtin-other']
+        self.assertEqual(parity.target_flags(args), args[1:3])
+        self.assertEqual(parity.unreplayed_flags(args), args[3:])
+
     def test_paired_options(self):
         args = ['clang', '-mllvm', '-max-store-memset=4294967294',
                 '-mllvm', '-future-llvm-option']

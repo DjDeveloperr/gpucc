@@ -260,6 +260,9 @@ struct A64Emitter {
         }
         switch (k) {
         case IR_NOP: case IR_ASM_BARRIER: case IR_CLABEL: case IR_A64_FALLTHROUGH: break;
+        case IR_A64_MEMORY:
+            a64_memory::lower(*this,x,(unsigned)o.imm);
+            break;
         case IR_A64_COPY_PARAM:
             // Copy x10 to x11 without clobbering incoming x0..x7 or v0..v7.
             imm(12,o.imm);
