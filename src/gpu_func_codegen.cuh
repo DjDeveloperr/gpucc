@@ -2725,6 +2725,7 @@ struct FuncCompilerT {
         for (int i = 0; i < nargs; i++) {
             on_stack[i] = false;
             const TypeRec& at = env->types[args[i].tid];
+            if (a64_empty_record(*env,at)) continue;
             if (a64_wide_int(*env,at)) {
                 gp_idx=(gp_idx+1)&~1;
                 if (gp_idx==gp_limit) stack_qwords=(stack_qwords+1)&~1;
@@ -2806,6 +2807,7 @@ struct FuncCompilerT {
         for (int i = 0; i < nargs; i++) {
             if (on_stack[i]) continue;
             const TypeRec& at = env->types[args[i].tid];
+            if (a64_empty_record(*env,at)) continue;
 #ifdef GPUCC_ARCH_D_ONLY
             if (int nq = a64_simd_count(*env, at)) {
                 a.lea(R10, RBP, args[i].rbp_off, at.size);
@@ -9986,7 +9988,10 @@ struct FuncCompilerT {
                            alloc_stack(pt.size ? pt.size : 8, pt.align ? pt.align : 8);
 
 #ifdef GPUCC_ARCH_D_ONLY
-            if (int nq = a64_simd_count(*env, pt)) {
+            if (a64_empty_record(*env,pt)) {
+                // Keep an addressable local below, without consuming an
+                // argument register or advancing the incoming stack cursor.
+            } else if (int nq = a64_simd_count(*env, pt)) {
                 if (fp_idx + nq <= 8) {
                     a.lea(R10, RBP, slot, pt.size);
                     a.a64_simd_mem(true, fp_idx, nq, pt.size);
