@@ -63,6 +63,62 @@ def payload_diff(reference, candidate):
             for kind in ref if ref[kind] or got[kind]}
 
 
+def external_symbols(data):
+    """Read global and weak ELF64 symbols, including undefined references."""
+    if not is_arm_object(data):
+        return None
+    offset, = struct.unpack_from('<Q', data, 40)
+    stride, count = struct.unpack_from('<HH', data, 58)
+    if stride != 64 or not count or offset + count * stride > len(data):
+        return None
+
+    def section(index):
+        return struct.unpack_from('<IIQQQQIIQQ', data, offset + index * stride)
+
+    symbols = {}
+    found = False
+    for i in range(1, count):
+        _, kind, _, _, start, size, link, _, _, width = section(i)
+        if kind != 2:  # SHT_SYMTAB
+            continue
+        if width != 24 or not size or size % width or start + size > len(data) or link >= count:
+            return None
+        _, table, _, _, names, length, *_ = section(link)
+        if table != 3 or names + length > len(data):
+            return None
+        found = True
+        for pos in range(start, start + size, width):
+            name, info, other, index, _, nbytes = struct.unpack_from('<IBBHQQ', data, pos)
+            if info >> 4 not in (1, 2):  # STB_GLOBAL, STB_WEAK
+                continue
+            if not 0 < name < length or index == 0xffff:
+                return None
+            end = data.find(b'\0', names + name, names + length)
+            if end <= names + name:
+                return None
+            key = data[names + name:end].decode('utf-8', 'surrogateescape')
+            if key in symbols:
+                return None
+            # Function sizes vary with instruction selection. Object and TLS
+            # sizes affect callers that allocate or address shared storage.
+            size_key = nbytes if index and info & 15 in (1, 6) else None
+            symbols[key] = (bool(index), info, other & 3, size_key)
+    return symbols if found else None
+
+
+def symbol_diff(reference, candidate):
+    ref, got = external_symbols(reference), external_symbols(candidate)
+    if ref is None or got is None:
+        return None
+    def names(symbols, defined):
+        return {key for key, value in symbols.items() if value[0] == defined}
+    defined, actual = names(ref, True), names(got, True)
+    needed, imports = names(ref, False), names(got, False)
+    return dict(missing=sorted(defined - actual), extra=sorted(actual - defined),
+                changed=sorted(key for key in defined & actual if ref[key] != got[key]),
+                added_undefined=sorted(imports - needed), removed_undefined=sorted(needed - imports))
+
+
 def command(entry):
     args = list(entry['arguments']) if 'arguments' in entry else shlex.split(entry['command'])
     if Path(args[0]).name == 'ccache':
@@ -342,7 +398,7 @@ def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
     return dict(row, status='exact' if first == ref else 'different',
                 candidate_sha256=digest(first), reference_bytes=len(ref),
                 candidate_bytes=len(first), runs=repeat,
-                payloads=payload_diff(ref, first))
+                payloads=payload_diff(ref, first), symbols=symbol_diff(ref, first))
 
 
 def check(options):

@@ -111,3 +111,13 @@ keeps the original object as the baseline and records both hashes in
 `reference_control`. A reference that fails to compile, changes across
 runs or consistently differs from the baseline prevents acceptance.
 The GPU comparison still runs so its own stability remains visible.
+
+## Diagnosing link failures
+
+For each stable object, `symbols` lists missing and extra global or weak
+definitions, changes to their type, binding, visibility or data size, and
+added or removed undefined names. Check `missing` for code lost during
+preprocessing and `added_undefined` for unexpected library calls or
+compile-time assertions left in the output. A null result means a symbol
+table was unavailable or unsupported. Matching names cannot establish ABI
+or byte parity. The original file comparison determines the result.

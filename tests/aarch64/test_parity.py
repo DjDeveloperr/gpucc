@@ -61,6 +61,32 @@ class ParityTest(TestCase):
         self.assertEqual(parity.payload_diff(data, changed), {'code': 'different', 'bss': 'same'})
         self.assertIsNone(parity.payload_diff(data, data[:-1]))
 
+    def test_symbol_diagnostics(self):
+        def elf(symbols):
+            names = bytearray(b'\0')
+            entries = bytearray(24)
+            for name, info, index, size in symbols:
+                entries.extend(struct.pack('<IBBHQQ', len(names), info, 0, index, 0, size))
+                names.extend(name.encode() + b'\0')
+            data = bytearray(self.ref + entries + names)
+            start = len(data)
+            struct.pack_into('<Q', data, 40, start)
+            struct.pack_into('<HH', data, 58, 64, 3)
+            data.extend(bytes(64))
+            data.extend(struct.pack('<IIQQQQIIQQ', 0, 2, 0, 0, 64, len(entries), 2, 1, 8, 24))
+            data.extend(struct.pack('<IIQQQQIIQQ', 0, 3, 0, 0, 64 + len(entries), len(names), 0, 0, 1, 0))
+            return bytes(data)
+
+        ref = elf([('table', 17, 1, 16), ('fn', 18, 1, 32), ('weak', 34, 1, 4),
+                   ('old', 16, 0, 0), ('data', 17, 1, 8), ('local', 2, 1, 8)])
+        got = elf([('table', 16, 0, 0), ('fn', 18, 1, 48), ('weak', 18, 1, 4),
+                   ('extra', 17, 1, 4), ('assertion', 16, 0, 0), ('data', 17, 1, 4)])
+        self.assertEqual(parity.symbol_diff(ref, got), dict(
+            missing=['table'], extra=['extra'], changed=['data', 'weak'],
+            added_undefined=['assertion', 'table'], removed_undefined=['old']))
+        self.assertIsNone(parity.symbol_diff(ref, got[:-1]))
+        self.assertIsNone(parity.symbol_diff(ref, self.ref))
+
     def test_exact(self):
         self.run_gate('exact', self.ref, self.ref)
 
