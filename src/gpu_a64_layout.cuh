@@ -1,0 +1,364 @@
+#pragma once
+#include "gpu_elf.cuh"
+
+// An opt-in, compact ELF writer for comparing small AArch64 objects with
+// LLVM MC and GNU as. Input is the GPU's own ELF and symbol metadata. No
+// reference object or assembler is involved in producing the output.
+namespace a64_layout {
+using Header = Elf64_Ehdr_Dev;
+using Section = Elf64_Shdr_Dev;
+using Symbol = Elf64_Sym_Dev;
+using Rela = Elf64_Rela_Dev;
+constexpr unsigned extra_bytes = 8192;
+constexpr unsigned max_sec = 64, max_sym = 192, max_names = max_sec + max_sym;
+
+struct Names {
+    const char* text[max_names];
+    unsigned len[max_names], offset[max_names], order[max_names], count;
+
+    __device__ unsigned add(const char* name) {
+        unsigned id = count++;
+        text[id] = name;
+        len[id] = dev_strlen(name);
+        order[id] = id;
+        return id;
+    }
+
+    __device__ unsigned common_suffix(unsigned a, unsigned b) const {
+        unsigned n = 0;
+        while (n < len[a] && n < len[b] && text[a][len[a] - 1 - n] == text[b][len[b] - 1 - n])
+            ++n;
+        return n;
+    }
+
+    __device__ bool before(unsigned a, unsigned b) const {
+        unsigned n = common_suffix(a, b);
+        if (n == len[a] || n == len[b]) return len[a] > len[b];
+        return (uint8_t)text[a][len[a] - 1 - n] > (uint8_t)text[b][len[b] - 1 - n];
+    }
+
+    // LLVM orders strings by reversed byte sequence, longest suffix first.
+    // BFD keeps insertion order, omitting suffixes of subsequent names.
+    __device__ unsigned write(char* dst, unsigned cap, unsigned begin, unsigned end, bool llvm) {
+        if (!cap) return 0;
+        dst[0] = 0;
+        unsigned pos = 1;
+        if (llvm) {
+            for (unsigned i = begin + 1; i < end; ++i) {
+                unsigned j = i;
+                while (j > begin && before(i, order[j - 1])) {
+                    order[j] = order[j - 1];
+                    --j;
+                }
+                order[j] = i;
+            }
+        }
+        for (unsigned i = begin; i < end; ++i) {
+            unsigned id = order[i];
+            if (llvm && i > begin && common_suffix(id, order[i - 1]) == len[id]) {
+                unsigned prev = order[i - 1];
+                offset[id] = offset[prev] + len[prev] - len[id];
+                continue;
+            }
+            if (!llvm) {
+                bool shared = false;
+                for (unsigned j = begin; j < end; ++j) {
+                    if ((len[j] > len[id] || (len[j] == len[id] && j < id)) && common_suffix(id, j) == len[id]) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if (shared) {
+                    offset[id] = 0;
+                    continue;
+                }
+            }
+            if (pos + len[id] + 1 > cap) return 0;
+            offset[id] = pos;
+            for (unsigned k = 0; k <= len[id]; ++k)
+                dst[pos++] = text[id][k];
+        }
+        if (!llvm)
+            for (unsigned i = begin; i < end; ++i)
+                if (!offset[i]) {
+                    for (unsigned j = begin; j < end; ++j)
+                        if (offset[j] && common_suffix(i, j) == len[i]) {
+                            offset[i] = offset[j] + len[j] - len[i];
+                            break;
+                        }
+                }
+        return pos;
+    }
+};
+
+struct Writer {
+    Section sec[max_sec];
+    Symbol sym[max_sym];
+    unsigned old_sec[max_sec], new_sec[max_sec], new_sym[max_sym];
+    bool needed[max_sym], significant[max_sym];
+    unsigned nsec, nsym;
+    Names names;
+    char file[256];
+
+    __device__ unsigned section(const char* name, Section header, unsigned old = 0) {
+        unsigned id = nsec++;
+        sec[id] = header;
+        sec[id].sh_name = names.add(name);
+        old_sec[id] = old;
+        if (old) new_sec[old] = id;
+        return id;
+    }
+
+    __device__ void symbol(const char* name, Symbol s, unsigned old = 0) {
+        if (old) new_sym[old] = nsym;
+        s.st_name = name ? names.add(name) : UINT32_MAX;
+        sym[nsym++] = s;
+    }
+
+    __device__ unsigned emit(const uint8_t* src, uint8_t* dst, unsigned cap, const TuEnv& env, const char* path,
+                             unsigned length, const A64LayoutOptions& opts) {
+        const Header& h = *(const Header*)src;
+        const Section* in = (const Section*)(src + h.e_shoff);
+        if (h.e_shnum + 4u > max_sec) return 0;
+        const char* strings = (const char*)src + in[h.e_shstrndx].sh_offset;
+        unsigned table = 0;
+        for (unsigned i = 1; i < h.e_shnum; ++i)
+            if (in[i].sh_type == 2) table = i;
+        if (!table) return 0;
+        unsigned ns = in[table].sh_size / sizeof(Symbol);
+        if (ns + 2 * h.e_shnum + 8 > max_sym) return 0;
+        const Symbol* syms = (const Symbol*)(src + in[table].sh_offset);
+        const char* str = (const char*)src + in[in[table].sh_link].sh_offset;
+        unsigned start = length;
+        while (start && path[start - 1] != '/')
+            --start;
+        if (length - start >= sizeof(file)) return 0;
+        for (unsigned i = start; i < length; ++i)
+            file[i - start] = path[i];
+        file[length - start] = 0;
+        bool llvm = opts.kind == 1;
+        auto named = [&](unsigned i, const char* name) {
+            const char* p = strings + in[i].sh_name;
+            return dev_streq_cstr(p, dev_strlen(p), name);
+        };
+        nsec = nsym = 1;
+        Section st{0, 3, 0, 0, 0, 0, 0, 0, 1, 0};
+        unsigned strtab = llvm ? section(".strtab", st) : 0;
+        unsigned shstr = 0, tab = 0;
+        // Reserve the three BFD table names before any input section.
+        if (!llvm) {
+            names.add(".symtab");
+            names.add(".strtab");
+            names.add(".shstrtab");
+        }
+        unsigned align[5] = {0, 4, 1, 1, 1};
+        for (unsigned i = 0; i < env.num_syms && i < env.max_syms; ++i) {
+            const SymRec& s = env.syms[i];
+            if (s.kind != SYM_VAR || !s.is_defined || s.section < 2 || s.section > 4) continue;
+            unsigned a = s.object_align;
+            if (!a && s.type_id < env.num_types) a = env.types[s.type_id].align;
+            if (a > align[s.section]) align[s.section] = a;
+        }
+        auto append = [&](unsigned i) {
+            Section x = in[i];
+            if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
+            unsigned id = section(strings + x.sh_name, x, i);
+            for (unsigned j = 1; j < h.e_shnum; ++j) {
+                if (in[j].sh_type != 4 || in[j].sh_info != i || !in[j].sh_size) continue;
+                unsigned ri = section(strings + in[j].sh_name, in[j], j);
+                sec[ri].sh_info = id;
+                const Rela* r = (const Rela*)(src + in[j].sh_offset);
+                for (unsigned k = 0; k < in[j].sh_size / sizeof(Rela); ++k) {
+                    unsigned target = r[k].r_info >> 32;
+                    if (target < ns) {
+                        needed[target] = true;
+                        if ((uint32_t)r[k].r_info == 257) significant[target] = true;
+                    }
+                }
+            }
+        };
+        append(1);
+        if (!llvm) {
+            append(3);
+            append(4);
+        }
+        for (unsigned i = 5; i < h.e_shnum; ++i)
+            if (in[i].sh_type == 7) append(i);
+        // Module-level assembly precedes compiler-generated definitions.
+        for (unsigned i = 5; i < h.e_shnum; ++i)
+            if (named(i, ".export_symbol")) append(i);
+        for (unsigned i = 2; i < h.e_shnum; ++i) {
+            if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
+            if (in[i].sh_type == 1 || in[i].sh_type == 8) append(i);
+        }
+        unsigned comment = section(".comment", {0, 1, 0x30, 0, 0, dev_strlen(opts.ident) + 2u, 0, 0, 1, 1});
+        unsigned stack = section(".note.GNU-stack", {0, 1, 0, 0, 0, 0, 0, 0, 1, 0});
+        const char attrs[] = "A\x23\0\0\0"
+                             "aeabi_feature_and_bits\0\1\0\0\0\1\0\2";
+        unsigned old_attr = 0;
+        for (unsigned i = 5; i < h.e_shnum; ++i)
+            if (in[i].sh_type == 0x70000003) old_attr = i;
+        unsigned attr = 0;
+        if (!llvm || old_attr)
+            attr = section(".ARM.attributes", {0, 0x70000003, 0, 0, 0, sizeof(attrs), 0, 0, 1, 0}, old_attr);
+        unsigned sig = 0;
+        if (llvm && opts.addrsig) sig = section(".llvm_addrsig", {0, 0x6fff4c03, 0x80000000, 0, 0, 0, 0, 0, 1, 0});
+        if (llvm) {
+            tab = section(".symtab", in[table]);
+            shstr = strtab;
+        } else {
+            tab = nsec++;
+            sec[tab] = in[table];
+            sec[tab].sh_name = 0;
+            strtab = nsec++;
+            sec[strtab] = st;
+            sec[strtab].sh_name = 1;
+            shstr = nsec++;
+            sec[shstr] = st;
+            sec[shstr].sh_name = 2;
+        }
+        unsigned section_names = names.count;
+        symbol(file, {0, 4, 0, 0xfff1, 0, 0});
+        for (unsigned i = llvm ? 2 : 1; i < comment; ++i) {
+            unsigned old = old_sec[i];
+            if (sec[i].sh_type == 4) continue;
+            bool section_sym = old < table && syms[old].st_info == 3;
+            if (!llvm || (section_sym && needed[old]))
+                symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym ? old : 0);
+            for (unsigned j = 1; j < in[table].sh_info; ++j) {
+                Symbol s = syms[j];
+                if (s.st_shndx != old || s.st_info == 3) continue;
+                s.st_shndx = i;
+                if (named(old, ".export_symbol")) {
+                    s.st_info = 0;
+                    s.st_size = 0;
+                }
+                if (named(old, ".discard.addressable")) significant[j] = true;
+                symbol(str + s.st_name, s, j);
+            }
+            if (sec[i].sh_size) symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, 0, 0});
+        }
+        if (llvm) {
+            symbol("$d", {0, 0, 0, (uint16_t)comment, 0, 0});
+            if (attr) symbol("$d", {0, 0, 0, (uint16_t)attr, 0, 0});
+        } else {
+            symbol(nullptr, {0, 3, 0, (uint16_t)stack, 0, 0});
+            symbol(nullptr, {0, 3, 0, (uint16_t)comment, 0, 0});
+            symbol(nullptr, {0, 3, 0, (uint16_t)attr, 0, 0});
+        }
+        sec[tab].sh_info = nsym;
+        for (unsigned j = in[table].sh_info; j < ns; ++j) {
+            Symbol s = syms[j];
+            if (s.st_shndx) {
+                if (s.st_shndx >= h.e_shnum || !new_sec[s.st_shndx]) return 0;
+                s.st_shndx = new_sec[s.st_shndx];
+            }
+            symbol(str + s.st_name, s, j);
+        }
+        unsigned pos = sizeof(Header);
+        auto reserve = [&](unsigned i) {
+            Section& x = sec[i];
+            unsigned a = x.sh_addralign;
+            pos = (pos + a - 1) & ~(a - 1);
+            x.sh_offset = pos;
+            if (x.sh_type != 8) pos += x.sh_size;
+            return pos <= cap;
+        };
+        for (unsigned i = 1; i <= (attr ? attr : stack); ++i) {
+            Section& x = sec[i];
+            if (i == strtab || x.sh_type == 4) continue;
+            if (x.sh_link) {
+                if (x.sh_link >= h.e_shnum || !new_sec[x.sh_link]) return 0;
+                x.sh_link = new_sec[x.sh_link];
+            }
+            if (!reserve(i)) return 0;
+            if (x.sh_type == 8) continue;
+            uint8_t* out = dst + x.sh_offset;
+            if (i == comment) {
+                for (unsigned j = 1; j < x.sh_size; ++j)
+                    out[j] = opts.ident[j - 1];
+            } else if (i == attr && !old_sec[i]) {
+                for (unsigned j = 0; j < sizeof(attrs); ++j)
+                    out[j] = attrs[j];
+            } else {
+                const uint8_t* data = src + in[old_sec[i]].sh_offset;
+                for (unsigned j = 0; j < x.sh_size; ++j)
+                    out[j] = data[j];
+            }
+        }
+        sec[tab].sh_size = nsym * sizeof(Symbol);
+        sec[tab].sh_link = strtab;
+        if (!reserve(tab)) return 0;
+        auto write_names = [&](unsigned i, unsigned begin, unsigned end) {
+            sec[i].sh_offset = pos;
+            unsigned size = names.write((char*)dst + pos, cap - pos, begin, end, llvm);
+            sec[i].sh_size = size;
+            pos += size;
+            return size != 0;
+        };
+        if (!llvm && !write_names(strtab, section_names, names.count)) return 0;
+        for (unsigned i = 1; i < comment; ++i)
+            if (sec[i].sh_type == 4) {
+                if (!reserve(i)) return 0;
+                sec[i].sh_link = tab;
+                auto r = (const Rela*)(src + in[old_sec[i]].sh_offset);
+                auto out = (Rela*)(dst + sec[i].sh_offset);
+                for (unsigned j = 0; j < sec[i].sh_size / sizeof(Rela); ++j) {
+                    unsigned old = r[j].r_info >> 32;
+                    if (old >= ns || !new_sym[old]) return 0;
+                    out[j] = r[j];
+                    out[j].r_info = ((uint64_t)new_sym[old] << 32) | (uint32_t)r[j].r_info;
+                }
+            }
+        if (sig) {
+            sec[sig].sh_link = tab;
+            sec[sig].sh_offset = pos;
+            for (int pass = 0; pass < 2; ++pass)
+                for (unsigned i = 1; i < ns; ++i) {
+                    if (!significant[i] || (i < in[table].sh_info) != pass) continue;
+                    unsigned value = new_sym[i];
+                    if (!value || pos + 2 > cap) return 0;
+                    if (value >= 128) {
+                        dst[pos++] = (value & 127) | 128;
+                        value >>= 7;
+                    }
+                    dst[pos++] = value;
+                }
+            sec[sig].sh_size = pos - sec[sig].sh_offset;
+        }
+        if (!write_names(shstr, 0, llvm ? names.count : section_names)) return 0;
+        pos = (pos + 7) & ~7u;
+        if (pos + nsec * sizeof(Section) > cap) return 0;
+        auto result = (Header*)dst;
+        *result = h;
+        result->e_shoff = pos;
+        result->e_shnum = nsec;
+        result->e_shstrndx = shstr;
+        for (unsigned i = 1; i < nsec; ++i) {
+            sec[i].sh_name = names.offset[sec[i].sh_name];
+            ((Section*)(dst + pos))[i] = sec[i];
+        }
+        for (unsigned i = 1; i < nsym; ++i) {
+            sym[i].st_name = sym[i].st_name == UINT32_MAX ? 0 : names.offset[sym[i].st_name];
+            ((Symbol*)(dst + sec[tab].sh_offset))[i] = sym[i];
+        }
+        return pos + nsec * sizeof(Section);
+    }
+};
+
+__global__ void k_write(A64LayoutOptions opts, const TuDesc* tus, const TuEnv* envs, ElfOutputDesc* desc,
+                        const uint8_t* src, uint8_t* dst) {
+    __shared__ Writer writer;
+    for (unsigned i = threadIdx.x; i < sizeof(Writer); i += blockDim.x)
+        ((uint8_t*)&writer)[i] = 0;
+    __syncthreads();
+    if (threadIdx.x) return;
+    unsigned t = blockIdx.x;
+    auto& d = desc[t];
+    const auto& f = opts.files[tus[t].vfs_file_id];
+    unsigned off = d.out_off + t * extra_bytes;
+    d.out_size = writer.emit(src + d.out_off, dst + off, d.out_size + extra_bytes, envs[t],
+                             opts.paths + f.path_off, f.path_len, opts);
+    d.out_off = off;
+}
+} // namespace a64_layout

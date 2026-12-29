@@ -64,3 +64,11 @@ unsigned long checked_min(unsigned long a, unsigned long b) {
     if (!(SIGN_MASK(a) & SIGN_MASK(b))) unexpected_type();
     return a < b ? a : b;
 }
+
+// Parentheses after a cast can enclose an integer constant expression.
+int cast_operand(unsigned int value) {
+    __auto_type limit = (4);
+    if (!__builtin_constant_p((long long)(limit) >= 0)) unexpected_type();
+    if (__builtin_constant_p((unsigned long)(value) != 0)) unexpected_type();
+    return value < limit ? value : limit;
+}

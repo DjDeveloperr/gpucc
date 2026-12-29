@@ -160,7 +160,7 @@ bool gpu_run_frontend(
     TokenStreamSoA& ts,
     CompileProfile& prof,
     const int8_t* d_tu_pch_id = nullptr,
-    std::vector<uint32_t>* dependencies = nullptr);
+    std::vector<uint32_t>* dependencies = nullptr, bool preprocess_only = false);
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,
@@ -203,6 +203,14 @@ void gpu_build_multi_pch(
 
 void gpu_release_multi_pch(GpuPchContext& pch);
 
+struct A64LayoutOptions {
+    unsigned kind = 0; // 0 = native, 1 = LLVM, 2 = GNU
+    bool addrsig = true;
+    char ident[128] = "gpucc";
+    const VfsFileEntry* files = nullptr;
+    const char* paths = nullptr;
+};
+
 void gpu_run_backend_arch_d(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
@@ -210,4 +218,4 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint64_t compile_flags = 0,
     const GpuPchContext* pch = nullptr,
-    const int8_t* d_tu_pch_id = nullptr);
+    const int8_t* d_tu_pch_id = nullptr, A64LayoutOptions layout = {});

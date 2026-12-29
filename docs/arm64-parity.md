@@ -121,3 +121,27 @@ preprocessing and `added_undefined` for unexpected library calls or
 compile-time assertions left in the output. A null result means a symbol
 table was unavailable or unsupported. Matching names cannot establish ABI
 or byte parity. The original file comparison determines the result.
+
+## Comparing ELF layout
+
+For small objects, add `--match-elf` to `check` to exercise the experimental
+GPU ELF writer. This selects `--elf-layout=llvm` for Clang or
+`--elf-layout=gnu` for GCC. It sets `--elf-ident` from the recorded compiler
+version string. For example, a Clang capture uses its version line as the
+producer comment. Both values appear in the JSON report. The default
+driver identification for either layout is `gpucc`.
+
+This option is for reproducibility testing. Keep the report with any
+retained objects, since the producer comment may identify the reference
+compiler. The compiler receives no reference bytes. The gate still
+compares every byte, including the comment, padding, symbol names and
+relocations. Inspect `payloads` to distinguish objects containing machine
+code, data-only objects and empty translation units.
+
+The writer supports a bounded set of sections and symbols. It rejects
+inputs with more than 60 incoming sections or with a symbol count plus
+twice the input section count above 184. The layout stage reserves up to
+8 KiB of additional space per input. It does not reproduce optimization,
+instruction scheduling, compiler-specific unwind choices or LTO. LLVM
+address significance is currently based on relocations and retained
+kernel address records. Use `-fno-addrsig` to omit that table.

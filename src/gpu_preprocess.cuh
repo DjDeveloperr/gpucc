@@ -895,6 +895,7 @@ struct PpExpCtx {
     const char*        root_out_buf;
     int                min_hs_hit;
     uint64_t           call_exp_bloom[4];
+    uint32_t           counter = 0;
 };
 
 // Forward declaration
@@ -1803,7 +1804,7 @@ __device__ __noinline__ void pp_expand_buffer(
                 }
                 if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
                     ctx.used_dynamic_builtin = true;
-                    out.put_uint(cur_line * 31u + i); i = j; continue;
+                    out.put_uint(ctx.vfs->strict_pp ? ctx.counter++ : cur_line * 31u + i); i = j; continue;
                 }
             }
             if (ctx.for_if_expr && ilen == 7 && c == 'd' && dev_streq_cstr(id, 7, "defined")) {
@@ -2442,7 +2443,7 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
     }
     if (ilen == 11 && dev_streq_cstr(id, 11, "__COUNTER__")) {
         ctx.used_dynamic_builtin = true;
-        out.put_uint(cur_line * 31u + pos_i);
+        out.put_uint(ctx.vfs->strict_pp ? ctx.counter++ : cur_line * 31u + pos_i);
         return true;
     }
     return false;
@@ -7124,7 +7125,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             c.epoch      = st.epoch;
             c.flags      = cflags;
             c.dir_id     = cache_did;
-        }
+        } else if (!st.err_code) st.err_code = -13;
     };
 
     // O(1) gap emission! ZERO byte scanning in Pass 1 — all chunk splitting runs in parallel Pass 1.5 across 82 SMs!
@@ -7292,7 +7293,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
             int same_cnt = 0;
             for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
-            if (same_cnt >= 2) return;
+            if (same_cnt >= 2 && !vfs.strict_pp) return;
             total_includes++;
             if (d_tmpl_fids && fid >= 0) d_tmpl_fids[(uint32_t)fid >> 5] |= (1u << ((uint32_t)fid & 31));
             const VfsFileEntry& f = vfs.d_files[fid];
@@ -7330,7 +7331,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 }
             }
             inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u};
-        }
+        } else if (!st.err_code) st.err_code = -14;
     };
 
     if (is_template_build) {
@@ -8908,7 +8909,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 PpChunk& c = my_chunks[nchunks++];
                 c.tu_id = tu; c.file_id = fid; c.src_off = global_off; c.src_len = len;
                 c.line_start = lstart; c.epoch = lst.epoch; c.flags = cflags; c.dir_id = cache_did;
-            }
+            } else if (!lst.err_code) lst.err_code = -13;
         };
         auto emit_gap_with_cont = [&](const PpIncFrame& fr, uint32_t rel_s, uint32_t rel_e, uint32_t line_s, uint8_t gflags, uint32_t cur_did, bool before_cond_dir) {
             if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
@@ -8982,7 +8983,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             if (inc_sp < (int)PP_MAX_INC_DEPTH && total_includes < 8192) {
                 int same_cnt = 0;
                 for (int k = 0; k < inc_sp; k++) if (inc_stk[k].file_id == fid) same_cnt++;
-                if (same_cnt >= 2) return;
+                if (same_cnt >= 2 && !vfs.strict_pp) return;
                 total_includes++;
                 if (included && fid >= 0)
                     included[(size_t)tu * once_words + ((unsigned)fid >> 5)] |= 1u << (fid & 31);
@@ -9015,7 +9016,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                     }
                 }
                 inc_stk[inc_sp++] = {fid, f.data_off, f.data_len, 0, 1, ds, de, d_fbase_nl[fid], 0u, 0u};
-            }
+            } else if (!lst.err_code) lst.err_code = -14;
         };
 
         if (lane == 0) {
@@ -9225,7 +9226,10 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 cur_ep += tot_d;
                                 cur_nm += tot_d;
                                 if (cur_nc + tot_c <= chunk_lim) cur_nc += tot_c;
-                                else cur_nc = chunk_lim;
+                                else {
+                                    cur_nc = chunk_lim;
+                                    if (lane == 0 && !lst.err_code) lst.err_code = -13;
+                                }
                                 aidx += par_cnt;
                                 if (lane == 0 && d_p1_prof && tot_d > 0u) t_def += clock64() - t0;
                                 __syncwarp();
@@ -11124,6 +11128,32 @@ __global__ void k_pp_fast_resolve(
     }
 }
 
+// Expansions run out of order, but __COUNTER__ is scoped to one TU and
+// consumed in source order. Reuse the gather offsets as temporary counts.
+// Only chunks whose initial value changes need another expansion.
+struct PpCounters {
+    uint32_t* counts = nullptr;
+    const uint32_t* bases = nullptr;
+    uint32_t* failed = nullptr;
+    uint32_t* forced = nullptr;
+};
+
+__global__ void k_pp_counter_bases(const uint32_t* offsets, uint32_t num_tus,
+                                    uint32_t initial, const uint32_t* counts,
+                                    uint32_t* bases, uint32_t* replay, uint32_t* size) {
+    uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
+    if (tu >= num_tus) return;
+    uint32_t next = initial;
+    for (uint32_t i = offsets[tu]; i < offsets[tu + 1]; ++i) {
+        if (!counts[i]) continue;
+        if (next) {
+            bases[i] = next;
+            replay[atomicAdd(size, 1u)] = i;
+        }
+        next += counts[i];
+    }
+}
+
 // Phase 2b: Zero-divergence 1-thread-per-warp TU-Sorted L2-Friendly Macro Expander (<<<min(misses, 984), 1>>>)!
 // Zero __syncthreads() barrier stalls (100% worker utilization!), 64KB L1/SM, 100% pure LDS/STS SMEM s_stk,
 // and TU-grouped d_sorted_cids keeps only ~10 TUs active at once -> bloom + hash_head + macros fit 100% in 6MB L2!
@@ -11145,7 +11175,7 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
     uint64_t* __restrict__ d_chunk_stage_off,
     uint32_t* __restrict__ d_hc_stats,
     PpCallCache* __restrict__ d_ccache_all = nullptr,
-    char* __restrict__ d_cc_text_all = nullptr)
+    char* __restrict__ d_cc_text_all = nullptr, PpCounters counters = {})
 {
     __shared__ PpIterFrame s_stk[PP_ITER_MAX_STK];
     uint32_t wid = blockIdx.x;
@@ -11267,7 +11297,9 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         const char* final_src = w_out;
         PpOutBuf out{w_out, worker_out_cap - 1u, 0, false};
         PpExpCtx ectx{&st, &sh, &vfs, bloom, &scr, dlog, hc.global_bloom, nullptr, nullptr, c.file_id, c.epoch, false, false, my_cc, my_cc_text, w_out, 9999, {}};
+        uint32_t first = counters.forced ? *counters.forced : counters.bases ? counters.bases[cid] : 0;
         for (int attempt = 0; attempt < 2; attempt++) {
+            ectx.counter = first;
             pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
             out.putc('\n');
             if (attempt == 0) {
@@ -11305,8 +11337,16 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
             }
         }
 
+        if (counters.forced) *counters.forced = ectx.counter;
+        if (counters.counts && !counters.bases) counters.counts[cid] = ectx.counter;
+        // Pasting a number into another macro name can change how many
+        // counters expand. Reject that case instead of numbering later
+        // chunks incorrectly. A failed staging allocation also loses text.
+        if (counters.failed && (!out.len || out.overflow ||
+            (counters.bases && ectx.counter - first != counters.counts[cid])))
+            atomicExch(counters.failed, 1u);
         if (claim_fill) {
-            bool ok = (dlog && !dlog->overflow && !out.overflow && out.len > 0 && out.len <= 1048576u);
+            bool ok = (!ectx.counter && dlog && !dlog->overflow && !out.overflow && out.len > 0 && out.len <= 1048576u);
             if (ok) {
                 uint32_t h_off = atomicAdd(hc.buf_bump, (out.len + 15u) & ~15u);
                 uint32_t d_off = (dlog->cnt > 0) ? atomicAdd(hc.deps_bump, dlog->cnt) : 0u;
@@ -11623,6 +11663,7 @@ struct GpuPpCache {
     uint32_t tmpl_hash_cap = 0;
     uint32_t tmpl_once_words = 0;
     uint32_t tmpl_pp_len = 0;
+    uint32_t tmpl_counter = 0, tmpl_failed = 0;
     PpDevBuf dirs, fdir_s, fdir_e, fbase_nl, file_pure_guard, chunk_st, chunk_nl;
     PpDevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks;
     PpDevBuf gtile_cnt, gtile_off, gtile_desc, gtile_scan, gtile_pbal, ggap_meta, gtile_ccnt, gtile_coff, gtile_cuts, gflat_cuts;
@@ -12032,6 +12073,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t tmpl_nc = 0;
     CUDA_CHECK(cudaMemcpy(&tmpl_nc, d_cnts + 4, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     C.tmpl_pp_len = 0;
+    C.tmpl_counter = C.tmpl_failed = 0;
     if (tmpl_nc > 0) {
         // Expand template forced-header chunks ONCE into C.tmpl_pp_buf!
         PpTile h_tile{0, 0, tmpl_nc};
@@ -12042,7 +12084,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         uint64_t* d_soff = C.stage_off.ensure<uint64_t>(tmpl_nc + 1);
         char* d_sbuf = C.stage_buf.ensure<char>(8 * 1024 * 1024);
         PpHdrCacheDev no_hc{};
-        uint32_t tw = (tmpl_nc < 64u) ? tmpl_nc : 64u;
+        // Forced inputs form a single prefix shared by every TU.
+        uint32_t tw = vfs.strict_pp ? 1u : (tmpl_nc < 64u) ? tmpl_nc : 64u;
         char* d_escr = C.exp_scr.ensure<char>((size_t)tw * 262144u);
         char* d_wout = C.worker_out.ensure<char>((size_t)tw * 262144u);
         uint64_t* d_sbump = (uint64_t*)(d_cnts + 8);
@@ -12051,7 +12094,12 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 
         k_pp_expand_misses<<<tw, 1>>>(
             vfs, sh, no_hc, d_tstate, d_tchunks, nullptr, tmpl_nc, d_cnts + 5,
-            d_escr, 262144u, d_wout, 262144u, d_sbuf, d_sbump, 8ULL * 1024 * 1024, d_clen, d_soff, nullptr);
+            d_escr, 262144u, d_wout, 262144u, d_sbuf, d_sbump, 8ULL * 1024 * 1024, d_clen, d_soff, nullptr,
+            nullptr, nullptr, vfs.strict_pp ? PpCounters{nullptr, nullptr, d_cnts + 7, d_cnts + 6} : PpCounters{});
+        if (vfs.strict_pp) {
+            CUDA_CHECK(cudaMemcpy(&C.tmpl_counter, d_cnts + 6, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(&C.tmpl_failed, d_cnts + 7, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        }
 
         size_t tb = 0;
         CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb, d_clen, d_coff, tmpl_nc + 1));
@@ -12301,7 +12349,7 @@ inline bool run_gpu_preprocessor(
         // code is a one-based directive index, including forced headers.
         CUDA_CHECK(cudaMemcpy(h_states.data(), d_states, num_tus * sizeof(PpTuState), cudaMemcpyDeviceToHost));
         for (uint32_t tu = 0; tu < num_tus; ++tu) {
-            int code = h_states[tu].err_code;
+            int code = C.tmpl_failed ? -12 : h_states[tu].err_code;
             if (!code) continue;
             if (code > 0 && (uint32_t)code <= C.total_dirs) {
                 VfsDirEntry dir{};
@@ -12327,7 +12375,13 @@ inline bool run_gpu_preprocessor(
                     break;
                 }
                 fprintf(stderr, "%s: %s\n", dir.kind == DIR_ERROR ? "active #error" : "unresolved include", msg);
-            } else fprintf(stderr, "gpucc: TU %u: preprocessor error %d\n", tu, code);
+            } else {
+                const char* reason = code == -11 ? "macro table full" :
+                                     code == -12 ? "forced header expansion overflow" :
+                                     code == -13 ? "source chunk limit exceeded" :
+                                     code == -14 ? "include depth or count exceeded" : "preprocessor error";
+                fprintf(stderr, "gpucc: TU %u: %s (%d)\n", tu, reason, code);
+            }
             if (tr) {
                 if (d_p1_prof) cudaFree(d_p1_prof);
                 cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
@@ -12474,6 +12528,13 @@ inline bool run_gpu_preprocessor(
             const uint32_t exp_scratch_sz  = 524288u;
             const uint32_t worker_out_cap  = 393216u;
 
+            PpCounters counters{};
+            if (vfs.strict_pp) {
+                counters.counts = d_cout_off;
+                counters.failed = d_cnts + 19;
+                CUDA_CHECK(cudaMemsetAsync(d_cnts + 17, 0, 3 * sizeof(uint32_t)));
+                CUDA_CHECK(cudaMemsetAsync(d_cout_off, 0, total_chunks * sizeof(uint32_t)));
+            }
             auto launch_expand_tu_sorted = [&](const uint32_t* d_h, uint32_t n_h,
                                                const uint32_t* d_u, uint32_t n_u,
                                                const uint32_t* d_e, uint32_t n_e,
@@ -12524,7 +12585,7 @@ inline bool run_gpu_preprocessor(
                 k_pp_expand_misses<<<ew, 1>>>(
                     vfs, sh, hc, d_states, d_flat_chunks, d_feed, tot_m, d_next_m,
                     d_exp_scr, exp_scratch_sz, d_wout, worker_out_cap, d_stage_buf, d_stage_bump, stage_cap,
-                    d_cout_len, d_stage_off, tr ? (d_hcb + 2) : nullptr, d_cc, d_cct);
+                    d_cout_len, d_stage_off, tr ? (d_hcb + 2) : nullptr, d_cc, d_cct, counters);
             };
 
             if (num_misses > 256u) {
@@ -12563,6 +12624,28 @@ inline bool run_gpu_preprocessor(
             } else {
                 launch_expand_tu_sorted(nullptr, 0u, d_miss_cids, num_misses, nullptr, 0u, d_cnts + 10);
                 if (tr) cudaEventRecord(et_exp1);
+            }
+            if (vfs.strict_pp) {
+                uint32_t* bases = C.split_cnt.ensure<uint32_t>(total_chunks);
+                k_pp_counter_bases<<<(num_tus+31)/32,32>>>(d_tu_coff, num_tus, C.tmpl_counter,
+                    counters.counts, bases, d_miss_cids, d_cnts + 17);
+                uint32_t n = 0;
+                CUDA_CHECK(cudaMemcpy(&n, d_cnts + 17, sizeof(n), cudaMemcpyDeviceToHost));
+                if (n) {
+                    counters.bases = bases;
+                    launch_expand_tu_sorted(nullptr, 0, d_miss_cids, n, nullptr, 0, d_cnts + 18);
+                }
+                uint32_t failed = 0;
+                CUDA_CHECK(cudaMemcpy(&failed, counters.failed, sizeof(failed), cudaMemcpyDeviceToHost));
+                if (failed) {
+                    fprintf(stderr, "gpucc: incomplete expansion or inconsistent __COUNTER__ use\n");
+                    if (tr) {
+                        cudaEventDestroy(et_fr); cudaEventDestroy(et_exp1);
+                        cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
+                        cudaFree(d_p1_prof);
+                    }
+                    return false;
+                }
             }
         } else {
             if (tr) cudaEventRecord(et_exp1);

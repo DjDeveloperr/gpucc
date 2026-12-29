@@ -342,6 +342,17 @@ def source_flags(args):
     return result
 
 
+def elf_profile(row):
+    """Select metadata from the captured toolchain version, independent of ELF bytes."""
+    version = row.get('version', '')
+    if version.startswith('clang version '):
+        return 'llvm', version
+    driver, _, release = version.partition(' ')
+    if (driver == 'gcc' or driver.endswith('-gcc')) and release.startswith('('):
+        return 'gnu', 'GCC: ' + release
+    raise ValueError(f'unknown ELF producer format: {version!r}')
+
+
 def compare_one(row, root, compiler, work, repeat, entry=None, objects=None):
     folder = root / str(row['id'])
     source = folder / Path(row['file']).name
@@ -438,7 +449,12 @@ def check(options):
                         (options.max_bytes is not None and row['size'] > options.max_bytes)):
                     row = dict(row, status='not-run')
                 else:
-                    row = compare_one(row, root, compiler, Path(tmp), options.repeat,
+                    invocation = compiler
+                    if getattr(options, 'match_elf', False):
+                        layout, ident = elf_profile(row)
+                        invocation = compiler + [f'--elf-layout={layout}', f'--elf-ident={ident}']
+                        row = dict(row, elf_layout=layout, elf_ident=ident)
+                    row = compare_one(row, root, invocation, Path(tmp), options.repeat,
                                       db[row['id']] if db is not None else None, objects)
             print(json.dumps(row), file=out, flush=True)
             counts[row['compiler'], row['status']] += 1
@@ -470,6 +486,7 @@ if __name__ == '__main__':
     run.add_argument('report', type=Path)
     run.add_argument('--gpucc', type=Path, required=True)
     run.add_argument('--socket', type=Path, help='connect to a running gpucc daemon')
+    run.add_argument('--match-elf', action='store_true', help='use experimental ELF layout and .comment from compiler version')
     run.add_argument('--repeat', type=int, default=2)
     run.add_argument('--max-bytes', type=int, help='record larger inputs as not-run')
     run.add_argument('--source-db', type=Path, help='run gpucc on original sources in a trusted build tree')

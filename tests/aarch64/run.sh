@@ -526,3 +526,82 @@ for args in 'p, 2' 'p, 0, 4'; do
     if "${target[@]}" -c "$tmp/hint.c" -o "$tmp/hint.o"; then exit 1; fi
     test ! -e "$tmp/hint.o"
 done
+# Preprocess on the GPU, including forced inputs. No internal TU terminator
+# may leak into the text stream. The result should compile independently.
+echo '#define SEED 11' > "$tmp/seed.h"
+cat > "$tmp/input.c" <<'SRC'
+#define EXPAND(x) ((x) + SEED)
+#if ACTIVE
+int main(void) { return EXPAND(3) != 14; }
+#else
+#error bad configuration
+#endif
+SRC
+pp=(-E -P -include "$tmp/seed.h" -DACTIVE=1 "$tmp/input.c")
+"${target[@]}" "${pp[@]}" -o "$tmp/preprocessed.c"
+"${target[@]}" "${pp[@]}" >"$tmp/stdout.c"
+cmp "$tmp/stdout.c" "$tmp/preprocessed.c"
+if grep -E 'SEED|EXPAND|#error' "$tmp/preprocessed.c"; then exit 1; fi
+tr -d '\000' <"$tmp/preprocessed.c" | cmp - "$tmp/preprocessed.c"
+aarch64-linux-gnu-gcc -Werror -static "$tmp/preprocessed.c" -o "$tmp/preprocessed"
+qemu-aarch64-static "$tmp/preprocessed"
+if "${target[@]}" -E -P "$tmp/input.c" -o "$tmp/invalid.i"; then exit 1; fi
+test ! -e "$tmp/invalid.i"
+# __COUNTER__ starts in the forced header and continues through includes,
+# pasted identifiers, repeated arguments and disabled conditionals.
+cat >"$tmp/first.h" <<'SRC'
+enum { first = __COUNTER__ };
+#define CAT_(a, b) a##b
+#define CAT(a, b) CAT_(a, b)
+#define NEXT CAT(unique_, __COUNTER__)
+#define TWICE(x) ((x) + (x))
+SRC
+echo 'int NEXT;' >"$tmp/counter.h"
+cat >"$tmp/counter.c" <<'SRC'
+#include "counter.h"
+#if 0
+int NEXT;
+#endif
+enum { second = TWICE(__COUNTER__) };
+#include "counter.h"
+int NEXT; int NEXT;
+#define DIVIDER
+int main(void) { return first != 0 || second != 4 || __COUNTER__ != 6; }
+SRC
+"${target[@]}" -include "$tmp/first.h" -E -P -MMD -MT counter.o -MF "$tmp/pp.d" "$tmp/counter.c" -o "$tmp/counter.i"
+grep -F 'counter.o:' "$tmp/pp.d" | grep -F 'first.h' | grep -F 'counter.h'
+aarch64-linux-gnu-gcc -static "$tmp/counter.i" -o "$tmp/count"
+qemu-aarch64-static "$tmp/count"
+cp "$tmp/counter.c" "$tmp/counter2.c"
+mkdir "$tmp/counts"
+"${target[@]}" -include "$tmp/first.h" -c "$tmp/counter.c" "$tmp/counter2.c" --outdir "$tmp/counts"
+for obj in "$tmp/counts"/counter{,2}.o; do
+    aarch64-linux-gnu-nm "$obj" | awk '/ unique_/ { print $NF }' >"$tmp/syms"
+    printf 'unique_%s\n' 1 3 4 5 | cmp - "$tmp/syms"
+    aarch64-linux-gnu-gcc -static "$obj" -o "$tmp/count"
+    qemu-aarch64-static "$tmp/count"
+done
+# Compare the entire ELF, including padding, string table and symbol order.
+# Supply producer metadata explicitly only for the compatibility test.
+echo 'const unsigned char table[] = {1, 2, 3, 4, 5};' >"$tmp/table.c"
+ident=$(clang --version | sed -n '1p')
+clang --target=aarch64-linux-gnu -mbranch-protection=pac-ret -c "$tmp/table.c" -o "$tmp/clang.o"
+"${target[@]}" --elf-layout=llvm --elf-ident="$ident" -mbranch-protection=pac-ret -c "$tmp/table.c" -o "$tmp/llvm.o"
+cmp "$tmp/clang.o" "$tmp/llvm.o"
+"${target[@]}" --elf-layout=llvm -fno-addrsig -c "$tmp/table.c" -o "$tmp/no-sig.o"
+aarch64-linux-gnu-readelf -p .comment "$tmp/no-sig.o" | grep gpucc
+if aarch64-linux-gnu-readelf -SW "$tmp/no-sig.o" | grep -F .llvm_addrsig; then exit 1; fi
+"${target[@]}" --elf-layout=gnu -c "$tmp/table.c" -o "$tmp/gnu.o"
+aarch64-linux-gnu-readelf -sW "$tmp/gnu.o" | grep 'FILE.*table.c'
+aarch64-linux-gnu-readelf -SW "$tmp/gnu.o" | grep '.ARM.attributes'
+for obj in llvm gnu; do
+    echo 'extern const unsigned char table[]; int main(void) { return table[2] != 3; }' >"$tmp/get.c"
+    aarch64-linux-gnu-gcc -static "$tmp/get.c" "$tmp/$obj.o" -o "$tmp/get"
+    qemu-aarch64-static "$tmp/get"
+done
+# Recursive include limits must fail before an incomplete object is written.
+echo '#include "recursive.h"' >"$tmp/recursive.h"
+echo '#include "recursive.h"' >"$tmp/recursive.c"
+if "${target[@]}" -c "$tmp/recursive.c" -o "$tmp/recursive.o" 2>"$tmp/err"; then exit 1; fi
+grep 'include depth or count exceeded' "$tmp/err"
+test ! -e "$tmp/recursive.o"

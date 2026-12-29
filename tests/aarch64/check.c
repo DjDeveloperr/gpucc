@@ -3,6 +3,7 @@
 #include <limits.h>
 typedef unsigned long U;
 extern int right_target;
+extern int cast_operand(unsigned int);
 extern unsigned long checked_min(unsigned long, unsigned long);
 extern U ten(U, U, U, U, U, U, U, U, U, U), caller(U), indirect(U (*)(U), U);
 extern U mix(U, U), bits(U), loop(const unsigned char *, int), frame(U);
@@ -26,6 +27,7 @@ static U incr(U x) { return x + 1; }
 int main(void) {
     CHECK(right_target == 17);
     CHECK(checked_min(7, 5) == 5 && checked_min(2, 3) == 2);
+    CHECK(cast_operand(2) == 2 && cast_operand(20) == 4);
     CHECK(ten(1, 2, 3, 4, 5, 6, 7, 8, 9, 10) == 385);
     CHECK(caller(11) == 537);
     CHECK(indirect(incr, 17) == 31);

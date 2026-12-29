@@ -8,6 +8,7 @@
 #include "gpu_aarch64.cuh"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
+#include "gpu_a64_layout.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
 #include <cub/cub.cuh>
@@ -4958,7 +4959,7 @@ struct ArchDPool {
     DevBuf keys_in, keys_out, vals_in, vals_out;
     DevBuf ir_arena, meta, bumps, scratches;
     DevBuf ir_to_byte, code_arena, reloc_arena;
-    DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, cub_tmp;
+    DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, elf_layout, cub_tmp;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
     DevBuf parse_trace, opt_trace, sm_heavy, pch_memo;
     DevBuf par_funcs, par_chunks, job_par_id, par_ctrl, par_fallback, par_sched;
@@ -5000,7 +5001,7 @@ struct ArchDPool {
         ir_arena.release(); meta.release(); bumps.release(); scratches.release();
         ir_to_byte.release(); code_arena.release(); reloc_arena.release();
         elf_out.release(); elf_szs.release(); elf_offs.release();
-        sym_map.release(); elf_buf.release(); cub_tmp.release();
+        sym_map.release(); elf_buf.release(); elf_layout.release(); cub_tmp.release();
         mini_cnts.release(); mini_offs.release(); mini_funcs.release();
         mini_aliases.release(); mini_ops.release(); mini_strs.release(); mini_asms.release();
         parse_trace.release(); opt_trace.release(); sm_heavy.release(); pch_memo.release();
@@ -5245,7 +5246,7 @@ void gpu_run_backend_arch_d(
     CompiledObjResult& out,
     uint64_t compile_flags,
     const GpuPchContext* pch,
-    const int8_t* d_tu_pch_id)
+    const int8_t* d_tu_pch_id, A64LayoutOptions layout)
 {
     ArchDPool& P = g_arch_d_pool;
     P.init_events();
@@ -6525,6 +6526,20 @@ void gpu_run_backend_arch_d(
         k_elf_emit_funcs<<<fg, 128>>>(d_envs, d_jobs, total_funcs, d_code_arena, d_reloc_arena,
                                       d_elf_out, d_elf_buf, d_sym_map, MAX_SYMS_TU);
     }
+    if (layout.kind) {
+        // Keep TU slices independent, including each slice's extra headers,
+        // symbols and names. Only the exact file length is sent to the sink.
+        if (num_tus > (UINT32_MAX-total_elf_bytes)/a64_layout::extra_bytes) {
+            fprintf(stderr, "gpucc: AArch64 ELF layout exceeds 4 GiB\n");
+            out.failed = true;
+            return;
+        }
+        total_elf_bytes += num_tus*a64_layout::extra_bytes;
+        auto* formatted = P.elf_layout.ensure<uint8_t>(total_elf_bytes);
+        CUDA_CHECK(cudaMemsetAsync(formatted, 0, total_elf_bytes));
+        a64_layout::k_write<<<num_tus, 128>>>(layout,d_tus,d_envs,d_elf_out,d_elf_buf,formatted);
+        d_elf_buf = formatted;
+    }
     if (tr) CUDA_CHECK(cudaEventRecord(ee_4));
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));
@@ -6566,6 +6581,11 @@ void gpu_run_backend_arch_d(
 
     uint64_t code_sum = 0;
     for (uint32_t i = 0; i < num_tus; i++) {
+        if (layout.kind && !h_elf_out[i].out_size) {
+            fprintf(stderr, "gpucc: AArch64 ELF layout capacity or unsupported relocation in TU %u\n", i);
+            out.failed = true;
+            return;
+        }
         out.tu_off[i] = h_elf_out[i].out_off;
         out.tu_size[i] = h_elf_out[i].out_size;
         out.tu_text_size[i] = h_elf_out[i].text_size;

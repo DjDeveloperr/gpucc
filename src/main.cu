@@ -57,6 +57,8 @@ struct CliOpts {
     uint32_t batch_size = 96;
     bool profile = false;
     bool compile_only = false;
+    bool preprocess_only = false;
+    A64LayoutOptions layout;
     bool nostdinc = false;
     bool is_c11 = false;
     bool show_help = false;
@@ -108,6 +110,7 @@ static void print_usage(FILE* fp) {
         "\n"
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
+        "  -E -P                  Preprocess one input without line markers\n"
         "  -c                     Compile to .o object file(s) without linking\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
@@ -120,6 +123,8 @@ static void print_usage(FILE* fp) {
         "\n"
         "Advanced & daemon options:\n"
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
+        "  --elf-layout=llvm|gnu  Experimental AArch64 ELF layout for small objects\n"
+        "  --elf-ident=<text>     Set .comment in an explicit ELF layout (default gpucc)\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
         "  --batch-size <N>       Max translation units per GPU wave (default: 96)\n"
         "  --daemon               Run persistent GPU compiler daemon\n"
@@ -200,7 +205,7 @@ static bool write_deps(const CliOpts& opt, const GpuVfs& vfs, const std::vector<
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool char_set = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
-    bool optimize_size = false;
+    bool optimize_size = false, no_markers = false, explicit_addrsig = false;
     std::string pic_mode;
     std::string unsupported_arm;
     bool lto = false, fat_lto = false;
@@ -226,6 +231,24 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
+        else if (a == "-E") opt.preprocess_only = true;
+        else if (a == "-P") no_markers = true;
+        else if (a.rfind("--elf-layout=",0) == 0) {
+            if (a == "--elf-layout=llvm") opt.layout.kind = 1;
+            else if (a == "--elf-layout=gnu") opt.layout.kind = 2;
+            else { fprintf(stderr,"gpucc: unknown ELF layout\n"); return false; }
+        }
+        else if (a.rfind("--elf-ident=",0) == 0) {
+            std::string ident = a.substr(sizeof("--elf-ident=")-1);
+            if (ident.empty() || ident.size() >= sizeof(opt.layout.ident)) {
+                fprintf(stderr,"gpucc: ELF identification must contain 1 to 127 bytes\n");
+                return false;
+            }
+            memcpy(opt.layout.ident, ident.c_str(), ident.size()+1);
+        }
+        else if (a == "-fno-addrsig" || a == "-faddrsig") {
+            opt.layout.addrsig = explicit_addrsig = a == "-faddrsig";
+        }
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
@@ -290,7 +313,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                  a == "-fno-omit-frame-pointer" || a == "-fno-optimize-sibling-calls" ||
                  a == "-fno-strict-aliasing" || a == "-fno-strict-overflow" ||
                  a == "-fno-delete-null-pointer-checks" || a == "-fno-stack-check" ||
-                 a == "-fno-stack-clash-protection" || a == "-fno-addrsig" ||
+                 a == "-fno-stack-clash-protection" ||
                  a == "-fno-builtin-wcslen" || a == "-fms-anonymous-structs" || a == "-fintegrated-as" ||
                  a == "-fzero-init-padding-bits=unions") {}
         else if (a.rfind("-fzero-init-padding-bits=", 0) == 0 ||
@@ -345,7 +368,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-fat-lto-objects") fat_lto = false;
         else if (a.rfind("-mbranch-protection=", 0) == 0 || a.rfind("-fvisibility=", 0) == 0 ||
                  a.rfind("-falign-functions=", 0) == 0 || a.rfind("-fpatchable-function-entry=", 0) == 0 ||
-                 a == "-mbig-endian" || a == "-S" || a == "-E" || a == "-mabi=ilp32")
+                 a == "-mbig-endian" || a == "-S" || a == "-mabi=ilp32")
             unsupported_arm = a;
         else if (a == "-funsigned-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
@@ -400,6 +423,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
     }
     if (opt.compile_flags & CF_AARCH64) {
+        if (explicit_addrsig && opt.layout.kind != 1) unsupported_arm = "-faddrsig requires --elf-layout=llvm";
         if (stack_strong) {
             if (!sysreg && !sp_el0 && guard_offset < 0)
                 opt.compile_flags |= CF_STACK_GLOBAL;
@@ -454,6 +478,19 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                                CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO);
     }
     opt.inc_dirs.insert(opt.inc_dirs.end(),opt.system_dirs.begin(),opt.system_dirs.end());
+    if ((opt.layout.kind && !(opt.compile_flags & CF_AARCH64)) ||
+        (!opt.layout.kind && strcmp(opt.layout.ident,"gpucc"))) {
+        fprintf(stderr,"gpucc: ELF layout options require an AArch64 target and --elf-layout\n");
+        return false;
+    }
+    if (opt.preprocess_only) {
+        if (!no_markers || opt.inputs.size() != 1 || !opt.out_dir.empty() ||
+            !opt.emit_archive.empty() || opt.profile || !opt.link_inputs.empty()) {
+            fprintf(stderr, "gpucc: preprocessing requires -E -P, one input and no archive or profile\n");
+            return false;
+        }
+        opt.compile_only = true;
+    }
     if (opt.force_includes.size() > 8) {
         fprintf(stderr, "gpucc: at most eight forced includes are supported\n");
         return false;
@@ -1050,10 +1087,32 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         CompileProfile wp{};
         std::vector<uint32_t> dependencies;
         vfs.strict_pp = (opt.compile_flags & CF_AARCH64) != 0;
-        bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.deps ? &dependencies : nullptr);
+        bool frontend_ok = gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id, opt.deps ? &dependencies : nullptr, opt.preprocess_only);
+        if (opt.preprocess_only) {
+            if (!frontend_ok || !ts.src_size) { writer_err = true; break; }
+            // Gather appends one internal NUL sentinel per translation unit.
+            std::vector<char> text(ts.src_size);
+            CUDA_CHECK(cudaMemcpy(text.data(), ts.d_src, text.size(), cudaMemcpyDeviceToHost));
+            if (text.back() != 0) { writer_err = true; break; }
+            text.pop_back();
+            if (!text.empty() && text.back() != '\n') text.push_back('\n');
+            FILE* dest = opt.out_file.empty() || opt.out_file == "-" ? stdout : fopen(opt.out_file.c_str(), "wb");
+            if (!dest) { perror("gpucc: preprocessor output"); writer_err = true; break; }
+            bool ok = text.empty() || fwrite(text.data(), 1, text.size(), dest) == text.size();
+            if ((dest == stdout ? fflush(dest) : fclose(dest)) || !ok) {
+                perror("gpucc: preprocessor output");
+                writer_err = true;
+            }
+            if (!writer_err && opt.deps)
+                writer_err = !write_deps(opt, vfs, dependencies, h_tus, wave_order, all_out_paths, w_start);
+            break;
+        }
         auto tw_s2 = std::chrono::high_resolution_clock::now();
 
         CompiledObjResult obj_out;
+        auto layout = opt.layout;
+        layout.files = vfs.d_files;
+        layout.paths = vfs.d_paths;
         if (daemon) {
             obj_out.pinned_buf = h_pinned[slot];
             obj_out.pinned_cap = h_pinned_cap;
@@ -1078,7 +1137,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             case ARCH_B_TU_WARP:     gpu_run_backend_arch_b(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_C_FUNC_DIRECT: gpu_run_backend_arch_c(ts, d_tus, w_count, wp, obj_out); break;
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
-                                                            (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id); break;
+                                                            (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id, layout); break;
         }
         auto tw_s3 = std::chrono::high_resolution_clock::now();
 

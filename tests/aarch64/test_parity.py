@@ -90,6 +90,24 @@ class ParityTest(TestCase):
     def test_exact(self):
         self.run_gate('exact', self.ref, self.ref)
 
+    def test_elf_profile(self):
+        self.assertEqual(parity.elf_profile({'version': 'clang version 23.1.5'}),
+                         ('llvm', 'clang version 23.1.5'))
+        self.assertEqual(parity.elf_profile({'version': 'aarch64-linux-gnu-gcc (Debian 16.2.0-3) 16.2.0'}),
+                         ('gnu', 'GCC: (Debian 16.2.0-3) 16.2.0'))
+        with self.assertRaises(ValueError):
+            parity.elf_profile({'version': 'unknown'})
+
+    def test_elf_metadata_does_not_relax_gate(self):
+        self.options.match_elf = True
+        path = self.root / 'manifest.jsonl'
+        row = dict(json.loads(path.read_text()), version='clang version 23.1.5')
+        path.write_text(json.dumps(row) + '\n')
+        self.run_gate('different', self.ref + b'x', self.ref + b'x')
+        result = json.loads(self.options.report.read_text())
+        self.assertEqual(result['elf_layout'], 'llvm')
+        self.assertEqual(result['elf_ident'], row['version'])
+
     def test_extra_bytes(self):
         self.run_gate('different', self.ref + b'x', self.ref + b'x')
 

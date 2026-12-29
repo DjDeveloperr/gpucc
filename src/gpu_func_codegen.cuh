@@ -1118,7 +1118,17 @@ struct FuncCompilerT {
             }
             if (k == TK_LPAREN && p + 1 < e) {
                 // Allow casts `(type)` and parenthesized expressions; disallow function calls `)(`
-                if (p > s && cur.kinds[p-1] == TK_RPAREN && p != after_type_cast) return false;
+                if (p > s && cur.kinds[p-1] == TK_RPAREN && p != after_type_cast) {
+                    // A parenthesized operand after a primitive integer cast
+                    // such as (long long)(x) is not an indirect call.
+                    uint32_t lp = dm ? __ldg(dm + p - 1) : UINT32_MAX;
+                    if (lp < s || lp >= p - 2 || cur.kinds[lp] != TK_LPAREN) return false;
+                    for (uint32_t q = lp + 1; q < p - 1; ++q) {
+                        uint8_t t = cur.kinds[q];
+                        if (t != TK_INT_KW && t != TK_SIGNED && t != TK_UNSIGNED && t != TK_LONG &&
+                            t != TK_CHAR_KW && t != TK_SHORT && t != TK_BOOL) return false;
+                    }
+                }
             }
             // Disallow unary deref `*x` or address-of `&x` (heuristic: `*` after unary/open, `&` after unary/open)
             if ((k == TK_STAR || k == TK_AMP) && (p == s || cur.kinds[p - 1] == TK_LPAREN ||
