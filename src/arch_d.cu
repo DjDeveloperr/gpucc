@@ -859,7 +859,8 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
     uint32_t* __restrict__ d_next_init,
     TuEnv* __restrict__ d_envs,
     DeferredFuncDecl* __restrict__ d_deferred = nullptr,
-    uint32_t* __restrict__ d_init_trace = nullptr)
+    uint32_t* __restrict__ d_init_trace = nullptr,
+    bool ordered = false)
 {
     __shared__ WarpDeclSmem s_ws;
     __shared__ uint32_t     s_idx;
@@ -867,13 +868,15 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
     if (n > max_def_inits) n = max_def_inits;
     if (n == 0u) return;
     uint32_t lane = threadIdx.x;
+    uint32_t next_local = 0;
     while (true) {
-        if (lane == 0) s_idx = atomicAdd(d_next_init, 1u);
+        if (lane == 0) s_idx = ordered ? next_local++ : atomicAdd(d_next_init, 1u);
         __syncwarp();
         uint32_t slot = s_idx;
         if (slot >= n) break;
         uint32_t idx = d_init_order ? d_init_order[slot] : slot;
         const DeferredGlobalInit di = d_def_inits[idx];
+        if (ordered && di.tu_id != blockIdx.x) continue;
         if (di.pad[0] == 255u) continue;
         uint64_t t0 = (lane == 0 && d_init_trace) ? clock64() : 0ULL;
         uint32_t mode_fb = 0u;
@@ -4099,7 +4102,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     uint32_t* __restrict__ d_def_static_cnt,
     uint32_t lpw = 1u,
     uint32_t use_cas_claim = 0u,
-    ParseTraceRec* __restrict__ d_trace = nullptr)
+    ParseTraceRec* __restrict__ d_trace = nullptr,
+    const TuDesc* __restrict__ ordered_tus = nullptr, uint32_t tu_count = 0)
 {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t w_in_blk = threadIdx.x >> 5;
@@ -4188,6 +4192,18 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
             }
         }
     };
+
+    if (ordered_tus) {
+        // Function-local static objects allocate from the shared TU's symbol
+        // and data pools. Keep their allocation order stable, with independent
+        // TUs still parsed in parallel. D2 and D3 parallelize over functions.
+        for (unsigned t = wid; t < tu_count; t += gridDim.x * warps_per_blk) {
+            const TuDesc& td = ordered_tus[t];
+            for (unsigned i = 0; i < td.func_count; ++i)
+                run_full_func(td.func_start+i, nullptr);
+        }
+        return;
+    }
 
     auto run_par_chunk = [&](uint32_t cid) {
         ParChunkResult& cr = d_par_chunks[cid];
@@ -5468,12 +5484,15 @@ void gpu_run_backend_arch_d(
     if (tr) CUDA_CHECK(cudaEventRecord(de_3f));
     if (h_ni_pre > 0u) {
         // Multi-warp expansion for giant 2D int-expr arrays (`crc32table_be`) & 1D braced arrays (`avcodec_options`)!
-        k_expand_big_inits<<<(h_ni_pre + 63u) / 64u, 64>>>(
+        // Splitting one array across independent workers gives string
+        // literals and relocations schedule-dependent offsets.
+        const bool ordered = compile_flags & CF_AARCH64;
+        if (!ordered) k_expand_big_inits<<<(h_ni_pre + 63u) / 64u, 64>>>(
             ts, d_def_inits, h_ni_pre, d_bumps + 17, max_def_inits, d_envs);
         CUDA_CHECK(cudaMemcpy(&h_ni_pre, d_bumps + 17, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         if (h_ni_pre > max_def_inits) h_ni_pre = max_def_inits;
         uint32_t* d_init_order = nullptr;
-        if (h_ni_pre > 32u) {
+        if (!ordered && h_ni_pre > 32u) {
             uint32_t* d_ik_in  = P.keys_in.ensure<uint32_t>(h_ni_pre);
             uint32_t* d_ik_out = P.keys_out.ensure<uint32_t>(h_ni_pre);
             uint32_t* d_iv_in  = P.vals_in.ensure<uint32_t>(h_ni_pre);
@@ -5486,9 +5505,9 @@ void gpu_run_backend_arch_d(
             d_init_order = d_iv_out;
         }
         uint32_t init_w = (h_ni_pre < sm_cnt * 6u) ? h_ni_pre : (sm_cnt * 6u);
-        k_arch_d_decl_deferred_inits<<<init_w, 32>>>(
+        k_arch_d_decl_deferred_inits<<<ordered ? num_tus : init_w, 32>>>(
             ts, d_def_inits, d_init_order, d_bumps + 17, max_def_inits, d_bumps + 18, d_envs,
-            d_deferred, tr ? (d_bumps + 32) : nullptr);
+            d_deferred, tr ? (d_bumps + 32) : nullptr, ordered);
     }
     if (tr) CUDA_CHECK(cudaEventRecord(de_3i));
     size_t tb = 0;
@@ -5841,7 +5860,7 @@ void gpu_run_backend_arch_d(
     uint32_t*                d_solo_ids     = nullptr;
     uint32_t*                d_solo_toks    = nullptr;
     DeferredLocalStaticInit* d_def_static   = nullptr;
-    const bool enable_par_split = (getenv("GPUCC_NO_PAR_SPLIT") == nullptr) && (total_funcs > 0);
+    const bool enable_par_split = !(compile_flags & CF_AARCH64) && (getenv("GPUCC_NO_PAR_SPLIT") == nullptr) && (total_funcs > 0);
     {
         uint32_t fb_words = (PAR_MAX_FUNCS + SOLO_MAX_ITEMS * 2u + 3u) & ~3u;
         uint32_t ds_words = (uint32_t)((sizeof(DeferredLocalStaticInit) * DEF_STATIC_CAP + 3u) / 4u);
@@ -6033,7 +6052,8 @@ void gpu_run_backend_arch_d(
                     sm_cnt, d_sm_heavy, d_heavy_armed, phase,
                     d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
                     d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                    d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr);
+                    d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr,
+                    arm64 ? d_tus : nullptr, num_tus);
             } else {
                 k_arch_d_parse_to_ir<false, false><<<grid_n, bdim>>>(
                     ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs,
@@ -6041,7 +6061,8 @@ void gpu_run_backend_arch_d(
                     sm_cnt, d_sm_heavy, d_heavy_armed, phase,
                     d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
                     d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                    d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr);
+                    d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr,
+                    arm64 ? d_tus : nullptr, num_tus);
             }
         };
 
