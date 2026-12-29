@@ -701,6 +701,9 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                 uint32_t e2_e = tc.pos;
                 TokCursor sub{tc.ts, cond ? e1_s : e2_s, cond ? e1_e : e2_e, tc.dscr};
                 res_tid = resolve_expr_type_id(sub, env, ltabs, depth + 1);
+                // Continue with postfix operators on the selected expression.
+                // Its closing parenthesis belongs to the selection itself.
+                tc.match(TK_RPAREN);
             }
             break;
         }
@@ -755,6 +758,9 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                     TokCursor bsub{tc.ts, ps, pe, tc.dscr};
                     res_tid = resolve_expr_type_id(bsub, env, ltabs, depth + 1);
                 }
+                // Continue with postfix operators on the selected expression.
+                // Its closing parenthesis belongs to the selection itself.
+                tc.match(TK_RPAREN);
             }
             break;
         }
