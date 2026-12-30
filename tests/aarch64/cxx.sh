@@ -88,6 +88,31 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/bfloat.cc" <<'SRC'
+namespace numeric {
+    typedef __decltype(0.0bf16) Sample;
+    typedef __bf16 Sample;
+}
+typedef numeric::Sample Value;
+static_assert(sizeof(Value) == 2);
+static_assert(alignof(numeric::Sample) == 2);
+int same(const Value *a, const __bf16 *b) { return a == b; }
+extern "C" int layout() { return 10 * sizeof(Value) + alignof(numeric::Sample); }
+SRC
+cat >"$tmp/bfloat-main.cc" <<'SRC'
+int same(const __bf16 *, const __bf16 *);
+extern "C" int layout();
+int main() {
+    __bf16 a{}, b{};
+    return layout() != 22 || !same(&a, &a) || same(&a, &b);
+}
+SRC
+"${cc[@]}" -std=gnu++17 -c "$tmp/bfloat.cc" -o "$tmp/bfloat.o"
+aarch64-linux-gnu-nm "$tmp/bfloat.o" >"$tmp/bfloat.nm"
+grep -Eq ' T _Z4samePKu6__bf16S0_$' "$tmp/bfloat.nm"
+aarch64-linux-gnu-g++ -std=gnu++17 -static "$tmp/bfloat-main.cc" "$tmp/bfloat.o" -o "$tmp/bfloat"
+timeout 15 qemu-aarch64-static "$tmp/bfloat"
+
 cat >"$tmp/arity.cc" <<'SRC'
 namespace checks {
 extern "C++" __attribute__((__noreturn__)) __attribute__((__cold__))
@@ -551,6 +576,9 @@ reject 'extern "C++" __attribute__((__noreturn__,__always_inline__)) inline void
 reject 'static_assert(!__builtin_is_constant_evaluated());'
 reject 'namespace outer { inline namespace inner __attribute__((__abi_tag__("r1"))) { int f(); } }'
 reject 'void f(int); __attribute__((__always_inline__)) inline void f() { f(1); }'
+reject 'typedef __decltype(0.0bf16) T; int f(T *a, T *b) { return *a == *b; }'
+reject 'void f(__bf16 a) {}'
+reject 'void f(__bf16); void f(short);'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'

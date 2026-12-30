@@ -23,6 +23,7 @@ struct Scalar {
     uint16_t record; // one-based index of the original complete typedef
 
     __device__ bool by_value() const { return record && !pointers; }
+    __device__ bool bfloat() const { return kind == Kind::BFloat16 || base == Kind::BFloat16; }
 
     __device__ bool same_as(const Scalar& other) const {
         return record == other.record && kind == other.kind && is_const == other.is_const && base == other.base &&
@@ -66,15 +67,16 @@ constexpr unsigned max_symbols = 512;
 static_assert(sizeof(Symbol) * max_symbols <= 48 * 1024, "C++ symbol table exceeds static shared memory");
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
 // _Z[N<scope>][L] + decimal length + identifier + [E] + parameter encodings + NUL.
-// A parameter has at most MaxLayers qualifiers and a builtin or Sxx_ substitution.
+// A parameter has at most MaxLayers qualifiers and a builtin (up to
+// u6__bf16) or an Sxx_ substitution.
 // One extra slot allows checking a redeclaration even when the table is full.
 constexpr unsigned scope_bytes = 5 + a64_mangle::detail::MaxId;
 constexpr unsigned name_bytes = scope_bytes + 3 + 3 + a64_mangle::detail::MaxId +
-                                (a64_mangle::MaxLayers + 4) * max_params + 1;
+                                (a64_mangle::MaxLayers + 8) * max_params + 1;
 // A paired overload can also have two private inline bodies. These
 // signatures are limited to three arguments each.
 constexpr unsigned paired_bytes = 4 * (scope_bytes + 3 + 3 + a64_mangle::detail::MaxId +
-                                       3 * (a64_mangle::MaxLayers + 4) + 1);
+                                       3 * (a64_mangle::MaxLayers + 8) + 1);
 constexpr unsigned source_tail = (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
                                  3 * sizeof("__attribute__((visibility(\"protected\")))");
 
@@ -172,7 +174,8 @@ struct Parser {
         // the ABI prefix too, so a source name can never alias a lowered one.
         const char* id = ts.d_src + ts.d_off[pos];
         if (ts.d_len[pos] >= 2 && id[0] == '_' && id[1] == 'Z') return true;
-        if (spelling("__builtin_is_constant_evaluated")) return true;
+        if (spelling("__builtin_is_constant_evaluated") || spelling("__bf16") || spelling("__decltype"))
+            return true;
         const char* words =
             "alignas alignof and and_eq bitand bitor bool catch char16_t char32_t class "
             "compl constexpr const_cast decltype delete dynamic_cast explicit export false "
@@ -221,21 +224,34 @@ struct Parser {
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    __device__ bool type(Scalar& out, bool allow_record = false) {
+    __device__ bool type(Scalar& out, bool allow_record = false, bool allow_bfloat = false) {
         bool prefix = take(TK_CONST);
         bool opaque = false;
         out = {};
         if (kind() == TK_IDENT && spelling("bool")) ts.d_kind[pos] = TK_BOOL;
-        if (kind() == TK_IDENT && spelling("decltype")) {
-            // nullptr_t has the size and calling convention of a pointer,
-            // but its type identity and its Itanium encoding are distinct.
+        // The C pass only needs the two-byte size and alignment for
+        // bfloat layout and opaque pointers. Retain a distinct C++ type
+        // for redeclarations and mangling. Never generate a scalar
+        // operation, call or load using the storage representation.
+        if (kind() == TK_IDENT && spelling("__bf16")) {
+            out.kind = Kind::BFloat16;
+            ts.d_kind[pos++] = TK_SHORT;
+        } else if (kind() == TK_IDENT && (spelling("decltype") || spelling("__decltype"))) {
             uint32_t start = pos++;
-            if (prefix || !take(TK_LPAREN) || !spelling("nullptr") ||
-                !take(TK_IDENT) || !take(TK_RPAREN)) return false;
+            if (!take(TK_LPAREN)) return false;
             ts.d_kind[start] = ts.d_kind[start+1] = TK_EXTENSION;
-            ts.d_kind[start+2] = TK_VOID;
-            ts.d_kind[start+3] = TK_STAR;
-            out.kind = Kind::NullPtr;
+            if (spelling("nullptr") && take(TK_IDENT)) {
+                if (!take(TK_RPAREN)) return false;
+                ts.d_kind[start+2] = TK_VOID;
+                ts.d_kind[start+3] = TK_STAR;
+                out.kind = Kind::NullPtr;
+            } else {
+                if (!floating(true) || !take(TK_RPAREN)) return false;
+                ts.d_kind[start+2] = TK_EXTENSION;
+                ts.d_flags[start+2] = 0;
+                ts.d_kind[start+3] = TK_SHORT;
+                out.kind = Kind::BFloat16;
+            }
         } else if (kind() == TK_IDENT && (spelling("wchar_t") || spelling("char16_t") || spelling("char32_t"))) {
             out.kind = spelling("wchar_t") ? Kind::WChar : spelling("char16_t") ? Kind::Char16 : Kind::Char32;
             bool half = out.kind == Kind::Char16 || (out.kind == Kind::WChar && short_wchar);
@@ -279,6 +295,7 @@ struct Parser {
         }
         bool suffix = take(TK_CONST);
         if (prefix && suffix) return false;
+        if (!allow_bfloat && out.bfloat()) return false;
         if (out.kind == Kind::NullPtr && (prefix || suffix || kind() == TK_STAR)) return false;
         out.is_const = out.is_const || prefix || suffix;
         if (opaque && kind() != TK_STAR) return false;
@@ -496,7 +513,7 @@ struct Parser {
 
     // A pp-number containing 'e' can also be a user-defined literal. Validate
     // the entire decimal float spelling before accepting the lexer's value.
-    __device__ bool floating() {
+    __device__ bool floating(bool bfloat = false) {
         if (kind() != TK_FLOAT) return false;
         const char* text = ts.d_src + ts.d_off[pos];
         uint32_t len = ts.d_len[pos], i = 0;
@@ -506,13 +523,18 @@ struct Parser {
             ++i;
             while (i < len && is_digit_ch(text[i])) ++i;
         }
+        if (!i || (point && i == 1)) return false;
         if (i < len && (text[i] == 'e' || text[i] == 'E')) {
             ++i;
             if (i < len && (text[i] == '+' || text[i] == '-')) ++i;
             if (i == len || !is_digit_ch(text[i])) return false;
             while (i < len && is_digit_ch(text[i])) ++i;
         } else if (!point) return false;
-        if (i < len && (text[i] == 'f' || text[i] == 'F')) ++i;
+        if (bfloat) {
+            if (!dev_streq_cstr(text+i, len-i, "bf16") && !dev_streq_cstr(text+i, len-i, "BF16"))
+                return false;
+            i += 4;
+        } else if (i < len && (text[i] == 'f' || text[i] == 'F')) ++i;
         if (i != len) return false;
         ++pos;
         return true;
@@ -695,13 +717,16 @@ struct Parser {
                     if (depth == 32) return false;
                     remaining[depth++] = -1;
                     continue;
-                } else if (take(TK_SIZEOF)) {
+                } else if (k == TK_SIZEOF || (k == TK_IDENT && spelling("alignof"))) {
+                    bool alignment = k != TK_SIZEOF;
+                    if (alignment) ts.d_kind[pos] = TK_ALIGNOF;
+                    ++pos;
                     if (!take(TK_LPAREN)) return false;
                     Symbol* s = lookup();
-                    if (s && (s->role == Value || s->role == ThreadValue || s->role == Record)) ++pos;
+                    if (!alignment && s && (s->role == Value || s->role == ThreadValue || s->role == Record)) ++pos;
                     else {
                         Scalar measured;
-                        if (!type(measured) || measured.kind == Kind::Void) return false;
+                        if (!type(measured, false, true) || measured.kind == Kind::Void) return false;
                     }
                     if (!take(TK_RPAREN)) return false;
                 } else if (k == TK_IDENT && (spelling("true") || spelling("false"))) {
@@ -840,6 +865,20 @@ struct Parser {
         return true;
     }
 
+    // For the supported AAPCS64 scalar types, size equals alignment.
+    __device__ unsigned scalar_layout(Scalar t) const {
+        if (t.pointers) return 8;
+        switch (t.kind) {
+        case Kind::Bool: case Kind::Char: case Kind::SChar: case Kind::UChar: return 1;
+        case Kind::Short: case Kind::UShort: case Kind::Char16: case Kind::BFloat16: return 2;
+        case Kind::WChar: return short_wchar ? 2 : 4;
+        case Kind::Int: case Kind::UInt: case Kind::Float: case Kind::Char32: return 4;
+        case Kind::Long: case Kind::ULong: case Kind::LongLong: case Kind::ULongLong:
+        case Kind::Double: case Kind::NullPtr: return 8;
+        default: return 0;
+        }
+    }
+
     // Keep array expressions in the stream for the declaration pass.
     // Bound the positive result here using known AAPCS64 scalar sizes.
     __device__ bool field_bound() {
@@ -850,15 +889,11 @@ struct Parser {
             unsigned term = unsigned(ts.d_val[pos-1]);
             if (take(TK_STAR)) {
                 Scalar t;
-                if (!take(TK_SIZEOF) || !take(TK_LPAREN) || !type(t) || !take(TK_RPAREN)) return false;
-                if (t.pointers || t.kind == Kind::Long || t.kind == Kind::ULong ||
-                    t.kind == Kind::LongLong || t.kind == Kind::ULongLong || t.kind == Kind::Double)
-                    term *= 8;
-                else if (t.kind == Kind::Int || t.kind == Kind::UInt || t.kind == Kind::Float)
-                    term *= 4;
-                else if (t.kind == Kind::Short || t.kind == Kind::UShort) term *= 2;
-                else if (t.kind != Kind::Char && t.kind != Kind::SChar && t.kind != Kind::UChar)
+                if (!take(TK_SIZEOF) || !take(TK_LPAREN) || !type(t, false, true) || !take(TK_RPAREN))
                     return false;
+                unsigned bytes = scalar_layout(t);
+                if (!bytes) return false;
+                term *= bytes;
             }
             if (subtract && term > total) return false;
             total = subtract ? total - term : total + term;
@@ -1261,7 +1296,8 @@ struct Parser {
         if (inlined && !inline_attributes(always)) return false;
         uint32_t start = pos;
         Scalar result;
-        if (!type(result, linkage == C)) return false;
+        if (!type(result, linkage == C, linkage != C)) return false;
+        bool bfloat = result.bfloat();
         uint32_t type_end = pos;
         bool leaf = inlined && !always && take(TK_ATTRIBUTE);
         if (leaf && (!take(TK_LPAREN) || !take(TK_LPAREN) || !spelling("__leaf__") ||
@@ -1271,7 +1307,7 @@ struct Parser {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if (scope_id || inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
+            if (bfloat || scope_id || inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
                 result.kind == Kind::Void || result.kind == Kind::NullPtr ||
                 result.is_const || !add(Value, result)) return false;
             mark_visibility(start, visibility);
@@ -1332,7 +1368,8 @@ struct Parser {
                 }
                 uint32_t arg = pos;
                 Scalar t;
-                if (!type(t, !fn.cxx)) return false;
+                if (!type(t, !fn.cxx, fn.cxx)) return false;
+                if (t.bfloat()) bfloat = true;
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
                 if (t.kind == Kind::NullPtr && (arity || kind() == TK_COMMA)) return false;
@@ -1374,8 +1411,28 @@ struct Parser {
         bool different = fn.cxx && !result.same_as(fn.type);
         if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings)) return false;
         if (terminal && (!fn.nothrow || fn.label || kind() != TK_SEMI)) return false;
+        if (bfloat && (!fn.cxx || fn.label || inlined)) return false;
         if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
-        if (inlined && fn.cxx) {
+        if (bfloat) {
+            // The code generator has no bfloat value operations or argument
+            // classification yet. Only compare two opaque pointers. Keep
+            // all bfloat signatures unavailable to the generic call parser.
+            fn.prototype_only = true;
+            if (!take(TK_SEMI)) {
+                if (fn.role == Definition || arity != 2 || count != globals+2 ||
+                    (result.kind != Kind::Int && result.kind != Kind::Bool) ||
+                    !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+                for (unsigned i = 0; i < 2; ++i) {
+                    const Scalar& param = symbols[globals+i].type;
+                    if (param.pointers != 1 || param.base != Kind::BFloat16) return false;
+                    if (i && !take(TK_EQ) && !take(TK_NE)) return false;
+                    Symbol* operand = lookup();
+                    if (!operand || operand < symbols + globals || !take(TK_IDENT)) return false;
+                }
+                if (!take(TK_SEMI) || !take(TK_RBRACE)) return false;
+                fn.role = Definition;
+            }
+        } else if (inlined && fn.cxx) {
             if (!inline_forwarder(fn, name, result, params, globals)) return false;
         } else if (!take(TK_SEMI)) {
             if (fn.prototype_only || array_parameter || fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
@@ -1510,7 +1567,18 @@ struct Parser {
         const uint32_t start = pos++;
         if (!take(TK_LPAREN)) return false;
         bool negate = take(TK_BANG), value;
-        if (kind() == TK_INT) {
+        if (!negate && (kind() == TK_SIZEOF || (kind() == TK_IDENT && spelling("alignof")))) {
+            ++pos;
+            Scalar measured;
+            uint32_t old_wide = wide, old_narrow = narrow;
+            if (!take(TK_LPAREN) || !type(measured, false, true) || !take(TK_RPAREN)) return false;
+            // Evaluated assertions need no downstream token expansion.
+            wide = old_wide;
+            narrow = old_narrow;
+            unsigned size = scalar_layout(measured);
+            if (!size || !take(TK_EQ) || !integer()) return false;
+            value = size == ts.d_val[pos-1];
+        } else if (kind() == TK_INT) {
             if (!integer()) return false;
             value = ts.d_val[pos-1] != 0;
         } else if (kind() == TK_IDENT && (spelling("true") || spelling("false"))) {
@@ -1605,7 +1673,7 @@ struct Parser {
                         } else if (!add(source->role, source->type)) return false;
                     } else {
                         Scalar t;
-                        if (!type(t)) return false;
+                        if (!type(t, false, true)) return false;
                         Symbol* prior = lookup_in(scope_id);
                         if (prior) {
                             if (prior->role != Alias || t.kind == Kind::Invalid ||
@@ -1613,7 +1681,7 @@ struct Parser {
                             if (scope_id) use_name(pos, prior->name);
                             ++pos;
                         } else if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN) {
-                            if (scope_id || !function_typedef()) return false;
+                            if (scope_id || t.bfloat() || !function_typedef()) return false;
                         } else if (!add(Alias, t)) return false;
                     }
                 }

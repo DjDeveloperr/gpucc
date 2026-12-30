@@ -13,6 +13,8 @@ extern "C" void sort_data(void*, Size, Size, int (*)(const void*, const void*, v
 [[gnu::used]] static int compare(const void*, const void*) { return 0; }
 [[gnu::used]] static void shift(int&, int&) {}
 void overload(decltype(nullptr)) {}
+void overload(__bf16) {}
+void bfloat(__bf16, __bf16, const __bf16*, const __bf16*) {}
 void overload(unsigned) {}
 void overload(int) {}
 void overload(char, signed char, Byte, short, unsigned short, long, Size,
@@ -176,6 +178,9 @@ int main(int argc, char** argv) {
     test({text("__check_name"), text("std")}, {{K::NullPtr}});
     test({text("__check_local"), text("std")}, {{K::Int}}, local);
     test({text("overload")}, {{K::NullPtr}});
+    test({text("overload")}, {{K::BFloat16}});
+    const Type bfptr{K::BFloat16, {L::Const, L::Pointer}};
+    test({text("bfloat")}, {{K::BFloat16}, {K::BFloat16}, bfptr, bfptr});
     test({text("overload")}, {u});
     test({text("overload")}, {{K::Int}});
     test({text("overload")}, {{K::Char}, {K::SChar}, {K::UChar}, {K::Short}, {K::UShort},

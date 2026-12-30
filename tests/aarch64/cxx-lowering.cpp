@@ -65,7 +65,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
             assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] == 0);
         }
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
-        if (text == "char16_t" || text == "wchar_t" || text == "char32_t") {
+        if (kinds[i] != TK_SEMI && (text == "char16_t" || text == "wchar_t" || text == "char32_t")) {
             assert(kinds[i] == TK_UNSIGNED);
             bool half = text == "char16_t" || (text == "wchar_t" && short_wchar);
             if (half) {
@@ -126,6 +126,43 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    assert(lower(R"cpp(namespace numeric {
+    typedef __decltype(0.0bf16) Sample;
+    typedef __bf16 Sample;
+}
+typedef numeric::Sample Value;
+static_assert(sizeof(Value) == 2);
+static_assert(alignof(numeric::Sample) == 2);
+int same(const Value *a, const __bf16 *b) { return a == b; }
+extern "C" int layout() { return 10 * sizeof(Value) + alignof(numeric::Sample); }
+)cpp", "_Z4samePKu6__bf16S0_ layout"));
+    const std::string bfloat = "typedef __decltype(0.0bf16) Value; ";
+    assert(lower(bfloat + "typedef decltype(.25BF16) Value; typedef decltype(1e-3bf16) Value;"
+                 "void inspect(__bf16); void inspect(Value);"
+                 "bool different(Value *a, __bf16 *b) { return a != b; }",
+                 "_Z7inspectu6__bf16 _Z7inspectu6__bf16 _Z9differentPu6__bf16S_"));
+    assert(lower(bfloat + "static_assert(sizeof(Value*) == 8); static_assert(sizeof(char16_t) == 2);"
+                 "static_assert(alignof(wchar_t) == 4);"));
+    assert(lower("static_assert(alignof(wchar_t) == 2);", "", gpu_cxx::source_tail, true));
+    for (const char* bad : {
+        "typedef short Value;", "typedef float Value;", "typedef int __bf16;",
+        "static_assert(alignof(Value) == 4);", "static_assert(sizeof(Value) == 1);",
+        "static_assert(sizeof(void) == 0);", "static_assert(sizeof(Value) != 2);",
+        "typedef decltype(1.0bF16) T;", "typedef decltype(1.0Bf16) T;",
+        "typedef decltype(1bf16) T;", "typedef decltype(1.0bf16_suffix) T;",
+        "typedef decltype(1.0f) T;", "typedef decltype(1.0bf16 + 2) T;",
+        "void inspect(Value); void inspect(short);", "Value get(); short get();",
+        "void inspect(Value*); void inspect(short*);", "void inspect(Value a) {}",
+        "void inspect(Value); void run() { inspect(0); }", "Value get() { return 0; }",
+        "Value get(); int run() { return get(); }", "Value *f() { return nullptr; }",
+        "extern \"C\" void inspect(Value);", "thread_local Value sample;", "extern Value sample;",
+        "typedef struct { Value member; } Record;", "void f() { Value local = 0; }",
+        "void f() { Value *local = 0; }", "void f() { __bf16 a[1] = {0}; }",
+        "int f(Value *a, Value *b) { return *a == *b; }",
+        "int f(Value *a, Value b) { return a == a; }", "int f(Value *a, short *b) { return a == b; }",
+        "int f(Value *a, Value *b) { return a+1 == b; }", "int f() { return 0.0bf16; }",
+        "int f() { int x = 2; return alignof(x); }"
+    }) assert(!lower(bfloat + bad));
     const std::string empty_overload = R"cpp(namespace checks {
 extern "C++" __attribute__((__noreturn__)) __attribute__((__cold__))
 void report(const char*, int) noexcept;

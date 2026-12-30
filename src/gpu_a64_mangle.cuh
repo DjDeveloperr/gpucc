@@ -20,7 +20,7 @@ struct Name {
 enum class Kind : uint8_t {
     Invalid, Void, Bool, Char, SChar, UChar, Short, UShort, Int, UInt, Long, ULong,
     LongLong, ULongLong, Int128, UInt128, Float, Double, LongDouble, WChar,
-    Char16, Char32, NullPtr, Named, TemplateParam
+    Char16, Char32, NullPtr, BFloat16, Named, TemplateParam
 };
 
 enum class Layer : uint8_t { End, Const, Volatile, ConstVolatile, Pointer, LRef, RRef };
@@ -257,7 +257,9 @@ struct Encoder {
             put('_');
         } else {
             start = 1; // unqualified builtins are never substituted
-            if (t.kind == Kind::Char16 || t.kind == Kind::Char32 || t.kind == Kind::NullPtr) {
+            if (t.kind == Kind::BFloat16) {
+                put('u'); write({"__bf16", 6});
+            } else if (t.kind == Kind::Char16 || t.kind == Kind::Char32 || t.kind == Kind::NullPtr) {
                 put('D'); put(t.kind == Kind::Char16 ? 's' : t.kind == Kind::Char32 ? 'i' : 'n');
             } else {
                 char c = builtin(t.kind);
