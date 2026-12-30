@@ -1608,6 +1608,47 @@ if grep -Eq 'lane_count|origin|locate|next_slot|matches| U same_slot$' "$tmp/for
 aarch64-linux-gnu-gcc -static "$tmp/forced-check.c" "$tmp/forced.o" -o "$tmp/forced-test"
 timeout 15 qemu-aarch64-static "$tmp/forced-test"
 
+cat >"$tmp/guarded-inline-check.c" <<'SRC'
+typedef union { int value; } Gate;
+typedef union { int value; } Event;
+struct Deadline { long ticks; };
+int use_open(int *, void (*)(void)), use_claim(unsigned *, void (*)(void *));
+void *use_read(unsigned);
+int use_write(unsigned, const void *);
+void use_prepare(Gate *);
+int use_wait(Gate *, const struct Deadline *);
+int use_event(Event *, Gate *, const struct Deadline *);
+static int count;
+static const void *saved;
+static void notify(void) { ++count; }
+static void cleanup(void *p) { if (p == &count) count += 2; }
+int open_once(int *slot, void (*run)(void)) { *slot = 13; run(); return 17; }
+int claim_key(unsigned *key, void (*drop)(void *)) { *key = 21; drop(&count); return 23; }
+void *read_key(unsigned key) { return key == 21 ? (void *)saved : 0; }
+int write_key(unsigned key, const void *p) { saved = p; return key == 21; }
+int init_gate(Gate *g, const void *options) { g->value = options ? -1 : 29; return 37; }
+int wait_gate(Gate *g, const struct Deadline *d) { return g->value + d->ticks; }
+int await_event(Event *e, Gate *g, const struct Deadline *d) { return e->value - g->value + d->ticks; }
+int main(void) {
+    Gate g = {0};
+    Event e = {11};
+    struct Deadline d = {42};
+    int slot = 0;
+    unsigned key = 0;
+    if (use_open(&slot, notify) != 17 || slot != 13 || count != 1) return 1;
+    if (use_claim(&key, cleanup) != 23 || key != 21 || count != 3) return 2;
+    if (!use_write(key, &g) || use_read(key) != &g || use_read(0)) return 3;
+    use_prepare(&g);
+    if (g.value != 29 || use_wait(&g, &d) != 71) return 4;
+    return use_event(&e, &g, &d) != 24;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$(dirname "$0")/cxx-guarded-inline.cc" -o "$tmp/guarded-inline.o"
+aarch64-linux-gnu-nm "$tmp/guarded-inline.o" >"$tmp/guarded-inline.nm"
+if grep -Eq "enabled|open_slot|create_key|nested_wait|wait_until" "$tmp/guarded-inline.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -static "$tmp/guarded-inline-check.c" "$tmp/guarded-inline.o" -o "$tmp/guarded-inline-test"
+timeout 15 qemu-aarch64-static "$tmp/guarded-inline-test"
+
 cat >"$tmp/worker-check.c" <<'SRC'
 typedef unsigned long Ticket;
 struct Options { int priority; };

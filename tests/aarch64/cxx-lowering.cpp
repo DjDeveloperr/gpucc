@@ -524,6 +524,56 @@ extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
         "return false;", "return fixed();", "return 1; return 0;", "throw 0;", ""
     }) assert(!lower(std::string("inline __attribute__((always_inline)) int fixed() { ") + body + " }"));
 
+    std::ifstream guarded_file("tests/aarch64/cxx-guarded-inline.cc");
+    assert(guarded_file);
+    const std::string guarded_fixture((std::istreambuf_iterator<char>(guarded_file)), {});
+    const std::string guarded_names = "open_once claim_key read_key write_key init_gate wait_gate await_event "
+        "use_open open_once use_claim claim_key use_read read_key use_write write_key use_prepare init_gate "
+        "use_wait wait_gate use_event await_event";
+    assert(lower(guarded_fixture, guarded_names, 0));
+    assert(lower(guarded_fixture + std::string(gpu_cxx::shared_symbols, ';'), guarded_names,
+                 0, false, false, "", 0, 1, "", true));
+    assert(!lower(guarded_fixture, "", 0, false, true));
+    auto guarded_edit = [&](const std::string& original, const std::string& replacement) {
+        std::string altered = guarded_fixture;
+        auto at = altered.find(original);
+        assert(at != std::string::npos);
+        return altered.replace(at, original.size(), replacement);
+    };
+    for (const auto& bad : {
+        guarded_edit("return 1;", "return 0;"),
+        guarded_edit("if (enabled())", "if (open_slot())"),
+        guarded_edit("if (enabled())", "if (enabled(1))"),
+        guarded_edit("if (enabled())", "if (read_key(1))"),
+        guarded_edit("else return -1;", "else return enabled();"),
+        guarded_edit("else return -1;", "else return -1 + 2;"),
+        guarded_edit("else return -1;", ""),
+        guarded_edit("else return 0;", "else return 0_bad;"),
+        guarded_edit("void (*notify)(void)", "void (*notify)(void *)"),
+        guarded_edit("void (*run)(void)", "void (*run)(int)"),
+        guarded_edit("void (*drop)(void *)", "void (*drop)(void)"),
+        guarded_edit("void (*cleanup)(void *)", "int (*cleanup)(void *)"),
+        guarded_edit("void (*fn)(void)", "void (*fn)(void *)"),
+        guarded_edit("void (*fn)(void *)", "void (*fn)(void)"),
+        guarded_edit("open_once(out, run)", "open_once(out, out)"),
+        guarded_edit("create_key(key, fn)", "create_key(fn, key)"),
+        guarded_edit("create_key(key, fn)", "create_key(key, 0)"),
+        guarded_edit("unsigned *key, void (*fn)", "int *key, void (*fn)"),
+        guarded_edit("void *get_value", "int get_value"),
+        guarded_edit("const void *data", "void *data"),
+        guarded_edit("init_gate(lock, __null)", "init_gate(lock, 1)"),
+        guarded_edit("init_gate(lock, __null)", "init_gate(lock, lock)"),
+        guarded_edit("__nonnull__(1)", "__nonnull__(1, 2)"),
+        guarded_edit("prepare(g);", "return prepare(g);"),
+        guarded_edit("Gate *lock, const Timeout *limit", "Gate *lock, Timeout *limit"),
+        guarded_edit("NestedGate *item", "Event *item"),
+        guarded_edit("struct Deadline Timeout", "struct Other Timeout"),
+        guarded_edit("wait_until(item, end)", "wait_until(item, item)"),
+        guarded_edit("wait_event(e, g, d)", "wait_event(g, e, d)"),
+        guarded_edit("await_event(ev, lock, end)", "await_event(ev, lock, lock)"),
+        guarded_edit("await_event(ev, lock, end)", "await_event(ev, lock)")
+    }) assert(!lower(bad));
+
     std::ifstream worker_file("tests/aarch64/cxx-worker.cc");
     assert(worker_file);
     const std::string worker_fixture((std::istreambuf_iterator<char>(worker_file)), {});
