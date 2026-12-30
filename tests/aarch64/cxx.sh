@@ -1580,6 +1580,19 @@ cmp "$tmp/deprecated.o" "$tmp/quiet.o"
 test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 6
 cmp "$tmp/deprecated.o" "$tmp/warn.o"
 
+cat >"$tmp/forced-check.c" <<'SRC'
+int span(int), offset(int);
+int main(void) {
+    if (span(5) != 42 || span(-3) != -14) return 1;
+    if (offset(3) || !offset(0)) return 2;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$(dirname "$0")/cxx-forced-inline.cc" -o "$tmp/forced.o"
+aarch64-linux-gnu-nm "$tmp/forced.o" >"$tmp/forced.nm"
+if grep -Eq 'lane_count|origin' "$tmp/forced.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -static "$tmp/forced-check.c" "$tmp/forced.o" -o "$tmp/forced-test"
+timeout 15 qemu-aarch64-static "$tmp/forced-test"
+
 cat >"$tmp/array.cc" <<'SRC'
 struct Packet { long words[3]; };
 extern "C" int checkpoint(struct Packet records[2], int option)

@@ -17,7 +17,7 @@ enum Role : uint8_t {
     EnumDispatch,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
-    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice
+    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice, InlineInteger
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -2006,7 +2006,14 @@ struct Parser {
                     if (s->role == EnumDispatch)
                         return !no_calls && qualified_start == start && use == NeedValue &&
                                enum_dispatch_call(*s, pos-1, target.kind);
-                    if (s->role == ConstantQuery) {
+                    if (s->role == InlineInteger) {
+                        if (!runtime || use == ReturnVoid || target.pointers || !empty_args()) return false;
+                        // Keep the call's parentheses. The result is a signed
+                        // int even in an enclosing expression of another type.
+                        offset_token(pos-3, TK_LPAREN, pos-2);
+                        offset_token(pos-2, TK_INT, s->start);
+                        ts.d_val[pos-2] = ts.d_val[s->start];
+                    } else if (s->role == ConstantQuery) {
                         if ((!runtime && !s->start) || !evaluate_query(false, s)) return false;
                     } else if (s->role == Value || s->role == ThreadValue) {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
@@ -5140,6 +5147,31 @@ struct Parser {
         return mangle(fn, fn.name, fn.name, nullptr);
     }
 
+    // A direct use of an always_inline definition needs no out-of-line
+    // C++ symbol. Keep it distinct from a constexpr query: the call is
+    // not a valid constant expression merely because its result is known.
+    __device__ bool forced_inline() {
+        uint32_t start = pos++;
+        Scalar result{};
+        result.kind = Kind::Int;
+        if (!take(TK_ATTRIBUTE) || !take(TK_LPAREN) || !take(TK_LPAREN) ||
+            (!spelling("__always_inline__") && !spelling("always_inline")) || !take(TK_IDENT) ||
+            !take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_INT_KW) || spelling("main") ||
+            !add(InlineInteger, result) || !take(TK_LPAREN)) return false;
+        Symbol& fn = symbols[count-1];
+        take(TK_VOID);
+        if (!take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        fn.start = pos;
+        if (!integer() || ts.d_len[fn.start] > 10 || ts.d_val[fn.start] > 0x7fffffffu ||
+            ts.d_flags[fn.start] & (TF_LONG | TF_UNSIGNED) ||
+            !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        for (uint32_t i = start; i < pos; ++i) {
+            ts.d_kind[i] = TK_SEMI;
+            ts.d_flags[i] = 0;
+        }
+        return true;
+    }
+
     __device__ bool inline_helper() {
         bool always = false, visible = false;
         while (take(TK_ATTRIBUTE)) {
@@ -5334,6 +5366,10 @@ struct Parser {
                 bool pair = !extended_inline && result && result->role == Record;
                 --pos;
                 if (!(space ? inline_namespace() : pair ? pair_inline() : unary_inline())) return false;
+                continue;
+            }
+            if (!blocks && !scope_id && kind() == TK_INLINE) {
+                if (!forced_inline()) return false;
                 continue;
             }
             if (!blocks && (kind() == TK_ATTRIBUTE || (kind() == TK_IDENT && spelling("constexpr")))) {

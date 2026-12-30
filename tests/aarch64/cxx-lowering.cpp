@@ -471,6 +471,25 @@ extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
         "extern \"C\" int f(char *const x[], ...) __attribute__((__format__(__printf__,1,2)));",
         "extern \"C\" void *f(int v[]) __attribute__((__alloc_size__(1)));"
     }) assert(!lower(bad));
+    std::ifstream forced_file("tests/aarch64/cxx-forced-inline.cc");
+    assert(forced_file);
+    const std::string forced_fixture((std::istreambuf_iterator<char>(forced_file)), {});
+    assert(lower(forced_fixture, "span offset", 0, false, true));
+    const std::string fixed_int = "inline __attribute__((always_inline)) int fixed(void) { return 5; }";
+    for (const char* bad : {
+        "static_assert(fixed());", "int f() { return fixed(1); }", "int f() { return fixed; }",
+        "int f() { return &fixed; }", "void f() { return fixed(); }", "int *f() { return fixed(); }",
+        "int fixed();", "extern \"C\" int fixed();",
+        "int fixed() { return 5; }", "inline __attribute__((always_inline)) int fixed(){return 5;}"
+    }) assert(!lower(fixed_int + bad));
+    for (const char* bad : {
+        "int fixed();", "typedef int fixed;", "extern \"C\" int fixed();"
+    }) assert(!lower(bad + fixed_int));
+    for (const char* body : {
+        "return 7U;", "return 2147483648;", "return 18446744073709551617;", "return 1_suffix;",
+        "return false;", "return fixed();", "return 1; return 0;", "throw 0;", ""
+    }) assert(!lower(std::string("inline __attribute__((always_inline)) int fixed() { ") + body + " }"));
+
     const std::string packets = "struct Packet { long words[3]; }; union Flag { int bits; }; extern \"C\" { ";
     const std::string redirect = "int checkpoint(struct Packet records[2], int option) noexcept(true) "
                                  "asm(\"\" \"save_state\") __attribute__((__returns_twice__));";
