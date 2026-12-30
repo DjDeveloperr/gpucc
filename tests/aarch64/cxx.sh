@@ -1759,6 +1759,12 @@ Word checksum(Word x) {
     for (Word w = x, n; n = __builtin_ffsl(w), w; w &= w - 1u) { y ^= n; }
     return y;
 }
+void blend(unsigned *out, const unsigned *x, const unsigned *y, unsigned n) {
+    for (unsigned i = 0; i < n; i++) out[i] = x[i] & ~y[i];
+}
+void toggle_words(Word *x, const Word *mask, unsigned n) {
+    for (unsigned i = 0u; i < n; ++i) { x[i] = x[i] ^ mask[i]; }
+}
 int low(unsigned x) { return x ? __builtin_ctz(x) : -1; }
 int low64(unsigned long x) { return x ? __builtin_ctzl(x) : -1; }
 int weight(unsigned x) { return __builtin_popcount(x); }
@@ -1775,7 +1781,24 @@ extern unsigned signed_width(int);
 extern unsigned long field(unsigned, unsigned);
 extern unsigned spread(unsigned, unsigned);
 extern unsigned long checksum(unsigned long);
+extern void blend(unsigned *, const unsigned *, const unsigned *, unsigned);
+extern void toggle_words(unsigned long *, const unsigned long *, unsigned);
 int main(void) {
+    unsigned a[20], b[20], expected[20];
+    unsigned long v[20], w[20];
+    for (unsigned n = 0; n < 20; ++n) {
+        for (unsigned j = 0; j < 20; ++j) {
+            expected[j] = a[j] = ~0u - j;
+            b[j] = 1u << j;
+            v[j] = ~0UL - j;
+            w[j] = 1UL << (j+32);
+        }
+        for (unsigned j = 0; j < n; ++j) expected[j+1] = expected[j] & ~b[j];
+        blend(a+1, a, b, n);
+        toggle_words(v, w, n);
+        for (unsigned j = 0; j < 20; ++j)
+            if (a[j] != expected[j] || v[j] != ((~0UL - j) ^ (j < n ? w[j] : 0))) return 9;
+    }
     unsigned long x = 0;
     for (unsigned i = 0; i < 1024; ++i) {
         if (i > 128) x = x * 6364136223846793005UL + 1;

@@ -1653,6 +1653,42 @@ struct Parser {
         return word_return(result);
     }
 
+    // A counted mask operation reads and writes exactly the element
+    // named by the loop index. Keep each access in source order because
+    // input and output pointers may alias or overlap.
+    __device__ Kind indexed_word(unsigned globals, Symbol* counter, bool store) {
+        Symbol* array = lookup();
+        if (!array || array < symbols+globals || array->role != Value ||
+            array->type.pointers != 1 || !unsigned_word(array->type.base) ||
+            array->type.volatile_base || (store && array->type.const_mask) ||
+            ts.d_kind[array->name+1] == TK_LBRACK || !take(TK_IDENT) ||
+            !take(TK_LBRACK) || lookup() != counter || !take(TK_IDENT) ||
+            !take(TK_RBRACK)) return Kind::Invalid;
+        return array->type.base;
+    }
+
+    __device__ bool counted_mask_loop(unsigned globals, Symbol* counter) {
+        if (counter->type.kind != Kind::UInt || !word_literal(32) || ts.d_val[pos-1] ||
+            !take(TK_SEMI) || lookup() != counter || !take(TK_IDENT) ||
+            !take(TK_LT)) return false;
+        Symbol* bound = lookup();
+        if (!bound || bound < symbols+globals || bound == counter ||
+            word_operand() != Kind::UInt || !take(TK_SEMI)) return false;
+        bool prefix = take(TK_INC);
+        if (lookup() != counter || !take(TK_IDENT) || (!prefix && !take(TK_INC)) ||
+            !take(TK_RPAREN)) return false;
+        bool block = take(TK_LBRACE);
+        Kind element = indexed_word(globals, counter, true);
+        if (element == Kind::Invalid || !take(TK_ASSIGN)) return false;
+        take(TK_TILDE);
+        if (indexed_word(globals, counter, false) != element) return false;
+        if (take(TK_AMP) || take(TK_PIPE) || take(TK_CARET)) {
+            take(TK_TILDE);
+            if (indexed_word(globals, counter, false) != element) return false;
+        }
+        return take(TK_SEMI) && (!block || take(TK_RBRACE));
+    }
+
     // An unsigned word and its bit index live only in the for scope.
     // The comma condition assigns the index before testing the word.
     // Clearing its lowest set bit bounds the number of iterations.
@@ -1662,6 +1698,11 @@ struct Parser {
         if (!take(TK_FOR) || !take(TK_LPAREN) || !type(t) || !unsigned_word(t.kind) ||
             t.is_const || t.volatile_base || !add(Value, t) || !take(TK_ASSIGN)) return false;
         Symbol* word = symbols + before;
+        if (kind() == TK_INT) {
+            if (!counted_mask_loop(globals, word)) return false;
+            pop_symbols(before);
+            return true;
+        }
         bool parens = take(TK_LPAREN);
         if (lookup() == word || word_operand() != t.kind || (parens && !take(TK_RPAREN)) ||
             !take(TK_COMMA) || !add(Value, t) || !take(TK_SEMI)) return false;

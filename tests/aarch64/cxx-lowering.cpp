@@ -905,6 +905,31 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
             return y;
         }
     })cpp", "spread checksum"));
+    const std::string counted = R"cpp(extern "C" void combine(unsigned *out,
+        const unsigned *a, const unsigned *b, unsigned n) {
+        for (unsigned i = 0; i < n; i++) out[i] = a[i] & ~b[i];
+    })cpp";
+    assert(lower(counted, "combine"));
+    assert(lower(R"cpp(extern "C" {
+        typedef unsigned long Word;
+        void invert(Word *p, unsigned size) {
+            for (unsigned j = 0u; j < size; ++j) { p[j] = ~p[j]; }
+            for (unsigned j = 0; j < size; j++) p[j] = p[j] | p[j];
+        }
+    })cpp", "invert"));
+    for (auto edit : {std::pair<const char*, const char*>{"unsigned *out", "const unsigned *out"},
+                      {"unsigned *out", "unsigned **out"}, {"unsigned *a", "unsigned long *a"},
+                      {"unsigned *b", "unsigned b"}, {"unsigned n", "int n"},
+                      {"unsigned i", "const unsigned i"}, {"i = 0", "i = 1"},
+                      {"i < n", "i <= n"}, {"i < n", "i < i"}, {"i < n", "n < i"},
+                      {"i++", "n++"}, {"i++", "i--"}, {"out[i]", "out[n]"},
+                      {"out[i]", "a[i]"}, {"a[i]", "a[i++]"}, {"~b[i]", "~b[*i]"},
+                      {"a[i] &", "a[i] +" }, {"~b[i]", "unknown[i]"},
+                      {"~b[i];", "~b[i]; unsigned x = i;"}}) {
+        auto invalid = counted;
+        invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
+        assert(!lower(invalid));
+    }
     std::string walk = "unsigned f(unsigned x) { unsigned out = 0; "
                        "for (unsigned w = x, n; n = __builtin_ffs(w), w; w &= w - 1) "
                        "out ^= n; return out; }";
