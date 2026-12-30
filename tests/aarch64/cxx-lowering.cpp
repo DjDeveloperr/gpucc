@@ -1228,6 +1228,26 @@ extern "C" unsigned long sample_pair(const unsigned *p, unsigned bit, unsigned n
         invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
         assert(!lower(invalid));
     }
+    std::ifstream scan_file("tests/aarch64/cxx-scans.cc");
+    assert(scan_file);
+    const std::string scans((std::istreambuf_iterator<char>(scan_file)), {});
+    assert(lower(scans, "ones high weight ones ones present leading trailing high clipped high trailing"));
+    for (auto edit : {std::pair<const char*, const char*>{"unsigned sum", "const unsigned sum"},
+                      {"j < size", "j < bits"}, {"(j + 1)", "(j + 2)"},
+                      {"<= bits", "< bits"}, {"ones(data[j] &", "high(data[j] &"},
+                      {"bits - j * 32", "size - j * 32"}, {"& 31", "& 63"},
+                      {"break;", "continue;"}, {"return sum", "return j"},
+                      {"j < size; j++", "j <= size; j++"}, {"return true", "return missing"},
+                      {"ffs(data[j])", "ffs(data[size])"}, {"size - 1", "size - 2"},
+                      {"j >= 0", "j >= 0u"}, {"j--", "j++"}, {"high(data[j])", "high(data[j+1])"},
+                      {"bits / 32", "bits / 64"}, {"bits % 32", "bits % 0"},
+                      {"if (rest)", "if (words)"}, {"data[words]", "data[rest]"},
+                      {"high(top)", "high(words)"}, {"trailing(data, words)", "clipped(data, words)"},
+                      {"trailing(data, words)", "trailing(data, rest)"}}) {
+        auto invalid = scans;
+        invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
+        assert(!lower(invalid));
+    }
     std::string walk = "unsigned f(unsigned x) { unsigned out = 0; "
                        "for (unsigned w = x, n; n = __builtin_ffs(w), w; w &= w - 1) "
                        "out ^= n; return out; }";

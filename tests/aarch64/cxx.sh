@@ -2058,6 +2058,33 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/extract-check.c" "$tmp/extract.o" -o "$tmp/extract-test"
 timeout 15 qemu-aarch64-static "$tmp/extract-test"
 
+"${cc[@]}" -std=c++17 -O2 -c "$(dirname "$0")/cxx-scans.cc" -o "$tmp/scans.o"
+cat >"$tmp/scans-check.c" <<'SRC'
+extern unsigned weight(const unsigned *, unsigned, unsigned);
+extern _Bool present(const unsigned *, int);
+extern int leading(const unsigned *, int);
+extern int trailing(const unsigned *, int);
+extern int clipped(const unsigned *, int);
+int main(void) {
+    unsigned data[4] = {0};
+    for (int n = 0; n <= 4; ++n) {
+        for (int k = -1; k < n*32; ++k) {
+            if (k >= 0) data[k/32] = 1u << (k%32);
+            for (int b = 0; b <= n*32; ++b) {
+                if (weight(data, b, n) != (k >= 0 && k < b)) return 1;
+                if (clipped(data, b) != (k < b ? k+1 : 0)) return 2;
+            }
+            if (present(data, n) != (k >= 0)) return 3;
+            if (leading(data, n) != k+1 || trailing(data, n) != k+1) return 4;
+            if (k >= 0) data[k/32] = 0;
+        }
+    }
+    return 0;
+}
+SRC
+aarch64-linux-gnu-gcc -O2 -static "$tmp/scans-check.c" "$tmp/scans.o" -o "$tmp/scans-test"
+timeout 15 qemu-aarch64-static "$tmp/scans-test"
+
 cat >"$tmp/dispatch.cc" <<'SRC'
 enum Mode { Add = -2, Again = Add, Toggle = 7 };
 extern "C" unsigned bump(unsigned x) { return x + 11; }

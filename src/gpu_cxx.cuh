@@ -1671,6 +1671,7 @@ struct Parser {
     }
 
     __device__ bool word_branches(unsigned globals, const Symbol& fn) {
+        if (fn.type.kind == Kind::Int) return partial_scan(globals, fn);
         Kind result = fn.type.kind;
         uint32_t guard = pos;
         if (!unsigned_word(result) || !take(TK_IF) || !take(TK_LPAREN)) return false;
@@ -2101,7 +2102,149 @@ struct Parser {
         return true;
     }
 
-    __device__ bool counted_mask_loop(unsigned globals, Symbol* counter) {
+    // Resolve an unsigned unary operation on a loaded word. Only a
+    // direct definition with an unambiguous ABI is callable here.
+    __device__ bool word_query(Symbol* target) {
+        uint32_t call = pos;
+        if (!target || target->role != Definition || target->arity != 1 ||
+            target->prototype_only || target->alternate || target->variadic ||
+            target->inline_callee[0] || target->inline_callee[1] ||
+            target->first.kind != Kind::UInt || target->type.kind != Kind::UInt ||
+            !take_binding(target) || !take(TK_LPAREN) || !mark_called(*target, call))
+            return false;
+        if (target->cxx) use_name(call, target->name);
+        return true;
+    }
+
+    // Clamp the shift to the width of an unsigned word. Both the
+    // full-width test and the shift use the same remaining bit count.
+    __device__ bool partial_mask(Symbol* limit, Symbol* counter) {
+        if (!take(TK_LPAREN)) return false;
+        for (unsigned i = 0; i < 2; ++i) {
+            if (!take(TK_LPAREN) || !take_binding(limit) ||
+                (counter && (!take(TK_MINUS) || !take_binding(counter) ||
+                             !take(TK_STAR) || !word_width(Kind::UInt))) ||
+                !take(TK_RPAREN)) return false;
+            if (!i && (!take(TK_EQ) || !word_width(Kind::UInt) || !take(TK_QUEST) ||
+                       !take(TK_LPAREN) || !take(TK_TILDE) || !word_constant(0) ||
+                       !take(TK_RPAREN) || !take(TK_COLON) || !take(TK_LPAREN) ||
+                       !word_constant(1) || !(ts.d_flags[pos-1] & TF_UNSIGNED) ||
+                       !take(TK_SHL) || !take(TK_LPAREN))) return false;
+        }
+        return take(TK_AMP) && word_constant(31) && take(TK_RPAREN) &&
+               take(TK_RPAREN) && take(TK_MINUS) && word_constant(1) && take(TK_RPAREN);
+    }
+
+    // Process whole words until the limit enters the current word.
+    // The masked contribution must be followed by a loop exit.
+    __device__ bool prefix_loop(unsigned globals, const Symbol& fn, Symbol* counter, Symbol* bound) {
+        if (count != globals+5 || fn.type.kind != Kind::UInt) return false;
+        Symbol* array = symbols+globals;
+        Symbol* limit = array+1;
+        Symbol* sum = array+3;
+        if (!field_parameters(fn, array) || bound != array+2 || sum->type.kind != Kind::UInt ||
+            sum->type.is_const || sum->type.volatile_base) return false;
+        uint32_t body = pos;
+        pos = sum->name+1;
+        if (!take(TK_ASSIGN) || !word_constant(0) || !take(TK_SEMI)) return false;
+        pos = body;
+        if (!take(TK_IF) || !take(TK_LPAREN) || !take(TK_LPAREN) || !take_binding(counter) ||
+            !take(TK_PLUS) || !word_constant(1) || !take(TK_RPAREN) || !take(TK_STAR) ||
+            !word_width(Kind::UInt) || !take(TK_LE) || !take_binding(limit) ||
+            !take(TK_RPAREN) || !take(TK_LBRACE) || !take_binding(sum) ||
+            !take(TK_ADD_ASSIGN)) return false;
+        Symbol* target = lookup();
+        return word_query(target) && word_access(array, counter) && take(TK_RPAREN) &&
+               take(TK_SEMI) && take(TK_RBRACE) && take(TK_ELSE) && take(TK_LBRACE) &&
+               take_binding(sum) && take(TK_ADD_ASSIGN) && word_query(target) &&
+               word_access(array, counter) && take(TK_AMP) && partial_mask(limit, counter) &&
+               take(TK_RPAREN) && take(TK_SEMI) && take(TK_BREAK) && take(TK_SEMI) &&
+               take(TK_RBRACE) && take(TK_RBRACE);
+    }
+
+    __device__ bool scan_parameters(const Symbol& fn, Symbol* array) {
+        return fn.arity == 2 && array->role == Value && array->type.pointers == 1 &&
+               array->type.base == Kind::UInt && !array->type.volatile_base &&
+               ts.d_kind[array->name+1] == TK_COMMA && array[1].role == Value &&
+               array[1].type.kind == Kind::Int && !array[1].type.volatile_base &&
+               ts.d_kind[array[1].name+1] == TK_RPAREN;
+    }
+
+    // Search the partial final word before passing the remaining whole
+    // words to a matching two-argument scan. Keep the access conditional
+    // so an aligned limit never reads the element beyond the array.
+    __device__ bool partial_scan(unsigned globals, const Symbol& fn) {
+        if (count != globals+4 || !scan_parameters(fn, symbols+globals)) return false;
+        Symbol* array = symbols+globals;
+        Symbol* limit = array+1;
+        Symbol* words = array+2;
+        Symbol* tail = array+3;
+        uint32_t guard = pos;
+        for (unsigned i = 0; i < 2; ++i) {
+            Symbol* local = words+i;
+            pos = local->name+1;
+            if (local->type.kind != Kind::Int || local->type.volatile_base ||
+                !take(TK_ASSIGN) || !take_binding(limit) || !take(i ? TK_PERCENT : TK_SLASH) ||
+                !word_width(Kind::UInt) || !take(TK_SEMI)) return false;
+        }
+        Scalar t;
+        if (pos != guard || !take(TK_IF) || !take(TK_LPAREN) || !take_binding(tail) ||
+            !take(TK_RPAREN) || !take(TK_LBRACE) || !type(t) || t.kind != Kind::UInt ||
+            t.volatile_base || !add(Value, t)) return false;
+        Symbol* masked = tail+1;
+        if (!take(TK_ASSIGN) || !word_access(array, words) || !take(TK_AMP) ||
+            !partial_mask(tail, nullptr) || !take(TK_SEMI) || !take(TK_IF) ||
+            !take(TK_LPAREN) || !take_binding(masked) || !take(TK_RPAREN) || !take(TK_RETURN) ||
+            !word_query(lookup()) || !take_binding(masked) || !take(TK_RPAREN) ||
+            !take(TK_PLUS) || !take_binding(words) || !take(TK_STAR) ||
+            !word_width(Kind::UInt) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        pop_symbols(globals+4);
+        if (!take(TK_RETURN)) return false;
+        uint32_t call = pos;
+        Symbol* target = lookup();
+        if (!target || target->role != Definition || target == &fn || target->arity != 2 ||
+            target->prototype_only || target->alternate || target->variadic ||
+            target->inline_callee[0] || target->inline_callee[1] ||
+            target->type.kind != Kind::Int || !same_parameter(target->first, array->type) ||
+            target->trailing[0].kind != Kind::Int || !take(TK_IDENT) || !take(TK_LPAREN) ||
+            !take_binding(array) || !take(TK_COMMA) || !take_binding(words) ||
+            !take(TK_RPAREN) || !take(TK_SEMI) || !mark_called(*target, call)) return false;
+        if (target->cxx) use_name(call, target->name);
+        return true;
+    }
+
+    // Search for the first nonzero array element in traversal order.
+    // A signed counter allows the descending loop to terminate at -1.
+    __device__ bool scan_loop(unsigned globals, const Symbol& fn, Symbol* counter) {
+        if (count != globals+3 || !scan_parameters(fn, symbols+globals)) return false;
+        Symbol* array = symbols+globals;
+        Symbol* size = array+1;
+        bool reverse = take_binding(size);
+        uint32_t n;
+        if ((reverse && !take(TK_MINUS)) || !shift_literal(n) || n != unsigned(reverse) ||
+            !take(TK_SEMI) || !take_binding(counter)) return false;
+        if (reverse) {
+            if (!take(TK_GE) || !shift_literal(n) || n) return false;
+        } else if (!take(TK_LT) || !take_binding(size)) return false;
+        if (!take(TK_SEMI) || !take_binding(counter) || !take(reverse ? TK_DEC : TK_INC) ||
+            !take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_IF) || !take(TK_LPAREN) ||
+            !word_access(array, counter) || !take(TK_RPAREN) || !take(TK_RETURN)) return false;
+        if (fn.type.kind == Kind::Bool) {
+            if (!spelling("false") && !spelling("true")) return false;
+            ts.d_val[pos] = spelling("true");
+            ts.d_kind[pos++] = TK_INT;
+        } else {
+            if (fn.type.kind != Kind::Int) return false;
+            if (take(TK_BUILTIN_FFS)) {
+                if (!take(TK_LPAREN)) return false;
+            } else if (!word_query(lookup())) return false;
+            if (!word_access(array, counter) || !take(TK_RPAREN) || !take(TK_PLUS) ||
+                !word_width(Kind::UInt) || !take(TK_STAR) || !take_binding(counter)) return false;
+        }
+        return take(TK_SEMI) && take(TK_RBRACE);
+    }
+
+    __device__ bool counted_mask_loop(unsigned globals, const Symbol& fn, Symbol* counter) {
         if (counter->type.kind != Kind::UInt || !word_literal(32) || ts.d_val[pos-1] ||
             !take(TK_SEMI) || lookup() != counter || !take(TK_IDENT) ||
             !take(TK_LT)) return false;
@@ -2112,6 +2255,7 @@ struct Parser {
         if (lookup() != counter || !take(TK_IDENT) || (!prefix && !take(TK_INC)) ||
             !take(TK_RPAREN)) return false;
         bool block = take(TK_LBRACE);
+        if (block && kind() == TK_IF) return prefix_loop(globals, fn, counter, bound);
         Kind element = indexed_word(globals, counter, true);
         if (element == Kind::Invalid || !take(TK_ASSIGN)) return false;
         take(TK_TILDE);
@@ -2126,14 +2270,16 @@ struct Parser {
     // An unsigned word and its bit index live only in the for scope.
     // The comma condition assigns the index before testing the word.
     // Clearing its lowest set bit bounds the number of iterations.
-    __device__ bool bit_loop(uint32_t globals) {
+    __device__ bool bit_loop(uint32_t globals, const Symbol& fn) {
         unsigned before = count;
         Scalar t;
-        if (!take(TK_FOR) || !take(TK_LPAREN) || !type(t) || !unsigned_word(t.kind) ||
-            t.is_const || t.volatile_base || !add(Value, t) || !take(TK_ASSIGN)) return false;
+        if (!take(TK_FOR) || !take(TK_LPAREN) || !type(t) ||
+            (t.kind != Kind::Int && !unsigned_word(t.kind)) || t.is_const ||
+            t.volatile_base || !add(Value, t) || !take(TK_ASSIGN)) return false;
         Symbol* word = symbols + before;
-        if (kind() == TK_INT) {
-            if (!counted_mask_loop(globals, word)) return false;
+        if (t.kind == Kind::Int || kind() == TK_INT) {
+            if (t.kind == Kind::Int ? !scan_loop(globals, fn, word)
+                                    : !counted_mask_loop(globals, fn, word)) return false;
             pop_symbols(before);
             return true;
         }
@@ -5166,7 +5312,7 @@ struct Parser {
                     continue;
                 }
                 if (kind() == TK_FOR) {
-                    if (no_calls || !bit_loop(globals)) return false;
+                    if (no_calls || !bit_loop(globals, fn)) return false;
                     continue;
                 }
                 if (kind() == TK_IF && !returns_void) {
