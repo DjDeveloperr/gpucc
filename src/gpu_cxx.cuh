@@ -1281,9 +1281,8 @@ struct Parser {
         return mangle(local, name, name, params);
     }
 
-    // The declaration pass indexes external functions at file scope. Move
-    // the block prototype before the private inline body while keeping the
-    // target hidden from C++ lookup. These ranges have no literal tokens.
+    // Rotate validated declaration ranges before backend indexing. These
+    // ranges contain no literal tokens or previously bound identifiers.
     __device__ void reverse_header(uint32_t begin, uint32_t end) {
         while (begin < end && begin < --end) {
             uint8_t k = ts.d_kind[begin];
@@ -1351,6 +1350,7 @@ struct Parser {
         ts.d_kind[start] = TK_STATIC;
         mark_visibility(prototype, visibility);
         use_name(call, target.name);
+        // Move the block prototype to file scope for the backend only.
         reverse_header(start, prototype);
         reverse_header(prototype, call);
         reverse_header(start, call);
@@ -1558,6 +1558,35 @@ struct Parser {
         return true;
     }
 
+    // Mode attributes on an integer typedef select a canonical integer
+    // type. In AArch64 LP64, word and DI both denote long, not long long.
+    __device__ bool integer_mode(uint32_t start, Scalar& type) {
+        const bool uns = type.kind == Kind::UInt;
+        if ((!uns && type.kind != Kind::Int) || type.is_const || kind() != TK_IDENT) return false;
+        for (uint32_t i = start; i < pos; ++i) {
+            uint8_t k = ts.d_kind[i];
+            if (k != TK_INT_KW && k != TK_SIGNED && k != TK_UNSIGNED) return false;
+        }
+        uint32_t name = pos++;
+        if (!take(TK_ATTRIBUTE) || !take(TK_LPAREN) || !take(TK_LPAREN) ||
+            (!spelling("__mode__") && !spelling("mode")) || !take(TK_IDENT) ||
+            !take(TK_LPAREN) || kind() != TK_IDENT) return false;
+        if (spelling("word") || spelling("__word__") || spelling("DI") || spelling("__DI__"))
+            type.kind = uns ? Kind::ULong : Kind::Long;
+        else if (spelling("QI") || spelling("__QI__")) type.kind = uns ? Kind::UChar : Kind::SChar;
+        else if (spelling("HI") || spelling("__HI__")) type.kind = uns ? Kind::UShort : Kind::Short;
+        else if (!spelling("SI") && !spelling("__SI__")) return false;
+        ++pos;
+        if (!take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_RPAREN) || kind() != TK_SEMI)
+            return false;
+        // The declaration pass applies mode_bytes in the type specifiers.
+        // Move the attribute before the name, preserving all its tokens.
+        reverse_header(name+1, pos);
+        reverse_header(name, pos);
+        --pos;
+        return true;
+    }
+
     // Inline namespaces may acquire members on reopening. Register the
     // name and its ABI tag, but reject any member until nested lookup and
     // tagged mangling are implemented.
@@ -1754,7 +1783,10 @@ struct Parser {
                         } else if (!add(source->role, source->type)) return false;
                     } else {
                         Scalar t;
+                        uint32_t start = pos;
                         if (!type(t, false, true)) return false;
+                        if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_ATTRIBUTE &&
+                            !integer_mode(start, t)) return false;
                         Symbol* prior = lookup_in(scope_id);
                         if (prior) {
                             if (prior->role != Alias || t.kind == Kind::Invalid ||

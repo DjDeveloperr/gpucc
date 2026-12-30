@@ -243,6 +243,32 @@ extern "C" int touch(int n) { checks::report(); return n + 1; }
         "extern \"C\" void f(int); __attribute__((__always_inline__)) inline void f() {}",
         "typedef int f; __attribute__((__always_inline__)) inline void f() {}"
     }) assert(!lower(empty_overload + bad));
+    assert(lower(R"cpp(typedef int Word __attribute__((__mode__(__word__)));
+typedef unsigned int Count __attribute__((mode(word)));
+typedef int Byte __attribute__((mode(QI)));
+typedef unsigned int Half __attribute__((__mode__(__HI__)));
+typedef int Unit __attribute__((mode(SI)));
+typedef unsigned int DoubleWord __attribute__((mode(DI)));
+static_assert(sizeof(Word) == 8);
+static_assert(sizeof(Count) == 8);
+static_assert(sizeof(Byte) == 1);
+static_assert(sizeof(Half) == 2);
+static_assert(sizeof(Unit) == 4);
+static_assert(sizeof(DoubleWord) == 8);
+Word fold(Word x, Count n) { return x + n; }
+extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
+)cpp", "_Z4foldlm mode_size"));
+    assert(lower("typedef int A __attribute__((mode(QI))); typedef int B __attribute__((mode(HI)));"
+                 "typedef int C __attribute__((mode(SI))); typedef int D __attribute__((mode(DI)));"
+                 "typedef long D; void modes(A,B,C,D);", "_Z5modesasil"));
+    for (const char* bad : {
+        "typedef int Word __attribute__((__mode__(__word__))); typedef long long Word;",
+        "typedef int Word __attribute__((mode(word))); typedef int Word;",
+        "typedef int Word __attribute__((mode(word), unused));",
+        "typedef int Word __attribute__((mode(TI)));", "typedef float Word __attribute__((mode(word)));",
+        "typedef int Word __attribute__((mode()));", "typedef int *Ptr __attribute__((mode(word)));",
+        "typedef int Word __attribute__((mode(word)))", "typedef int Word __attribute__((mode(word, DI)));"
+    }) assert(!lower(bad));
     const std::string query = R"cpp(namespace versioned {
 inline namespace revision __attribute__((__abi_tag__("r1"))) {}
 __attribute__((__always_inline__))

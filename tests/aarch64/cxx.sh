@@ -504,6 +504,33 @@ if grep -Eq ' (dispatch|_Z_gnu_inline_.*)$' "$tmp/list.nm"; then exit 1; fi
 aarch64-linux-gnu-gcc -O2 -static "$tmp/list-check.c" "$tmp/list.o" -o "$tmp/list"
 timeout 15 qemu-aarch64-static "$tmp/list"
 
+cat >"$tmp/modes.cc" <<'SRC'
+typedef int Word __attribute__((__mode__(__word__)));
+typedef unsigned int Count __attribute__((mode(word)));
+typedef int Byte __attribute__((mode(QI)));
+typedef unsigned int Half __attribute__((__mode__(__HI__)));
+typedef int Unit __attribute__((mode(SI)));
+typedef unsigned int DoubleWord __attribute__((mode(DI)));
+static_assert(sizeof(Word) == 8);
+static_assert(sizeof(Count) == 8);
+static_assert(sizeof(Byte) == 1);
+static_assert(sizeof(Half) == 2);
+static_assert(sizeof(Unit) == 4);
+static_assert(sizeof(DoubleWord) == 8);
+Word fold(Word x, Count n) { return x + n; }
+extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
+SRC
+cat >"$tmp/modes-main.cc" <<'SRC'
+long fold(long, unsigned long);
+extern "C" int mode_size();
+int main() { return fold(0x100000000L, 3) != 0x100000003L || mode_size() != 15; }
+SRC
+"${cc[@]}" -std=gnu++17 -c "$tmp/modes.cc" -o "$tmp/modes.o"
+aarch64-linux-gnu-nm "$tmp/modes.o" >"$tmp/modes.nm"
+grep -Eq ' T _Z4foldlm$' "$tmp/modes.nm"
+aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
+timeout 15 qemu-aarch64-static "$tmp/modes"
+
 cat >"$tmp/parse.cc" <<'SRC'
 extern "C" {
     extern long parse(const char *__restrict src, char **__restrict end, int radix)
