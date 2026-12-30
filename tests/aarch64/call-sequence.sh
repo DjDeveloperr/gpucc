@@ -12,17 +12,23 @@ sed -n -e '/^__device__ .*bool lex_is_/p' \
 cd "$tmp"
 ident=$(clang --version | sed -n '1p')
 compare() {
+    local options=()
+    if [[ $1 == 8 ]]; then options+=(-fno-strict-overflow); fi
     ./emit "$1" "$ident" <sample.c > "$1.o"
     clang --target=aarch64-linux-gnu -O2 -fno-pie -mgeneral-regs-only -fno-omit-frame-pointer \
         -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-optimize-sibling-calls -faddrsig \
         -mbranch-protection=pac-ret -falign-functions=8 -fpatchable-function-entry=4,2 \
         -fstack-protector-strong -mstack-protector-guard=sysreg -mstack-protector-guard-reg=sp_el0 \
-        -mstack-protector-guard-offset=512 -c sample.c -o reference.o
+        -mstack-protector-guard-offset=512 "${options[@]}" -c sample.c -o reference.o
     if [[ $1 == 4 || $1 == 5 ]]; then
         aarch64-linux-gnu-objcopy -O binary --only-section=.text reference.o text.bin
         cmp "$1.o" text.bin
     else
         cmp "$1.o" reference.o
+        if [[ $1 == 8 ]]; then
+            ./emit 8 "$ident" unindexed <sample.c >unindexed.o
+            cmp unindexed.o reference.o
+        fi
     fi
 }
 cat >sample.c <<'SRC'
@@ -109,10 +115,45 @@ int available(unsigned long value) {
 SRC
 for shift in 1 14 63 11; do
     sed -i "s/<< [0-9]*/<< $shift/" sample.c
-    compare 8
+    compare 10
 done
 sed 's/unsigned long value/volatile unsigned long value/' sample.c | ./emit 7 "$ident"
+cat >sample.c <<'SRC'
+typedef unsigned long word;
+typedef word *slice;
+typedef int cursor;
+int compare(slice a, slice b, cursor n) {
+    cursor i;
+    word x,y;
+    for (i=n-1;i>=0;i--) {
+        x=a[i];
+        y=b[i];
+        if (x!=y) goto order;
+    }
+    return 0;
+order:
+    return x>y ? 1 : -1;
+}
+SRC
+compare 8
+sed 's/typedef unsigned/typedef volatile unsigned/' sample.c | ./emit 9 "$ident"
+sed 's/word \*slice/word *volatile slice/' sample.c | ./emit 9 "$ident"
+sed 's/cursor i/volatile cursor i/' sample.c | ./emit 9 "$ident"
+sed 's/i>=0/i>0/' sample.c | ./emit 9 "$ident"
+sed 's/y=b/y=a/' sample.c | ./emit 9 "$ident"
+sed 's/? 1/? 2/' sample.c | ./emit 9 "$ident"
+sed -i 's/goto order;/return x<y ? 1 : -1;/; /order:/,+1d' sample.c
+compare 8
+sed -i 's/unsigned long/long/' sample.c
+compare 8
+sed -i 's/x<y/x>y/;s/long/int/' sample.c
+compare 8
+sed -i 's/typedef int word/typedef unsigned word/' sample.c
+compare 8
 cat >check.c <<'SRC'
+extern int compare(unsigned *, unsigned *, int);
+static unsigned left[]={2,3,4,0x80000000};
+static unsigned right[]={2,8,4,0x7fffffff};
 extern int available(unsigned long);
 static unsigned calls;
 static unsigned long original;
@@ -153,10 +194,13 @@ void _start(void) {
     int other=classify();
     code=0x00ff00ff;
     int match=classify();
-    register long status asm("x0")=!dispatched || r.v!=87 || result!=231 || other || match!=1;
+    int wrong=compare(left,right,4)!=1 || compare(left,right,3)!=-1 ||
+              compare(right,left,2)!=1 || compare(left,right,1) ||
+              compare(0,0,0) || compare(0,0,-1);
+    register long status asm("x0")=wrong || !dispatched || r.v!=87 || result!=231 || other || match!=1;
     register long exit_nr asm("x8")=93;
     asm volatile("svc #0" :: "r"(status),"r"(exit_nr) : "memory");
 }
 SRC
-clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o 3.o 6.o 8.o -o check
+clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o 3.o 6.o 8.o 10.o -o check
 timeout 10 qemu-aarch64-static ./check

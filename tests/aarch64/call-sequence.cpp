@@ -169,10 +169,19 @@ int main(int argc,char** argv) {
     TuDesc tu{};
     tu.tok_count=ts.total_tokens;
     run_tu_decl_pass_dev(ts,tu,env,jobs,3,tu.func_count,&scratch.dscr);
+    bool reverse=std::atoi(argv[1])==8 || std::atoi(argv[1])==9;
+    if (reverse) {
+        // The device links parentheses and brackets only inside function
+        // bodies. Also exercise the recorder before subscript indexing.
+        if (argc==4) env.compile_flags&=~CF_AUTO_ZERO;
+        for (unsigned i=0;i<ts.total_tokens;++i)
+            if (kinds[i]!=TK_LBRACE && kinds[i]!=TK_RBRACE &&
+                (i<jobs[0].body_start || argc==4)) match[i]=UINT32_MAX;
+    }
     bool pointer=std::atoi(argv[1])==1;
     bool array=std::atoi(argv[1])==3;
     bool store_void=std::atoi(argv[1])==5;
-    bool guarded=std::atoi(argv[1])==8;
+    bool guarded=std::atoi(argv[1])==10;
     bool select=std::atoi(argv[1])==6;
     bool store=std::atoi(argv[1])==4 || store_void;
     assert(tu.func_count==(pointer ? 2 : 1));
@@ -189,6 +198,36 @@ int main(int argc,char** argv) {
         meta[j]={128*j,fc.a.pos};
     }
     unsigned j=tu.func_count-1;
+    unsigned bumps[48]{},positions[384]{};
+    alignas(16) uint8_t code[1024]{};
+    RelocRec rel[8]{};
+    auto lower=[&] {
+        env.warnings.enabled=AW_FRAME;
+        env.warnings.frame_limit=15;
+        threadIdx.x=j;
+        k_arch_d_lower_a64(jobs,tu.func_count,&env,ops,meta,positions,code,bumps,sizeof(code),rel,8,ts,&tu,nullptr);
+    };
+    if (reverse) {
+        auto fold=[&] { return a64_reverse_compare::fold(env,ts,tu,jobs[j],ops,meta[j]); };
+        if (std::atoi(argv[1])==9) {
+            assert(!fold());
+            return 0;
+        }
+        for (unsigned i=0;i<meta[j].ir_len;++i) {
+            auto& op=ops[i];
+            auto saved=op;
+            op={IR_MOV_MR64,RDI,RAX}; assert(!fold()); op=saved;
+            op.flags=16; assert(!fold()); op=saved;
+            if (op.op==IR_JCC || op.op==IR_JMP) {
+                ++op.imm; assert(!fold()); op=saved;
+            }
+        }
+        assert(fold() && meta[j].ir_len==1 && ops[0].op==IR_A64_REVERSE_COMPARE);
+        lower();
+        assert(!jobs[j].error_code && !jobs[j].reloc_count && !jobs[j].frame_bytes);
+        write_object(j,argv[2],"sample.c",code,rel);
+        return 0;
+    }
     auto fold=[&] { return a64_call_sequence::fold(env,ts,tu,jobs,ops,meta,j); };
     if (std::atoi(argv[1])==7) {
         assert(!fold());
@@ -294,13 +333,7 @@ int main(int argc,char** argv) {
     if (pointer) std::copy_n(ops,meta[0].ir_len,helper);
     assert(fold());
     if (pointer) assert(!memcmp(helper,ops,meta[0].ir_len*sizeof(IrOp)));
-    env.warnings.enabled=AW_FRAME;
-    env.warnings.frame_limit=15;
-    unsigned bumps[48]{},positions[384]{};
-    alignas(16) uint8_t code[1024]{};
-    RelocRec rel[8]{};
-    threadIdx.x=j;
-    k_arch_d_lower_a64(jobs,tu.func_count,&env,ops,meta,positions,code,bumps,sizeof(code),rel,8,ts,&tu,nullptr);
+    lower();
     assert(!jobs[j].error_code && jobs[j].reloc_count==(guarded ? 2 : store ? 5 : (j==1 || select) ? 1 : 3));
     assert(jobs[j].frame_bytes==(guarded ? 32u : 16u) && (jobs[j].warnings & AW_FRAME));
     if (store) {

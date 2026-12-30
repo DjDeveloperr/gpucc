@@ -2,6 +2,7 @@
 #include "gpu_a64_popcount.cuh"
 #include "gpu_a64_power.cuh"
 #include "gpu_a64_subtract.cuh"
+#include "gpu_a64_reverse_compare.cuh"
 #include "gpu_a64_predicate.cuh"
 #include "gpu_a64_lookup.cuh"
 #include "gpu_a64_fields.cuh"
@@ -199,6 +200,10 @@ struct A64Leaf {
         }
         if (n==1 && ops[0].op==IR_A64_MEMBERSHIP) {
             count=a64_predicate::select(ops[0].imm,code);
+            return true;
+        }
+        if (n==1 && ops[0].op==IR_A64_REVERSE_COMPARE) {
+            count=a64_reverse_compare::select(ops[0],code);
             return true;
         }
         if (n==1 && ops[0].op==IR_A64_SUB_COUNT) {

@@ -120,6 +120,7 @@ __device__ __noinline__ Value evaluate(const IrOp* ops, unsigned n, unsigned bit
 #include "gpu_a64_stdio.cuh"
 #include "gpu_a64_digit.cuh"
 #include "gpu_a64_subtract.cuh"
+#include "gpu_a64_reverse_compare.cuh"
 #include "gpu_a64_predicate.cuh"
 #include "gpu_a64_byte_transfer.cuh"
 
@@ -198,6 +199,8 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
                 const FuncJob& job=jobs[j];
                 IrFuncMeta& fm=meta[j];
                 const TypeRec& ft=env.types[job.type_id];
+                if (!pass && ft.members_count==3 && fm.ir_len>=55 && fm.ir_len<=69)
+                    a64_reverse_compare::fold(env,ts,tu,job,ir+fm.ir_off,fm);
                 if (!pass && ft.members_count==3 && fm.ir_len>=16 && fm.ir_len<=64 &&
                     a64_subtract::fold(env,ts,tu,jobs,ir,meta,j,false))
                     subtract_helper |= (job.func_flags & 1u)!=0;
