@@ -16,7 +16,8 @@ enum Role : uint8_t {
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
-    bool is_const;
+    bool is_const : 1;
+    bool volatile_base : 1; // only scalar qualification, never a volatile pointer object
     Kind base;
     uint8_t pointers, const_mask;
     bool restricted;
@@ -29,10 +30,12 @@ struct Scalar {
         Kind k = pointers ? base : kind;
         return k == Kind::LongDouble || (k >= Kind::BFloat16 && k <= Kind::Float64x);
     }
+    __device__ bool layout_only() const { return volatile_base || layout_float(); }
     __device__ bool bfloat() const { return kind == Kind::BFloat16 || base == Kind::BFloat16; }
 
     __device__ bool same_as(const Scalar& other) const {
-        return record == other.record && kind == other.kind && is_const == other.is_const && base == other.base &&
+        return record == other.record && kind == other.kind && base == other.base &&
+               is_const == other.is_const && volatile_base == other.volatile_base &&
                pointers == other.pointers && const_mask == other.const_mask && restricted == other.restricted;
     }
 
@@ -43,9 +46,12 @@ struct Scalar {
         if (t.kind == Kind::Invalid || restricted) return false;
         unsigned depth = 0;
         for (unsigned i = 0; i < pointers; ++i) {
-            if (const_mask & (1u << i)) {
+            bool c = const_mask & (1u << i);
+            bool v = i == 0 && volatile_base;
+            if (c || v) {
                 if (depth == a64_mangle::MaxLayers) return false;
-                t.layers[depth++] = a64_mangle::Layer::Const;
+                using Layer = a64_mangle::Layer;
+                t.layers[depth++] = v ? (c ? Layer::ConstVolatile : Layer::Volatile) : Layer::Const;
             }
             if (depth == a64_mangle::MaxLayers) return false;
             t.layers[depth++] = a64_mangle::Layer::Pointer;
@@ -233,8 +239,10 @@ struct Parser {
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_float = false) {
+    __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false) {
         bool prefix = take(TK_CONST);
+        bool vol = take(TK_VOLATILE);
+        if (vol && !prefix) prefix = take(TK_CONST);
         bool opaque = false;
         out = {};
         if (kind() == TK_IDENT && spelling("bool")) ts.d_kind[pos] = TK_BOOL;
@@ -316,8 +324,17 @@ struct Parser {
             else return false;
         }
         bool suffix = take(TK_CONST);
+        if (take(TK_VOLATILE)) {
+            if (vol) return false;
+            vol = true;
+            if (!suffix) suffix = take(TK_CONST);
+        }
         if (prefix && suffix) return false;
-        if (!allow_layout_float && out.layout_float()) return false;
+        if (vol) {
+            if (out.pointers || out.kind < Kind::Bool || out.kind > Kind::ULongLong) return false;
+            out.volatile_base = true;
+        }
+        if (!allow_layout_only && out.layout_only()) return false;
         if (out.kind == Kind::NullPtr && (prefix || suffix || kind() == TK_STAR)) return false;
         out.is_const = out.is_const || prefix || suffix;
         if (opaque && kind() != TK_STAR) return false;
@@ -1014,7 +1031,7 @@ struct Parser {
                     continue;
                 }
             } else if (!type(field, true, true) || field.kind == Kind::Void ||
-                       (field.layout_float() && field.kind != Kind::LongDouble)) return false;
+                       (field.layout_only() && field.kind != Kind::LongDouble)) return false;
             const uint32_t field_end = pos;
             if (!add(Value)) return false;
             if (take(TK_ATTRIBUTE)) {
@@ -1408,7 +1425,7 @@ struct Parser {
         uint32_t start = pos;
         Scalar result;
         if (!type(result, linkage == C, true)) return false;
-        bool layout_float = result.layout_float();
+        bool layout_only = result.layout_only();
         uint32_t type_end = pos;
         bool leaf = inlined && !always && take(TK_ATTRIBUTE);
         if (leaf && (!take(TK_LPAREN) || !take(TK_LPAREN) || !spelling("__leaf__") ||
@@ -1418,7 +1435,7 @@ struct Parser {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if (layout_float || scope_id || inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
+            if (layout_only || scope_id || inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
                 result.kind == Kind::Void || result.kind == Kind::NullPtr ||
                 result.is_const || !add(Value, result)) return false;
             mark_visibility(start, visibility);
@@ -1451,7 +1468,7 @@ struct Parser {
             if (visibility) fn.visibility = visibility;
             mark_visibility(start, fn.visibility);
         }
-        if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const)) return false;
+        if (entry && (!fn.cxx || fn.internal || result.kind != Kind::Int || result.is_const || result.volatile_base)) return false;
         if (fn.cxx && (result.restricted ||
                        (result.pointers && result.base == Kind::Invalid))) return false;
         uint32_t globals = count;
@@ -1480,7 +1497,7 @@ struct Parser {
                 uint32_t arg = pos;
                 Scalar t;
                 if (!type(t, !fn.cxx, true) || (!fn.cxx && t.bfloat())) return false;
-                if (t.layout_float()) layout_float = true;
+                if (t.layout_only()) layout_only = true;
                 if (t.restricted) {
                     if (ts.d_kind[pos-1] != TK_RESTRICT) fn.inner_restrict = true;
                     for (uint32_t i = arg; i+1 < pos; ++i)
@@ -1527,20 +1544,22 @@ struct Parser {
         bool different = fn.cxx && !result.same_as(fn.type);
         if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings)) return false;
         if (terminal && (!fn.nothrow || fn.label || kind() != TK_SEMI)) return false;
-        if (layout_float && ((!fn.cxx && result.bfloat()) || fn.label || inlined)) return false;
+        if (layout_only && ((!fn.cxx && result.bfloat()) || fn.label || inlined)) return false;
         if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
-        if (layout_float) {
-            // The code generator does not implement these floating-point
-            // value ABIs. Only compare two opaque pointers of the same
-            // type. Keep the signatures unavailable to generic calls.
+        if (layout_only) {
+            // Do not generate volatile accesses or unsupported floating-point
+            // value ABIs. Only compare two pointers of the same base type.
+            // Keep the signatures unavailable to generic calls.
             fn.prototype_only = true;
             if (!take(TK_SEMI)) {
-                if (!fn.cxx || fn.role == Definition || arity != 2 || count != globals+2 ||
+                if (!fn.cxx || fn.role == Definition || result.layout_only() ||
+                    arity != 2 || count != globals+2 ||
                     (result.kind != Kind::Int && result.kind != Kind::Bool) ||
                     !take(TK_LBRACE) || !take(TK_RETURN)) return false;
                 for (unsigned i = 0; i < 2; ++i) {
                     const Scalar& param = symbols[globals+i].type;
-                    if (param.pointers != 1 || !param.layout_float() || param.base != first.base) return false;
+                    if (param.pointers != 1 || !param.layout_only() || param.base != first.base ||
+                        param.volatile_base != first.volatile_base) return false;
                     if (i && !take(TK_EQ) && !take(TK_NE)) return false;
                     Symbol* operand = lookup();
                     if (!operand || operand < symbols + globals || !take(TK_IDENT)) return false;
@@ -1833,7 +1852,7 @@ struct Parser {
                             if (scope_id) use_name(pos, prior->name);
                             ++pos;
                         } else if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN) {
-                            if (scope_id || t.layout_float() || !function_typedef()) return false;
+                            if (scope_id || t.layout_only() || !function_typedef()) return false;
                         } else if (!add(Alias, t)) return false;
                     }
                 }

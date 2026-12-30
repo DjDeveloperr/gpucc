@@ -532,6 +532,15 @@ struct State { Counter flag; struct State *next; int lock; };
 union Slot { struct State data; char reserve[16]; };
 typedef struct { union Slot queue[2]; unsigned tail; } Buffer;
 extern "C" int buffer_size() { return sizeof(Buffer); }
+typedef volatile int Lock;
+typedef int volatile Lock;
+typedef Lock Alias;
+typedef const Alias Readonly;
+static_assert(sizeof(Alias) == 4);
+static_assert(alignof(Readonly) == 4);
+int same_lock(const Alias *a, const volatile int *b) { return a == b; }
+int other_lock(volatile int *a, int volatile *b) { return a != b; }
+extern "C" int lock_size() { return sizeof(Lock) + alignof(Readonly); }
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC
@@ -540,11 +549,22 @@ long fold(long, unsigned long);
 extern "C" int mode_size();
 extern "C" int mask_size();
 extern "C" int buffer_size();
-int main() { return fold(0x100000000L, 3) != 0x100000003L || mode_size() != 15 || mask_size() != 152 || buffer_size() != 56; }
+extern "C" int lock_size();
+int same_lock(const volatile int *, const volatile int *);
+int other_lock(volatile int *, volatile int *);
+int main() {
+    volatile int a{}, b{};
+    if (lock_size() != 8 || !same_lock(&a, &a) || same_lock(&a, &b)) return 1;
+    if (other_lock(&a, &a) || !other_lock(&a, &b)) return 2;
+    return fold(0x100000000L, 3) != 0x100000003L || mode_size() != 15 ||
+           mask_size() != 152 || buffer_size() != 56;
+}
 SRC
 "${cc[@]}" -std=gnu++17 -c "$tmp/modes.cc" -o "$tmp/modes.o"
 aarch64-linux-gnu-nm "$tmp/modes.o" >"$tmp/modes.nm"
 grep -Eq ' T _Z4foldlm$' "$tmp/modes.nm"
+grep -Eq ' T _Z9same_lockPVKiS0_$' "$tmp/modes.nm"
+grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
 timeout 15 qemu-aarch64-static "$tmp/modes"
 

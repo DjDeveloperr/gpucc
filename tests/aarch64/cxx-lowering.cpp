@@ -615,6 +615,31 @@ extern "C" int buffer_size() { return sizeof(Buffer); }
         "struct A { __extension__ int method(); };",
         "struct A { __extension__ int x; int x; };"
     }) assert(!lower(bad));
+    assert(lower(R"cpp(typedef volatile int Lock;
+typedef int volatile Lock;
+typedef Lock Alias;
+typedef const Alias Readonly;
+static_assert(sizeof(Alias) == 4);
+static_assert(alignof(Readonly) == 4);
+int same_lock(const Alias *a, const volatile int *b) { return a == b; }
+int other_lock(volatile int *a, int volatile *b) { return a != b; }
+extern "C" int lock_size() { return sizeof(Lock) + alignof(Readonly); }
+extern "C" int try_lock(Lock *) noexcept;
+int handle(volatile int **);
+int value(volatile int);
+)cpp", "_Z9same_lockPVKiS0_ _Z10other_lockPViS0_ lock_size try_lock _Z6handlePPVi _Z5valuei"));
+    for (const char* bad : {
+        "typedef int Lock;", "typedef volatile unsigned Lock;",
+        "volatile int main();", "typedef volatile volatile int VV;",
+        "typedef volatile int volatile VV;", "typedef volatile void V;",
+        "int f(Lock *); int f(int *);", "int f(const Lock *); int f(Lock *);",
+        "int f(Lock *p) { return *p; }", "int f(Lock x) { return x; }",
+        "int f(Lock *a, int *b) { return a == b; }",
+        "int f(Lock *a, Lock *b) { return *a == *b; }",
+        "extern \"C\" int spin(Lock *); int work() { return spin(nullptr); }",
+        "int work() { Lock n = 1; return n; }", "struct A { Lock n; };",
+        "typedef int *Ptr; typedef volatile Ptr VP;"
+    }) assert(!lower(std::string("typedef volatile int Lock;") + bad));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";
