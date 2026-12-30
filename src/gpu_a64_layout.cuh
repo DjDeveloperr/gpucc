@@ -48,15 +48,18 @@ struct LiteralPool {
     }
 
     // LLVM places an anonymous narrow string pool before the globals
-    // that first use it. Preserve the payload and all relocation addends.
+    // that first use it. Preserve each literal and every address into it.
     // Require one absolute pointer or one ADRP/ADD pair to the start
     // of each complete string. Return 2 for the ordinary pool position
     // following text, or the first initializer section for data-only use.
     __device__ __noinline__ unsigned llvm_owner(const uint8_t* src, const Section* in, unsigned n,
-                                               const TuEnv& env, const Symbol* syms, unsigned ns) {
+                                               const TuEnv& env, const Symbol* syms, unsigned ns,
+                                               unsigned& code_section, unsigned& code_first) {
         if (!in[2].sh_size || ns<=2 || syms[2].st_info!=3 || syms[2].st_shndx!=2 ||
             !(env.compile_flags & CF_A64_OPT)) return 0;
-        unsigned expected=0, owner=0;
+        unsigned expected=0, owner=0, code_uses=0;
+        const Rela* custom=nullptr;
+        unsigned executable=0;
         for (unsigned i=0; i<env.num_data_relocs; ++i) {
             const auto& rec=env.data_relocs[i];
             if (rec.target_kind!=REL_RODATA) continue;
@@ -75,7 +78,16 @@ struct LiteralPool {
                 if (in[k].sh_flags & 4) {
                     // Only accept the adjacent, register-matched page
                     // materialization emitted for anonymous addresses.
-                    if (k!=1 || (unsigned)ref.r_info!=275 || (ref.r_offset&3) ||
+                    if (k!=1) {
+                        unsigned c=k-SEC_FIRST_CUSTOM;
+                        if (!(env.compile_flags & CF_KERNEL_MODEL) || c>=env.num_custom_secs ||
+                            c>=env.max_custom_secs || !env.custom_secs[c].is_exec ||
+                            env.custom_secs[c].asm_data || in[k].sh_flags!=6) return 0;
+                        custom=&ref;
+                        executable=k;
+                    }
+                    ++code_uses;
+                    if ((unsigned)ref.r_info!=275 || (ref.r_offset&3) ||
                         ++j>=entries || r[j].r_info!=((2ull<<32)|277) ||
                         r[j].r_offset!=ref.r_offset+4 || r[j].r_addend!=ref.r_addend) return 0;
                     uint32_t words[2];
@@ -93,7 +105,26 @@ struct LiteralPool {
                 refs[count++]=&ref;
             }
         }
-        return count && !expected && complete_strings(src+in[2].sh_offset,in) ? owner : 0;
+        if (!count || expected || !complete_strings(src+in[2].sh_offset,in)) return 0;
+        // Initializers are allocated before function literals. LLVM delays
+        // private tables until use. If a global object precedes the function
+        // or an alias can force early emission, keep the original order.
+        if (custom && code_uses==1) {
+            code_section=executable;
+            if (refs[order[count-1]]!=custom || !custom->r_addend) return owner;
+            if (env.num_syms>env.max_syms) return owner;
+            for (unsigned i=0; i<env.num_syms; ++i)
+                if (env.syms[i].is_alias) return owner;
+            for (unsigned i=1; i<ns; ++i) {
+                const auto& s=syms[i];
+                if (s.st_shndx==executable && (s.st_info&15)==2) {
+                    code_first=custom->r_addend;
+                    break;
+                }
+                if (s.st_shndx && (s.st_info&15)==1 && (s.st_info>>4)) break;
+            }
+        }
+        return owner;
     }
 
     // The native relocation list follows initializer parsing order,
@@ -338,7 +369,9 @@ struct Writer {
             !(env.compile_flags & (CF_A64_PIC | CF_DATA_SECTIONS | CF_A64_DWARF4)) && named(3,".data"))
             data_window=DataWindow::plan(src,in,h.e_shnum,syms,ns);
         bool anonymous = !first_local[2] && !first_global[2] && named(2,".rodata");
-        unsigned owner = llvm && anonymous ? pool.llvm_owner(src,in,h.e_shnum,env,syms,ns) : 0;
+        unsigned code_section=0, code_first=0;
+        unsigned owner = llvm && anonymous ?
+            pool.llvm_owner(src,in,h.e_shnum,env,syms,ns,code_section,code_first) : 0;
         if (owner && (module_asm(owner) || named(owner,".note.GNU-stack"))) owner=0;
         unsigned shared=0;
         if (llvm && (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & CF_DATA_SECTIONS))
@@ -408,6 +441,8 @@ struct Writer {
         // Module-level assembly precedes compiler-generated definitions.
         for (unsigned i = 5; i < h.e_shnum; ++i)
             if (module_asm(i)) append(i);
+        // Emit an explicitly placed function before its mergeable pool.
+        if (code_section && !new_sec[code_section]) append(code_section);
         // LLVM MC emits one link-order section and one relocation per
         // patch site, before ordinary globals. The internal ELF groups
         // sites by target section. Split the primary text group here.
@@ -851,6 +886,11 @@ struct Writer {
                 for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k)
                     if (!intern(rel[k].r_info>>32)) return 0;
             }
+            // With a sole custom text section, its public function labels
+            // precede the public objects even when declared after them.
+            if (code_section && !in[1].sh_size)
+                for (unsigned j=first_global[code_section]; j; j=next_sym[j])
+                    if (!intern(j)) return 0;
             if (data_only) {
                 // Track the next initializer relocation in each section
                 // even when the source switches back and forth.
@@ -932,6 +972,11 @@ struct Writer {
             if (i == comment) {
                 for (unsigned j = 1; j < x.sh_size; ++j)
                     out[j] = opts.ident[j - 1];
+            } else if (code_first && old_sec[i]==2) {
+                auto data=src+in[2].sh_offset;
+                unsigned tail=in[2].sh_size-code_first;
+                memcpy(out,data+code_first,tail);
+                memcpy(out+tail,data,code_first);
             } else if ((pooled || repack) && old_sec[i]==2) {
                 pool.write(src,in,out);
             } else if (i == attr && !old_sec[i]) {
@@ -972,7 +1017,9 @@ struct Writer {
                     if (old >= ns || !new_sym[old]) return 0;
                     out[j] = ref;
                     if (in[old_sec[i]].sh_info==3) out[j].r_offset-=data_window.begin;
-                    if ((pooled || (repack && old_sec[i]==ordered)) && old==2)
+                    if (code_first && old==2)
+                        out[j].r_addend=ref.r_addend==code_first ? 0 : ref.r_addend+in[2].sh_size-code_first;
+                    else if ((pooled || (repack && old_sec[i]==ordered)) && old==2)
                         out[j].r_addend=pool.offset[pool.begin[old_sec[i]]+j];
                     unsigned local=local_section(in[old_sec[i]].sh_info,ref);
                     if (local) {

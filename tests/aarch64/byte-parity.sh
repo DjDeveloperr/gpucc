@@ -54,6 +54,15 @@ SRC
 cat >"$tmp/literal.c" <<'SRC'
 const char *label(void) { return "build identifier"; }
 SRC
+# Exercise both declaration orders for a mixed anonymous string pool.
+cat >"$tmp/custom-first.c" <<'SRC'
+__attribute__((section(".init.text"))) const char *custom(void) { return "executable"; }
+const char *saved = "writable";
+SRC
+cat >"$tmp/custom-last.c" <<'SRC'
+const char *saved = "writable";
+__attribute__((section(".init.text"))) const char *custom(void) { return "executable"; }
+SRC
 cat >"$tmp/lookup.c" <<'SRC'
 typedef unsigned char B;
 typedef unsigned short H;
@@ -213,6 +222,10 @@ for stem, command in [
     ('literal', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                  '-fno-PIE', '-mgeneral-regs-only', '-mbranch-protection=pac-ret',
                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('custom-first', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=16',
+                       '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('custom-last', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=16',
+                      '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('lookup', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                 '-fno-PIE', '-mgeneral-regs-only', '-mbranch-protection=pac-ret',
                 '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
