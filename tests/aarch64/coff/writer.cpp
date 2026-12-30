@@ -66,6 +66,14 @@ int main(int argc, char** argv) {
         return res.error;
     };
     assert(run()==ok && res.text==12);
+    e.compile_flags|=CF_A64_COFF_MAYTRAP;
+    assert(run()==ok && res.text==12);
+    put(code,0x1e611800); // fdiv d0,d0,d1
+    assert(run()==fp_sequence);
+    put(code,0x1e60c000); // fabs d0,d0
+    assert(run()==ok);
+    put(code,0x52800540);
+    e.compile_flags&=~CF_A64_COFF_MAYTRAP;
     e.compile_flags|=CF_A64_COFF_ASYNC;
     assert(run()==ok && res.text==12);
     FILE* f=fopen(argv[1],"wb");

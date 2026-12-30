@@ -53,6 +53,13 @@ inspect() {
     llvm-objdump -s "$tmp/$1.exe" | sed -n '/^Contents of section/,$p'
 }
 inspect ref >"$tmp/reference"
+bounded=(-fuse-ld=lld -fno-strict-aliasing -ffp-exception-behavior=maytrap)
+for abi in "$target" --target=aarch64-windows; do
+    clang "$abi" -O3 -ffreestanding -fno-addrsig -Werror=unused-command-line-argument \
+        "${bounded[@]}" -c "$src/fixture.c" -o "$tmp/bounded.obj"
+    inspect bounded >"$tmp/actual"
+    diff -u "$tmp/reference" "$tmp/actual"
+done
 inspect unit >"$tmp/actual"
 diff -u "$tmp/reference" "$tmp/actual"
 echo 'ARM64 COFF writer, negative cases and Clang/LLD comparison passed'
@@ -96,6 +103,8 @@ if (( $# )); then
     "$gpucc" "${opts[@]}" "$src/fixture.c" -o "$tmp/device.obj"
     inspect device >"$tmp/actual"
     diff -u "$tmp/reference" "$tmp/actual"
+    "$gpucc" "${bounded[@]}" "${opts[@]}" "$src/fixture.c" -o "$tmp/bounded-device.obj"
+    cmp "$tmp/device.obj" "$tmp/bounded-device.obj"
     "$gpucc" "${defs[0]}" "${opts[@]}" "${defs[@]:1}" "$tmp/defines.c" -o "$tmp/defined.obj"
     inspect defines >"$tmp/define-reference"
     inspect defined >"$tmp/actual"

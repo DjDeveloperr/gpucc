@@ -87,6 +87,10 @@ The device writer consumes lowered instructions, symbols, data and relocations. 
 
 For `--target=aarch64-windows` and the explicit MSVC targets, `-fasync-exceptions` requires a verified unwind path at every instruction. A frameless function must end in a return or a direct tail branch, optionally preceded by one supported constant move. The verifier also recognizes a scalar `fabs` or `fneg` on `s0` or `d0` before a return. This does not extend the frontend or instruction selector. The direct call frames described above also qualify. Other instruction sequences fail compilation. This option leaves C predefines unchanged. SEH handlers (`__try`, `__except`, `__finally`, `__leave`) remain unsupported. GNU Windows targets reject the option.
 
+In compile-only mode the Windows driver accepts `-fuse-ld=lld` without starting a linker.
+The supported COFF operations already use conservative aliasing and accept `-fno-strict-aliasing`.
+With `-ffp-exception-behavior=maytrap`, the writer accepts only the verified leaf forms and direct integer call frames described above. Other instruction sequences fail explicitly.
+
 The COFF path uses the ARM64 warning checks, including `-Wall`, `-Wextra` and per-check severity controls such as `-Werror=unused-parameter`. Unknown warning names and blanket `-Werror` are rejected.
 
 Use up to 1,024 object-like `-D` definitions, including `-DFEATURE` (value 1), `-DAPI=` (empty) and `-DVERSION=0x700`. An explicit nonempty value can be a single identifier, a narrow string literal or an unsuffixed decimal or hexadecimal integer from 0 through 2,147,483,647. With `-DLEVEL=LEVEL_2`, the preprocessor looks up `LEVEL_2` each time it expands `LEVEL`, so a header can define or change its value.

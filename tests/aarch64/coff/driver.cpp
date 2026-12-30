@@ -90,6 +90,21 @@ int main() {
     assert(defaults.find("#define __OPTIMIZE__ 1\n") != std::string::npos);
     assert(defaults == predefs({"gpucc", "-UABSENT", win, "-O2", "-c", src}));
 
+    const std::string maytrap = "-ffp-exception-behavior=maytrap";
+    for (const auto& target : {win, std::string("--target=aarch64-w64-mingw32")}) {
+        CliOpts plain, bounded;
+        assert(parse({"gpucc", target, "-O2", "-c", src}, plain));
+        assert(parse({"gpucc", "-fuse-ld=lld", maytrap, target, "-O2", "-c", src,
+                      "-fno-strict-aliasing"}, bounded));
+        assert(bounded.compile_flags == (plain.compile_flags | CF_A64_COFF_MAYTRAP));
+        assert(bounded.link_flags.size()==1 && bounded.link_flags.front()=="-fuse-ld=lld");
+        assert(predefs({"gpucc", target, "-O2", "-c", src}) ==
+               predefs({"gpucc", target, "-O2", "-fno-strict-aliasing", "-c", src, maytrap}));
+        reject({"gpucc", target, maytrap, "-fno-trapping-math", "-c", src});
+        reject({"gpucc", target, "-fuse-ld=bfd", "-c", src});
+        reject({"gpucc", target, "-fuse-ld=lld", src});
+    }
+
     // MSVC C mode changes exception semantics but no predefines.
     const std::string async = "-fasync-exceptions";
     assert(defaults == predefs({"gpucc", async, win, "-O2", "-c", src}));
@@ -145,7 +160,7 @@ int main() {
     for (auto bad : {"-U", "-U=", "-UFOO=", "-UFOO=1", "-U1", "-UA-B", "-UF(x)",
                      "-UX\n#define Y", "-U__KERNEL__", "-Udefined", "-U__FILE__", "-U__LINE__",
                      "-U__COUNTER__", "-U__has_include", "-U__has_attribute", "-fno-async-exceptions",
-                     "-fexceptions", "-ffp-exception-behavior=maytrap", "-mabi=arm64ec"})
+                     "-fexceptions", "-ffp-exception-behavior=strict", "-ffp-exception-behavior=ignore", "-mabi=arm64ec"})
         reject({"gpucc", "-UOTHER", win, "-c", src, bad});
     reject({"gpucc", win, "-c", src, "-U", "-fasync-exceptions"});
     reject({"gpucc", "-DBAD=abc()", "-UBAD", win, "-c", src});

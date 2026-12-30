@@ -468,6 +468,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::vector<std::string> pending_maps;
     gpu_rust::CfgOptions rust_cfg;
     bool char_set = false, unsupported_blanket_error = false;
+    bool fp_maytrap = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
     bool optimize_size = false, no_markers = false, explicit_addrsig = false;
     std::string pic_mode;
@@ -542,6 +543,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" && a!="-fasync-exceptions" &&
             a!="-nostdinc" && a.rfind("-U",0)!=0 && a!="-fshort-wchar" && a!="-fsigned-char" &&
             a!="-std=c11" && a!="-std=c17" && a!="-std=gnu11" && a!="-std=gnu17" &&
+            a!="-fuse-ld=lld" && a!="-fno-strict-aliasing" && a!="-ffp-exception-behavior=maytrap" &&
             a!="-fno-addrsig" && a!="-march=armv8-a" && a!="-ffixed-x18" &&
             a!="--no-default-config" && a.rfind("-I",0)!=0 && a.rfind("-D",0)!=0)
             unsupported_coff = a;
@@ -644,8 +646,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         // Arch D preserves control dependencies on scalar FP operations.
         // A later maytrap option must cancel a preceding nontrapping mode.
         else if (a == "-fno-trapping-math" || a == "-ftrapping-math" ||
-                 a == "-ffp-exception-behavior=maytrap")
+                 a == "-ffp-exception-behavior=maytrap") {
             no_trapping_math = a == "-fno-trapping-math";
+            fp_maytrap = a == "-ffp-exception-behavior=maytrap";
+        }
         else if (a == "-mcmodel=kernel" || a == "-fno-PIE" || a == "-fno-pie") {
             opt.compile_flags |= CF_KERNEL_MODEL;
             pic_mode.clear();
@@ -952,6 +956,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 return false;
             }
         }
+        if (fp_maytrap) opt.compile_flags |= CF_A64_COFF_MAYTRAP;
         opt.nostdinc = true; // no Linux or LP64 compiler resource headers
         char_set = true;     // Windows ARM64 defaults to signed char
         if (mingw) {
@@ -963,7 +968,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (opt.preprocess_only || opt.compile_only) {
             if (!opt.link_inputs.empty()) unused_arg=opt.link_inputs.front();
             for (const auto& flag : opt.link_flags)
-                if (flag!="-pthread") unused_arg=flag;
+                // Clang claims the driver selection on Windows even for -c.
+                if (flag!="-pthread" && !(windows && flag=="-fuse-ld=lld")) unused_arg=flag;
         }
         if (!opt.deps) {
             if (!opt.dep_file.empty()) ignored_opt="-MF";

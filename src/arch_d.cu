@@ -6986,6 +6986,7 @@ static void run_arch_d_pipeline(
         prof.gpu_elf_build_ms=fms;
         if (info.error || !info.bytes || info.bytes>a64_coff::capacity) {
             const char* reason=info.error==a64_coff::abi ? "unsupported C type, attribute or ABI" :
+                               info.error==a64_coff::fp_sequence ? "unverified instructions for -ffp-exception-behavior=maytrap" :
                                info.error==a64_coff::async_frame ? "cannot verify frameless code for -fasync-exceptions" :
                                info.error==a64_coff::frame ? "unsupported frame or call sequence" :
                                info.error==a64_coff::symbol ? "unsupported symbol or section" :
