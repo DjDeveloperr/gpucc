@@ -2088,8 +2088,8 @@ struct Parser {
     // promotions. Accept only nonnegative arithmetic in that case.
     __device__ bool enum_initializer(uint32_t owner, int64_t& value, bool& uns) {
         struct Frame {
-            int32_t sum, term;
-            TokKind op;
+            int32_t sum, term, lhs;
+            TokKind op, shift;
             bool subtract, negate;
         };
         Frame outer[8], f{};
@@ -2145,6 +2145,25 @@ struct Parser {
                 if (take(TK_PLUS) || take(TK_MINUS)) {
                     f.subtract = f.op == TK_MINUS;
                     f.sum = int32_t(value);
+                    break;
+                }
+                // Shifts have lower precedence than addition. Finish
+                // the entire right-hand sum before applying a pending
+                // shift. A following shift consumes this result as lhs.
+                if (f.shift == TK_SHL || f.shift == TK_SHR) {
+                    if (value < 0 || value >= 32) return false;
+                    value = f.shift == TK_SHL ? int64_t(f.lhs) << value : f.lhs >> value;
+                    if (value > INT32_MAX) return false;
+                }
+                if (f.op == TK_SHL || f.op == TK_SHR) {
+                    // Avoid implementation-defined signed right shifts
+                    // and undefined left shifts of negative operands.
+                    if (value < 0) return false;
+                    TokKind op = f.op;
+                    f = {};
+                    f.shift = op;
+                    f.lhs = int32_t(value);
+                    ++pos;
                     break;
                 }
                 if (!depth) return kind() == TK_COMMA || kind() == TK_RBRACE;

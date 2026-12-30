@@ -2403,6 +2403,19 @@ extern "C" int view_size() { return sizeof(View) + alignof(enum Direction) + siz
     check_enum("1 + 2", 3);
     check_enum("First + 50", 57);
     check_enum("First + 5 * 6 - 3", 34);
+    check_enum("1 << 0", 1);
+    check_enum("0 << 31", 0);
+    check_enum("1u << 30", 1073741824);
+    check_enum("2147483647 >> 31", 0);
+    check_enum("First + 1 << 1 + 2 * 2 >> 3", 32);
+    check_enum("(First << (1 << 2)) + (9 >> 1)", 116);
+    check_enum("-(First << 2) + 3", -25);
+    check_enum("32 >> 2 >> 1", 4);
+    for (const char* bad : {
+        "1 << -1", "1 << 32", "0 >> 32", "1 << 31", "1u << 31", "4 << 30",
+        "-1 << 1", "(-1) >> 1", "2 << (4 - 5)", "1 << 30 + 2", "1 << 31 >> 1",
+        "1 << 30 << 1", "1 << 0x10000000000000000", "1 <<", "1 >> >> 2"
+    }) assert(!lower(std::string("enum E { X = ") + bad + " };"));
     check_enum("20 - 12 / 3 * 2 + 8 % 3", 14);
     check_enum("-13 / (First - 2)", -2);
     check_enum("-13 % (First - 2)", -3);

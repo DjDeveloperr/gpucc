@@ -637,6 +637,8 @@ typedef enum Flags { First = 0x20, Second, Last = First } Flags;
 typedef enum { Empty = 0, Final = Second, Following } Label;
 enum { Alternate = Down, FollowingAlternate };
 enum Sizes { Base = First, Extra = Base + 50, Next, Calculated = Next - 3 * (Extra % 7) };
+enum Bits { One = 1 << 0, High = One << 30, Part = ((High >> 25) + 3) << (1 + 1) >> 1 };
+int select_part() { return Part; }
 int select_extra() { return Extra; }
 int select_calculated() { return Calculated; }
 int select_up() { return Up; }
@@ -704,6 +706,7 @@ extern "C" int select_up();
 extern "C" int select_next();
 extern "C" int select_alias();
 extern "C" int select_negative();
+extern "C" int select_part();
 extern "C" int select_extra();
 extern "C" int select_calculated();
 extern "C" int view_size();
@@ -721,7 +724,7 @@ int same_lock(const volatile int *, const volatile int *);
 int other_lock(volatile int *, volatile int *);
 int main() {
     if (select_up() != 8 || select_next() != 34 || select_alias() != 32 || select_negative() != -1) return 5;
-    if (select_extra() != 82 || select_calculated() != 68) return 10;
+    if (select_extra() != 82 || select_calculated() != 68 || select_part() != 70) return 10;
     if (flip_blue(0) != Red || flip_blue(1) != White) return 6;
     if (tint(Dim) != Green || tint(Green) != Red || tint(White) != White) return 7;
     if (scaled(Red, 0, 15) != 15 || scaled(Green, 1, 15) != 8 || scaled(Blue, 1, 15) != 15) return 8;
@@ -2038,6 +2041,7 @@ reject 'extern "C" int f(int, const char *, ...) __attribute__((format(__printf_
 reject 'extern "C" int f(const char *, ...) __attribute__((__format__(scanf,1,3)));'
 reject 'enum E { A = 4, B = 3 * (A + 2), C = 1 / (B - 18) };'
 reject 'enum E { A = 2147483647, B = A + 1 };'
+reject 'enum E { A = 1 << 30, B = A << 1 };'
 reject 'int f(char *const v[]); int f(char **);'
 reject 'extern "C" int f(char *const v[][]);'
 reject 'int f(int); int g() { return f(); }'
