@@ -1620,8 +1620,8 @@ __device__ __noinline__ int pp_collect_func_args(
 {
     int nargs = 0;
     uint32_t cur_as = k, arg_lines = 0;
-    // The iterative single-argument probe may have already consumed a
-    // prefix with no line breaks, comments, literals or top-level commas.
+    // Resume after the single-argument probe or a whole forwarded
+    // argument. Neither prefix contributes lines or top-level commas.
     k += prefix_len;
     while (k < in_len && pdepth > 0) {
         while (k < in_len && PP_ARG_CC[(unsigned char)__ldg(in + k)] == 0) k++;
@@ -2763,7 +2763,7 @@ struct PpIterFrame {
     uint8_t  pop_act;
     uint8_t  depth;
     uint8_t  sub_flags; // bit0=has_hash, bit1=prev_was_paste, bit2=has_scr_mark
-    uint16_t _pad0;
+    uint16_t forwarded_args; // one bit per rescan span, survives SUBST -> SCAN
 
     union {
         struct {
@@ -2807,6 +2807,7 @@ struct PpIterFrame {
             uint8_t  cur_pidx;
             uint8_t  n_skips;
             uint8_t  arg_memo_st[6];
+            bool     can_forward_args;
         } subst;
 
         struct {
@@ -2847,7 +2848,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     const char* arg_buf, const uint32_t* arg_off, const uint32_t* arg_len, int nargs,
     uint32_t s_aoff0, uint32_t s_alen0, bool use_inline_1p,
     PpOutBuf& dst_out, const int32_t* eff_hs, int eff_hs_len,
-    uint8_t depth, uint32_t pre_exp_mask)
+    uint8_t depth, uint32_t pre_exp_mask, uint32_t arg_lines = UINT32_MAX)
 {
     const PpTuState&   st  = *ctx.st;
     const PpVfsShared& sh  = *ctx.sh;
@@ -2951,6 +2952,11 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     sf.u.subst.arg_len      = use_inline_1p ? &sf.u.subst.s_alen0 : arg_len;
     sf.u.subst.nargs        = (int16_t)nargs;
     sf.u.subst.n_skips      = 0u;
+    sf.forwarded_args       = 0u;
+    // Only ordinary calls supply the full line count (the parent stores
+    // just 16 bits). A variadic tail can contain top-level commas and
+    // paste can change bytes after a span was recorded.
+    sf.u.subst.can_forward_args = arg_lines == 0 && !m.is_variadic && !(m.flags & VMD_HAS_HASH);
     sf.u.subst.pre_exp_mask = pre_exp_mask;
     sf.u.subst.p_fchar_mask = pp_build_param_fchar_mask_ni(m, sh);
     sf.u.subst.skips        = nullptr;
@@ -3159,6 +3165,20 @@ __device__ __forceinline__ bool pp_clean_unexpanded_arg(const char* a, uint32_t 
     return len >= 128u && !is_ident_cont_ch((unsigned char)a[len - 1]);
 }
 
+// An ordinary rescan span may contain new delimiters from expansion.
+// Only trust spans copied verbatim from a single collected argument.
+// Trimming outer trivia preserves literal and parenthesis balance. Require
+// an immediate delimiter so a final slash or backslash cannot combine
+// with the following text. The collector still handles the delimiter.
+__device__ __forceinline__ uint32_t pp_forwarded_arg_end(const PpIterFrame& f, uint32_t k) {
+    unsigned idx = f.u.scan.sk_idx;
+    if (idx >= f.u.scan.num_skips || !(f.forwarded_args & (1u << idx))) return k;
+    PpSpanSkip span = f.u.scan.skips[idx];
+    if (span.s != k || span.e <= k || span.e >= f.in_len) return k;
+    char c = f.in[span.e];
+    return (c == ',' || c == ')') ? span.e : k;
+}
+
 // Outlined cold helper: dispatch function-like macro call from ITF_SCAN!
 // Split from object-like dispatch so neither path pays the other's register/spill footprint!
 __device__ __noinline__ bool pp_iter_dispatch_func_ni(
@@ -3234,6 +3254,8 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
             else if (ac == '"' || ac == '\'' || ac == '/' || ac == '\\' || ac == '\n' || (ac == ',' && pd == 1)) break;
             fk++;
         }
+    } else if (k == next_sk_s) {
+        fk = pp_forwarded_arg_end(f, k);
     }
     bool fast_1p_done = (pd == 0);
     if (fast_1p_done) {
@@ -3439,7 +3461,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
     if (m.body_len > 0 &&
         pp_iter_start_macro_body_ni(ctx, stk, sp, POP_FUNC_DONE, cur_line, mid,
                                     in, arg_off, arg_len, nargs, s_aoff0, s_alen0, fast_1p_done,
-                                    f.out, eff_hs, eff_hs_len, f.depth, c_pre_mask)) {
+                                    f.out, eff_hs, eff_hs_len, f.depth, c_pre_mask, arg_lines)) {
         sp++;
         pushed = true;
         return true;
@@ -4096,7 +4118,11 @@ __device__ __forceinline__ void pp_expand_iter(
                                                     f.u.subst.skips = (PpSpanSkip*)scr.alloc(16u * sizeof(PpSpanSkip), scap);
                                                     if (scap < 16u * sizeof(PpSpanSkip)) f.u.subst.skips = nullptr;
                                                 }
-                                                if (f.u.subst.skips) f.u.subst.skips[f.u.subst.n_skips++] = {s0, out.len};
+                                                if (f.u.subst.skips) {
+                                                    if (f.u.subst.can_forward_args)
+                                                        f.forwarded_args |= 1u << f.u.subst.n_skips;
+                                                    f.u.subst.skips[f.u.subst.n_skips++] = {s0, out.len};
+                                                }
                                             }
                                         }
                                         f.u.subst.arg_memo_off[pidx] = s0;

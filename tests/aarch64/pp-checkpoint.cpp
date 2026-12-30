@@ -182,6 +182,68 @@ static void unexpanded_arguments() {
     check(prefix + "\"unterminated)", incomplete);
 }
 
+// Compare a forwarded first argument with an ordinary collection. A
+// space after '(' in CONTROL keeps the same trimmed arguments but puts
+// the rescan span beyond the collector's starting position.
+static void forwarded_arguments() {
+    char text[2048]{};
+    VfsMacroDef defs[16]{};
+    VfsMacroParam params[32]{};
+    VfsNrSeg segs[64]{};
+    uint32_t global[PP_GBLOOM_WORDS]{}, nd=0, np=0, nt=0, ns=0;
+    for (auto d : {"PAIR(a,b) [a][b]", "FORWARD(x) PAIR(x,tail)", "CONTROL(x) PAIR( x,tail)",
+                   "MORE(x) FORWARD(x)", "SPLIT(x) x,(extra)", "VAR(...) PAIR(__VA_ARGS__,tail)",
+                   "SUFFIX(x) PAIR(x+1,tail)", "PREFIX(x) PAIR(!x,tail)",
+                   "BOTH(x,y) PAIR(x,tail) PAIR(y,tail)", "REST(...) [__VA_ARGS__]", "LAST(x) REST(x)"})
+        vfs_parse_define_shared(d, strlen(d), defs, &nd, 16, params, &np, 32, text, &nt, 2048, global);
+    for (unsigned i=0; i<nd; ++i) {
+        blockIdx.x=i;
+        k_vfs_classify_macros(defs, nd, params, text, global, nullptr, segs, &ns, 64);
+    }
+    blockIdx.x=0;
+    PpVfsShared sh{defs, params, text, nullptr, 0, nullptr, segs};
+    GpuVfs vfs{};
+    vfs.strict_pp=true;
+    uint16_t heads[32];
+    memset(heads, 0xff, sizeof(heads));
+    alignas(16) PpMacroVer versions[16]{};
+    uint32_t bloom[PP_BLOOM_WORDS]{};
+    PpTuState st{heads, 32, 0, versions, 0, 16, bloom};
+    for (unsigned i=0; i<nd; ++i) pp_install_macro_def(st, sh, i);
+    auto expand = [&](std::string source) {
+        // Match the VFS upload's tail padding for aligned word loads.
+        unsigned size = source.size();
+        source.resize(size + 16, '\0');
+        alignas(16) char scratch[262144]{};
+        char output[2048]{};
+        PpScratch scr{scratch, 0, sizeof(scratch)};
+        PpOutBuf out{output, sizeof(output)};
+        PpExpCtx ctx{&st, &sh, &vfs, bloom, &scr, nullptr, global};
+        ctx.epoch=st.epoch;
+        PpIterFrame frames[PP_ITER_MAX_STK]{};
+        pp_expand_iter(ctx, 1, source.data(), size, out, frames);
+        assert(!ctx.incomplete && !out.overflow);
+        return std::string(output, out.len);
+    };
+    const std::string arg = std::string(128, '+') + R"src((a, "x),y", '\''))src";
+    for (auto a : {arg, " /*leading*/ " + arg + " /*tail*/", arg + "\n+2;", arg + " / 2;"})
+        assert(expand("FORWARD(" + a + ")") == expand("CONTROL(" + a + ")"));
+    auto check = [&](std::string source, std::string expected) {
+        std::string result;
+        for (char c : expand(source)) if (c != PP_PAD) result += c;
+        assert(result == expected);
+    };
+    check("MORE(" + arg + ")", "[" + arg + "][tail]");
+    check("LAST(" + arg + ")", "[" + arg + "]");
+    check("BOTH(" + arg + ",!" + arg + ")", "[" + arg + "][tail] [!" + arg + "][tail]");
+    check("SUFFIX(" + arg + ")", "[" + arg + "+1][tail]");
+    check("PREFIX(" + arg + ")", "[!" + arg + "][tail]");
+    // Neither a variadic tail nor newly expanded text proves that the
+    // first argument ends at the end of the rescan span.
+    check("VAR(" + arg + ",(extra))", "[" + arg + "][(extra)]");
+    check("FORWARD(SPLIT(" + arg + "))", "[" + arg + "][(extra)]");
+}
+
 static void macro_history() {
     char text[64] = "TAG\0" "13\0" "FN\0" "a\0" "b\0" "a+1";
     char next[64];
@@ -326,6 +388,7 @@ static void restore_and_replay() {
 
 int main() {
     unexpanded_arguments();
+    forwarded_arguments();
     nested_arguments();
     private_lookups();
     macro_history();
