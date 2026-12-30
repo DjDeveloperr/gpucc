@@ -46,6 +46,18 @@ struct Scalar {
                pointers == other.pointers && const_mask == other.const_mask && restricted == other.restricted;
     }
 
+    // Both an explicit star and an adjusted array parameter point at
+    // the complete previous type, including its top-level const.
+    __device__ bool pointer_to() {
+        if (pointers == 8) return false;
+        if (!pointers) base = kind;
+        if (is_const) const_mask |= 1u << pointers;
+        ++pointers;
+        kind = Kind::Invalid;
+        is_const = false;
+        return true;
+    }
+
     __device__ bool signature(a64_mangle::Type& t) const {
         // Opaque tags need their fully qualified ABI names. A pointer to
         // such a tag is still legal in a C linkage declaration.
@@ -491,11 +503,7 @@ struct Parser {
         out.is_const = out.is_const || prefix || suffix;
         if (opaque && kind() != TK_STAR) return false;
         while (take(TK_STAR)) {
-            if (out.pointers == 8) return false;
-            if (!out.pointers) out.base = out.kind;
-            if (out.is_const) out.const_mask |= 1u << out.pointers;
-            ++out.pointers;
-            out.kind = Kind::Invalid;
+            if (!out.pointer_to()) return false;
             out.is_const = take(TK_CONST);
             if (kind() == TK_RESTRICT && !spelling("restrict")) {
                 out.restricted = true;
@@ -1481,6 +1489,24 @@ struct Parser {
                         if (s->alternate)
                             return qualified_start == start && overload_call(*s, callee, use, target);
                         if (s->cxx) use_name(callee, s->inline_callee[0] ? s->inline_callee[0] : s->name);
+                        if (s->cxx && s->array_parameter) {
+                            // For adjusted signatures require exact argument
+                            // types, retaining every inner const qualifier.
+                            if (s->arity > 3 || qualified_start != start ||
+                                (use == ReturnVoid && s->type.kind != Kind::Void) ||
+                                (use == NeedValue && !target.same_as(s->type))) return false;
+                            for (unsigned i = 0; i < s->arity; ++i) {
+                                if (i && !take(TK_COMMA)) return false;
+                                Symbol* arg = lookup();
+                                if (!arg || arg->role != Value || ts.d_kind[arg->name+1] == TK_LBRACK)
+                                    return false;
+                                Scalar expected = i ? s->trailing[i-1] : s->first;
+                                Scalar actual = arg->type;
+                                actual.is_const = expected.is_const;
+                                if (!same_parameter(actual, expected) || !take(TK_IDENT)) return false;
+                            }
+                            return take(TK_RPAREN) && take(TK_SEMI);
+                        }
                         if (s->first.kind == Kind::NullPtr) {
                             if (!null_literal()) return false;
                         } else if (s->arity) {
@@ -3627,6 +3653,13 @@ struct Parser {
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
                 if (t.kind == Kind::NullPtr && (arity || kind() == TK_COMMA)) return false;
+                // Adjust only the outer array parameter. Leave its tokens
+                // intact for the C declaration pass, which also performs
+                // array decay. The ABI and attributes see the pointer type.
+                bool array = kind() == TK_LBRACK ||
+                             (kind() == TK_IDENT && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LBRACK);
+                if (array && ((!fn.cxx && prior) || t.restricted || t.kind == Kind::NullPtr ||
+                              !t.pointer_to())) return false;
                 if (t.pointers == 1 && t.base == Kind::Char) strings |= 1ull << arity;
                 if (!arity) {
                     fn.takes_pointer = t.pointers != 0;
@@ -3650,10 +3683,11 @@ struct Parser {
                         return false;
                 }
                 if (kind() == TK_IDENT && !add(Value, t)) return false;
-                if (take(TK_LBRACK)) {
-                    if (fn.cxx || prior || t.pointers) return false;
-                    if (take(TK_RBRACK)) fn.prototype_only = true;
-                    else if (!field_bound()) return false;
+                if (array) {
+                    ++pos;
+                    bool unsized = take(TK_RBRACK);
+                    if (!unsized && !field_bound()) return false;
+                    if (!fn.cxx && (unsized || t.pointers > 1 || t.record)) fn.prototype_only = true;
                     fn.array_parameter = array_parameter = true;
                 } else if (t.kind >= Kind::Bool && t.kind <= Kind::ULongLong) {
                     integral |= 1ull << arity;
@@ -3671,6 +3705,7 @@ struct Parser {
         bool different = fn.cxx && !result.same_as(fn.type);
         if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings, integral)) return false;
         if (fn.no_return && kind() != TK_SEMI) return false;
+        if (fn.cxx && fn.array_parameter && (different || fn.alternate || inlined)) return false;
         if (result.by_value() && kind() == TK_LBRACE) {
             if (prior || scope_id || inlined || terminal || !pair_target(fn) ||
                 !pair_body(fn, globals)) return false;
@@ -3718,7 +3753,8 @@ struct Parser {
         } else if (inlined && fn.cxx) {
             if (!inline_forwarder(fn, name, result, params, globals)) return false;
         } else if (!take(TK_SEMI)) {
-            if (fn.prototype_only || array_parameter || fn.label || fn.role == Definition || !take(TK_LBRACE)) return false;
+            if (fn.prototype_only || (!fn.cxx && array_parameter) || fn.label ||
+                fn.role == Definition || !take(TK_LBRACE)) return false;
             if (inlined && !c_inline_body(fn, name)) return false;
             bool no_calls = inlined && (leaf || fn.nothrow);
             if (no_calls && kind() != TK_RETURN) return false;

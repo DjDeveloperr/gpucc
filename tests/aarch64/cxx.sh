@@ -1516,6 +1516,39 @@ grep -Eq '[[:space:]]blr[[:space:]]+x[0-9]+' "$tmp/compare.dis"
 aarch64-linux-gnu-gcc -O2 -static "$tmp/compare.o" "$tmp/compare-main.c" -o "$tmp/compare"
 timeout 15 qemu-aarch64-static "$tmp/compare"
 
+cat >"$tmp/array.cc" <<'SRC'
+extern "C" int schedule(int, const char *, char *const argv[], char *const envp[], int)
+    noexcept(true) __attribute__((__nonnull__(2,3)));
+int choose(char *const argv[], char *const envp[]);
+int choose(char *const *argv, char *const *envp) { return argv[1] == envp[0]; }
+typedef char *P;
+int inspect(const char *const data[]) { return data[0] != 0; }
+int first(const int a[4]) { return a[0]; }
+int accept(const P argv[]) { return argv[0] != 0; }
+extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
+SRC
+cat >"$tmp/array-main.cc" <<'SRC'
+int choose(char *const *, char *const *);
+int inspect(const char *const *);
+int first(const int *);
+int accept(char *const *);
+extern "C" int forward(char *const *, char *const *);
+int main() {
+    char x = 7, y = 9;
+    char *a[] = { &x, &y }, *b[] = { &y, &x };
+    const char *c[] = { &x, &y };
+    int words[4] = { -53, 0, 0, 0 };
+    if (!choose(a, b) || choose(b, b) || !forward(a, b) || forward(b, b)) return 1;
+    if (!accept(a) || !inspect(c) || first(words) != -53) return 2;
+    a[0] = nullptr;
+    c[0] = nullptr;
+    return accept(a) || inspect(c);
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/array.cc" -o "$tmp/array.o"
+aarch64-linux-gnu-g++ -std=gnu++17 -O2 -static "$tmp/array-main.cc" "$tmp/array.o" -o "$tmp/array"
+timeout 15 qemu-aarch64-static "$tmp/array"
+
 cat >"$tmp/parse.cc" <<'SRC'
 #include <stddef.h>
 extern "C" {
@@ -1740,6 +1773,8 @@ reject 'int f(int); long f(int);'
 reject 'int f(); extern "C" int f();'
 reject 'int f(int *); int f(const int *);'
 reject 'int f(int, ...);'
+reject 'int f(char *const v[]); int f(char **);'
+reject 'extern "C" int f(char *const v[][]);'
 reject 'int f(int); int g() { return f(); }'
 reject 'int f(int); int g() { return f(1, 2); }'
 reject 'extern "Rust" int other();'

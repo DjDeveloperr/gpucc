@@ -434,6 +434,35 @@ extern "C" bool read_on() { const bool b = bits::on(); return b; }
     double decode_real(const char *s) { return real_value(s); }
 }
 )cpp", "samples decimal real_value _Z_gnu_inline_real_value decimal decode_real _Z_gnu_inline_real_value"));
+    assert(lower(R"cpp(extern "C" int schedule(int, const char *, char *const argv[], char *const envp[], int)
+    noexcept(true) __attribute__((__nonnull__(2,3)));
+int choose(char *const argv[], char *const envp[]);
+int choose(char *const *argv, char *const *envp) { return argv[1] == envp[0]; }
+typedef char *P;
+int inspect(const char *const data[]) { return data[0] != 0; }
+int first(const int a[4]) { return a[0]; }
+int accept(const P argv[]) { return argv[0] != 0; }
+extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
+)cpp", "schedule _Z6choosePKPcS1_ _Z6choosePKPcS1_ _Z7inspectPKPKc _Z5firstPKi "
+           "_Z6acceptPKPc forward _Z6choosePKPcS1_"));
+    assert(lower("int f(int[]); int f(int *); int f(int a[3]);", "_Z1fPi _Z1fPi _Z1fPi"));
+    assert(lower("int typed(const char *v[], char *const w[], const char *const z[]);",
+                 "_Z5typedPPKcPKPcPKS0_"));
+    assert(lower("extern \"C\" int log(const char fmt[], ...) __attribute__((__format__(__printf__,1,2)));",
+                 "log"));
+    for (const char* bad : {
+        "int f(char *const v[]); int f(char **);", "int f(const char *v[]); int f(char *const *);",
+        "int f(int[]); int f(unsigned *);", "int f(char *const v[][]);", "int f(void []);",
+        "int f(int a[0]);", "int f(int a[bad]);", "int f(int a[1+]);", "int f(int v[] **);",
+        "int f(int ********p[]);", "int f(const int *******p[]);", "int f(decltype(nullptr) x[]);",
+        "int f(char *const v[]); int g(char **p) { return f(p); }",
+        "int f(int a[]); int g(int x) { return f(x); }",
+        "int f(int a[]); void g(int *p) { return f(p); }",
+        "int f(int a[]); int g(int *p) { return f(p, p); }",
+        "int f(int a[]); int g(int *p) { return f(p+1); }",
+        "extern \"C\" int f(char *const x[], ...) __attribute__((__format__(__printf__,1,2)));",
+        "extern \"C\" void *f(int v[]) __attribute__((__alloc_size__(1)));"
+    }) assert(!lower(bad));
     const std::string floating_conversion =
         "float f(const char *) noexcept; extern inline __attribute__((__gnu_inline__)) "
         "float f(const char *s) noexcept { return decimal(s,(char **)nullptr); } }";
@@ -2452,7 +2481,7 @@ extern "C" const void *search(const void *s, int c, unsigned long n) { return sc
         "int f(int *); int f(unsigned *);", "int *f(); char *f();", "int *f(); const int *f();",
         "typedef struct Tag Tag; int f(Tag *);", "int f(int *********);", "int f(const int ********);",
         "static int main(){return 0;}", "int f(); static int f();",
-        "extern \"C\" int f(); extern \"C++\" int f();", "extern \"Rust\" int f();", "int f(int[]);", "int f(void x);",
+        "extern \"C\" int f(); extern \"C++\" int f();", "extern \"Rust\" int f();", "int f(int[][]);", "int f(void x);",
         "int f(int, void);", "int f(int, ...);", "int f(int = 3);", "int x;",
         "int f() noexcept; int f();", "int f() { return missing(); }", "int f(int); int g(){return f();}",
         "int f(int); int g(){return f(1,2);}", "int f(); int g() { return f; }",
