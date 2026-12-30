@@ -68,6 +68,16 @@ int attach(void) {
 }
 SRC
 sed 's/int attach/void attach/; /return/d' "$tmp/attach.c" >"$tmp/attach-void.c"
+cat >"$tmp/compare-call.c" <<'SRC'
+typedef signed int integer;
+typedef integer code;
+extern int read_code(void);
+int classify(void) {
+    code value=read_code();
+    if (value==0x12345678) return 9;
+    return 0;
+}
+SRC
 cat >"$tmp/retained-pairs.c" <<'SRC'
 int first, second, third;
 static int *a __attribute__((used,section(".anchors"))) = &first;
@@ -534,7 +544,7 @@ for stem, command in [
                 '-fstack-protector-strong', '-mstack-protector-guard=sysreg',
                 '-mstack-protector-guard-reg=sp_el0', '-mstack-protector-guard-offset=512',
                 '-fno-optimize-sibling-calls', '-mgeneral-regs-only',
-                '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']) for stem in ('attach','attach-void')],
+                '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']) for stem in ('attach','attach-void','compare-call')],
 ]:
     source = stem + '.c'
     args = command + ['-c', source, '-o', stem + '.o']

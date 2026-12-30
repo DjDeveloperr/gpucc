@@ -1379,8 +1379,18 @@ struct Writer {
             }
             // A single public wrapper defines its label before referring
             // to the callee, even if the prototype came first in the source.
-            if (address_argument && !custom_code && !env.num_top_asms && !first_local[1] &&
-                first_global[1] && !next_sym[first_global[1]] && !intern(first_global[1])) return 0;
+            bool direct_call=false;
+            unsigned ri=first_rela[1];
+            if (ri && !next_rela[ri] && in[ri].sh_size==sizeof(Rela) &&
+                !env.num_custom_secs && !in[2].sh_size && !in[3].sh_size && !in[4].sh_size) {
+                const auto& r=*(const Rela*)(src+in[ri].sh_offset);
+                unsigned j=r.r_info>>32;
+                direct_call=uint32_t(r.r_info)==283 && !r.r_addend && j>=first_nonlocal &&
+                            j<ns && !syms[j].st_shndx;
+            }
+            if ((address_argument || direct_call) && !custom_code && !env.num_top_asms &&
+                !first_local[1] && first_global[1] && !next_sym[first_global[1]] &&
+                !intern(first_global[1])) return 0;
             // Patch-site relocations only reference the section symbol,
             // as checked in group(). Other uses can intern labels early.
             if (in[1].sh_size && !first_rela[1] && first_global[1] && !custom_patch) {

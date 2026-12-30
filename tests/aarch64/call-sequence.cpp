@@ -162,6 +162,7 @@ int main(int argc,char** argv) {
     bool pointer=std::atoi(argv[1])==1;
     bool array=std::atoi(argv[1])==3;
     bool store_void=std::atoi(argv[1])==5;
+    bool select=std::atoi(argv[1])==6;
     bool store=std::atoi(argv[1])==4 || store_void;
     assert(tu.func_count==(pointer ? 2 : 1));
     for (unsigned j=0;j<tu.func_count;++j) {
@@ -178,6 +179,10 @@ int main(int argc,char** argv) {
     }
     unsigned j=tu.func_count-1;
     auto fold=[&] { return a64_call_sequence::fold(env,ts,tu,jobs,ops,meta,j); };
+    if (std::atoi(argv[1])==7) {
+        assert(!fold());
+        return 0;
+    }
     for (unsigned k=0;k<=j;++k) {
         for (unsigned i=0;i<meta[k].ir_len;++i) {
             auto& op=ops[meta[k].ir_off+i];
@@ -189,6 +194,18 @@ int main(int argc,char** argv) {
     }
     unsigned nops=meta[j].ir_len;
     auto& target=types[syms[ops[meta[j].ir_off+(array ? nops-4 : pointer ? 20 : store ? 16 : 9)].imm].type_id];
+    if (select) {
+        auto result=target.base;
+        target.base=TID_U64; assert(!fold()); target.base=result;
+        auto& selected=ops[nops-6].imm;
+        auto value=selected;
+        selected=65536; assert(!fold()); selected=value;
+        auto& edge=ops[nops-7].imm;
+        ++edge; assert(!fold()); --edge;
+        auto& token=kinds[jobs[j].body_start+1];
+        auto kind=token;
+        token=TK_VOLATILE; assert(!fold()); token=kind;
+    }
     if (store) {
         auto& dest=syms[ops[4].imm];
         auto& type=types[dest.type_id];
@@ -258,7 +275,7 @@ int main(int argc,char** argv) {
     RelocRec rel[8]{};
     threadIdx.x=j;
     k_arch_d_lower_a64(jobs,tu.func_count,&env,ops,meta,positions,code,bumps,sizeof(code),rel,8,ts,&tu,nullptr);
-    assert(!jobs[j].error_code && jobs[j].reloc_count==(store ? 5 : j==1 ? 1 : 3));
+    assert(!jobs[j].error_code && jobs[j].reloc_count==(store ? 5 : (j==1 || select) ? 1 : 3));
     assert(jobs[j].frame_bytes==16 && (jobs[j].warnings & AW_FRAME));
     if (store) {
         assert(meta[j].ir_len==4 && ops[0].r1==2);

@@ -74,12 +74,38 @@ SRC
 compare 4
 sed -i 's/int attach/void attach/; /return/d' sample.c
 compare 5
+cat >sample.c <<'SRC'
+typedef signed int integer;
+typedef integer code;
+extern int read_code(void);
+int classify(void) {
+    code value=read_code();
+    if (value==0x12345678) return 9;
+    return 0;
+}
+SRC
+compare 6
+sed 's/typedef signed/typedef volatile signed/' sample.c | ./emit 7 "$ident"
+sed -i 's/0x12345678/0/' sample.c
+compare 6
+sed -i 's/value==0/value!=23/; s/return 9/return -1/' sample.c
+compare 6
+cat >sample.c <<'SRC'
+extern int read_code(void);
+int classify(void) {
+    if (read_code()==0x00ff00ff) return 1;
+    return 0;
+}
+SRC
+compare 6
 cat >check.c <<'SRC'
 struct record { unsigned long data[3]; unsigned char v; };
 static struct record r;
 static unsigned result;
 static char buffer[128];
-static int dispatched;
+static int dispatched, code;
+extern int classify(void);
+int read_code(void) { return code; }
 extern void dispatch(void *, void *);
 void send(void *ctx, const unsigned *a, unsigned n, void *p, unsigned char b) {
     dispatched=ctx==&r && a[0]==12 && a[2]==91 && n==5 && p==buffer+88 && b==19;
@@ -93,10 +119,13 @@ void _start(void) {
     dispatch(&r,buffer);
     w(&r);
     d();
-    register long status asm("x0")=!dispatched || r.v!=87 || result!=231;
+    int other=classify();
+    code=0x00ff00ff;
+    int match=classify();
+    register long status asm("x0")=!dispatched || r.v!=87 || result!=231 || other || match!=1;
     register long exit_nr asm("x8")=93;
     asm volatile("svc #0" :: "r"(status),"r"(exit_nr) : "memory");
 }
 SRC
-clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o 3.o -o check
+clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o 3.o 6.o -o check
 timeout 10 qemu-aarch64-static ./check

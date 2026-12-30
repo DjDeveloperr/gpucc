@@ -135,12 +135,12 @@ __device__ inline bool integer_spec(unsigned k) {
     return k==TK_INT_KW || k==TK_LONG || k==TK_SIGNED || k==TK_UNSIGNED;
 }
 
-__device__ inline bool plain_alias(const TuEnv& env, const TokenStreamSoA& ts,
-                                   unsigned start, unsigned use) {
-    if (!env.sym_hash || !ts.d_src || !ts.d_val || !ts.d_off || !ts.d_len) return false;
+__device__ inline unsigned alias_declaration(const TuEnv& env, const TokenStreamSoA& ts,
+                                              unsigned start, unsigned use) {
+    if (!env.sym_hash || !ts.d_src || !ts.d_val || !ts.d_off || !ts.d_len) return UINT32_MAX;
     int id=tu_find_sym_ro(env,ts.d_src,env.sym_hash,ts.d_val[use],
                           ts.d_src+ts.d_off[use],ts.d_len[use]);
-    if (id<0 || env.syms[id].kind!=SYM_TYPEDEF) return false;
+    if (id<0 || env.syms[id].kind!=SYM_TYPEDEF) return UINT32_MAX;
     unsigned off=env.syms[id].name_off, lo=start, hi=use;
     while (lo<hi) {
         unsigned mid=lo+(hi-lo)/2;
@@ -149,7 +149,23 @@ __device__ inline bool plain_alias(const TuEnv& env, const TokenStreamSoA& ts,
     }
     const auto* k=ts.d_kind;
     if (lo==use || lo<=start || ts.d_off[lo]!=off || k[lo]!=TK_IDENT || k[lo+1]!=TK_SEMI)
-        return false;
+        return UINT32_MAX;
+    return lo;
+}
+
+__device__ inline bool plain_alias(const TuEnv& env, const TokenStreamSoA& ts,
+                                   unsigned start, unsigned use, unsigned hops=0) {
+    const auto* k=ts.d_kind;
+    unsigned lo=alias_declaration(env,ts,start,use);
+    // A chain of plain aliases may hide volatile or atomic qualifiers.
+    // Follow only complete "typedef A B;" declarations in this TU.
+    while (lo!=UINT32_MAX && hops && k[lo-1]==TK_IDENT) {
+        if (lo<start+2 || k[lo-2]!=TK_TYPEDEF ||
+            (lo>start+2 && k[lo-3]!=TK_SEMI && k[lo-3]!=TK_RBRACE)) return false;
+        lo=alias_declaration(env,ts,start,lo-1);
+        --hops;
+    }
+    if (lo==UINT32_MAX) return false;
     if (k[lo-1]==TK_RBRACE) {
         if (!ts.d_match) return false;
         unsigned open=ts.d_match[lo-1];

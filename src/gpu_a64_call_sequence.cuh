@@ -241,6 +241,94 @@ __device__ __noinline__ bool store_result(const TuEnv& env, const TokenStreamSoA
     return true;
 }
 
+// Select a constant or zero after comparing the low word of a direct
+// call. A local copy, when present, must be a plain nonvolatile integer.
+__device__ __noinline__ bool select_result(const TuEnv& env, const TokenStreamSoA& ts,
+                                          const TuDesc& tu, const FuncJob& f, IrOp* p, unsigned n) {
+    if (env.pch_src || !ts.d_kind || f.body_end>=ts.total_tokens || f.body_start>=f.body_end ||
+        !frame(p,n,16) || !op(p[3],IR_NOP)) return false;
+    const auto* target=call(env,p+4,false);
+    if (!target || (target->base!=TID_I32 && target->base!=TID_U32)) return false;
+    bool sign=target->base==TID_I32;
+    if (!op(p[11],sign ? IR_MOVSXD_RR : IR_MOV_RR32,RAX,RAX)) return false;
+    const auto* q=p+n-10;
+    unsigned key=0, cc=0;
+    bool local=op(p[12],IR_MOV_MR32,RBP,RAX,uint64_t(-16));
+    if (local && !op(p[13],sign ? IR_MOVSXD_RM : IR_MOV_RM32,RAX,RBP,uint64_t(-16)))
+        return false;
+    if (local && n==22) {
+        // Comparing a reloaded local with zero can bypass SETcc. The
+        // false edge in that form carries the inverse condition.
+        if (!op(q[2],IR_TEST_RR64,RAX,RAX) || (q[3].r1!=CC_E && q[3].r1!=CC_NE) ||
+            !op(q[3],IR_JCC,q[3].r1,0,n-4)) return false;
+        cc=q[3].r1==CC_NE ? CC_E : CC_NE;
+    } else {
+        key=unsigned(q[0].imm);
+        cc=q[1].r1;
+        if (local!=(n==24) || !op(q[0],IR_CMP_RI32,RAX,0,q[0].imm) ||
+            (cc!=CC_E && cc!=CC_NE) || !op(q[1],IR_SETCC,cc,RAX) ||
+            !op(q[2],IR_TEST_RR64,RAX,RAX) || !op(q[3],IR_JCC,CC_E,0,n-4)) return false;
+    }
+    if (!op(q[4],IR_MOV_RI64,RAX,0,q[4].imm) ||
+        !q[4].imm || (q[4].imm>65535 && ~q[4].imm>65535) ||
+        !op(q[5],IR_JMP,0,0,n-2) || !op(q[6],IR_MOV_RI64,RAX) ||
+        !op(q[7],IR_JMP,0,0,n-2)) return false;
+    const auto* k=ts.d_kind;
+    unsigned i=f.body_start+1;
+    if (local) {
+        if (i==f.body_end) return false;
+        if (k[i]==TK_IDENT) {
+            if (!a64_forward::plain_alias(env,ts,tu.tok_start,i,8)) return false;
+            ++i;
+        } else {
+            unsigned start=i;
+            while (i<f.body_end && a64_forward::integer_spec(k[i])) ++i;
+            if (i==start) return false;
+        }
+        if (f.body_end-i<6 || k[i]!=TK_IDENT || k[i+1]!=TK_ASSIGN || k[i+2]!=TK_IDENT ||
+            k[i+3]!=TK_LPAREN || k[i+4]!=TK_RPAREN || k[i+5]!=TK_SEMI) return false;
+        i+=6;
+    }
+    if (i==f.body_end || k[i]!=TK_IF) return false;
+    for (; i<f.body_end; ++i) if (k[i]==TK_VOLATILE || k[i]==TK_ASM) return false;
+    p[0]={IR_A64_CALL_SEQUENCE,3,uint8_t(cc),0,key,q[4].imm};
+    p[1]=p[9];
+    return true;
+}
+
+// Use a single MOVZ, MOVN or ORR where possible. Otherwise the upper
+// halfword follows the low one with MOVK.
+__device__ inline void word_constant(A64Emitter& a, unsigned x) {
+    if (x<=65535) a.emit(0x52800008 | x<<5);
+    else if (!(x&65535)) a.emit(0x52a00008 | (x>>16)<<5);
+    else if (~x<=65535) a.emit(0x12800008 | (~x)<<5);
+    else if (!(~x&65535)) a.emit(0x12a00008 | (~x>>16)<<5);
+    else if (unsigned bits=a64_logical::encode(x,false,1,31,8)) a.emit(bits);
+    else {
+        a.emit(0x52800008 | (x&65535)<<5);
+        a.emit(0x72a00008 | (x>>16)<<5);
+    }
+}
+
+__device__ inline void emit_select(A64Emitter& a, const IrOp& op) {
+    unsigned key=op.aux, result=unsigned(op.imm);
+    bool negative=int32_t(key)<0, equal=op.r2==CC_E;
+    unsigned magnitude=negative ? 0u-key : key;
+    unsigned shift=magnitude>4095 ? 12 : 0;
+    bool mask=result==1 || result==UINT32_MAX;
+    if (!(magnitude&((1u<<shift)-1)) && (magnitude>>shift)<=4095) {
+        if (!mask) word_constant(a,result);
+        a.emit((negative ? 0x3100001f : 0x7100001f) |
+               (shift ? 1u<<22 : 0) | (magnitude>>shift)<<10); // cmn/cmp w0,#imm
+    } else {
+        word_constant(a,key);
+        a.emit(0x6b08001f); // cmp w0,w8
+        if (!mask) word_constant(a,result);
+    }
+    if (mask) a.emit((result==1 ? 0x1a9f07e0 : 0x5a9f03e0) | unsigned(equal)<<12); // cset/csetm
+    else a.emit(equal ? 0x1a9f0100 : 0x1a8803e0); // csel w0,w8,wzr,eq or swapped operands
+}
+
 __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, const TuDesc& tu,
                                  const FuncJob* jobs, IrOp* ir, IrFuncMeta* meta, unsigned j) {
     const FuncJob& f=jobs[j];
@@ -250,6 +338,11 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
     if (f.error_code || (f.func_flags&(1u|16u|64u|256u|512u|1024u)) || n<13 || n>62 ||
         ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count>2) return false;
     IrOp* p=ir+meta[j].ir_off;
+    if (!ft.members_count && ft.base==TID_I32 && (n==22 || n==24) &&
+        select_result(env,ts,tu,f,p,n)) {
+        meta[j].ir_len=2;
+        return true;
+    }
     if (!ft.members_count && ((ft.base==TID_I32 && n==32) || (ft.base==TID_VOID && n==22)) &&
         store_result(env,ts,tu,f,p,n)) {
         meta[j].ir_len=4;
@@ -299,13 +392,14 @@ __device__ inline void emit(A64Emitter& a, const IrOp* ops, unsigned n) {
         a.emit(0x52800002 | (unsigned(ops[0].imm)<<5)); // movz w2, count
         a.emit(0x52800004 | (unsigned(ops[0].r2)<<5));  // movz w4, byte
         first=2;
-    } else if (ops[0].aux) a.addr(0,0,ops[0].aux);
+    } else if (!ops[0].r1 && ops[0].aux) a.addr(0,0,ops[0].aux);
     a.emit(0x910003fd); // mov x29,sp
     for (unsigned i=first; i<end; ++i) {
         a.reloc(ops[i],283);
         a.emit(0x94000000); // bl
     }
-    if (ops[0].r1==2 && !ops[0].imm) {
+    if (ops[0].r1==3) emit_select(a,ops[0]);
+    else if (ops[0].r1==2 && !ops[0].imm) {
         a.reloc(ops[3],275); a.emit(0x90000008); // adrp x8, destination
         a.reloc(ops[3],286); a.emit(0xf9000100); // str x0,[x8,:lo12:destination]
     } else if (ops[0].r1==2) {
