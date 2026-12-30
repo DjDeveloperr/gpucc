@@ -7,6 +7,7 @@
 #include "gpu_ir.cuh"
 #include "gpu_aarch64.cuh"
 #include "gpu_a64_count.cuh"
+#include "gpu_a64_icf.cuh"
 #include "gpu_parse_lean.cuh"
 #include "gpu_elf.cuh"
 #include "gpu_a64_data_order.cuh"
@@ -6715,6 +6716,9 @@ static void run_arch_d_pipeline(
             return;
         }
         if (out.failed) return;
+        if (a64_icf::enabled(compile_flags) && !getenv("GPUCC_NO_ICF"))
+            a64_icf::fold<<<num_tus,256>>>(d_envs,d_tus,ts,d_jobs,d_meta,d_ir_arena,
+                                          (uint32_t*)d_code_arena,d_reloc_arena);
     } else if (total_funcs > 0) {
         k_arch_d_lower_x86<<<warp_blocks, 128>>>(
             d_jobs, d_vals_out, total_funcs, d_bumps + 5, d_ir_arena, d_meta, d_ir_to_byte,
