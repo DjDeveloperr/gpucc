@@ -1,4 +1,4 @@
-// Exercise all three phases of the device pass as a single CPU lane.
+// Exercise all phases of the device pass as a single CPU lane.
 #include "ir-test.hpp"
 #include <cstring>
 #include <cstdio>
@@ -15,12 +15,13 @@ int main() {
     TuEnv env{};
     TypeRec types[21]{};
     FuncParamRec params[3]{};
-    SymRec syms[5]{};
+    SymRec syms[6]{};
     env.types=types; env.max_types=21;
     tu_init_builtin_types(env);
     env.num_types=21;
     env.num_params=3; env.params=params;
-    env.num_syms=5; env.syms=syms;
+    env.num_syms=6; env.syms=syms;
+    syms[3].kind=syms[4].kind=syms[5].kind=SYM_FUNC;
     env.compile_flags=a64_icf::required | CF_A64_UNWIND;
     uint8_t tokens[]={TK_STATIC,TK_VOID,TK_IDENT,TK_LPAREN,TK_RPAREN,TK_LBRACE,TK_RBRACE};
     TokenStreamSoA ts{};
@@ -51,7 +52,7 @@ int main() {
         original_relocs[2*i]={4,3,0,27,REL_SYM,0,1};
         original_relocs[2*i+1]={8,4,0,27,REL_SYM,0,1};
     }
-    auto check=[&](unsigned mask) {
+    auto check=[&](unsigned mask,unsigned target=0) {
         FuncJob packed[5]{};
         IrFuncMeta packed_meta[5]{};
         auto jobs=packed+tu.func_start;
@@ -69,7 +70,7 @@ int main() {
                 assert(code[job.code_off/4]==0x14000000);
                 const auto& branch=relocs[job.reloc_off];
                 assert(!branch.offset && !branch.addend && branch.target_kind==REL_SYM &&
-                       branch.type==26 && branch.type_hi==1 && branch.target_id==0);
+                       branch.type==26 && branch.type_hi==1 && branch.target_id==target);
             } else {
                 assert(!memcmp(&job,originals+i,sizeof(job)));
                 assert(!memcmp(code+4*i,original_code+4*i,16));
@@ -110,12 +111,67 @@ int main() {
     change(env.compile_flags,env.compile_flags|CF_A64_PATCH_4_2,0);
     change(env.compile_flags,env.compile_flags&~CF_FUNC_SECTIONS,0);
     change(tu.func_count,a64_icf::max_functions+1,0);
-    // Manufacture a real bucket collision. No code comparison can be skipped.
+    // Address materialization must name a single eligible static object.
+    // Change all bodies together so mismatched bytes cannot mask bad pairs.
+    for (unsigned i=3;i<=4;++i) {
+        syms[i].kind=SYM_VAR;
+        syms[i].linkage=LINK_STATIC;
+        syms[i].section=SEC_DATA;
+        syms[i].is_defined=1;
+    }
+    auto table_check=[&](unsigned lo=277,unsigned offset=8,unsigned id=3,
+                         uint32_t add=0x910000a5u,int addend=0,bool other=false) {
+        FuncJob packed[5]{};
+        IrFuncMeta packed_meta[5]{};
+        uint32_t code[12]{};
+        RelocRec relocs[9]{};
+        for (unsigned i=0;i<3;++i) {
+            auto& job=packed[tu.func_start+i];
+            job=originals[i];
+            packed_meta[tu.func_start+i]=meta[i];
+            job.reloc_count=3;
+            job.reloc_off=3*i;
+            code[4*i]=0x94000000;
+            code[4*i+1]=0x90000005;
+            code[4*i+2]=add;
+            code[4*i+3]=0xd65f03c0;
+            unsigned target=(other && i==1) ? 4 : 3;
+            relocs[3*i]={0,5,0,27,REL_SYM,0,1};
+            relocs[3*i+1]={4,target,0,19,REL_SYM,0,1};
+            relocs[3*i+2]={offset,other ? target : id,addend,uint8_t(lo),REL_SYM,0,uint16_t(lo>>8)};
+        }
+        a64_icf::fold(&env,&tu,ts,packed,packed_meta,ir,code,relocs);
+        unsigned mask=0;
+        for (unsigned i=0;i<3;++i) {
+            if (packed[tu.func_start+i].code_len!=4) continue;
+            mask|=1u<<i;
+            assert(code[4*i]==0x14000000 && relocs[3*i].target_id==0);
+        }
+        return mask;
+    };
+    assert(table_check()==6);
+    assert(table_check(277,8,3,0x910000a5u,0,true)==4); // distinct object
+    assert(!table_check(312)); // GOT load
+    assert(!table_check(277,12)); // nonadjacent
+    assert(!table_check(277,8,4)); // different high/low symbols
+    assert(!table_check(277,8,3,0x910000c5u)); // wrong base register
+    assert(!table_check(277,8,3,0x910000a5u,1));
+    syms[3].is_tls=1;
+    assert(!table_check());
+    syms[3].is_tls=0;
+    syms[3].linkage=LINK_GLOBAL;
+    assert(!table_check());
+    syms[3].kind=syms[4].kind=SYM_FUNC;
+
+    // Manufacture a real bucket collision. If the earliest candidate is
+    // different, equivalent later jobs must still find their own leader.
     unsigned key=a64_icf::bucket(originals[0],original_code);
     for (unsigned i=1;i<=100000;++i) {
         original_code[4]=i;
         if (a64_icf::bucket(originals[1],original_code)==key) {
             check(4);
+            original_code[8]=i;
+            check(4,1);
             return 0;
         }
     }
