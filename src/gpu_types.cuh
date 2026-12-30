@@ -169,6 +169,8 @@ struct CustomDataItem {
 // classifier only assigns modes 1..4, never this explicit prohibition.
 constexpr uint8_t INLINE_NEVER = 5;
 
+constexpr unsigned REF_ADDRESS_ARG = 16u; // is_referenced bit for an address passed to a live call
+
 struct SymRec {
     uint64_t name_hash;
     uint32_t name_off;      // byte offset in d_src (or sym_name_buf if synthetic)

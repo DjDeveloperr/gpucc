@@ -21,7 +21,7 @@ static IrOp ops[384];
 static IrFuncMeta meta[3];
 static a64_layout::Writer layout;
 
-static void write_object(unsigned j, const char* ident, const uint8_t* code, const RelocRec* rel) {
+static void write_object(unsigned j, const char* ident, const char* filename, const uint8_t* code, const RelocRec* rel) {
     using namespace a64_layout;
     alignas(16) uint8_t src[8192]{}, dst[8192]{};
     auto* eh=(Header*)src;
@@ -57,15 +57,38 @@ static void write_object(unsigned j, const char* ident, const uint8_t* code, con
         const SymRec& s=env.syms[id];
         return native.name(std::string(env.wave_src+s.name_off,s.name_len).c_str());
     };
-    elf_write_sym_64(syms,first,name(job.sym_id),18,0,sec,8,job.code_len-8);
+    unsigned map[32]{};
+    unsigned next=first;
+    if (env.rodata_size) {
+        assert(env.rodata_size<=2048);
+        sh[2].sh_offset=6144;
+        sh[2].sh_size=env.rodata_size;
+        memcpy(src+6144,env.rodata,env.rodata_size);
+        unsigned id=rel[job.reloc_off].target_id;
+        const SymRec& array=env.syms[id];
+        assert(array.section==SEC_RODATA && !array.val && (array.is_referenced & REF_ADDRESS_ARG));
+        elf_write_sym_64(syms,next,name(id),1,0,SEC_RODATA,0,env.rodata_size);
+        map[id]=next++;
+        first=next;
+        // The native writer sees the external declaration first.
+        unsigned fn=rel[job.reloc_off+2].target_id;
+        assert(!env.syms[fn].is_defined);
+        elf_write_sym_64(syms,next,name(fn),16,0,0,0,0);
+        map[fn]=next++;
+    }
+    elf_write_sym_64(syms,next++,name(job.sym_id),18,0,sec,8,job.code_len-8);
     for (unsigned i=0;i<job.reloc_count;++i) {
         auto& r=rel[job.reloc_off+i];
-        assert(r.target_kind==REL_SYM && r.target_id<env.num_syms && !env.syms[r.target_id].is_defined);
-        unsigned id=first+1+i;
-        elf_write_sym_64(syms,id,name(r.target_id),16,0,0,0,0);
+        assert(r.target_kind==REL_SYM && r.target_id<env.num_syms);
+        unsigned id=map[r.target_id];
+        if (!id) {
+            assert(!env.syms[r.target_id].is_defined);
+            id=next++;
+            elf_write_sym_64(syms,id,name(r.target_id),16,0,0,0,0);
+        }
         elf_write_rela_64(refs,i,r.offset,(uint64_t(id)<<32)|(r.type_hi<<8)|r.type,r.addend);
     }
-    sh[6]={native.name(".symtab"),2,0,0,1280,24*(first+1+job.reloc_count),7,first,8,24};
+    sh[6]={native.name(".symtab"),2,0,0,1280,24*next,7,first,8,24};
     sh[7]={native.name(".strtab"),3,0,0,2048,0,0,0,1,0};
     sh[8]={native.name((".rela"+text).c_str()),4,0x40,0,3072,
            24*job.reloc_count,6,sec,8,24};
@@ -77,7 +100,7 @@ static void write_object(unsigned j, const char* ident, const uint8_t* code, con
     opts.kind=1;
     assert(strlen(ident)<sizeof(opts.ident));
     strcpy(opts.ident,ident);
-    unsigned size=layout.emit(src,dst,sizeof(dst),env,"sample.c",8,opts,nullptr);
+    unsigned size=layout.emit(src,dst,sizeof(dst),env,filename,strlen(filename),opts,map);
     assert(size);
     for (unsigned i=1;i<layout.nsec;++i)
         if (layout.copy_from[i]) memcpy(dst+layout.sec[i].sh_offset,layout.copy_from[i],layout.sec[i].sh_size);
@@ -85,7 +108,7 @@ static void write_object(unsigned j, const char* ident, const uint8_t* code, con
 }
 
 int main(int argc,char** argv) {
-    assert(argc==3);
+    assert(argc==3 || argc==4);
     TypeRec types[128]{};
     SymRec syms[32]{};
     int heads[TU_SYM_HASH_CAP],tags[TU_SYM_HASH_CAP];
@@ -104,6 +127,9 @@ int main(int argc,char** argv) {
     env.fields=fields; env.max_fields=16;
     FuncParamRec params[16]{};
     env.params=params; env.max_params=16;
+    uint8_t data[2048]{}, ro[2048]{};
+    env.data=data; env.data_cap=sizeof(data);
+    env.rodata=ro; env.rodata_cap=sizeof(ro);
     std::string source((std::istreambuf_iterator<char>(std::cin)),{});
     unsigned n=source.size()+1;
     source.resize(n+128);
@@ -134,6 +160,7 @@ int main(int argc,char** argv) {
     tu.tok_count=ts.total_tokens;
     run_tu_decl_pass_dev(ts,tu,env,jobs,3,tu.func_count,&scratch.dscr);
     bool pointer=std::atoi(argv[1])==1;
+    bool array=std::atoi(argv[1])==3;
     assert(tu.func_count==(pointer ? 2 : 1));
     for (unsigned j=0;j<tu.func_count;++j) {
         auto& job=jobs[j];
@@ -158,7 +185,26 @@ int main(int argc,char** argv) {
             op=saved;
         }
     }
-    auto& target=types[syms[ops[meta[j].ir_off+(pointer ? 20 : 9)].imm].type_id];
+    unsigned nops=meta[j].ir_len;
+    auto& target=types[syms[ops[meta[j].ir_off+(array ? nops-4 : pointer ? 20 : 9)].imm].type_id];
+    if (array) {
+        auto& table=syms[ops[8].imm];
+        table.is_tls=1; assert(!fold()); table.is_tls=0;
+        auto& byte=params[target.members_start+4].type_id;
+        byte=TID_I8; assert(!fold()); byte=TID_U8;
+        auto& first=types[jobs[j].type_id];
+        auto& ptr=params[first.members_start].type_id;
+        auto type=ptr;
+        ptr=TID_U64; assert(!fold()); ptr=type;
+        auto& star=kinds[jobs[j].body_start-3];
+        star=TK_VOLATILE; assert(!fold()); star=TK_STAR;
+        auto& disp=ops[nops-18].imm;
+        auto saved=disp; disp=4096; assert(!fold()); disp=saved;
+        if (nops>=39) {
+            auto div=ops[12].imm;
+            ops[12].imm=0; assert(!fold()); ops[12].imm=div;
+        }
+    }
     target.is_variadic=1; assert(!fold()); target.is_variadic=0;
     if (j==1) {
         auto& helper=syms[jobs[0].sym_id];
@@ -187,5 +233,10 @@ int main(int argc,char** argv) {
     k_arch_d_lower_a64(jobs,tu.func_count,&env,ops,meta,positions,code,bumps,sizeof(code),rel,8,ts,&tu,nullptr);
     assert(!jobs[j].error_code && jobs[j].reloc_count==(j==1 ? 1 : 3));
     assert(jobs[j].frame_bytes==16 && (jobs[j].warnings & AW_FRAME));
-    write_object(j,argv[2],code,rel);
+    if (array) {
+        unsigned failed=UINT32_MAX;
+        k_a64_split_sections(&env,ts.d_src,&failed,&tu,jobs,rel,true);
+        assert(failed==UINT32_MAX && env.rodata_size);
+    }
+    write_object(j,argv[2],argc==4 ? argv[3] : "sample.c",code,rel);
 }

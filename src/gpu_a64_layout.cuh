@@ -514,7 +514,7 @@ struct Writer {
         // Borrow merge scratch until the section and symbol orders are fixed.
         static_assert(2*max_sec<=max_names);
         unsigned* blocks=names.temp+max_sec;
-        bool have_blocks=false, custom_code=false;
+        bool have_blocks=false, custom_code=false, address_argument=false;
         unsigned align[5] = {0, 4, 1, 1, 1};
         for (unsigned i = 0; i < env.num_syms && i < env.max_syms; ++i) {
             const SymRec& s = env.syms[i];
@@ -522,7 +522,8 @@ struct Writer {
             if (s.kind != SYM_VAR || !s.is_defined) continue;
             // LLVM preserves the identity of every object named by
             // llvm.compiler.used, even without a relocation to it.
-            if (llvm && opts.addrsig && s.used_object) {
+            if (s.is_referenced & REF_ADDRESS_ARG) address_argument=true;
+            if (llvm && opts.addrsig && (s.used_object || (s.is_referenced & REF_ADDRESS_ARG))) {
                 unsigned j = sym_map[i];
                 if (j >= ns) return 0;
                 if (j) significant[j] = true;
@@ -1361,6 +1362,10 @@ struct Writer {
                 for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k)
                     if (!intern(rel[k].r_info>>32)) return 0;
             }
+            // A single public wrapper defines its label before referring
+            // to the callee, even if the prototype came first in the source.
+            if (address_argument && !custom_code && !env.num_top_asms && !first_local[1] &&
+                first_global[1] && !next_sym[first_global[1]] && !intern(first_global[1])) return 0;
             // Patch-site relocations only reference the section symbol,
             // as checked in group(). Other uses can intern labels early.
             if (in[1].sh_size && !first_rela[1] && first_global[1] && !custom_patch) {

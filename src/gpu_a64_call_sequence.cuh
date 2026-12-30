@@ -105,6 +105,72 @@ __device__ __noinline__ unsigned adjustment(const TuEnv& env, const TokenStreamS
     return 0;
 }
 
+// A two-pointer wrapper can pass a private array and constants without
+// reserving any argument slots. Prove each recorder operation, including
+// the complete unsigned division and optional signed size adjustment.
+__device__ __noinline__ bool array_call(const TuEnv& env, const TokenStreamSoA& ts,
+                                       const TuDesc& tu, const FuncJob& f, IrOp* p, unsigned n) {
+    if ((n!=32 && n!=39 && n!=45) || (env.compile_flags & CF_A64_TINY) ||
+        !frame(p,n,64) || !op(p[3],IR_NOP) || !pointer_body(ts,tu,f)) return false;
+    unsigned comma=f.body_start-3;
+    while (comma>tu.tok_start && ts.d_kind[comma]!=TK_COMMA && ts.d_kind[comma]!=TK_LPAREN) --comma;
+    if (comma<tu.tok_start+2 || ts.d_kind[comma]!=TK_COMMA || ts.d_kind[comma-2]!=TK_STAR ||
+        ts.d_kind[comma-1]!=TK_IDENT) return false;
+    const auto& ft=env.types[f.type_id];
+    if (env.num_params<2 || ft.members_start>env.num_params-2 ||
+        !pointer(env,env.params[ft.members_start].type_id) ||
+        !pointer(env,env.params[ft.members_start+1].type_id)) return false;
+    if (!op(p[4],IR_MOV_MR64,RBP,RDI,uint64_t(-16)) || !op(p[5],IR_MOV_MR64,RBP,RSI,uint64_t(-24)) ||
+        !op(p[6],IR_MOV_RM64,RAX,RBP,uint64_t(-16)) || !op(p[7],IR_MOV_MR64,RBP,RAX,uint64_t(-32)) ||
+        !op(p[8],IR_MOV_SYM_32S,RAX,REL_SYM,p[8].imm) || p[8].imm>=env.num_syms ||
+        !op(p[9],IR_MOV_MR64,RBP,RAX,uint64_t(-40)) || !op(p[10],IR_MOV_RI64,RAX,0,p[10].imm))
+        return false;
+    const auto& array=env.syms[p[8].imm];
+    if (array.kind!=SYM_VAR || !array.is_defined || !array.read_only || array.is_alias ||
+        array.linkage!=LINK_STATIC || array.is_tls || array.is_weak || array.asm_name_len ||
+        array.type_id>=env.num_types || env.types[array.type_id].kind!=TY_ARRAY) return false;
+    uint64_t count=p[10].imm;
+    if (n>=39) {
+        if (!op(p[11],IR_PUSH,RAX) || !op(p[12],IR_MOV_RI64,RAX,0,p[12].imm) || !p[12].imm ||
+            !op(p[13],IR_POP,RCX) || !op(p[14],IR_MOV_RR64,R10,RAX) || !op(p[15],IR_MOV_RR64,RAX,RCX) ||
+            !op(p[16],IR_XOR_RR32,RDX,RDX) || !op(p[17],IR_DIV64,R10)) return false;
+        count/=p[12].imm;
+    }
+    if (n==45) {
+        if (!op(p[18],IR_PUSH,RAX) || !op(p[19],IR_MOV_RI64,RAX,0,p[19].imm) ||
+            !op(p[20],IR_MOVSXD_RR,RAX,RAX) || !op(p[21],IR_POP,RCX) ||
+            !op(p[22],IR_MOVSXD_RR,RAX,RAX) || !op(p[23],IR_ADD_RR64,RAX,RCX)) return false;
+        count+=int32_t(p[19].imm);
+    }
+    const IrOp* q=p+n-21;
+    uint64_t delta=q[3].imm, byte=q[5].imm;
+    if (count>65535 || delta>4095 || byte>255 ||
+        !op(q[0],IR_MOV_RR32,RAX,RAX) || !op(q[1],IR_MOV_MR64,RBP,RAX,uint64_t(-48)) ||
+        !op(q[2],IR_MOV_RM64,RAX,RBP,uint64_t(-24)) || !op(q[3],IR_ADD_RI64,RAX,0,delta) ||
+        !op(q[4],IR_MOV_MR64,RBP,RAX,uint64_t(-56)) || !op(q[5],IR_MOV_RI64,RAX,0,byte) ||
+        !op(q[6],IR_MOVZX_RR8,RAX,RAX) || !op(q[7],IR_MOV_MR64,RBP,RAX,uint64_t(-64)) ||
+        !op(q[8],IR_MOV_RR64,R11,RSP) || !op(q[9],IR_SUB_RI64,RSP,0,16) ||
+        !op(q[10],IR_AND_RI64,RSP,0,uint64_t(-16)) || !op(q[11],IR_MOV_MR64,RSP,R11) ||
+        !op(q[17],IR_CALL_SYM,0,REL_SYM,q[17].imm) || q[17].imm>=env.num_syms ||
+        !op(q[18],IR_MOV_RM64,RSP,RSP)) return false;
+    constexpr unsigned regs[]={RDI,RSI,RDX,RCX,R8};
+    for (unsigned i=0;i<5;++i)
+        if (!op(q[12+i],IR_MOV_RM64,regs[i],RBP,uint64_t(-32)-8*i)) return false;
+    const auto& target=env.syms[q[17].imm];
+    if (target.kind!=SYM_FUNC || target.no_return || target.type_id>=env.num_types) return false;
+    const auto& callee=env.types[target.type_id];
+    if (callee.kind!=TY_FUNC || callee.base!=TID_VOID || callee.is_variadic || callee.members_count!=5 ||
+        env.num_params<5 || callee.members_start>env.num_params-5) return false;
+    const auto* args=env.params+callee.members_start;
+    if (!pointer(env,args[0].type_id) || !pointer(env,args[1].type_id) || args[2].type_id!=TID_U32 ||
+        !pointer(env,args[3].type_id) || args[4].type_id!=TID_U8) return false;
+    // Keep the symbolic address and call visible to the liveness pass.
+    p[0]={IR_A64_CALL_SEQUENCE,1,uint8_t(byte),0,uint32_t(delta),count};
+    p[1]=p[8];
+    p[2]=q[17];
+    return true;
+}
+
 __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, const TuDesc& tu,
                                  const FuncJob* jobs, IrOp* ir, IrFuncMeta* meta, unsigned j) {
     const FuncJob& f=jobs[j];
@@ -112,8 +178,13 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
     const TypeRec& ft=env.types[f.type_id];
     unsigned n=meta[j].ir_len;
     if (f.error_code || (f.func_flags&(1u|16u|64u|256u|512u|1024u)) || n<13 || n>62 ||
-        ft.kind!=TY_FUNC || ft.base!=TID_VOID || ft.is_variadic || ft.members_count>1) return false;
+        ft.kind!=TY_FUNC || ft.base!=TID_VOID || ft.is_variadic || ft.members_count>2) return false;
     IrOp* p=ir+meta[j].ir_off;
+    if (ft.members_count==2) {
+        if (!array_call(env,ts,tu,f,p,n)) return false;
+        meta[j].ir_len=3;
+        return true;
+    }
     unsigned count=(n-6)/7, offset=0;
     if (ft.members_count) {
         offset=adjustment(env,ts,tu,jobs,ir,meta,j);
@@ -136,9 +207,19 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
 
 __device__ inline void emit(A64Emitter& a, const IrOp* ops, unsigned n) {
     a.emit(0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
-    if (ops[0].aux) a.addr(0,0,ops[0].aux);
+    unsigned first=1;
+    if (ops[0].r1) {
+        if (a.rel) atomicOr((uint32_t*)&a.env->syms[ops[1].imm].is_referenced,REF_ADDRESS_ARG);
+        a.reloc(ops[1],275); a.emit(0x90000008); // adrp x8, array
+        a.reloc(ops[1],277); a.emit(0x91000108); // add x8, x8, :lo12:array
+        a.addr(3,1,ops[0].aux);
+        a.emit(0xaa0803e1); // mov x1,x8
+        a.emit(0x52800002 | (unsigned(ops[0].imm)<<5)); // movz w2, count
+        a.emit(0x52800004 | (unsigned(ops[0].r2)<<5));  // movz w4, byte
+        first=2;
+    } else if (ops[0].aux) a.addr(0,0,ops[0].aux);
     a.emit(0x910003fd); // mov x29,sp
-    for (unsigned i=1; i<n; ++i) {
+    for (unsigned i=first; i<n; ++i) {
         a.reloc(ops[i],283);
         a.emit(0x94000000); // bl
     }

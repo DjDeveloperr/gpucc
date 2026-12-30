@@ -48,22 +48,37 @@ __attribute__((section(".startup.text"),cold))
 void d(void) { if (0) a(); if (1) b(); if (1) c(); if (1) a(); }
 SRC
 compare 2
+for count in '9' 'sizeof(data)/sizeof(data[0])' 'sizeof(data)/sizeof(data[0])+(int)sizeof(struct { char pad[2]; })'; do
+    cat >sample.c <<SRC
+extern void send(void *, const unsigned *, unsigned, void *, unsigned char);
+static const unsigned data[] = { 12, 45, 91 };
+void dispatch(void *ctx, void *base) { send(ctx, data, $count, base+88, 19); }
+SRC
+    compare 3
+done
 cat >check.c <<'SRC'
 struct record { unsigned long data[3]; unsigned char v; };
 static struct record r;
 static unsigned result;
+static char buffer[128];
+static int dispatched;
+extern void dispatch(void *, void *);
+void send(void *ctx, const unsigned *a, unsigned n, void *p, unsigned char b) {
+    dispatched=ctx==&r && a[0]==12 && a[2]==91 && n==5 && p==buffer+88 && b==19;
+}
 extern void w(struct record *), d(void);
 void s(unsigned char *p) { *p=87; }
 void a(void) { result=result*10+1; }
 void b(void) { result=result*10+2; }
 void c(void) { result=result*10+3; }
 void _start(void) {
+    dispatch(&r,buffer);
     w(&r);
     d();
-    register long status asm("x0")=r.v!=87 || result!=231;
+    register long status asm("x0")=!dispatched || r.v!=87 || result!=231;
     register long exit_nr asm("x8")=93;
     asm volatile("svc #0" :: "r"(status),"r"(exit_nr) : "memory");
 }
 SRC
-clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o -o check
+clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o 3.o -o check
 timeout 10 qemu-aarch64-static ./check
