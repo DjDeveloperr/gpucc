@@ -738,6 +738,53 @@ grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
 timeout 15 qemu-aarch64-static "$tmp/modes"
 
+cat >"$tmp/imports.cc" <<'SRC'
+extern "C" {
+    struct Channel;
+    typedef struct Channel Handle;
+    typedef struct { long offset; int index; } Position;
+    int dispatch(Handle *, Position);
+}
+namespace bridge {
+    using ::Handle;
+    using ::Position;
+    using ::dispatch;
+}
+namespace api {
+    using ::bridge::Handle;
+    using ::bridge::Position;
+    using ::bridge::dispatch;
+}
+struct Channel { int status; };
+extern "C" int forward_record(api::Handle *p, api::Position pos) { return api::dispatch(p, pos); }
+extern "C" int state(const bridge::Handle *p) { return p->status; }
+extern "C" unsigned width() { return sizeof(api::Position); }
+SRC
+cat >"$tmp/imports-main.c" <<'SRC'
+typedef struct Channel { int status; } Handle;
+typedef struct { long offset; int index; } Position;
+extern int forward_record(Handle *, Position);
+extern int state(const Handle *);
+extern unsigned width(void);
+int dispatch(Handle *p, Position pos) {
+    return p->status + pos.index + (int)(pos.offset >> 32);
+}
+int main(void) {
+    if (width() != sizeof(Position)) return 1;
+    for (int i = 0; i < 128; ++i) {
+        Handle h = { 7 - i };
+        Position pos = { (long)(i + 3) << 32, 2*i };
+        if (state(&h) != 7 - i || forward_record(&h, pos) != 10 + 2*i) return 2;
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/imports.cc" -o "$tmp/imports.o"
+aarch64-linux-gnu-nm "$tmp/imports.o" >"$tmp/imports.nm"
+grep -Eq ' U dispatch$' "$tmp/imports.nm"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/imports.o" "$tmp/imports-main.c" -o "$tmp/imports"
+timeout 15 qemu-aarch64-static "$tmp/imports"
+
 cat >"$tmp/unary.cc" <<'SRC'
 extern "C" int score(int x) noexcept(true) __attribute__((__const__));
 extern "C++" {

@@ -75,8 +75,12 @@ static bool lower(const std::string& source, const std::string& expected = "",
         }
         if (text == "using" && kinds[i] != TK_SEMI) {
             assert(i+4 < ts.total_tokens && kinds[i] == TK_TYPEDEF && kinds[i+1] == TK_EXTENSION);
-            assert(kinds[i+2] == TK_IDENT && kinds[i+3] == TK_IDENT && kinds[i+4] == TK_SEMI);
-            assert(offsets[i+2] < n && offsets[i+3] >= n);
+            unsigned j = i+2;
+            while (j < ts.total_tokens && kinds[j] == TK_EXTENSION) ++j;
+            assert((j == i+2 || j == i+5) && j+2 < ts.total_tokens);
+            assert(kinds[j] == TK_IDENT && kinds[j+1] == TK_IDENT && kinds[j+2] == TK_SEMI);
+            assert((j == i+2 ? offsets[j] < n : offsets[j] >= n) && offsets[j+1] >= n);
+            assert(offsets[j] != offsets[j+1]);
         }
         if (text == "__null") assert(kinds[i] == TK_INT && values[i] == 0 && flags[i] == TF_LONG);
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
@@ -847,6 +851,51 @@ int shift(int x) { return x + 1; }
 extern "C" int run(int x) { return api::shift(api::read_code(x)); }
 )cpp", "_Z5shifti read_code _ZN3api5relayEi _Z5shifti read_code _Z5shifti run _Z5shifti read_code",
                  gpu_cxx::source_tail, false, false, "\"default\""));
+    assert(lower(R"cpp(extern "C" {
+    struct Channel;
+    typedef struct Channel Handle;
+    typedef struct { long offset; int index; } Position;
+    int dispatch(Handle *, Position);
+}
+namespace bridge {
+    using ::Handle;
+    using ::Position;
+    using ::dispatch;
+}
+namespace api {
+    using ::bridge::Handle;
+    using ::bridge::Position;
+    using ::bridge::dispatch;
+}
+struct Channel { int status; };
+extern "C" int forward_record(api::Handle *p, api::Position pos) { return api::dispatch(p, pos); }
+extern "C" int state(const bridge::Handle *p) { return p->status; }
+extern "C" unsigned width() { return sizeof(api::Position); }
+)cpp", "dispatch forward_record dispatch state width"));
+    assert(lower("namespace A { typedef int Code; Code test(Code); }"
+                 "namespace B { using ::A::Code; using ::A::test; }"
+                 "extern \"C\" int relay(B::Code x) { return B::test(x); }",
+                 "_ZN1A4testEi relay _ZN1A4testEi"));
+    const std::string import_types =
+        "struct Tag; typedef struct Tag Handle; typedef struct { int n; } Item;"
+        "typedef struct { int n; } Other; extern \"C\" int use(Item);"
+        "namespace A { using ::Handle; using ::Item; using ::use; }";
+    assert(lower(import_types + "namespace A { using ::Handle; using ::Item; }"
+                 "extern \"C\" int run(A::Item x) { return A::use(x); }", "use run use"));
+    for (const char* bad : {
+        "extern \"C\" int f(A::Handle x);",
+        "extern \"C\" int f(A::Handle *x) { return x->n; }",
+        "extern \"C\" int f(Other x) { return A::use(x); }",
+        "extern \"C\" int f(A::Item *x) { return A::use(x); }",
+        "namespace B { using ::A::Other; }",
+        "namespace B { using ::A: :Item; }",
+        "namespace B { using ::A::use::extra; }",
+        "namespace B { using ::A::Item; typedef int Item; }",
+        "namespace B { typedef int Item; using ::A::Item; }",
+        "namespace B { int use(int); using ::A::use; }",
+        "namespace C { int use(int); } namespace B { using ::A::use; using ::C::use; }",
+        "typedef int Callback(int); namespace B { using ::Callback; }"
+    }) assert(!lower(import_types + bad));
     const std::string unary = R"cpp(extern "C" int score(int x) noexcept(true) __attribute__((__const__));
 extern "C++" {
 namespace math __attribute__((__visibility__("default"))) {

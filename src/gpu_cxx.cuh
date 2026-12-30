@@ -182,9 +182,9 @@ struct Parser {
         for (unsigned i = 0; i < 3; ++i) ts.d_kind[pos++] = TK_EXTENSION;
         Symbol* member = imported(lookup_in(uint16_t(s - symbols + 1)));
         // Parameters and automatic locals are never namespace members.
-        if (!member || (member->role != Alias && member->role != Function &&
-                        member->role != Definition && member->role != UnaryOverload &&
-                        member->role != ConstantQuery)) return nullptr;
+        if (!member || (member->role != Alias && member->role != Opaque && member->role != Record &&
+                        member->role != Function && member->role != Definition &&
+                        member->role != UnaryOverload && member->role != ConstantQuery)) return nullptr;
         return member;
     }
 
@@ -265,7 +265,8 @@ struct Parser {
             else sym.nonempty = previous;
         }
         sym.type = type;
-        if (scope_id && role == Alias && !alias_name(sym)) return false;
+        if (scope_id && (role == Alias || role == Opaque || role == Record) && !alias_name(sym))
+            return false;
         if ((role == Record || role == Opaque) && !type.record) sym.type.record = uint16_t(count);
         ++pos;
         return true;
@@ -898,10 +899,10 @@ struct Parser {
                     ++pos;
                     if (!take(TK_LPAREN)) return false;
                     Symbol* s = lookup();
-                    if (!alignment && s && (s->role == Value || s->role == ThreadValue || s->role == Record)) ++pos;
+                    if (!alignment && s && (s->role == Value || s->role == ThreadValue)) ++pos;
                     else {
                         Scalar measured;
-                        if (!layout_type(measured) || measured.kind == Kind::Void) return false;
+                        if (!layout_type(measured, true) || measured.kind == Kind::Void) return false;
                     }
                     if (!take(TK_RPAREN)) return false;
                 } else if (k == TK_IDENT && (spelling("true") || spelling("false"))) {
@@ -2267,6 +2268,16 @@ struct Parser {
             return false;
         Symbol* source = lookup_in(0);
         if (!source) return false;
+        if (source->role == Namespace) {
+            // A qualified using-declaration must find the member in that
+            // namespace. Never fall back to the global spelling.
+            uint16_t scope = uint16_t(source - symbols + 1);
+            ++pos;
+            if (scope == scope_id || !take(TK_COLON) || !take(TK_COLON) ||
+                ts.d_off[pos-2]+1 != ts.d_off[pos-1]) return false;
+            source = imported(lookup_in(scope));
+            if (!source) return false;
+        }
         if (source->role == Function || source->role == Definition) {
             if (source->nonempty || spelling("main")) return false;
             if (Symbol* prior = lookup_in(scope_id)) {
@@ -2283,18 +2294,21 @@ struct Parser {
             for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
             return true;
         }
-        // Keep a real backend typedef in the namespace's private spelling,
-        // including any mode attributes of the imported global type.
-        if (source->role != Alias) return false;
+        // Retain the original type identity and completeness. The C pass
+        // gets a real private typedef referring to the source typedef,
+        // including its layout, attributes and any forward-declared tag.
+        bool tagged = source->role == Opaque && source->type.record && symbols[source->type.record-1].tag_id;
+        if (source->role != Alias && source->role != Record && !tagged) return false;
+        const uint32_t name = pos;
         if (Symbol* prior = lookup_in(scope_id)) {
-            if (prior->role != Alias || !prior->type.same_as(source->type)) return false;
+            if (prior->role != source->role || !prior->type.same_as(source->type)) return false;
             use_name(pos++, prior->name);
-        } else if (!add(Alias, source->type)) return false;
+        } else if (!add(source->role, source->type)) return false;
         if (!take(TK_SEMI)) return false;
         ts.d_kind[start] = TK_TYPEDEF;
-        ts.d_kind[start+1] = TK_EXTENSION;
-        ts.d_kind[start+2] = TK_IDENT;
-        use_name(start+2, source->name);
+        for (uint32_t i = start+1; i < name-1; ++i) ts.d_kind[i] = TK_EXTENSION;
+        ts.d_kind[name-1] = TK_IDENT;
+        use_name(name-1, source->name);
         return true;
     }
 
