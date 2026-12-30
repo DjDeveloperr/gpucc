@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <thread>
+#include <vector>
 
 // Emulate the full-warp collectives used by registration and simple enums.
 static std::barrier warp(32);
@@ -63,7 +64,90 @@ template<class T> T __shfl_down_sync(unsigned, T, int);
 #include "gpu_x86_enc.cuh"
 #include "gpu_decl_pass.cuh"
 
+// Generate tokens and evaluate the same list in declaration order. Keep all
+// names in one bucket so any change in publication order is visible too.
+struct Enumerator {
+    uint8_t kind = 0; // implicit, TK_INT, TK_CHAR, TK_PLUS or TK_MINUS
+    int64_t literal = 0;
+};
+
+static void check_enum(const std::vector<Enumerator>& items, bool arm,
+                       unsigned capacity = 96, bool expr = false) {
+    TuEnv env{};
+    TypeRec types[TID_FIRST_CUSTOM + 1]{};
+    SymRec symbols[96]{};
+    int32_t heads[TU_SYM_HASH_CAP], tags[TU_SYM_HASH_CAP];
+    std::fill_n(heads, TU_SYM_HASH_CAP, -1);
+    std::fill_n(tags, TU_SYM_HASH_CAP, -1);
+    env.sym_hash = heads; env.tag_hash = tags;
+    env.syms = symbols; env.max_syms = capacity;
+    env.types = types; env.num_types = TID_FIRST_CUSTOM;
+    env.max_types = TID_FIRST_CUSTOM + 1;
+    env.single_threaded = 1;
+    env.compile_flags = arm ? CF_AARCH64 : 0;
+
+    TokenStreamSoA ts{};
+    char names[96]{};
+    uint8_t kinds[512]{TK_IDENT, TK_LBRACE};
+    uint64_t vals[512]{1};
+    uint32_t offsets[512]{}, lengths[512]{1};
+    ts.d_val = vals; ts.d_src = names; ts.d_kind = kinds;
+    ts.d_off = offsets; ts.d_len = lengths;
+    assert(!items.empty() && items.size() < 96 && capacity > 0 && capacity <= 96);
+    int64_t expected[96]{}, next = 0;
+    unsigned p = 2, n = 0;
+    for (auto item : items) {
+        kinds[p] = TK_IDENT;
+        vals[p] = uint64_t(++n) << 32;
+        offsets[p] = n; lengths[p++] = 1;
+        if (item.kind) {
+            kinds[p++] = TK_ASSIGN;
+            if (item.kind == TK_MINUS || item.kind == TK_PLUS) kinds[p++] = item.kind;
+            kinds[p] = item.kind == TK_CHAR ? TK_CHAR : TK_INT;
+            vals[p++] = item.literal;
+            next = item.kind == TK_MINUS ? -item.literal : item.literal;
+        }
+        expected[n] = next++;
+        kinds[p++] = TK_COMMA;
+    }
+    kinds[p] = TK_RBRACE;
+    run_warp([&] { exec_fast_enum_warp_dev(ts, env, 1, p, 0, expr, tid); });
+
+    unsigned kept = std::min(n, capacity - 1);
+    assert(env.num_syms == kept + 1 && bool(env.symbols_exhausted) == (kept < n));
+    assert(tags[1] == 0 && symbols[0].type_id == TID_FIRST_CUSTOM);
+    assert(heads[0] == (kept ? int(kept) : -1));
+    for (unsigned i = 1; i <= kept; ++i) {
+        assert(symbols[i].kind == SYM_ENUMVAL && symbols[i].name_off == i);
+        assert(symbols[i].val == expected[i]);
+        assert(symbols[i].next_hash == (i == 1 ? -1 : int(i - 1)));
+    }
+    auto [lo, hi] = std::minmax_element(expected + 1, expected + n + 1);
+    const TypeRec& type = types[TID_FIRST_CUSTOM];
+    unsigned width = (*lo < INT32_MIN || *hi > UINT32_MAX) ? 8 : 4;
+    assert(type.size == width && type.align == width && type.definition_end == p + 1);
+    assert(bool(type.is_unsigned) == (*lo >= 0 && (arm || *hi > INT32_MAX)));
+}
+
 int main() {
+    // The second assignment starts in lane 31 and spans the window boundary.
+    // Its run crosses an implicit-only window before several more resets.
+    std::vector<Enumerator> mixed(48);
+    mixed[0] = {TK_PLUS, 7};
+    mixed[14] = {TK_MINUS, 11};
+    mixed[36] = {TK_CHAR, 65};
+    mixed[38] = {TK_INT, UINT32_MAX};
+    mixed[41] = {TK_INT, 0};
+    check_enum(mixed, true);
+    check_enum(mixed, false, 20); // overflow still contributes to type selection
+    check_enum({{}, {TK_INT, INT32_MAX}, {}}, false);
+    check_enum({{TK_INT, UINT32_MAX}, {}}, true);
+    check_enum({{}, {TK_MINUS, 2147483648LL}, {}}, true);
+    check_enum({{}, {TK_MINUS, 2147483649LL}, {TK_INT, 1}}, false);
+    check_enum({{}, {TK_INT, 20}, {}}, false);
+    check_enum({{}, {TK_INT, 20}, {}}, true);
+    check_enum({{TK_INT, 20}}, true, 96, true); // ordered expression path
+
     TuEnv env{};
     DeclHotCache cache{};
     SymRec symbols[64]{};

@@ -8131,8 +8131,13 @@ __device__ inline void exec_fast_enum_warp_dev(
     }
     int64_t next_val = 0;
     bool has_neg = false;
-    int64_t min_val = 0;
-    uint64_t max_pos = 0;
+    bool need_64 = false;
+    bool above_i32 = false;
+    auto record_value = [&](int64_t v) {
+        has_neg |= v < 0;
+        need_64 |= v < -2147483648LL || v > 4294967295LL;
+        above_i32 |= v > 2147483647LL;
+    };
     if (!is_expr) {
         __syncwarp(); // Publish preceding lane-0 symbol and cache updates to all lanes.
         uint32_t below = (1u << lane) - 1u;
@@ -8151,7 +8156,7 @@ __device__ inline void exec_fast_enum_warp_dev(
                     has_val = true;
                     uint8_t vk = __ldg(kinds + pos + 2u);
                     if (vk == TK_INT || vk == TK_CHAR) my_explicit = (int64_t)__ldg(tvals + pos + 2u);
-                    else if (vk == TK_MINUS)           my_explicit = -(int64_t)__ldg(tvals + pos + 3u);
+                    else if (vk == TK_MINUS)           my_explicit = (int64_t)(0ULL - __ldg(tvals + pos + 3u));
                     else                               my_explicit = (int64_t)__ldg(tvals + pos + 3u);
                 }
             }
@@ -8161,39 +8166,25 @@ __device__ inline void exec_fast_enum_warp_dev(
             uint32_t base_sym = __shfl_sync(0xFFFFFFFFu, env.num_syms, 0);
             uint32_t my_rank  = __popc(id_mask & below);
             uint32_t my_sid   = base_sym + my_rank;
-            // Compute exact C enum values across this 32-token window via warp shuffles!
-            // If NO explicit `= VAL` in this window (most common!), value is simply `next_val + my_rank`!
+            // Each literal starts a run. Find the latest reset at or before
+            // this lane, using lane 0 for the carry-in before the first reset.
+            // Count identifiers from that reset up to the current lane.
             uint32_t exp_mask = __ballot_sync(0xFFFFFFFFu, has_val);
-            int64_t my_val = 0;
+            int64_t my_val;
             if (exp_mask == 0u) {
-                int64_t nv0 = __shfl_sync(0xFFFFFFFFu, next_val, 0);
-                my_val = nv0 + (int64_t)my_rank;
-                if (lane == 0) {
-                    int64_t last_v = nv0 + (int64_t)(cnt - 1u);
-                    if (nv0 < 0) { has_neg = true; if (nv0 < min_val) min_val = nv0; }
-                    if (last_v >= 0 && (uint64_t)last_v > max_pos) max_pos = (uint64_t)last_v;
-                    next_val = nv0 + (int64_t)cnt;
-                }
+                my_val = (int64_t)((uint64_t)next_val + my_rank);
+                next_val = (int64_t)((uint64_t)next_val + cnt);
             } else {
-                // Rare window with explicit `= VAL`: compute per-item values on lane 0, write SymRec in parallel!
-                // Store my_val via shfl from lane 0 or compute via small scan:
-                int64_t cur_v = __shfl_sync(0xFFFFFFFFu, next_val, 0);
-                uint32_t rem = id_mask;
-                while (rem != 0u) {
-                    int b = __ffs(rem) - 1;
-                    rem &= rem - 1u;
-                    bool b_exp = ((exp_mask >> b) & 1u) != 0u;
-                    int64_t b_ev = __shfl_sync(0xFFFFFFFFu, my_explicit, b);
-                    if (b_exp) cur_v = b_ev;
-                    if ((int)lane == b) my_val = cur_v;
-                    if (lane == 0) {
-                        if (cur_v < 0) { has_neg = true; if (cur_v < min_val) min_val = cur_v; }
-                        else if ((uint64_t)cur_v > max_pos) max_pos = (uint64_t)cur_v;
-                    }
-                    cur_v++;
-                }
-                if (lane == 0) next_val = cur_v;
+                uint32_t resets = exp_mask & (below | (1u << lane));
+                uint32_t first = 31u - __clz(resets | 1u);
+                int64_t seed = __shfl_sync(0xFFFFFFFFu, has_val ? my_explicit : next_val, first);
+                uint32_t offset = __popc(id_mask & below & (0xFFFFFFFFu << first));
+                my_val = (int64_t)((uint64_t)seed + offset);
+                int64_t last = __shfl_sync(0xFFFFFFFFu, my_val, 31 - __clz(id_mask));
+                next_val = (int64_t)((uint64_t)last + 1u);
             }
+            // Include every enumerator in type selection, even at capacity.
+            if (is_id && tag_tok != UINT32_MAX) record_value(my_val);
             // ALL active lanes write SymRec fields IN PARALLEL (32x MLP on GDDR6 writes!)
             if (is_id && my_sid < env.max_syms) {
                 SymRec& dst = env.syms[my_sid];
@@ -8212,6 +8203,11 @@ __device__ inline void exec_fast_enum_warp_dev(
                 env.num_syms = (base_sym + cnt <= env.max_syms) ? (base_sym + cnt) : env.max_syms;
             }
             __syncwarp();
+        }
+        if (tag_tok != UINT32_MAX) {
+            has_neg   = __ballot_sync(0xFFFFFFFFu, has_neg) != 0u;
+            need_64   = __ballot_sync(0xFFFFFFFFu, need_64) != 0u;
+            above_i32 = __ballot_sync(0xFFFFFFFFu, above_i32) != 0u;
         }
     } else {
         // Expression enum: 32-lane prefetch all idents in chunks, lane 0 walks enumerators with inline `try_eval_simple_int_expr_dev`!
@@ -8251,8 +8247,7 @@ __device__ inline void exec_fast_enum_warp_dev(
                     }
                     p = ee;
                 }
-                if (next_val < 0) { has_neg = true; if (next_val < min_val) min_val = next_val; }
-                else if ((uint64_t)next_val > max_pos) max_pos = (uint64_t)next_val;
+                record_value(next_val);
                 SymRec es{};
                 es.name_hash = h; es.name_off = o; es.name_len = l;
                 es.type_id = TID_I32; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
@@ -8264,9 +8259,8 @@ __device__ inline void exec_fast_enum_warp_dev(
     }
     if (lane == 0 && enum_tid >= TID_FIRST_CUSTOM) {
         env.types[enum_tid].definition_end = rb + 1u;
-        bool need_64 = (max_pos > 0xFFFFFFFFULL) || (min_val < -2147483648LL);
         if (need_64) { env.types[enum_tid].size = 8; env.types[enum_tid].align = 8; }
-        if (!has_neg && ((env.compile_flags & CF_AARCH64) || max_pos > 0x7FFFFFFFULL))
+        if (!has_neg && ((env.compile_flags & CF_AARCH64) || above_i32))
             env.types[enum_tid].is_unsigned = 1;
     }
 }
