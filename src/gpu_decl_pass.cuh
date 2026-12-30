@@ -397,6 +397,43 @@ __device__ __forceinline__ bool is_visibility_attr(uint64_t h) {
     return h == decl_fnv1a_cstr("visibility") || h == decl_fnv1a_cstr("__visibility__");
 }
 
+// Given the opening parenthesis, bound the identifier scan while finding
+// the matching close. Attribute handlers still need the full end for their
+// argument lookahead, including when the declaration ends mid-list.
+struct DeclAttrSpan {
+    uint32_t first, limit, end;
+    bool closed;
+};
+
+__device__ __forceinline__ DeclAttrSpan scan_decl_attrs(const uint8_t* kinds, uint32_t open, uint32_t end) {
+    uint32_t first = end, limit = end, pos = open + 1u;
+    int depth = 1;
+    // Issue independent loads for the common ((identifier)) form.
+    if (end - open >= 5u) {
+        uint8_t a = __ldg(kinds + open + 1u), b = __ldg(kinds + open + 2u);
+        uint8_t c = __ldg(kinds + open + 3u), d = __ldg(kinds + open + 4u);
+        if (a == TK_LPAREN && b == TK_IDENT) {
+            first = open + 2u;
+            limit = open + 3u;
+            if (c == TK_RPAREN && d == TK_RPAREN)
+                return {first, limit, open + 5u, true};
+            pos = limit;
+            depth = 2;
+        }
+    }
+    while (pos < end && depth) {
+        uint8_t k = __ldg(kinds + pos);
+        if (k == TK_LPAREN) ++depth;
+        else if (k == TK_RPAREN) --depth;
+        else if (k == TK_IDENT) {
+            if (first == end) first = pos;
+            limit = pos + 1u;
+        }
+        ++pos;
+    }
+    return {first, limit, pos, depth == 0};
+}
+
 // Skip GNU __attribute__((...)), __extension__, __asm__(...), _Alignas(...)
 __device__ inline void skip_gnu_attrs(
     TokCursor& cur, TuEnv& env, uint16_t& flags, uint16_t& align_ov,
@@ -434,11 +471,10 @@ __device__ inline void skip_gnu_attrs(
         if (k == TK_ATTRIBUTE) {
             cur.pos++;
             if (cur.kind() == TK_LPAREN) {
-                uint32_t scan = cur.pos;
-                cur.skip_balanced(TK_LPAREN, TK_RPAREN);
-                // Hash-filtered scan: 99.9% of attributes reject in 1 register compare (0 d_src loads!)
-                for (uint32_t i = scan; i < cur.pos; i++) {
-                    if (cur.ts->d_kind[i] == TK_IDENT) {
+                DeclAttrSpan span = scan_decl_attrs(cur.kinds, cur.pos, cur.end);
+                cur.pos = span.end;
+                for (uint32_t i = span.first; i < span.limit; i++) {
+                    if (i == span.first || cur.kinds[i] == TK_IDENT) {
                         uint64_t h = cur.ts->d_val[i];
                         if (h == H_PACKED || h == H_PPACKED) {
                             flags |= SF_PACKED;
@@ -8050,22 +8086,16 @@ __device__ inline bool try_exec_fast_extern_var_dev(
             if (ak == TK_ATTRIBUTE) {
                 pos++;
                 if (pos >= semi_p || __ldg(kinds + pos) != TK_LPAREN) continue;
-                uint32_t as = pos, ae = pos + 1u;
-                int pd = 1;
-                while (ae < semi_p && pd > 0) {
-                    uint8_t ck = __ldg(kinds + ae);
-                    if (ck == TK_LPAREN) pd++; else if (ck == TK_RPAREN) pd--;
-                    ae++;
-                }
-                if (pd != 0) return false;
-                for (uint32_t i = as; i < ae; i++) {
-                    if (__ldg(kinds + i) == TK_IDENT) {
+                DeclAttrSpan span = scan_decl_attrs(kinds, pos, semi_p);
+                if (!span.closed) return false;
+                for (uint32_t i = span.first; i < span.limit; i++) {
+                    if (i == span.first || __ldg(kinds + i) == TK_IDENT) {
                         uint64_t h = __ldg(tvals + i);
                         if (is_noreturn_attr(h) || is_no_stack_protector_attr(h) || is_visibility_attr(h) || h == H_WEAK || h == H_PWEAK || h == H_ALIAS || h == H_PALIAS ||
                             h == H_MODE || h == H_PMODE || h == H_CLEANUP || h == H_PCLEANUP) return false;
                     }
                 }
-                pos = ae;
+                pos = span.end;
                 continue;
             }
             break;

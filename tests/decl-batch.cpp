@@ -129,7 +129,57 @@ static void check_enum(const std::vector<Enumerator>& items, bool arm,
     assert(bool(type.is_unsigned) == (*lo >= 0 && (arm || *hi > INT32_MAX)));
 }
 
+// Compare the bounded scan with a full walk, including unmatched prefixes,
+// an early close followed by more tokens, and identifiers in nested arguments.
+static void check_attributes() {
+    constexpr uint8_t alphabet[] = {TK_LPAREN, TK_RPAREN, TK_IDENT, TK_COMMA};
+    uint8_t tokens[10] = {TK_ATTRIBUTE, TK_LPAREN};
+    for (unsigned code = 0; code < (1u << 16); ++code) {
+        for (unsigned i = 0; i < 8; ++i) tokens[i + 2] = alphabet[(code >> (2 * i)) & 3];
+        for (unsigned end = 2; end <= 10; ++end) {
+            unsigned pos = 2, depth = 1, first = end, limit = end;
+            while (pos < end && depth) {
+                if (tokens[pos] == TK_LPAREN) ++depth;
+                if (tokens[pos] == TK_RPAREN) --depth;
+                if (tokens[pos] == TK_IDENT) {
+                    first = std::min(first, pos);
+                    limit = pos + 1;
+                }
+                ++pos;
+            }
+            auto span = scan_decl_attrs(tokens, 1, end);
+            assert(span.end == pos && span.closed == (depth == 0));
+            assert(span.first == first && span.limit == limit);
+        }
+    }
+
+    // Adjacent lists reuse the full argument range for aligned(32). Both
+    // the single identifier and the last identifier must reach the handler.
+    uint8_t kinds[] = {
+        TK_EXTERN, TK_ATTRIBUTE, TK_LPAREN, TK_LPAREN, TK_IDENT, TK_RPAREN, TK_RPAREN,
+        TK_ATTRIBUTE, TK_LPAREN, TK_LPAREN, TK_IDENT, TK_LPAREN, TK_INT, TK_RPAREN,
+        TK_COMMA, TK_IDENT, TK_RPAREN, TK_RPAREN, TK_INT_KW, TK_IDENT, TK_SEMI
+    };
+    uint64_t values[21]{};
+    values[4] = decl_fnv1a_cstr("used");
+    values[10] = decl_fnv1a_cstr("aligned");
+    values[12] = 32;
+    values[15] = decl_fnv1a_cstr("weak");
+    TokenStreamSoA ts{};
+    ts.d_kind = kinds;
+    ts.d_val = values;
+    TuEnv env{};
+    TokCursor cur{&ts, 1, 20};
+    uint16_t flags = 0, align = 0;
+    skip_gnu_attrs(cur, env, flags, align);
+    assert(cur.pos == 18 && flags == (SF_USED | SF_WEAK) && align == 32);
+    assert(!try_exec_fast_extern_var_dev(ts, env, 0, 20)); // weak needs full parsing
+    values[15] = decl_fnv1a_cstr("used");
+    assert(!try_exec_fast_extern_var_dev(ts, env, 0, 17)); // missing outer close
+}
+
 int main() {
+    check_attributes();
     // The second assignment starts in lane 31 and spans the window boundary.
     // Its run crosses an implicit-only window before several more resets.
     std::vector<Enumerator> mixed(48);
