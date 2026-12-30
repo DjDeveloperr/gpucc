@@ -3601,15 +3601,18 @@ struct Parser {
             if (spelling("__pure__") || spelling("__const__") || spelling("__cold__")) ++pos;
             else if (spelling("__deprecated__") || spelling("deprecated")) {
                 if (!deprecation_attribute(fn)) return false;
-            } else if (spelling("__format__")) {
+            } else if (spelling("__format__") || spelling("format")) {
                 ++pos;
-                if (!take(TK_LPAREN) || !(spelling("__printf__") || spelling("__scanf__"))) return false;
-                ++pos;
-                if (!take(TK_COMMA) || !integer()) return false;
+                // GNU accepts plain and reserved spellings independently
+                // for the attribute and the format family.
+                if (!take(TK_LPAREN) || !(spelling("__printf__") || spelling("printf") ||
+                    spelling("__scanf__") || spelling("scanf")) || !take(TK_IDENT) ||
+                    !take(TK_COMMA) || !word_literal(32)) return false;
                 uint64_t fmt = ts.d_val[pos-1];
                 if (!fmt || fmt > fn.arity || !(strings & (1ull << (fmt-1)))) return false;
-                if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != (fn.variadic ? fn.arity+1u : 0u) ||
-                    !take(TK_RPAREN)) return false;
+                if (!take(TK_COMMA) || !word_literal(32) ||
+                    ts.d_val[pos-1] != (fn.variadic ? fn.arity+1u : 0u) || !take(TK_RPAREN))
+                    return false;
             } else if (spelling("__warn_unused_result__")) {
                 if (fn.type.kind == Kind::Void) return false;
                 fn.must_use = true;

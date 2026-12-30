@@ -725,6 +725,26 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
                  "extern int write(struct Buffer *, const char *, ...) asm(\"sink\");"
                  "extern int read(const char *, Args) __attribute__((__format__(__scanf__,1,0)));"
                  "extern void warn(const char *) __attribute__((__cold__)); }", "write write read warn"));
+    for (const char* attr : {"format", "__format__"}) {
+        for (const char* family : {"printf", "__printf__", "scanf", "__scanf__"}) {
+            auto contract = [=](const char* indices) {
+                return std::string("__attribute__((") + attr + "(" + family + "," + indices + ")));";
+            };
+            const std::string variable = "extern \"C\" int log_args(void *, const char *, ...) ";
+            const std::string fixed = "typedef __builtin_va_list Args; "
+                                      "extern \"C\" int log_list(const char *, Args) ";
+            assert(lower(variable + contract("2,3"), "log_args"));
+            assert(lower(fixed + contract("1,0"), "log_list"));
+            for (const char* invalid : {"1,3", "0,3", "3,4", "2,2", "2,4", "2,3,4",
+                                       "18446744073709551618ULL,3", "2,0x10000000000000003"})
+                assert(!lower(variable + contract(invalid)));
+            assert(!lower(fixed + contract("1,2")));
+        }
+    }
+    assert(lower("extern \"C\" char *message(const void *, const char *, ...) "
+                 "__attribute__((format(__printf__,2,3))) __attribute__((__malloc__));", "message"));
+    assert(!lower("extern \"C\" int v(const char *, ...) __attribute__((format(unknown,1,2)));"));
+    assert(!lower("extern \"C\" int v(const char *, ...) __attribute__((_format(printf,1,2)));"));
     assert(lower("extern \"C\" { typedef __builtin_va_list A; typedef __builtin_va_list B;"
                  "typedef A B; typedef __builtin_va_list A; extern int prefix; int emit(int,const char*,A);"
                  "int route(const char*,B); extern inline __attribute__((__gnu_inline__))"

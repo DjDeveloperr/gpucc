@@ -528,7 +528,9 @@ extern "C" {
     typedef Args More;
     typedef __builtin_va_list Args;
     extern int extra;
-    int receiver(int, const char *, Args);
+    int receiver(int, const char *, Args) __attribute__((format(__printf__, 2, 0)));
+    char *message(const void *, const char *, ...) __attribute__((format(printf, 2, 3)))
+        __attribute__((__malloc__));
     int dispatch(const char *, More);
     extern __inline __attribute__ ((__gnu_inline__)) int
     dispatch(const char *fmt, More args) {
@@ -2032,6 +2034,8 @@ reject 'int f(int); long f(int);'
 reject 'int f(); extern "C" int f();'
 reject 'int f(int *); int f(const int *);'
 reject 'int f(int, ...);'
+reject 'extern "C" int f(int, const char *, ...) __attribute__((format(__printf__,1,3)));'
+reject 'extern "C" int f(const char *, ...) __attribute__((__format__(scanf,1,3)));'
 reject 'enum E { A = 4, B = 3 * (A + 2), C = 1 / (B - 18) };'
 reject 'enum E { A = 2147483647, B = A + 1 };'
 reject 'int f(char *const v[]); int f(char **);'
