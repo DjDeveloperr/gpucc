@@ -149,6 +149,8 @@ static void print_usage(FILE* fp) {
         "\n"
         "Advanced & daemon options:\n"
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
+        "  --target=aarch64-unknown-none-softfloat  Freestanding ARM64 Rust ELF (-c, panic=abort)\n"
+        "  -Zbranch-protection=pac-ret  Sign saved return addresses on the Rust soft-float target\n"
         "  --cfg KEY[=\"VALUE\"]   Rust configuration (also @file of --cfg=... lines)\n"
         "  --rust-core-1-100=Cs..._  AArch64 Rust 1.100 core crate ID for panic formatting\n"
         "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
@@ -498,6 +500,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::string pic_mode;
     std::string unsupported_arm, unsupported_coff, unsupported_rust;
     bool windows = false, mingw = false;
+    bool rust_softfloat = false, rust_codegen = false;
     unsigned targets = 0;
     size_t undef_count = 0;
     bool lto = false, fat_lto = false, unwind_explicit = false;
@@ -544,6 +547,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 target == "aarch64-pc-windows-msvc" || target == "arm64-pc-windows-msvc") {
                 windows = true;
                 opt.compile_flags |= CF_AARCH64 | CF_A64_COFF | CF_SHORT_WCHAR;
+            } else if (target == "aarch64-unknown-none-softfloat") {
+                // The restricted Rust ABI has only integer and pointer slots.
+                // Use the same GPR and alignment rules as -mgeneral-regs-only
+                // -mstrict-align, with static addressing and no red zone.
+                rust_softfloat = true;
+                opt.compile_flags |= CF_AARCH64 | CF_NO_SSE | CF_STRICT_ALIGN | CF_KERNEL_MODEL | CF_ALIGN_4;
             } else if (target == "aarch64-linux-gnu" || target == "aarch64" || target == "arm64")
                 opt.compile_flags |= CF_AARCH64;
             else if (target == "x86_64-linux-gnu" || target == "x86_64")
@@ -592,6 +601,22 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 return false;
             }
             continue;
+        }
+        // Kbuild places codegen options on both sides of --target. Only
+        // accept exact settings implemented by the soft-float object path.
+        if (a == "-Zbranch-protection=pac-ret" || a == "-Zmerge-functions=disabled" ||
+            a == "-Cpanic=abort" || a == "-Cforce-unwind-tables=n" ||
+            a == "-Crelocation-model=static" || a == "-Zfunction-sections=n") {
+            rust_codegen = true;
+            if (a == "-Zbranch-protection=pac-ret") opt.compile_flags |= CF_A64_PAC_RET;
+            if (a == "-Zmerge-functions=disabled") opt.compile_flags |= CF_A64_NO_ICF;
+            // Abort, no unwind tables, static relocation and unsplit text
+            // are already the only available modes for this target.
+            continue;
+        }
+        if (a == "-Copt-level=0" || a == "-Copt-level=1" || a == "-Copt-level=2" || a == "-Copt-level=3") {
+            rust_codegen = true;
+            a = std::string("-O") + a.back();
         }
         if (unsupported_rust.empty() && !a.empty() && a[0]=='-' &&
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" &&
@@ -939,6 +964,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             if (check->option.rfind("-Werror=", 0) == 0) unsupported_arm = check->option;
         }
     }
+    if ((rust_softfloat && !opt.rust) || (rust_codegen && !rust_softfloat)) {
+        fprintf(stderr, "gpucc: soft-float Rust codegen requires --target=aarch64-unknown-none-softfloat and a Rust input\n");
+        return false;
+    }
     if (!opt.rust && (!rust_cfg.entries.empty() || opt.rust_core)) {
         fprintf(stderr, "gpucc: --cfg and --rust-core-1-100 require a Rust input\n");
         return false;
@@ -946,7 +975,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     if (opt.rust) {
         if (!(opt.compile_flags & CF_AARCH64) || windows || targets != 1 || !opt.compile_only ||
             opt.inputs.size() != 1 || !opt.link_inputs.empty() || !unsupported_rust.empty()) {
-            fprintf(stderr, "gpucc: Rust requires one AArch64 Linux input and -c%s%s\n",
+            fprintf(stderr, "gpucc: Rust requires one AArch64 ELF input and -c%s%s\n",
                     unsupported_rust.empty() ? "" : ", unsupported argument ", unsupported_rust.c_str());
             return false;
         }

@@ -5,17 +5,36 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "${CXX:-c++}" -std=c++17 -O0 -Isrc -Itests/aarch64/coff tests/aarch64/rust.cpp -o "$tmp/unit"
 "$tmp/unit"
+sed '/^#include "gpu_a64_data_asm.cuh"/d; /^struct DaemonState {/,$d' src/main.cu >"$tmp/driver.inc"
+"${CXX:-c++}" -std=c++17 -Isrc -Itests/aarch64/coff -I"$tmp" tests/aarch64/rust-driver.cpp -o "$tmp/driver"
+"$tmp/driver" 2>"$tmp/driver.log" || { cat "$tmp/driver.log" >&2; exit 1; }
+echo 'Rust ARM64 driver and soft-float option checks passed'
 "${CXX:-c++}" -std=c++20 -O0 -ffunction-sections -Wl,--gc-sections -Isrc -Itests/aarch64/coff \
     tests/aarch64/rust-attributes.cpp -o "$tmp/attributes"
 "$tmp/attributes"
 echo 'Rust ARM64 cold placement, non-inlined calls and caller locations passed'
 
 # Opt in to a real AArch64 Rust caller against the host-recorded instructions.
-if [[ ${GPUCC_TEST_RUST_ABI:-0} == 1 ]]; then
+for target in aarch64-unknown-linux-gnu aarch64-unknown-none-softfloat; do
+    if [[ $target == aarch64-unknown-none-softfloat ]]; then
+        [[ ${GPUCC_TEST_RUST_SOFTFLOAT:-0} == 1 ]] || continue
+        opts=(-Cpanic=abort -Cforce-unwind-tables=n -Crelocation-model=static -Zfunction-sections=n
+              -Zmerge-functions=disabled --target="$target" -Cforce-unwind-tables=n -Zbranch-protection=pac-ret)
+        levels=(-Copt-level=0 -Copt-level=2)
+    else
+        [[ ${GPUCC_TEST_RUST_ABI:-0} == 1 ]] || continue
+        opts=(--target=aarch64-linux-gnu)
+        levels=(-O0 -O3)
+    fi
     (
         if [[ -n ${GPUCC_TEST_RUST_BUILD_ERROR:-} ]]; then
             GPUCC_TEST_RUST_BUILD_ERROR=$(realpath "$GPUCC_TEST_RUST_BUILD_ERROR")
             export GPUCC_TEST_RUST_BUILD_ERROR
+        fi
+        if [[ -n ${GPUCC_TEST_RUST_CFG:-} ]]; then
+            GPUCC_TEST_RUST_CFG=$(realpath "$GPUCC_TEST_RUST_CFG")
+            export GPUCC_TEST_RUST_CFG
+            opts+=("@$GPUCC_TEST_RUST_CFG")
         fi
         cd "$tmp"
         cat >caller.rs <<'RS'
@@ -42,10 +61,11 @@ pub unsafe extern "C" fn check() -> u32 {
     0
 }
 RS
-        rustc --edition 2021 --target aarch64-unknown-linux-gnu -C panic=abort -O \
+        rustc --edition 2021 --target "$target" -C panic=abort -O \
             --crate-type lib --emit=obj caller.rs
-        for opt in 0 1; do
-            ./attributes "$opt" >recorded.s
+        for opt in "${levels[@]}"; do
+            flags=$(./driver "${opts[@]}" "$opt" -c exports.rs)
+            ./attributes "$flags" >recorded.s
             # Also link a copy of the wrapper to a rustc callee that
             # observes all three registers at the original call site.
             sed -n '/^\.global invoke$/,/^\.reloc invoke+/p' recorded.s |
@@ -61,7 +81,7 @@ ASM
             aarch64-linux-gnu-as start.s recorded.s probe.s -o recorded.o
             aarch64-linux-gnu-ld -Ttext=0x100010000 -o abi recorded.o caller.o
             timeout 5 qemu-aarch64-static ./abi
-            echo "Rust ARM64 str ABI passed with emitter setting $opt"
+            echo "Rust ARM64 str ABI passed for $target $opt"
         done
 
         # Rust core symbols are specific to the target library build. Obtain
@@ -70,7 +90,7 @@ ASM
             echo "panic ABI test requires Rust 1.100" >&2
             exit 1
         fi
-        lib=$(rustc --target aarch64-unknown-linux-gnu --print target-libdir)
+        lib=$(rustc --target "$target" --print target-libdir)
         core=$(aarch64-linux-gnu-nm -g --defined-only "$lib"/libcore-*.rlib 2>/dev/null |
             sed -n 's/.* T _RNvNt\(Cs[0-9a-zA-Z]*_\)4core9panicking9panic_fmt$/\1/p')
         [[ $core =~ ^Cs[0-9a-zA-Z]+_$ ]]
@@ -125,10 +145,21 @@ fn panic(info: &PanicInfo) -> ! {
     unsafe { asm!("svc 0", in("x8") 93, in("x0") (!ok) as usize, options(noreturn)); }
 }
 RS
-        for opt in 0 1; do
-            ./attributes "$opt" "$core" >panic.s
-            aarch64-linux-gnu-as panic.s -o panic.o
-            rustc --edition 2021 --target aarch64-unknown-linux-gnu -C panic=abort -O \
+        for opt in "${levels[@]}"; do
+            flags=$(./driver "${opts[@]}" "$opt" --rust-core-1-100="$core" -c "${GPUCC_TEST_RUST_BUILD_ERROR:-exports.rs}")
+            ./attributes "$flags" "$core" >panic.o
+            aarch64-linux-gnu-readelf -SWrn panic.o >elf.log
+            grep -Eq '\.text\.unlikely\. +PROGBITS .* AX .* 4$' elf.log
+            grep -q "R_AARCH64_JUMP26 .*_RNvXsi_Nt${core}4core3fmteNtB5_7Display3fmt " elf.log
+            grep -q "R_AARCH64_CALL26 .*_RNvNt${core}4core9panicking9panic_fmt " elf.log
+            if grep -q '\.eh_frame' elf.log; then exit 1; fi
+            if [[ $target == aarch64-unknown-none-softfloat ]]; then
+                grep -q 'AArch64 feature: PAC' elf.log
+                grep -q '\.ARM.attributes' elf.log
+            elif grep -Eq '\.note.gnu.property|\.ARM.attributes' elf.log; then
+                exit 1
+            fi
+            rustc --edition 2021 --target "$target" -C panic=abort -O \
                 -C relocation-model=static -C linker=aarch64-linux-gnu-ld -C linker-flavor=ld \
                 -C link-args="-static -Ttext=0x100010000 panic.o" panic.rs -o panic
             timeout 5 qemu-aarch64-static ./panic >empty
@@ -137,10 +168,10 @@ RS
             printf '%s' 'error: {}' | cmp - ascii
             timeout 5 qemu-aarch64-static ./panic a b >unicode
             printf 'a\0é🦀' | cmp - unicode
-            echo "Rust ARM64 panic formatting and caller location passed with emitter setting $opt"
+            echo "Rust ARM64 panic formatting and caller location passed for $target $opt"
         done
     )
-fi
+done
 
 # Optional integration test for a CUDA host with the ARM64 test toolchain.
 if (( !$# )); then exit 0; fi

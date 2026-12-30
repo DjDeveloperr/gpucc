@@ -1,5 +1,5 @@
 // Single-lane run of the Rust lowering, declaration pass and ARM64 recorder.
-// Check the actual section and final branch relocation before ELF packing.
+// Panic ABI tests also run the production ELF layout and emission kernels.
 #include "emitter-test.hpp"
 #define GPUCC_LEXER_DEVICE_ONLY
 #define __syncthreads() ((void)0)
@@ -10,6 +10,27 @@
 #include <vector>
 template<class T> T atomicOr(T* p,T v) { return std::atomic_ref(*p).fetch_or(v); }
 template<class T> T atomicMax(T* p,T v) { return *p=std::max(*p,v); }
+
+#include "elf-block-test.hpp"
+
+static void write_object(TuDesc& tu, TuEnv& env, FuncJob& job, const char* src,
+                         const uint8_t* code, const RelocRec* relocs) {
+    unsigned failed=UINT32_MAX, bytes=0, offset=0;
+    assert(tu.func_count==1 && !tu.func_start);
+    k_a64_split_sections(&env,src,&failed,&tu,&job,relocs,false);
+    assert(failed==UINT32_MAX);
+    ElfOutputDesc desc{};
+    elf_test::run([&] { k_elf_layout_tus(&tu,1,&env,&job,1,src,&desc,&bytes); });
+    assert(bytes && bytes==desc.out_size && desc.has_cust_exec && !desc.text_size);
+    std::vector<uint8_t> out(bytes);
+    std::vector<unsigned> map(env.max_syms);
+    elf_test::run([&] {
+        k_elf_emit_tus(&tu,1,&env,&job,code,relocs,src,&desc,&offset,out.data(),
+                       map.data(),env.max_syms,0,{},&failed);
+    });
+    assert(failed==UINT32_MAX);
+    if (fwrite(out.data(),1,bytes,stdout)!=bytes) std::abort();
+}
 
 static std::string fixture(uint64_t flags, int tracked_job, bool strings, bool panic) {
     if (panic) {
@@ -59,6 +80,7 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     std::vector<uint16_t> tf(n);
     std::vector<uint64_t> val(n);
     TokenStreamSoA ts{};
+    ts.rust=true;
     ts.d_src=src.data(); ts.src_size=ts.cap_tokens=n; ts.src_cap=src.size();
     ts.d_kind=kinds.data(); ts.d_off=off.data(); ts.d_len=len.data();
     ts.d_val=val.data(); ts.d_flags=tf.data(); ts.d_match=match.data();
@@ -67,7 +89,16 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
         lex_classify_and_store_one(ts.d_src,i,kinds[i],tf[i],off[i],len[i],
                                    ts.d_kind,ts.d_off,ts.d_len,ts.d_val,ts.d_flags);
     TuDesc tu{};
-    gpu_rust::k_lower(ts,&tu,nullptr,id);
+    static const auto packed=[] {
+        gpu_rust::CfgOptions cfg;
+        if (const char* path=getenv("GPUCC_TEST_RUST_CFG")) {
+            std::ifstream input(path);
+            std::string line;
+            assert(std::getline(input,line) && cfg.response(input,line));
+        }
+        return cfg.pack();
+    }();
+    gpu_rust::k_lower(ts,&tu,packed.empty() ? nullptr : packed.data(),id);
     assert(!tu.error_code && tu.tok_count);
     ts.total_tokens=tu.tok_count;
     assert(tf[tu.tok_count-1]==TF_RUST_ATTRS);
@@ -199,7 +230,15 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     };
     lower();
     assert(!job.error_code && job.code_len);
-    if (dump) {
+    if (flags & CF_A64_PAC_RET) {
+        bool framed=core || tracked_job==1 ||
+            std::find(words,words+job.code_len/4,0xa9bf7bfdu)!=words+job.code_len/4;
+        assert((words[0]==0xd503233f)==framed); // PACIASP before saving LR
+        if (!core && framed) assert(words[job.code_len/4-2]==0xd50323bf); // AUTIASP
+    }
+    if (dump && core) {
+        write_object(tu,env,job,ts.d_src,reinterpret_cast<const uint8_t*>(words),relocs);
+    } else if (dump) {
         // Assemble the recorded words and branch relocation for a rustc
         // caller without running the GPU driver or translating the body.
         auto name=symbol(job.sym_id);
@@ -241,6 +280,14 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     }
     if (tracked_job==0 || tracked_job==2) {
         assert(!job.reloc_count);
+        if (flags & CF_NO_SSE) {
+            // Inject a vector load via a raw word to bypass the IR FP filter.
+            // The final soft-float code check must still reject the job.
+            fm.ir_len=1;
+            ops[0]={IR_A64_SYSTEM,0,0,0,0,0x3dc00000u};
+            lower();
+            assert(job.error_code==-105);
+        }
         return;
     }
     assert(job.reloc_count==1);
@@ -265,15 +312,25 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
 }
 
 int main(int argc, char** argv) {
-    if (argc==3) {
-        run(argv[1][0]=='0' ? 0 : CF_A64_OPT|CF_A64_OPT3,true,0,true,true,argv[2]);
+    if (argc==2 || argc==3) {
+        uint64_t flags=std::stoull(argv[1]);
+        assert(flags & CF_AARCH64);
+        if (argc==3) run(flags,true,0,true,true,argv[2]);
+        else for (int job=0; job<3; ++job) run(flags,true,job,true,true);
         return 0;
     }
-    if (argc==2) {
-        assert(!strcmp(argv[1],"0") || !strcmp(argv[1],"1"));
-        for (int job=0; job<3; ++job)
-            run(argv[1][0]=='0' ? 0 : CF_A64_OPT|CF_A64_OPT3,true,job,true,true);
-        return 0;
+    for (unsigned word : {0x1e202800u,0x4e208400u,0x3dc00000u,0xfd000000u,0x04a00000u}) {
+        A64Emitter a{};
+        a.code=&word;
+        a.pos=1;
+        assert(!a64_rust::integer_code(a)); // FP, NEON, vector load/store, SVE
+    }
+    constexpr uint64_t soft=CF_KERNEL_MODEL|CF_NO_SSE|CF_STRICT_ALIGN|CF_ALIGN_4|CF_A64_PAC_RET;
+    run(soft|CF_A64_OPT,true);
+    run(soft|CF_A64_OPT,true,0,true,false,"Cs1_");
+    for (int job=0; job<3; ++job) {
+        run(soft,true,job,true);
+        run(soft|CF_A64_OPT,true,job,true);
     }
     run(0,false,0,true,false,"Cs1_");
     run(0,true,0,true,false,"Cs1_");

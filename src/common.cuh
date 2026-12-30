@@ -512,6 +512,7 @@ struct TokenStreamSoA {
     const PpChunk* pp_chunks;
     const uint32_t* pp_offsets;
     uint32_t pp_count;
+    bool      rust;          // Rust ABI checks also apply to unannotated functions
     char*     d_src;        // contiguous preprocessed source buffer for all TUs
     uint32_t  src_size;
     uint32_t  src_cap;

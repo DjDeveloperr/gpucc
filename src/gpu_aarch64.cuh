@@ -17,7 +17,7 @@ struct A64Emitter {
     A64ExpressionSpills spills;
     A64FrameInfo* unwind;
     const TuEnv* env;
-    __device__ void entry(uint64_t flags, bool nonleaf) {
+    __device__ void entry(uint64_t flags, bool saves_lr) {
         optimize = flags & CF_A64_OPT;
         gnu_opt = optimize && (flags & CF_A64_GNU) && !(flags & CF_A64_COFF);
         tiny = flags & CF_A64_TINY;
@@ -28,7 +28,7 @@ struct A64Emitter {
         logical_immediates = speed && !(flags & CF_A64_COFF);
         if (flags & CF_A64_PATCH_4_2)
             for (int k = 0; k < 4; ++k) emit(0xd503201f); // two NOPs on each side of the symbol
-        sign_return = nonleaf && (flags & CF_A64_PAC_RET);
+        sign_return = saves_lr && (flags & CF_A64_PAC_RET);
         if (sign_return) emit(0xd503233f); // paciasp with caller's SP
     }
     int error;
@@ -1971,21 +1971,23 @@ static __global__ void k_arch_d_lower_a64(
         }
     }
     if (job.warnings) atomicMin(bumps+41,j);
-    bool nonleaf = false;
+    bool saves_lr = false;
     if (!a.error && !sibling && !simple && (env.compile_flags & CF_A64_PAC_RET)) {
         for (unsigned i=0; i<fm.ir_len; ++i) {
             const IrOp& op = ops[i];
-            if (op.op == IR_CALL_SYM || op.op == IR_CALL_R64 || op.op == IR_A64_GUARD_CHECK ||
+            // A Rust leaf without a frameless fast path also spills LR.
+            if ((ts.rust && op.op==IR_PUSH && op.r1==RBP) ||
+                op.op == IR_CALL_SYM || op.op == IR_CALL_R64 || op.op == IR_A64_GUARD_CHECK ||
                 ((env.compile_flags & CF_A64_PIC) && (op.op==IR_LEA_RIP_RELOC || op.op==IR_MOV_RIP_GOT) &&
-                 op.r2==REL_SYM && op.imm<env.num_syms && env.syms[op.imm].is_tls)) { nonleaf = true; break; }
+                 op.r2==REL_SYM && op.imm<env.num_syms && env.syms[op.imm].is_tls)) { saves_lr = true; break; }
         }
     }
-    a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
+    a.entry(env.compile_flags, saves_lr && !(guarded && ratio.fallback));
     if (panic && !a.error) a64_rust::emit(a,ops);
     else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
     else if (sibling) tail.emit(a);
     else if (simple) leaf.emit(a);
-    else if (guarded) ratio.emit(a,nonleaf);
+    else if (guarded) ratio.emit(a,saves_lr);
     else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
         if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP ||
             (ops[i].op>=IR_A64_PMULL && ops[i].op<=IR_A64_STR_Q))) {
@@ -2007,7 +2009,7 @@ static __global__ void k_arch_d_lower_a64(
             a.env = &env;
             a.code = (uint32_t*)(code+co);
             a.rel = relocs+ro;
-            a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
+            a.entry(env.compile_flags, saves_lr && !(guarded && ratio.fallback));
             // Windows can omit unwind records only for verified frameless paths.
             if (env.compile_flags & CF_A64_COFF) {
                 job.frame = {};
@@ -2026,7 +2028,7 @@ static __global__ void k_arch_d_lower_a64(
             else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
             else if (sibling) tail.emit(a);
             else if (simple) leaf.emit(a);
-            else if (guarded) ratio.emit(a,nonleaf);
+            else if (guarded) ratio.emit(a,saves_lr);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
                 if (ops[i].op==IR_A64_JUMP_LABEL || ops[i].op==IR_A64_ALTERNATIVE) {
                     A64JumpSite& site=a64_jump_site(env,ops[i].aux);
@@ -2053,6 +2055,8 @@ static __global__ void k_arch_d_lower_a64(
                 if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
                 a.lower(ops[i],fm.ir_len-i,fm,off);
             }
+            if (!a.error && ts.rust && (env.compile_flags & CF_NO_SSE) &&
+                !a64_rust::integer_code(a)) a.error=-105;
             if (!a.error && (job.func_flags & FJ_RUST_FORWARD) &&
                 !a64_rust_forward(ts,env,job,a)) a.error=-118;
             job.code_off=co; job.code_len=bytes;

@@ -102,6 +102,18 @@ __device__ inline bool valid(const TokenStreamSoA& ts, const TuEnv& env, const F
     return true;
 }
 
+// The soft-float subset emits only integer loads/stores, integer data
+// processing and branch/system instructions. Check final words, including
+// optimized leaves and hand-emitted sequences that bypass ordinary IR checks.
+// A64 bits 28:25 distinguish these groups from SIMD/FP, SVE and reserved ones.
+__device__ inline bool integer_code(const A64Emitter& a) {
+    for (unsigned i=0; i<a.pos; ++i) {
+        unsigned group=(a.code[i]>>25)&15;
+        if (group!=4 && group!=5 && (group<8 || group>13)) return false;
+    }
+    return true;
+}
+
 // A single default Display placeholder, Rust 1.100 AArch64, panic=abort.
 // Both the template and the erased argument live through the diverging call.
 // x2 already holds &Location. Only the separate formatter entry changes it.

@@ -50,6 +50,7 @@ bool gpu_run_frontend(
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     bool rust = language == FrontendLanguage::Rust;
+    ts.rust = rust; // reset on every wave, including daemon reuse
     if (rust) {
         // Raw VFS mode packs exactly one source plus newline and NUL.
         // Keep the reusable stream independent of the daemon's VFS slab.
