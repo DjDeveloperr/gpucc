@@ -1031,6 +1031,54 @@ int word(int x) { return std::abs(x); }
         "long double f(long double x) { return x; }",
         "namespace std { inline long double abs(long double y) { return __builtin_fabsl(y); } }"
     }) assert(!lower(quad + bad));
+    const std::string wide_abs = quad + R"cpp(
+namespace std {
+  __extension__ inline constexpr __int128
+  abs(__int128 __x) { return __x >= 0 ? __x : -__x; }
+}
+)cpp";
+    assert(lower(wide_abs + R"cpp(
+__int128 magnitude(__int128 x) { return std::abs(x); }
+__int128 direct(__int128 y) { return y >= 0 ? y : -y; }
+long double wide(long double x) { return std::abs(x); }
+int word(int x) { return std::abs(x); }
+)cpp", "abs _ZStL3absd __builtin_fabs _ZStL3abse __builtin_fabsl _ZStL3absn "
+       "_Z9magnituden _ZStL3absn _Z6directn _Z4widee __builtin_fabsl _Z4wordi abs",
+       gpu_cxx::source_tail, false, true));
+    for (const char* bad : {
+        "unsigned __int128 f(__int128 x) { return x >= 0 ? x : -x; }",
+        "__uint128_t f(__uint128_t x) { return x >= 0 ? x : -x; }",
+        "__int128 f(__uint128_t x) { return x >= 0 ? x : -x; }",
+        "__int128 f(volatile __int128 x) { return x >= 0 ? x : -x; }",
+        "__int128 f(long x) { return x >= 0 ? x : -x; }",
+        "long f(__int128 x) { return x >= 0 ? x : -x; }",
+        "__int128 f(__int128 x, __int128 y) { return x >= 0 ? x : -x; }",
+        "__int128 f(__int128 x) { return y >= 0 ? x : -x; }",
+        "__int128 f(__int128 x) { return x >= 0 ? y : -x; }",
+        "__int128 f(__int128 x) { return x >= 0 ? x : -y; }",
+        "__int128 f(__int128 x) { return x <= 0 ? x : -x; }",
+        "__int128 f(__int128 x) { return x >= 1 ? x : -x; }",
+        "__int128 f(__int128 x) { return x >= 0u ? x : -x; }",
+        "__int128 f(__int128 x) { return x >= 0 ? -x : x; }",
+        "__int128 f(__int128 x) { return x >= 0 ? x++ : -x; }",
+        "__int128 f(__int128 x) { return x >= 0 ? x : -x + 1; }",
+        "__int128 f(__int128 x) { return x >= 0 ? x : -x; return x; }",
+        "__int128 f(__int128 x) { return __builtin_llabs(x); }"
+    }) assert(!lower(std::string("namespace N { __extension__ inline constexpr ") + bad + " }"));
+    for (const char* bad : {
+        "__int128 f(__int128 x) { return std::abs(x) + x; }",
+        "__int128 f(__int128 x) { return std::abs(x++); }",
+        "__int128 f(__int128 x) { return std::abs(y); }",
+        "__int128 f(__int128 x) { return __builtin_fabsl(x); }",
+        "__int128 f(__int128 x) { return x; }",
+        "__int128 f(__int128 x, ...) { return std::abs(x); }",
+        "__int128 f(__int128 x[]) { return std::abs(x); }",
+        "__int128 f(long x) { return std::abs(x); }",
+        "__int128 f(__uint128_t x) { return std::abs(x); }",
+        "long f(__int128 x) { return std::abs(x); }",
+        "namespace std { inline __int128 abs(__int128 x) { return x >= 0 ? x : -x; } }"
+    }) assert(!lower(wide_abs + bad));
+    assert(!lower(quad + "__int128 f(__int128 x) { return std::abs(x); }"));
     const std::string imported_search = R"cpp(char *find(char *,int) noexcept asm("entry");
 const char *find(const char *,int) noexcept asm("entry");
 namespace lookup { using ::find; }

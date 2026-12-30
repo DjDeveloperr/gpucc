@@ -67,6 +67,7 @@ test-aarch64: all
 	./tests/aarch64/data-asm.sh
 	./tests/aarch64/module-asm.sh
 	./tests/aarch64/fabsl.sh
+	./tests/aarch64/intabs.sh
 	./tests/aarch64/cxx.sh
 	./tests/aarch64/rust.sh ./build/gpucc
 	./tests/aarch64/literals.sh

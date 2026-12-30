@@ -2540,16 +2540,35 @@ struct Parser {
         return true;
     }
 
-    // Binary128 has a dedicated unary ABI path. Keep generic expression
-    // parsing (including implicit conversions and arithmetic) out of it.
-    __device__ bool long_double_body(const Symbol& fn, uint32_t globals) {
+    // TK_INT128 also covers __uint128_t. Only admit the explicit signed
+    // spelling in the checked unary signatures below.
+    __device__ bool signed128(Scalar& t) {
+        if (!spelling("__int128") || !take(TK_INT128)) return false;
+        t = {};
+        t.kind = Kind::Int128;
+        return true;
+    }
+
+    // Keep the original conditional for the wide integer backend. All
+    // three reads must bind to the same nonvolatile parameter.
+    __device__ bool int128_abs(const Symbol* arg) {
+        return lookup() == arg && take(TK_IDENT) && take(TK_GE) && spelling("0") &&
+               take(TK_INT) && take(TK_QUEST) && lookup() == arg && take(TK_IDENT) &&
+               take(TK_COLON) && take(TK_MINUS) && lookup() == arg && take(TK_IDENT) &&
+               take(TK_SEMI) && take(TK_RBRACE);
+    }
+
+    // Keep generic C++ conversions and arithmetic out of wide wrappers.
+    __device__ bool wide_unary_body(const Symbol& fn, uint32_t globals) {
         if (fn.role == Definition || fn.arity != 1 || fn.variadic || fn.array_parameter ||
             fn.type.is_const || !fn.first.same_as(fn.type) || count != globals+1 ||
             !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        const bool integral = fn.type.kind == Kind::Int128;
+        if (integral && lookup() == symbols+globals) return int128_abs(symbols+globals);
         const uint32_t start = pos;
         Symbol* callee = resolve();
         uint32_t name = pos;
-        if (callee ? callee->role != UnaryOverload : (pos != start || !spelling("__builtin_fabsl")))
+        if (callee ? callee->role != UnaryOverload : (integral || pos != start || !spelling("__builtin_fabsl")))
             return false;
         if (!take(TK_IDENT) || !take(TK_LPAREN) || lookup() != symbols+globals) return false;
         if (callee) {
@@ -2566,10 +2585,13 @@ struct Parser {
         if (inlined && !inline_attributes(always)) return false;
         uint32_t start = pos;
         Scalar result;
-        if (kind() == TK_ENUM) {
+        const bool wide_integer = kind() == TK_INT128;
+        if (wide_integer) {
+            if (inlined || !signed128(result)) return false;
+        } else if (kind() == TK_ENUM) {
             if (linkage != C || !enum_type(result)) return false;
         } else if (!type(result, linkage == C, true)) return false;
-        bool layout_only = result.layout_only();
+        bool layout_only = wide_integer || result.layout_only();
         uint32_t type_end = pos;
         bool leaf = inlined && !always && take(TK_ATTRIBUTE);
         if (leaf && (!take(TK_LPAREN) || !take(TK_LPAREN) || !spelling("__leaf__") ||
@@ -2593,7 +2615,7 @@ struct Parser {
         const uint32_t name = pos;
         Symbol* prior = lookup_in(scope_id);
         if (prior) {
-            if (terminal || prior->nonempty || (prior->callback_parameter && (!inlined || prior->cxx)) ||
+            if (wide_integer || terminal || prior->nonempty || (prior->callback_parameter && (!inlined || prior->cxx)) ||
                 prior->first.kind == Kind::Named || result.kind == Kind::Named ||
                 (prior->role != Function && prior->role != Definition)) return false;
             if (prior->cxx && prior->inline_callee[0] && !prior->alternate) return false;
@@ -2647,7 +2669,9 @@ struct Parser {
                 uint32_t arg = pos;
                 Scalar t;
                 Symbol* alias = nullptr;
-                if (!type(t, !fn.cxx, true, &alias) || (!fn.cxx && t.bfloat())) return false;
+                if (wide_integer) {
+                    if (arity || !signed128(t) || kind() != TK_IDENT) return false;
+                } else if (!type(t, !fn.cxx, true, &alias) || (!fn.cxx && t.bfloat())) return false;
                 if (alias || kind() == TK_LPAREN) {
                     if (scope_id || arity == max_params) return false;
                     if (inlined || prior) {
@@ -2735,8 +2759,8 @@ struct Parser {
         if (layout_only) {
             // Keep extended signatures unavailable to generic calls.
             fn.prototype_only = true;
-            if (kind() != TK_SEMI && result.kind == Kind::LongDouble) {
-                if (!long_double_body(fn, globals)) return false;
+            if (wide_integer || (kind() != TK_SEMI && result.kind == Kind::LongDouble)) {
+                if (!wide_unary_body(fn, globals)) return false;
                 fn.role = Definition;
             } else if (!take(TK_SEMI)) {
                 // Only compare two pointers of the same base type.
@@ -2901,17 +2925,22 @@ struct Parser {
     }
 
     __device__ bool unary_type(Kind k) const {
-        return k == Kind::Int || k == Kind::Long || k == Kind::LongLong ||
+        return k == Kind::Int || k == Kind::Long || k == Kind::LongLong || k == Kind::Int128 ||
                k == Kind::Float || k == Kind::Double || k == Kind::LongDouble;
     }
 
-    // Namespace inline definitions of T f(T x) with a single matching
-    // compiler builtin. Each body is kept under a private ABI name.
+    __device__ bool unary_scalar(Scalar& t) {
+        if (kind() == TK_INT128) return signed128(t);
+        return type(t, false, true) && !t.is_const && !t.volatile_base && unary_type(t.kind);
+    }
+
+    // Namespace inline definitions of T f(T x) with a checked absolute
+    // value expression. Each body is kept under a private ABI name.
     __device__ bool unary_inline() {
         ts.d_kind[pos++] = TK_STATIC;
         if (spelling("constexpr") && take(TK_IDENT)) ts.d_kind[pos-1] = TK_EXTENSION;
         Scalar t, param;
-        if (!type(t, false, true) || t.is_const || t.volatile_base || !unary_type(t.kind)) return false;
+        if (!unary_scalar(t)) return false;
         Symbol* prior = lookup_in(scope_id);
         for (Symbol* s = prior; s;) {
             if (s->role == FunctionImport) {
@@ -2924,7 +2953,7 @@ struct Parser {
             if (s->role != UnaryOverload || s->first.kind == t.kind) return false;
             s = s->start ? &symbols[s->start-1] : nullptr;
         }
-        if (!add(UnaryOverload, t, prior) || !take(TK_LPAREN) || !type(param, false, true) ||
+        if (!add(UnaryOverload, t, prior) || !take(TK_LPAREN) || !unary_scalar(param) ||
             !param.same_as(t)) return false;
         Symbol& fn = symbols[count-1];
         fn.cxx = fn.internal = true;
@@ -2933,7 +2962,13 @@ struct Parser {
         a64_mangle::Type sig{};
         if (!param.signature(sig) || !mangle(fn, fn.name, fn.name, &sig) ||
             !add(Value, param) || !take(TK_RPAREN) || !take(TK_LBRACE) ||
-            !take(TK_RETURN) || lookup()) return false;
+            !take(TK_RETURN)) return false;
+        if (t.kind == Kind::Int128) {
+            if (!int128_abs(&symbols[count-1])) return false;
+            --count;
+            return true;
+        }
+        if (lookup()) return false;
         const uint32_t builtin_token = pos;
         const char* builtin = t.kind == Kind::Int ? "__builtin_abs" :
                               t.kind == Kind::Long ? "__builtin_labs" :
@@ -3148,10 +3183,14 @@ struct Parser {
                 if (!scope_id || blocks != namespace_blocks || !using_declaration()) return false;
                 continue;
             }
-            if (kind() == TK_INLINE && scope_id) {
+            // GNU __extension__ can qualify an inline function definition.
+            const bool extended_inline = kind() == TK_EXTENSION && pos+1 < ts.total_tokens &&
+                                         ts.d_kind[pos+1] == TK_INLINE;
+            if (scope_id && (kind() == TK_INLINE || extended_inline)) {
                 if (blocks != namespace_blocks) return false;
+                if (extended_inline) ++pos;
                 ++pos;
-                bool space = spelling("namespace");
+                bool space = !extended_inline && spelling("namespace");
                 --pos;
                 if (!(space ? inline_namespace() : unary_inline())) return false;
                 continue;
