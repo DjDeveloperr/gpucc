@@ -66,7 +66,8 @@ struct Symbol {
     uint32_t off, len; // original spelling, even after rewriting token 'name'
     uint32_t label, alternate; // assembler string and second overload's name token
     // C uses slot zero for a private inline definition. C++ uses both
-    // slots for forwarding targets, indexed by pointee const.
+    // slots for forwarding targets, indexed by pointee const. Scoped
+    // enums use them for the left and right shift trait indices instead.
     uint32_t inline_callee[2];
     Scalar type, first, trailing[2];
     uint32_t scope_id : 10; // one-based index of the namespace, zero for global
@@ -838,8 +839,71 @@ struct Parser {
         return true;
     }
 
+    __device__ bool shift_literal(uint32_t& value) {
+        if (!integer() || ts.d_len[pos-1] > 10 || ts.d_val[pos-1] > 0x7fffffffu ||
+            (ts.d_flags[pos-1] & (TF_UNSIGNED | TF_LONG | TF_LLONG))) return false;
+        value = uint32_t(ts.d_val[pos-1]);
+        return true;
+    }
+
+    // Instantiate (unsigned)((Enum)x << n) or its right-shift counterpart.
+    // Lookup is confined to the enum's associated namespace. The by-value
+    // count argument loses top-level cv before specialization selection.
+    __device__ bool enum_shift(uint32_t* constant) {
+        uint32_t start = pos;
+        if (!take(TK_LPAREN) || !take(TK_UNSIGNED) || !take(TK_RPAREN) ||
+            !take(TK_LPAREN) || !take(TK_LPAREN)) return false;
+        Symbol* owner = resolve();
+        if (!owner || owner->role != ScopedEnum || !take(TK_IDENT) || !take(TK_RPAREN)) return false;
+        uint32_t inner = pos-2, x = 0, n = 0;
+        if (constant) {
+            if (!shift_literal(x)) return false;
+        } else {
+            Symbol* lhs = lookup();
+            if (!lhs || lhs->role != Value || lhs->type.kind != owner->type.base ||
+                ts.d_kind[lhs->name+1] == TK_LBRACK || !take(TK_IDENT)) return false;
+        }
+        bool right = take(TK_SHR);
+        if (!right && !take(TK_SHL)) return false;
+        uint32_t id = owner->inline_callee[right];
+        if (!id) return false;
+        Symbol& trait = symbols[id-1];
+        Scalar arg{};
+        if (constant || kind() == TK_INT) {
+            if (!shift_literal(n) || n >= 32) return false;
+            arg.kind = Kind::Int;
+        } else {
+            Symbol* rhs = lookup();
+            if (!rhs || rhs->role != Value || ts.d_kind[rhs->name+1] == TK_LBRACK ||
+                !take(TK_IDENT)) return false;
+            arg = rhs->type;
+        }
+        if (!take(TK_RPAREN) || !(trait.start & trait_argument(arg))) return false;
+        trait.called = true;
+        if (constant) {
+            uint32_t mask = owner->type.base == Kind::UChar ? 255u : 65535u;
+            x &= mask;
+            *constant = (right ? x >> n : x << n) & mask;
+        } else {
+            // The source has the exact underlying type. Promote to
+            // unsigned before the shift, then narrow to the enum storage
+            // type before the enclosing unsigned return conversion.
+            ts.d_kind[inner] = TK_UNSIGNED;
+            ts.d_off[inner] = ts.d_off[start+1];
+            ts.d_len[inner] = ts.d_len[start+1];
+            ts.d_val[inner] = 0;
+            ts.d_kind[start+1] = TK_IDENT;
+            use_name(start+1, owner->name);
+        }
+        return true;
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false,
                                bool runtime = true) {
+        if (kind() == TK_LPAREN && pos+2 < ts.total_tokens && ts.d_kind[pos+1] == TK_UNSIGNED &&
+            ts.d_kind[pos+2] == TK_RPAREN)
+            return !no_calls && use == NeedValue && target.kind == Kind::UInt &&
+                   enum_shift(nullptr) && take(TK_SEMI);
         if (target.kind == Kind::NullPtr || (target.pointers && spelling("nullptr")))
             return null_literal() && take(TK_SEMI);
         // An unscoped enumerator converts directly to an integer result.
@@ -1234,6 +1298,46 @@ struct Parser {
         return true;
     }
 
+    // A constexpr operator template on a scoped enum and an integral
+    // count. Bind the exact result trait and both parameters. Validate
+    // every conversion in the body before recording an inline operation.
+    __device__ bool shift_template(uint32_t param) {
+        if (!take(TK_LBRACK) || !take(TK_LBRACK) ||
+            !spelling("__gnu__") || !take(TK_IDENT) || !take(TK_COLON) || !take(TK_COLON) ||
+            ts.d_off[pos-2]+1 != ts.d_off[pos-1] || !spelling("__always_inline__") ||
+            !take(TK_IDENT) || !take(TK_RBRACK) || !take(TK_RBRACK) ||
+            !spelling("constexpr") || !take(TK_IDENT) || trait_name(param)) return false;
+        Symbol* alias = lookup_in(scope_id);
+        if (!alias || alias->role != TraitAlias || !take(TK_IDENT) || !take(TK_LT) ||
+            !trait_name(param) || !take(TK_IDENT) || !take(TK_GT) ||
+            !spelling("operator") || !take(TK_IDENT)) return false;
+        Symbol& trait = symbols[alias->start];
+        Symbol& owner = symbols[trait.type.record-1];
+        TokKind op = kind();
+        if (op != TK_SHL && op != TK_SHR) return false;
+        ++pos;
+        unsigned direction = op == TK_SHR;
+        Kind base = owner.type.base;
+        if ((base != Kind::UChar && base != Kind::UShort) || owner.scope_id != scope_id ||
+            owner.inline_callee[direction] || !take(TK_LPAREN) || trait_name(param) ||
+            lookup_in(scope_id) != &owner || !take(TK_IDENT)) return false;
+        uint32_t lhs = pos;
+        if (kind() != TK_IDENT || reserved() || lookup() || trait_name(param) ||
+            !take(TK_IDENT) || !take(TK_COMMA) || !trait_name(param) || !take(TK_IDENT)) return false;
+        uint32_t rhs = pos;
+        if (kind() != TK_IDENT || reserved() || lookup() || trait_name(param) || trait_name(lhs) ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !spelling("noexcept") || !take(TK_IDENT) ||
+            !take(TK_LBRACE) || !take(TK_RETURN) || !take(TK_LPAREN) ||
+            lookup_in(scope_id) != &owner || !take(TK_IDENT) || !take(TK_RPAREN) ||
+            !take(TK_LPAREN) || !take(TK_UNSIGNED) || !take(base == Kind::UChar ? TK_CHAR_KW : TK_SHORT) ||
+            !take(TK_RPAREN) || !take(TK_LPAREN) || !take(TK_LPAREN) || !take(TK_UNSIGNED) ||
+            !take(TK_RPAREN) || !trait_name(lhs) || !take(TK_IDENT) || !take(op) ||
+            !trait_name(rhs) || !take(TK_IDENT) || !take(TK_RPAREN) ||
+            !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        owner.inline_callee[direction] = alias->start + 1;
+        return true;
+    }
+
     __device__ bool trait_declaration() {
         uint32_t start = pos++, param = 0;
         if (!take(TK_LT)) return false;
@@ -1244,7 +1348,10 @@ struct Parser {
             if (!take(TK_GT)) return false;
         }
         uint32_t old_wide = wide, old_narrow = narrow;
-        if (take(TK_STRUCT)) {
+        bool shift = param && kind() == TK_LBRACK;
+        if (shift) {
+            if (!shift_template(param)) return false;
+        } else if (take(TK_STRUCT)) {
             if (param && trait_name(param)) return false;
             Symbol* trait = lookup_in(scope_id);
             if (!trait) {
@@ -1265,8 +1372,8 @@ struct Parser {
                 !trait_name(trait->label) || !take(TK_IDENT)) return false;
             symbols[count-1].start = uint32_t(trait - symbols);
         }
-        if (!take(TK_SEMI)) return false;
-        // These declarations produce no executable body or storage.
+        if (!shift && !take(TK_SEMI)) return false;
+        // Template definitions require no separate emitted storage.
         // Character types here require no backend token expansion.
         wide = old_wide;
         narrow = old_narrow;
@@ -2641,7 +2748,11 @@ struct Parser {
         const uint32_t start = pos++;
         if (!take(TK_LPAREN)) return false;
         bool negate = take(TK_BANG), value;
-        if (!negate && (kind() == TK_SIZEOF || (kind() == TK_IDENT && spelling("alignof")))) {
+        if (!negate && kind() == TK_LPAREN) {
+            uint32_t result, expected;
+            if (!enum_shift(&result) || !take(TK_EQ) || !shift_literal(expected)) return false;
+            value = result == expected;
+        } else if (!negate && (kind() == TK_SIZEOF || (kind() == TK_IDENT && spelling("alignof")))) {
             ++pos;
             Scalar measured;
             uint32_t old_wide = wide, old_narrow = narrow;

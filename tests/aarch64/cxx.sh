@@ -738,6 +738,63 @@ grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
 timeout 15 qemu-aarch64-static "$tmp/modes"
 
+cat >"$tmp/shifts.cc" <<'SRC'
+extern "C++" {
+namespace octets {
+    enum class Unit : unsigned char {};
+    template<typename T> struct Gate {};
+    template<> struct Gate<int> { using type = Unit; };
+    template<> struct Gate<unsigned long> { using type = Unit; };
+    template<typename T> using Enabled = typename Gate<T>::type;
+    template<typename N> [[__gnu__::__always_inline__]]
+    constexpr Enabled<N> operator<<(Unit value, N count) noexcept
+    { return (Unit)(unsigned char)((unsigned)value << count); }
+    template<typename N> [[__gnu__::__always_inline__]]
+    constexpr Enabled<N> operator>>(Unit value, N count) noexcept
+    { return (Unit)(unsigned char)((unsigned)value >> count); }
+    static_assert((unsigned)((Unit)255 << 4) == 240);
+}
+namespace words {
+    enum class Unit : unsigned short {};
+    template<class T> struct Gate {};
+    template<> struct Gate<int> { using type = Unit; };
+    template<class T> using Enabled = typename Gate<T>::type;
+    template<class K> [[__gnu__::__always_inline__]]
+    constexpr Enabled<K> operator<<(Unit data, K bits) noexcept
+    { return (Unit)(unsigned short)((unsigned)data << bits); }
+}
+}
+static_assert((unsigned)((octets::Unit)511 >> 1) == 127);
+static_assert((unsigned)((words::Unit)65535 << 8) == 65280);
+extern "C" unsigned up(unsigned char x, const int n) { return (unsigned)((octets::Unit)x << n); }
+extern "C" unsigned down(unsigned char x, unsigned long n) { return (unsigned)((octets::Unit)x >> n); }
+extern "C" unsigned high(unsigned char x) { return (unsigned)((octets::Unit)x >> 7); }
+extern "C" unsigned widen(unsigned short x, int n) { return (unsigned)((words::Unit)x << n); }
+SRC
+cat >"$tmp/shifts-main.c" <<'SRC'
+extern unsigned up(unsigned char, int);
+extern unsigned down(unsigned char, unsigned long);
+extern unsigned high(unsigned char);
+extern unsigned widen(unsigned short, int);
+int main(void) {
+    for (unsigned x = 0; x < 256; ++x) {
+        if (high(x) != (x >> 7)) return 1;
+        unsigned word = (x << 8) | (255 - x);
+        for (int n = 0; n < 32; ++n) {
+            if (up(x,n) != ((x << n) & 255u)) return 2;
+            if (down(x,n) != (x >> n)) return 3;
+            if (widen(word,n) != ((word << n) & 65535u)) return 4;
+        }
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/shifts.cc" -o "$tmp/shifts.o"
+aarch64-linux-gnu-nm -u "$tmp/shifts.o" >"$tmp/shifts.undef"
+test ! -s "$tmp/shifts.undef"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/shifts.o" "$tmp/shifts-main.c" -o "$tmp/shifts"
+timeout 15 qemu-aarch64-static "$tmp/shifts"
+
 cat >"$tmp/traits.cc" <<'SRC'
 extern "C++" {
 namespace packet {

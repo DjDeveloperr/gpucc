@@ -15,7 +15,8 @@ void __threadfence() { abort(); }
 
 static bool lower(const std::string& source, const std::string& expected = "",
                   unsigned tail = gpu_cxx::source_tail, bool short_wchar = false,
-                  bool no_spare_tokens = false, const std::string& expected_visibility = "") {
+                  bool no_spare_tokens = false, const std::string& expected_visibility = "",
+                  unsigned expected_shifts = 0) {
     const unsigned n = source.size() + 1;
     std::vector<char> bytes(n + tail);
     memcpy(bytes.data(), source.c_str(), n);
@@ -48,6 +49,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
     assert(ts.total_tokens <= ts.cap_tokens);
     assert(kinds[ts.total_tokens-1] == TK_EOF);
     std::string visibility;
+    unsigned lowered_shifts = 0;
     for (unsigned i = 0; i+1 < ts.total_tokens; ++i) {
         auto text = std::string(bytes.data()+offsets[i], lengths[i]);
         assert(!(flags[i] >> 8));
@@ -72,6 +74,18 @@ static bool lower(const std::string& source, const std::string& expected = "",
         }
         if (kinds[i] == TK_INT && text == "(") {
             assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] <= 1);
+        }
+        if (expected_shifts && (kinds[i] == TK_SHL || kinds[i] == TK_SHR)) {
+            // The outer cast narrows to the private storage typedef.
+            // The inner cast promotes to unsigned before the shift.
+            assert(i >= 8 && kinds[i-1] == TK_IDENT && kinds[i-2] == TK_RPAREN &&
+                   kinds[i-3] == TK_UNSIGNED);
+            unsigned j = i-4;
+            while (j && kinds[j] == TK_EXTENSION) --j;
+            assert(j >= 4 && kinds[j] == TK_LPAREN && kinds[j-1] == TK_LPAREN &&
+                   kinds[j-2] == TK_RPAREN && kinds[j-3] == TK_IDENT && kinds[j-4] == TK_LPAREN);
+            assert(offsets[j-3] >= n && values[j-3] == fnv1a_hash(bytes.data()+offsets[j-3], lengths[j-3]));
+            ++lowered_shifts;
         }
         if (text == "enum" && kinds[i] == TK_TYPEDEF) {
             unsigned j = i+1;
@@ -102,6 +116,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
     }
 
     assert(visibility == expected_visibility);
+    assert(lowered_shifts == expected_shifts);
     // Index the first occurrence and resolve subsequent prototypes, calls
     // and definitions through the backend's exact string + FNV lookup.
     TuEnv env{};
@@ -978,6 +993,75 @@ namespace lookup { using ::find; }
         "char *f(char *) asm(\"x\"); namespace A { using ::f; } const char *f(const char *) asm(\"x\");"
         "extern \"C\" const char *g(const char *s) { return A::f(s); }"
     }) assert(!lower(bad));
+    const std::string shifts = R"cpp(extern "C++" {
+namespace octets {
+    enum class Unit : unsigned char {};
+    template<typename T> struct Gate {};
+    template<> struct Gate<int> { using type = Unit; };
+    template<> struct Gate<unsigned long> { using type = Unit; };
+    template<typename T> using Enabled = typename Gate<T>::type;
+    template<typename N> [[__gnu__::__always_inline__]]
+    constexpr Enabled<N> operator<<(Unit value, N count) noexcept
+    { return (Unit)(unsigned char)((unsigned)value << count); }
+    template<typename N> [[__gnu__::__always_inline__]]
+    constexpr Enabled<N> operator>>(Unit value, N count) noexcept
+    { return (Unit)(unsigned char)((unsigned)value >> count); }
+    static_assert((unsigned)((Unit)255 << 4) == 240);
+}
+namespace words {
+    enum class Unit : unsigned short {};
+    template<class T> struct Gate {};
+    template<> struct Gate<int> { using type = Unit; };
+    template<class T> using Enabled = typename Gate<T>::type;
+    template<class K> [[__gnu__::__always_inline__]]
+    constexpr Enabled<K> operator<<(Unit data, K bits) noexcept
+    { return (Unit)(unsigned short)((unsigned)data << bits); }
+}
+}
+static_assert((unsigned)((octets::Unit)511 >> 1) == 127);
+static_assert((unsigned)((words::Unit)65535 << 8) == 65280);
+extern "C" unsigned up(unsigned char x, const int n) { return (unsigned)((octets::Unit)x << n); }
+extern "C" unsigned down(unsigned char x, unsigned long n) { return (unsigned)((octets::Unit)x >> n); }
+extern "C" unsigned high(unsigned char x) { return (unsigned)((octets::Unit)x >> 7); }
+extern "C" unsigned widen(unsigned short x, int n) { return (unsigned)((words::Unit)x << n); }
+)cpp";
+    assert(lower(shifts, "up down high widen", gpu_cxx::source_tail, false, true, "", 4));
+    auto edit_shift = [&](const std::string& before, const std::string& after) {
+        auto program = shifts;
+        size_t i = program.find(before);
+        assert(i != std::string::npos);
+        return program.replace(i, before.size(), after);
+    };
+    for (const auto& bad : {
+        edit_shift("operator>>", "operator<<"),
+        edit_shift("__always_inline__", "__unknown__"),
+        edit_shift("Enabled<N>", "Enabled<int>"),
+        edit_shift("N count", "int count"),
+        edit_shift("N count", "N value"),
+        edit_shift("N count", "N Unit"),
+        edit_shift("noexcept", "noexcept(false)"),
+        edit_shift("return (Unit)", "return (unsigned)"),
+        edit_shift("(unsigned char)", "(signed char)"),
+        edit_shift("(unsigned)value", "(int)value"),
+        edit_shift("value << count", "value >> count"),
+        edit_shift("value << count", "count << value"),
+        edit_shift("value << count", "value << (count + 1)"),
+        edit_shift("count); }", "count); return value; }"),
+        edit_shift("== 240", "== 241"),
+        edit_shift("255 << 4", "255 << 32"),
+        edit_shift("511 >> 1", "511 >> 1u"),
+        edit_shift("x >> 7", "x >> -1"),
+        edit_shift("x >> 7", "x >> 32"),
+        edit_shift("x >> 7", "x >> 18446744073709551617"),
+        edit_shift("const int n", "unsigned int n"),
+        edit_shift("unsigned long n", "unsigned long long n"),
+        edit_shift("unsigned char x", "signed char x"),
+        edit_shift("x << n", "x << (n++)"),
+        edit_shift("words::Unit)x <<", "words::Unit)x >>"),
+        edit_shift("unsigned up", "int up")
+    }) assert(!lower(bad));
+    assert(!lower("namespace N { enum class X : unsigned char {}; }"
+                  "static_assert((unsigned)((N::X)2 << 1) == 4);"));
     const std::string traits = R"cpp(extern "C++" {
 namespace packet {
     enum class Code : unsigned short {};
