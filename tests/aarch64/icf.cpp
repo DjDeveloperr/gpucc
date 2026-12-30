@@ -102,6 +102,7 @@ int main() {
     change(params[1].type_id,TID_U64);
     change(ir[1].op,IR_INLINE_ASM);
     change(ir[1].op,IR_A64_SYSTEM);
+    change(ir[1].op,IR_A64_ALTERNATIVE);
     change(ir[1].op,IR_RAW_BYTES);
     change(tokens[0],TK_ATTRIBUTE,0);
     change(env.num_top_asms,1,0);

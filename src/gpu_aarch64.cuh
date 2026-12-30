@@ -389,7 +389,7 @@ struct A64Emitter {
             emit(a64_vector_narrows(op) ? 0xfd000150 : 0x3d800150); // str d16 or q16,[x10]
             break;
         }
-        case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;
+        case IR_A64_ALTERNATIVE: case IR_A64_SYSTEM: emit((uint32_t)o.imm); break;
         case IR_A64_RMW:
             A64Rmw::lower(*this,o.r1,o.r2,o.imm);
             break;
@@ -1564,14 +1564,20 @@ static __global__ void k_arch_d_lower_a64(
             else if (simple) leaf.emit(a);
             else if (guarded) ratio.emit(a,nonleaf);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
-                if (ops[i].op==IR_A64_JUMP_LABEL) {
+                if (ops[i].op==IR_A64_JUMP_LABEL || ops[i].op==IR_A64_ALTERNATIVE) {
                     A64JumpSite& site=a64_jump_site(env,ops[i].aux);
-                    if (site.pc!=UINT32_MAX || site.key>=env.num_syms) { a.error=-102; break; }
+                    if (site.pc!=UINT32_MAX || site.replacement()!=(ops[i].op==IR_A64_ALTERNATIVE)) {
+                        a.error=-102;
+                        break;
+                    }
+                    if (!site.replacement()) {
+                        if (site.key>=env.num_syms) { a.error=-102; break; }
+                        site.target=4*off[ops[i].imm];
+                        atomicOr((uint32_t*)&env.syms[site.key].is_referenced,4u);
+                    }
                     site.pc=4*a.pos;
-                    site.target=4*off[ops[i].imm];
                     *next_jump=ops[i].aux;
                     next_jump=&site.next;
-                    atomicOr((uint32_t*)&env.syms[site.key].is_referenced,4u);
                 }
                 if (ops[i].op == IR_A64_SYSTEM && ops[i].aux) {
                     *next_site = ops[i].aux;

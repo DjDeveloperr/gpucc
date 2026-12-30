@@ -6,6 +6,7 @@
 #ifdef GPUCC_ARCH_D_ONLY
 #include "gpu_a64_bug.cuh"
 #include "gpu_a64_jump.cuh"
+#include "gpu_a64_alt_load.cuh"
 #include "gpu_a64_pairs.cuh"
 #include "gpu_a64_atomic.cuh"
 #include "gpu_a64_exclusive.cuh"
@@ -8006,6 +8007,43 @@ struct FuncCompilerT {
 
 #ifdef GPUCC_ARCH_D_ONLY
     template<class Decoder>
+    __device__ __noinline__ bool gen_a64_alt_load(const char* text, unsigned len, Decoder& decode) {
+        A64AltLoad load{text,len};
+        if ((env->compile_flags & CF_A64_COFF) || !load.parse()) return false;
+        auto operand=[&](const char* constraint) -> int {
+            char buf[8];
+            if (!cur.match(TK_COLON)) return -1;
+            unsigned n=decode(buf,sizeof(buf));
+            if (!dev_streq_cstr(buf,n,constraint) || !cur.match(TK_LPAREN) || cur.kind()!=TK_IDENT) return -1;
+            int id=find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
+            ++cur.pos;
+            return cur.match(TK_RPAREN) ? id : -1;
+        };
+        int dst=operand("=r"), src=operand("r");
+        if (dst<0 || src<0) return false;
+        if (cur.match(TK_COLON)) {
+            char buf[16];
+            unsigned n=decode(buf,sizeof(buf));
+            if (!dev_streq_cstr(buf,n,"memory")) return false;
+        }
+        LocalVar& result=sc->locals[dst];
+        const LocalVar& ptr=sc->locals[src];
+        const TypeRec& dt=env->types[result.type_id];
+        const TypeRec& st=env->types[ptr.type_id];
+        if (cur.pos!=cur.end || result.kind || result.known_kind>1 || ptr.kind || ptr.known_kind>2 ||
+            !ty_is_int(dt) || dt.kind==TY_BOOL || dt.size!=load.width || dt.is_atomic || dt.addr_space ||
+            st.kind!=TY_PTR || st.size!=8 || st.is_atomic || st.addr_space) return false;
+        a.mov_rm64(RAX,RBP,ptr.rbp_off);
+        a.asm_barrier();
+        if (!load.emit(*env,a)) return false;
+        a.asm_barrier();
+        emit_store(result.type_id,RBP,result.rbp_off);
+        result.known_kind=0;
+        ++const_memo_epoch;
+        return true;
+    }
+
+    template<class Decoder>
     __device__ __noinline__ bool gen_a64_exclusive(const char* text, unsigned len, int depth, Decoder& decode) {
         A64ExclusiveAsm loop{};
         loop.text=text;
@@ -8347,6 +8385,11 @@ struct FuncCompilerT {
                         }
                     }
                 }
+            }
+            if (!is_goto && first+4<=tpl_len && dev_streq_cstr(tpl+first,4,"661:")) {
+                if (!gen_a64_alt_load(tpl+first,tpl_len-first,decode_strs)) err_code=-102;
+                cur=saved_cur;
+                return;
             }
             if (!is_goto && first<tpl_len && cur.kind()==TK_COLON &&
                 (tpl[first]=='1' || (tpl[first]=='/' && first+1<tpl_len && tpl[first+1]=='/') ||

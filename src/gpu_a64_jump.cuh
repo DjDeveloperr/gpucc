@@ -1,11 +1,17 @@
 #pragma once
 #include "gpu_types.cuh"
 
-// A Linux static key selects a single, runtime-patchable NOP or B.
-// Keep the instruction and its alternate edge together through lowering.
+// Keep Linux static keys, callbacks and replacement instructions in
+// emission order until function and section offsets are known.
 struct A64JumpSite {
+    // Bit 16 is internal and distinguishes inline alternatives (including
+    // capability zero) from callbacks (bit 15) and static keys (zero).
+    static constexpr unsigned Inline = 1u<<16;
     uint32_t key, addend, pc, target, next;
-    uint32_t capability; // 0 for a static key, otherwise ARM64_CB_BIT | capability
+    uint32_t capability;
+    // For inline alternatives key holds the replacement word and target
+    // is its byte offset in the containing executable section.
+    __device__ bool replacement() const { return capability & Inline; }
 };
 
 __device__ inline A64JumpSite& a64_jump_site(const TuEnv& env, unsigned id) {

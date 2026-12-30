@@ -236,6 +236,41 @@ __device__ __forceinline__ void elf_copy_warp(
 // table has SHF_LINK_ORDER, so each input code section needs its own table.
 #include "gpu_a64_dwarf.cuh"
 
+// .subsection 1 follows all ordinary code in each executable section.
+// Keep it outside function symbols, FDEs and debug line ranges.
+__device__ inline void a64_layout_replacements(const TuEnv& env, const TuDesc& td, const FuncJob* jobs,
+                                                unsigned& text_size, unsigned* custom_sizes) {
+    for (unsigned i=0; i<td.func_count; ++i) {
+        const FuncJob& job=jobs[td.func_start+i];
+        for (unsigned id=job.jump_head; id; id=a64_jump_site(env,id).next) {
+            A64JumpSite& site=a64_jump_site(env,id);
+            if (!site.replacement()) continue;
+            unsigned sec=env.syms[job.sym_id].section;
+            unsigned& size=sec==SEC_TEXT ? text_size : custom_sizes[sec-SEC_FIRST_CUSTOM];
+            site.target=size;
+            size+=4;
+        }
+    }
+}
+
+__device__ inline bool a64_resolve_alternative(uint8_t* out, const Elf64_Shdr_Dev* headers,
+                                                Elf64_Rela_Dev* pair, const unsigned* sym_map, unsigned nsyms) {
+    auto& r=pair[1];
+    unsigned id=r.r_info>>32;
+    if ((uint32_t)r.r_info==0) {
+        unsigned sec=pair[0].r_info>>32;
+        const auto& h=headers[sec];
+        if (h.sh_type!=1 || !(h.sh_flags & 4) || (r.r_addend & 3) ||
+            r.r_addend<0 || (uint64_t)r.r_addend+4>h.sh_size) return false;
+        *(uint32_t*)(out+h.sh_offset+r.r_addend)=id;
+        r.r_info=pair[0].r_info; // same PREL32 section symbol as original
+    } else {
+        if (id>=nsyms || !sym_map[id]) return false;
+        r.r_info=((uint64_t)sym_map[id]<<32)|261;
+    }
+    return true;
+}
+
 struct A64Sections {
     uint32_t pos, names, count;
     uint8_t* out;
@@ -274,9 +309,17 @@ struct A64Sections {
                         if (!site.capability) continue;
                         uint64_t sec=env.syms[job.sym_id].section;
                         elf_write_rela_64(dst,2*j,12*j,(sec<<32)|261,job.text_sec_off+site.pc);
-                        elf_write_rela_64(dst,2*j+1,12*j+4,((uint64_t)site.key<<32)|261,0);
+                        unsigned lengths=4u<<16;
+                        if (site.replacement()) {
+                            // Stage the word in an unresolved (type zero) relocation
+                            // until the parallel NOP fill of .text has finished.
+                            elf_write_rela_64(dst,2*j+1,12*j+4,(uint64_t)site.key<<32,site.target);
+                            lengths|=4u<<24;
+                        } else {
+                            elf_write_rela_64(dst,2*j+1,12*j+4,((uint64_t)site.key<<32)|261,0);
+                        }
                         // u16 cap, u8 original length, u8 replacement length.
-                        ((uint32_t*)(out+pos))[3*j+2]=site.capability | (4u<<16);
+                        ((uint32_t*)(out+pos))[3*j+2]=(site.capability & 0xffffu) | lengths;
                         ++j;
                     }
                 }
@@ -682,6 +725,9 @@ static __global__ void k_elf_layout_tus(
             __syncthreads();
         }
     }
+
+    if (!tid && (env.compile_flags & CF_AARCH64) && env.asm_text_used)
+        a64_layout_replacements(env,td,d_jobs,s_text_off,s_csec_size);
 
     // 2. Pack custom data/bss section items sequentially with alignment (ncd <= MAX_CDATA_ITEMS_TU)
     uint32_t ncd = (env.cdata_items && env.num_cdata_items <= env.max_cdata_items)
@@ -1183,11 +1229,10 @@ static __global__ void k_elf_emit_tus(
     __syncthreads();
 
     for (unsigned j=tid; j<s_alt_count; j+=blockDim.x) {
-        auto& callback=((Elf64_Rela_Dev*)(out+s_alt_rela))[2*j+1];
-        unsigned id=callback.r_info>>32;
-        unsigned sym=id<min(env.num_syms,max_syms_per_tu) ? sym_map[id] : 0;
-        if (!sym && failed) atomicMin(failed,tu);
-        callback.r_info=((uint64_t)sym<<32)|261;
+        auto pair=(Elf64_Rela_Dev*)(out+s_alt_rela)+2*j;
+        if (!a64_resolve_alternative(out,(Elf64_Shdr_Dev*)(out+s_shdr_off),pair,
+                                     sym_map,min(env.num_syms,max_syms_per_tu)) && failed)
+            atomicMin(failed,tu);
     }
     for (unsigned j=tid; j<s_jump_count; j+=blockDim.x) {
         auto& key=((Elf64_Rela_Dev*)(out+s_jump_rela))[3*j+2];

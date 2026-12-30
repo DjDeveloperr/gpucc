@@ -87,7 +87,8 @@ enum IrOpcode : uint8_t {
     IR_A64_DIGIT_LOOP, // r1 accumulator shift, r2 bit stride, aux first input entering loop
     IR_A64_SUB_COUNT, // r1 divisor width, aux counter increment, imm initial count
     IR_A64_MEMBERSHIP, // whole-function unsigned word membership in imm64
-    IR_A64_FABS128 // whole-function IEEE binary128 absolute value, q0 -> q0
+    IR_A64_FABS128, // whole-function IEEE binary128 absolute value, q0 -> q0
+    IR_A64_ALTERNATIVE // imm = original instruction, aux = A64JumpSite with replacement
 };
 
 struct alignas(16) IrOp {
@@ -228,6 +229,9 @@ struct X64IrRec {
     }
     __device__ void a64_system(uint32_t word, unsigned site = 0) {
         emit_ir(IR_A64_SYSTEM, 0, 0, word, site);
+    }
+    __device__ void a64_alternative(unsigned word, unsigned site) {
+        emit_ir(IR_A64_ALTERNATIVE,0,0,word,site);
     }
     __device__ uint32_t a64_jump_label(bool branch, unsigned site) {
         return emit_ir(IR_A64_JUMP_LABEL,branch,0,UINT32_MAX,site);
@@ -513,7 +517,7 @@ __device__ inline void opt_regalloc_warp(
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
         if (op == IR_ASM_BARRIER) my_asm |= 1u | ((uint32_t)ops[i].r1 << 1);
-        else if (op == IR_INLINE_ASM || op == IR_A64_SYSTEM || op == IR_A64_JUMP_LABEL ||
+        else if (op == IR_INLINE_ASM || op == IR_A64_SYSTEM || op == IR_A64_ALTERNATIVE || op == IR_A64_JUMP_LABEL ||
             op == IR_A64_LDAR || op == IR_A64_STLR || op == IR_A64_RMW || (op >= IR_A64_PMULL && op <= IR_A64_STR_Q) || op == IR_RAW_BYTES) my_asm |= 1u;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;

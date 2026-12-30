@@ -40,7 +40,7 @@ __device__ inline bool candidate(const TuEnv& env, const TuDesc& tu, const Token
     for (unsigned i=0;i<fm.ir_len;++i) {
         unsigned k=ir[fm.ir_off+i].op;
         if (k==IR_ASM_BARRIER || k==IR_INLINE_ASM || k==IR_RAW_BYTES || k==IR_A64_SYSTEM ||
-            k==IR_A64_JUMP_LABEL || k==IR_A64_GUARD_CHECK || k==IR_A64_GUARD_SAVE) return false;
+            k==IR_A64_JUMP_LABEL || k==IR_A64_ALTERNATIVE || k==IR_A64_GUARD_CHECK || k==IR_A64_GUARD_SAVE) return false;
     }
     bool has_call=false;
     for (unsigned i=0;i<job.reloc_count;++i) {
