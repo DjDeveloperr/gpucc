@@ -23,7 +23,11 @@ pub extern "C" fn negate(n: isize) -> Delta { 0isize-n }
 #[no_mangle]
 pub extern "C" fn add(a: i32, b: i32) -> i32 { a + b }
 #[unsafe(no_mangle)]
-pub extern "C" fn mix(a: u64, b: u64) -> u64 { return (!a ^ b) * 3; }
+pub extern "C" fn mix(a: u64, b: u64) -> u64 {
+    let bits = !a ^ b;
+    let factor: u64 = 3;
+    return bits * factor;
+}
 #[no_mangle]
 pub extern "C" fn answer() -> u32 { 00042 }
 #[cfg(all(MODULE, CONFIG_FAST = "y"))]

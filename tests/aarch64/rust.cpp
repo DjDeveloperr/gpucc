@@ -298,10 +298,59 @@ static void constant_tests() {
     check(mask + "|1;" + id);
 }
 
+static void local_tests() {
+    const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
+    const std::string decls = pre + "type Word=usize; const MASK:Word=3; const OTHER:u64=2;";
+    const std::string body = decls + api + "mix(x:Word)->usize{";
+    const std::string id = api + "id(x:usize)->usize{x}";
+    const std::string c_id = "unsigned long id(unsigned long x){return x;}";
+    check(body + "let y:Word=x & !MASK; let z=y+1usize; return z*y;}" +
+          api + "next(x:i32)->i32{let y=-3; y+x}",
+          "unsigned long mix(unsigned long x){__auto_type y=x & ~3UL; __auto_type z=y+1UL;"
+          "return z*y;}unsigned int next(unsigned int x){__auto_type y=-3U; return y+x;}");
+    check(body + "let a=1; let b=a+2; let c=if cfg!(any()){b}else{x};"
+          "if cfg!(all()){c}else{a}}",
+          "unsigned long mix(unsigned long x){__auto_type a=1UL; __auto_type b=a+2UL;"
+          "__auto_type c=x; return c;}");
+    // Each of these independently constrains an otherwise unused binding.
+    check(body + "let a=1usize; let b=MASK; let c=x; let d:Word=4;"
+          "let e=if cfg!(all()){5}else{x}; x}",
+          "unsigned long mix(unsigned long x){__auto_type a=1UL; __auto_type b=3UL;"
+          "__auto_type c=x; __auto_type d=4UL; __auto_type e=5UL; return x;}");
+    check(pre + api + "f()->i32{let unused=1; 0}",
+          "unsigned int f(void){__auto_type unused=1U; return 0U;}");
+    check(pre + "#[cfg(any())]" + api + "f()->usize{let y=7; y}" + id, c_id);
+    check(pre + "#[cfg(any())]" + api + "f()->usize{let y=y; y}" + id);
+    check(body + "let y=x; y}" + api + "leak()->usize{y}");
+    for (auto bad : {"let x=x; x", "let y=x; let y=y+1; y", "let MASK=x; x",
+                     "let y=y; y", "let y=z; let z=x; y", "let y=missing; x",
+                     "let y:u64=x; y", "let y:Unknown=x; y", "let y=OTHER; y",
+                     "let y=1u64; x", "let y=-1; y", "let y=18446744073709551616; y",
+                     "let y=1; x", "let y=1; let z=y; x", "let y:Word; y", "let y=; y",
+                     "let mut y=x; y", "let _=x; x", "let __tmp=x; x", "let let=x; x",
+                     "let y=x; y=1; y", "let y=x y", "let y=x;", "let y=(x; y",
+                     "let y=if cfg!(all()){x}else{OTHER}; y",
+                     "let y=if cfg!(any()){y}else{x}; y", "let y=x; return let z=y;"})
+        check(body + bad + "}");
+
+    // Maximum-length dependency chain, inferred backwards from the return.
+    std::string chain = pre + api + "f()->u64{", c = "unsigned long f(void){";
+    std::string last;
+    for (unsigned i = 0; i < gpu_rust::max_locals; ++i) {
+        std::string next = "v" + std::to_string(i);
+        chain += "let " + next + "=" + (i ? last : "4_294_967_296") + ";";
+        c += "__auto_type " + next + "=" + (i ? last : "4294967296UL") + ";";
+        last = next;
+    }
+    check(chain + last + "}", c + "return " + last + ";}");
+    check(chain + "let extra=" + last + "; extra}");
+}
+
 int main() {
     cfg_tests();
     alias_tests();
     constant_tests();
+    local_tests();
     const std::string pre = "#![no_std]\n", api = "#[no_mangle]\npub extern \"C\" fn ";
     const std::string f = api + "f(x:i32)->i32{x}", body = pre + api + "f(x:i32)->i32{";
     check(pre + f, "# 1 \"file\"\nunsigned int f(unsigned int x){return x;}");
@@ -321,7 +370,7 @@ int main() {
           "unsigned int mix(unsigned int a,unsigned int b,unsigned int c,unsigned int d,"
           "unsigned int e,unsigned int f,unsigned int g,unsigned int h){return (a+b)*(g|h);}");
     for (auto expr : {"", "x;", "return x", "return x; x", "x y", "x +", "x()", "unknown",
-                      "let y = x; y", "x as i32", "if x {1} else {2}", "x / 2", "x << 1",
+                      "let y = x; y;", "x as i32", "if x {1} else {2}", "x / 2", "x << 1",
                       "x && x", "x == x", "((x)", "x)", "()", "x @", "x \\", "x /*",
                       "0x", "3u", "3u32", "123abc", "1.0", "1e2", "2147483648", "-2147483649",
                       "1_i_32", "x /* nested /* */", "((((( ((((x)))) )))))"})

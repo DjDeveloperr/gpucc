@@ -6,7 +6,7 @@
 // No macro expansion, implicit declarations, or pass-through Rust tokens.
 namespace gpu_rust {
 constexpr unsigned max_functions = 32, max_params = 8, max_depth = 8, max_expr = 64;
-constexpr unsigned max_aliases = 32, max_constants = 64;
+constexpr unsigned max_aliases = 32, max_constants = 64, max_locals = 16;
 enum Scalar { Invalid, I32, U32, I64, U64, ISize, USize };
 
 struct Parser {
@@ -16,6 +16,13 @@ struct Parser {
     unsigned functions[max_functions]{}, params[max_params]{};
     unsigned nfunc = 0, nargs = 0;
     Scalar type = Invalid;
+
+    // Each scalar expression equates the types of its local operands. An
+    // annotation, parameter, constant, literal suffix or return fixes that
+    // group to the function's type, including through later uses.
+    static_assert(max_locals < 32, "local references must fit the bit mask");
+    struct Constraint { unsigned refs; bool fixed; };
+    unsigned locals[max_locals]{}, nlocal = 0;
 
     // In-place emission overwrites the alias tokens before later signatures
     // are parsed. Retain spans in the immutable source instead of token IDs.
@@ -95,13 +102,16 @@ struct Parser {
         }
         return true;
     }
-    __device__ bool contains(const unsigned* names, unsigned n) const {
+    __device__ unsigned find_name(const unsigned* names, unsigned n) const {
         for (unsigned i = 0; i < n; ++i) {
             unsigned j = names[i];
             if (dev_streq(ts.d_src + ts.d_off[pos], ts.d_len[pos],
-                          ts.d_src + ts.d_off[j], ts.d_len[j])) return true;
+                          ts.d_src + ts.d_off[j], ts.d_len[j])) return i;
         }
-        return false;
+        return n;
+    }
+    __device__ bool contains(const unsigned* names, unsigned n) const {
+        return find_name(names, n) != n;
     }
     __device__ Scalar primitive(const char* s, unsigned len) const {
         if (dev_streq_cstr(s, len, "i32")) return I32;
@@ -162,7 +172,8 @@ struct Parser {
         emit(TK_UNSIGNED, at);
         emit(wide() ? TK_LONG : TK_INT_KW, at);
     }
-    __device__ bool literal(uint64_t& value, bool negative, bool allow_suffix = true) const {
+    __device__ bool literal(uint64_t& value, bool negative, bool allow_suffix = true,
+                            Constraint* group = nullptr) const {
         if (kind() != TK_INT && kind() != TK_FLOAT) return false;
         const char* s = ts.d_src + ts.d_off[pos];
         unsigned len = ts.d_len[pos];
@@ -180,7 +191,11 @@ struct Parser {
             if (value > (limit-digit)/base) return false;
             value = value*base + digit;
         }
-        return digits && (i == len || (allow_suffix && primitive(s+i, len-i) == type));
+        if (!digits) return false;
+        if (i == len) return true;
+        if (!allow_suffix || primitive(s+i, len-i) != type) return false;
+        if (group) group->fixed = true;
+        return true;
     }
 
     __device__ const Constant* lookup_constant() const {
@@ -263,7 +278,7 @@ struct Parser {
 
     // For this operator set Rust and C have the same binary precedence.
     // Rust integer ! is a complement. Unary minus requires a signed scalar.
-    __device__ bool expression() {
+    __device__ bool expression(Constraint& group) {
         unsigned start = pos, depth = 0;
         bool operand = true;
         while (kind() != TK_RBRACE && kind() != TK_SEMI) {
@@ -284,14 +299,20 @@ struct Parser {
                     // usize/isize literals as an exponent. Reparse the
                     // entire spelling and emit only verified integers.
                     if (k == TK_INT || k == TK_FLOAT) {
-                        if (!literal(ts.d_val[pos], negative)) return false;
+                        if (!literal(ts.d_val[pos], negative, true, &group)) return false;
                         k = TK_INT;
                     } else if (k != TK_IDENT) return false;
-                    else if (!contains(params, nargs)) {
-                        const Constant* c = lookup_constant();
-                        if (!c || c->type != type) return false;
-                        ts.d_val[pos] = c->value;
-                        k = TK_INT;
+                    else if (contains(params, nargs)) group.fixed = true;
+                    else {
+                        unsigned local = find_name(locals, nlocal);
+                        if (local != nlocal) group.refs |= 1u << local;
+                        else {
+                            const Constant* c = lookup_constant();
+                            if (!c || c->type != type) return false;
+                            group.fixed = true;
+                            ts.d_val[pos] = c->value;
+                            k = TK_INT;
+                        }
                     }
                     operand = false;
                 }
@@ -360,8 +381,8 @@ struct Parser {
         }
     }
 
-    __device__ bool result_expression() {
-        if (!word("if")) return expression();
+    __device__ bool result_expression(Constraint& group) {
+        if (!word("if")) return expression(group);
         bool condition;
         if (!word("cfg") || !take(TK_BANG) || !take(TK_LPAREN) || !predicate(condition))
             return false;
@@ -369,12 +390,57 @@ struct Parser {
         if (!take(TK_RPAREN) || !take(TK_LBRACE)) return false;
         // cfg! is constant, but both arms must type-check as scalar expressions.
         unsigned mark = out;
-        if (!expression() || !take(TK_RBRACE) || !word("else") || !take(TK_LBRACE)) return false;
+        if (!expression(group) || !take(TK_RBRACE) || !word("else") || !take(TK_LBRACE)) return false;
         if (!condition) out = mark;
         mark = out;
-        if (!expression() || !take(TK_RBRACE)) return false;
+        if (!expression(group) || !take(TK_RBRACE)) return false;
         if (condition) out = mark;
         return true;
+    }
+
+    __device__ bool body() {
+        Constraint groups[max_locals];
+        nlocal = 0;
+        while (word("let")) {
+            unsigned start = pos-1;
+            if (nlocal == max_locals || !name() || contains(params, nargs) ||
+                contains(locals, nlocal) || lookup_constant()) return false;
+            unsigned id = pos++;
+            bool annotated = take(TK_COLON);
+            if (annotated && scalar() != type) return false;
+            if (!take(TK_ASSIGN)) return false;
+
+            // All checked operands lower to the same unsigned register width.
+            // __auto_type replaces let without growing the token stream.
+            emit(TK_AUTO_TYPE, start);
+            unsigned name_token = out;
+            emit(TK_IDENT, id);
+            emit(TK_ASSIGN, pos-1);
+            Constraint& group = groups[nlocal];
+            group = {1u << nlocal, annotated};
+            if (!result_expression(group) || !take(TK_SEMI)) return false;
+            emit(TK_SEMI, pos-1);
+            // The new name is not visible in its own initializer.
+            locals[nlocal++] = name_token;
+        }
+        emit(TK_RETURN, pos);
+        bool explicit_return = word("return");
+        Constraint result{0, true};
+        if (!result_expression(result) || (explicit_return && !take(TK_SEMI)) ||
+            !take(TK_RBRACE)) return false;
+        emit(TK_SEMI, pos-1);
+        emit(TK_RBRACE, pos-1);
+
+        // Unsuffixed integers default to i32 when disconnected from every
+        // fixed type. Reject such groups for other widths or signedness.
+        if (type == I32) return true;
+        unsigned fixed = result.refs, before;
+        do {
+            before = fixed;
+            for (unsigned i = 0; i < nlocal; ++i)
+                if (groups[i].fixed || (groups[i].refs & fixed)) fixed |= groups[i].refs;
+        } while (fixed != before);
+        return fixed == (1u << nlocal) - 1;
     }
 
     __device__ bool function() {
@@ -434,11 +500,7 @@ struct Parser {
         }
         emit(TK_RPAREN, close);
         emit(TK_LBRACE, pos-1);
-        emit(TK_RETURN, pos);
-        bool explicit_return = word("return");
-        if (!result_expression() || (explicit_return && !take(TK_SEMI)) || !take(TK_RBRACE)) return false;
-        emit(TK_SEMI, pos-1);
-        emit(TK_RBRACE, pos-1);
+        if (!body()) return false;
         // Disabled items must still pass the complete grammar and type checks.
         if (!enabled) out = previous_out;
         return true;
