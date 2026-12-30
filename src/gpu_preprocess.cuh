@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "input_macro_maps.hpp"
+#include "include_probe.hpp"
 #include <cub/cub.cuh>
 #include <vector>
 #include <algorithm>
@@ -969,6 +970,7 @@ struct PpExpCtx {
     uint32_t           counter = 0;
     bool               incomplete = false;
     bool               clock_macro = false;
+    bool               invalid_probe = false;
 };
 
 __device__ __noinline__ void pp_put_file_macro(const PpExpCtx& ctx, PpOutBuf& out) {
@@ -1947,6 +1949,23 @@ __device__ __noinline__ void pp_expand_buffer(
                 if (ctx.ccache) pp_exp_bloom_set(ctx.call_exp_bloom, mid);
                 const VfsMacroDef& m0 = sh.defs[st.macros[mid].def_id];
                 if (m0.extra_flags & VMDX_DATE_TIME) ctx.clock_macro = true;
+                // Header names do not expand like ordinary macro arguments.
+                // Check the active definition so overrides and #undef work.
+                if (ctx.for_if_expr && ilen == 13 && m0.num_params == 1 &&
+                    dev_streq_cstr(id, ilen, "__has_include") &&
+                    dev_streq_cstr(sh.text + m0.body_off, m0.body_len, "__GPUCC_HEADER_PROBE(x)")) {
+                    IncludeProbe probe{};
+                    if (!parse_include_probe(in + j, in + in_len, probe)) {
+                        ctx.invalid_probe = true;
+                        return;
+                    }
+                    ctx.used_dynamic_builtin = true;
+                    int32_t fid = vfs_resolve_include(*ctx.vfs, ctx.file_id, probe.name,
+                                                      probe.length, probe.quoted, false);
+                    out.putc(fid >= 0 ? '1' : '0');
+                    i = uint32_t(probe.end - in);
+                    continue;
+                }
                 if (m0.num_params < 0) {
                     if (m0.flags & VMD_EMPTY) {
                         out.putc(PP_PAD); i = j; continue;
@@ -5656,6 +5675,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr(
     PpOutBuf out{exp_buf, (cap > 0) ? (cap - 1) : 0, 0, false};
     PpExpCtx ectx{&st, &sh, &vfs, st.bloom, &scr, nullptr, nullptr, nullptr, nullptr, file_id, st.epoch, true, false, nullptr, nullptr, nullptr, 9999, {}};
     pp_expand_buffer<false>(ectx, line_no, expr, expr_len, out, nullptr, 0, 0);
+    if (ectx.invalid_probe && !st.err_code) st.err_code = -17;
     uint32_t actual = (out.len < cap) ? out.len : ((cap > 0) ? (cap - 1) : 0);
     int64_t res = 0;
     undefined=false;
@@ -12686,6 +12706,7 @@ inline bool run_gpu_preprocessor(
                                          code == -12 ? "forced header expansion overflow" :
                                          code == -15 ? "date or time macro in forced input [-Werror=date-time]" :
                                          code == -16 ? "invalid per-input macro definitions" :
+                                         code == -17 ? "unsupported or malformed __has_include operand" :
                                          code == -13 ? "source chunk limit exceeded" :
                                          code == -14 ? "include depth or count exceeded" : "preprocessor error";
                     fprintf(stderr, "gpucc: TU %u: %s (%d)\n", tu, reason, code);

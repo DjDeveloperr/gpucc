@@ -2,6 +2,7 @@
 #include "common.cuh"
 #include "input_defines.hpp"
 #include "input_macro_maps.hpp"
+#include "include_probe.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -534,6 +535,22 @@ struct HostVfsBuilder {
 
             const char* p = hp + 1;
             while (p < le && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+            // Discover literal probes even without an accompanying include.
+            // A probe alone must never make a header a PCH anchor.
+            std::string_view rest(p, le - p);
+            if (rest.substr(0, 2) == "if" || rest.substr(0, 4) == "elif" ||
+                rest.substr(0, 6) == "define") {
+                constexpr std::string_view op = "__has_include";
+                while (true) {
+                    size_t pos = rest.find(op);
+                    if (pos == std::string_view::npos) break;
+                    rest.remove_prefix(pos + op.size());
+                    IncludeProbe probe{};
+                    if (parse_include_probe(rest.data(), le, probe))
+                        reqs.push_back({probe.quoted, false, false,
+                                        std::string(probe.name, probe.length)});
+                }
+            }
             bool is_next = false;
             if (p + 12 <= le && memcmp(p, "include_next", 12) == 0 &&
                 (p + 12 == le || p[12] == ' ' || p[12] == '\t' || p[12] == '\r' || p[12] == '<' || p[12] == '"')) {
@@ -1866,7 +1883,8 @@ struct HostVfsBuilder {
             pd += "#define __has_attribute(x) __has_attribute(x)\n";
             // Evaluate this private marker after ordinary argument expansion.
             // The public probe can still be undefined or overridden.
-            if (cxx) pd += "#define __has_builtin(x) __GPUCC_CXX_HAS_BUILTIN(x)\n";
+            if (cxx) pd += "#define __has_builtin(x) __GPUCC_CXX_HAS_BUILTIN(x)\n"
+                           "#define __has_include(x) __GPUCC_HEADER_PROBE(x)\n";
             // LP64 widths are also used to select algorithms in #if,
             // even when the corresponding sizeof macros are available.
             pd += "#define __SHRT_WIDTH__ 16\n#define __INT_WIDTH__ 32\n"

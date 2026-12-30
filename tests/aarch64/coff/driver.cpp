@@ -53,6 +53,18 @@ int main() {
     assert(cpp.find("#define __GNUG__ 13\n") != std::string::npos);
     assert(cpp.find("#define static_assert ") == std::string::npos);
 
+    assert(cpp.find("#define __has_include(x) __GPUCC_HEADER_PROBE(x)") != std::string::npos);
+    assert(c.find("#define __has_include(") == std::string::npos);
+    std::vector<VfsIncReq> probes;
+    std::string query = R"probe(#if __has_include(<x.h>) && __has_include ( "foo.h" )
+#elif __has_include(BAD)
+#endif
+)probe";
+    HostVfsBuilder::scan_cr_and_includes_avx2(query.data(), query.size(), probes);
+    assert(probes.size() == 2);
+    assert(!probes[0].is_quoted && !probes[0].pre_def && probes[0].rel == "x.h");
+    assert(probes[1].is_quoted && !probes[1].pre_def && probes[1].rel == "foo.h");
+
     const std::string win = "--target=aarch64-windows";
     const auto defaults = predefs({"gpucc", win, "-O2", "-c", src});
     assert(defaults.find("#define _M_ARM64 1\n") != std::string::npos);

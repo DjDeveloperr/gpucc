@@ -4,6 +4,22 @@ set -euo pipefail
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cc=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu)
+echo '#error probe-only headers must not be included' >"$tmp/probe-only.h"
+cat >"$tmp/probe.cpp" <<'SRC'
+#if !defined(__has_include)
+#error missing probe
+#elif !__has_include(<stdint.h>) || !__has_include ( "probe-only.h" )
+#error expected two available headers
+#elif __has_include(<missing-gpucc-probe.h>)
+#error absent header reported as present
+#endif
+#undef __has_include
+#define __has_include(x) 1
+#if !__has_include("missing-gpucc-probe.h")
+#error user override ignored
+#endif
+SRC
+"${cc[@]}" -std=c++17 -E -P "$tmp/probe.cpp" -o "$tmp/probe.ii"
 cat >"$tmp/api.h" <<'SRC'
 #include <stdint.h>
 #include <stdbool.h>
