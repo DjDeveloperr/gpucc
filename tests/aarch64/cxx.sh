@@ -504,6 +504,42 @@ if grep -Eq ' (dispatch|_Z_gnu_inline_.*)$' "$tmp/list.nm"; then exit 1; fi
 aarch64-linux-gnu-gcc -O2 -static "$tmp/list-check.c" "$tmp/list.o" -o "$tmp/list"
 timeout 15 qemu-aarch64-static "$tmp/list"
 
+cat >"$tmp/parse.cc" <<'SRC'
+extern "C" {
+    extern long parse(const char *__restrict src, char **__restrict end, int radix)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    extern long parse(const char *__restrict src, char **__restrict end, int radix)
+        noexcept(true) __asm__("" "parse_backend") __attribute__((__nonnull__(1)));
+    extern int small(const char *) noexcept(true);
+    extern long wide(const char *) noexcept(true);
+    extern __inline __attribute__((__gnu_inline__)) int
+    __attribute__((__leaf__)) small(const char *s) noexcept(true) {
+        return (int)parse(s, (char **)__null, 10);
+    }
+    extern inline __attribute__((__gnu_inline__)) long
+    __attribute__((__leaf__)) wide(const char *s) noexcept(true) {
+        return parse(s, (char **)__null, 16);
+    }
+    int decode(const char *s) { return small(s); }
+    long decode_wide(const char *s) { return wide(s); }
+}
+SRC
+cat >"$tmp/parse-main.c" <<'SRC'
+int decode(const char *);
+long decode_wide(const char *);
+long parse_backend(const char *s, char **out, int radix) {
+    if (out || !s || *s != 'x') return 0;
+    return radix == 10 ? 0x1fffffff9L : radix == 16 ? 0x123456789L : 0;
+}
+int main(void) { return decode("x") != -7 || decode_wide("x") != 0x123456789L; }
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/parse.cc" -o "$tmp/parse.o"
+aarch64-linux-gnu-nm -g "$tmp/parse.o" >"$tmp/parse.nm"
+grep -Eq ' U parse_backend$' "$tmp/parse.nm"
+if grep -Eq ' (parse|small|wide|_Z_gnu_inline_.*)$' "$tmp/parse.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -static "$tmp/parse-main.c" "$tmp/parse.o" -o "$tmp/parse"
+timeout 15 qemu-aarch64-static "$tmp/parse"
+
 cat >"$tmp/stream.cc" <<'SRC'
 extern "C" {
     struct Stream;
@@ -627,6 +663,7 @@ reject 'void f(__bf16 a) {}'
 reject 'void f(__bf16); void f(short);'
 reject 'extern "C" long double parse(); int f() { return parse(); }'
 reject 'int compare(long double *a, _Float128 *b) { return a == b; }'
+reject 'extern "C" { long parse(const char *, char **, int) noexcept __attribute__((__nonnull__(2))); int f(const char *) noexcept; extern inline __attribute__((__gnu_inline__)) int f(const char *s) noexcept { return (int)parse(s,(char **)__null,10); } }'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'

@@ -64,6 +64,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
         if (kinds[i] == TK_INT && text == "(") {
             assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] == 0);
         }
+        if (text == "__null") assert(kinds[i] == TK_INT && values[i] == 0 && flags[i] == TF_LONG);
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
         if (kinds[i] != TK_SEMI && (text == "char16_t" || text == "wchar_t" || text == "char32_t")) {
             assert(kinds[i] == TK_UNSIGNED);
@@ -282,6 +283,56 @@ extern "C" bool direct() { return __builtin_is_constant_evaluated(); }
         "extern \"C++\" __attribute__((__noreturn__)) int f() noexcept;",
         "extern \"C++\" __attribute__((__cold__)) void f() noexcept;"
     }) assert(!lower(query + bad));
+    const std::string conversion = R"cpp(extern "C" {
+    extern long parse(const char *__restrict src, char **__restrict end, int radix)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    extern long parse(const char *__restrict src, char **__restrict end, int radix)
+        noexcept(true) __asm__("" "parse_backend") __attribute__((__nonnull__(1)));
+    extern int small(const char *) noexcept(true);
+    extern long wide(const char *) noexcept(true);
+    extern __inline __attribute__((__gnu_inline__)) int
+    __attribute__((__leaf__)) small(const char *s) noexcept(true) {
+        return (int)parse(s, (char **)__null, 10);
+    }
+    extern inline __attribute__((__gnu_inline__)) long
+    __attribute__((__leaf__)) wide(const char *s) noexcept(true) {
+        return parse(s, (char **)__null, 16);
+    }
+    int decode(const char *s) { return small(s); }
+    long decode_wide(const char *s) { return wide(s); }
+}
+)cpp";
+    assert(lower(conversion, "parse parse small wide _Z_gnu_inline_small parse _Z_gnu_inline_wide parse "
+                 "decode _Z_gnu_inline_small decode_wide _Z_gnu_inline_wide"));
+    const std::string parse = "extern \"C\" { long parse(const char *,char **,int) noexcept; ";
+    const std::string convert =
+        "int value(const char *) noexcept; extern inline __attribute__((__gnu_inline__)) int "
+        "__attribute__((__leaf__)) value(const char *p) noexcept { return ";
+    const std::string valid = "(int)parse(p,(char **)__null,10); } }";
+    assert(lower(parse + convert + valid, "parse value _Z_gnu_inline_value parse"));
+    assert(lower(parse + convert + "(int)parse(p,(char **)nullptr,16); } }",
+                 "parse value _Z_gnu_inline_value parse"));
+    for (const char* bad : {
+        "parse(p,(char **)__null,10); } }", "(int)parse(p,(char *)__null,10); } }",
+        "(int)parse(p,(const char **)__null,10); } }", "(int)parse(p,__null,10); } }",
+        "(int)parse(p,(char **)1,10); } }", "(int)parse(p,(char **)p,10); } }",
+        "(int)parse(p+1,(char **)__null,10); } }", "(int)parse(p,(char **)__null,10u); } }",
+        "(int)parse(p,(char **)__null,0x80000000); } }", "(int)parse(p,(char **)__null,10)+1; } }",
+        "(int)parse(p,(char **)__null,10); return 1; } }", "(int)parse(p,(char **)__null); } }"
+    }) assert(!lower(parse + convert + bad));
+    for (const char* target : {
+        "long parse(const char *,char **,int);", "long parse(char *,char **,int) noexcept;",
+        "long parse(const char *,char **,unsigned) noexcept;", "long parse(const char *,char *,int) noexcept;",
+        "long parse(const char *,char *__restrict *,int) noexcept;",
+        "long parse(const char *,char *__restrict *__restrict,int) noexcept;",
+        "long parse(const char *,char **end[2],int) noexcept;",
+        "double parse(const char *,char **,int) noexcept;",
+        "long parse(const char *,char **,int) noexcept __attribute__((__nonnull__(2)));",
+        "long parse(const char *,char **,int) noexcept __attribute__((__access__(__write_only__,2)));"
+    }) assert(!lower(std::string("extern \"C\" { ") + target + convert + valid));
+    assert(!lower(parse + convert + valid + "extern \"C\" long parse(const char *,char **,int) noexcept "
+                 "__attribute__((__nonnull__(2)));"));
+    assert(!lower("int f(int __null) { return __null; }"));
     const std::string terminal = R"cpp(namespace fatal {
 #pragma GCC visibility push(default)
 extern "C++" __attribute__((__noreturn__, __always_inline__))

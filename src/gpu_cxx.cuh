@@ -67,7 +67,8 @@ struct Symbol {
     Role role;
     bool cxx, nothrow, internal;
     bool records, prototype_only, variadic;
-    bool called, takes_pointer;
+    bool called : 1, takes_pointer : 1, requires_second : 1, array_parameter : 1;
+    bool null_forwarded : 1, inner_restrict : 1;
 };
 constexpr unsigned max_symbols = 512;
 static_assert(sizeof(Symbol) * max_symbols <= 48 * 1024, "C++ symbol table exceeds static shared memory");
@@ -181,7 +182,7 @@ struct Parser {
         const char* id = ts.d_src + ts.d_off[pos];
         if (ts.d_len[pos] >= 2 && id[0] == '_' && id[1] == 'Z') return true;
         if (spelling("__builtin_is_constant_evaluated") || spelling("__bf16") ||
-            spelling("_Float128") || spelling("__decltype"))
+            spelling("_Float128") || spelling("__decltype") || spelling("__null"))
             return true;
         const char* words =
             "alignas alignof and and_eq bitand bitor bool catch char16_t char32_t class "
@@ -1129,6 +1130,12 @@ struct Parser {
                 unsigned n = 0;
                 do {
                     if (!integer() || !ts.d_val[pos-1] || ts.d_val[pos-1] > fn.arity) return false;
+                    // Preserve non-null and buffer access requirements across
+                    // subsequent declarations, including asm redirects.
+                    if (ts.d_val[pos-1] == 2) {
+                        if (fn.null_forwarded) return false;
+                        fn.requires_second = true;
+                    }
                     ++n;
                 } while (take(TK_COMMA));
                 if ((access && n > 2) || !take(TK_RPAREN)) return false;
@@ -1170,6 +1177,51 @@ struct Parser {
         ts.d_val[name] = fnv1a_hash(dst, n + fn.len);
         next_name += n + fn.len + 1;
         fn.inline_callee[0] = name;
+        return true;
+    }
+
+    // Validate a nonthrowing integer conversion wrapper. The only call
+    // forwards the input pointer unchanged, supplies a typed null pointer
+    // and an int literal. Leave the target (including any asm redirect),
+    // return cast, pointer cast and complete body for the C backend.
+    __device__ bool conversion_call(Symbol& fn, uint32_t globals) {
+        if (!fn.nothrow || fn.arity != 1 || count != globals+1 ||
+            fn.first.pointers != 1 || fn.first.base != Kind::Char || fn.first.const_mask != 1 ||
+            fn.type.kind < Kind::Int || fn.type.kind > Kind::ULongLong) return false;
+        const bool cast = take(TK_LPAREN);
+        if (cast) {
+            Scalar narrowed;
+            if (!type(narrowed) || !narrowed.same_as(fn.type) || !take(TK_RPAREN)) return false;
+        }
+        Symbol* target = lookup();
+        if (!target || target == &fn || target->role != Function || target->cxx ||
+            target->internal || !target->nothrow || target->arity != 3 || target->variadic ||
+            target->prototype_only || target->records || target->array_parameter ||
+            target->requires_second || target->inner_restrict || target->inline_callee[0] ||
+            target->type.kind < Kind::Int || target->type.kind > Kind::ULongLong ||
+            (!cast && !target->type.same_as(fn.type)) || target->trailing[1].kind != Kind::Int)
+            return false;
+        Scalar input = target->first;
+        Scalar output = target->trailing[0];
+        // __restrict on the parameter itself does not change its type.
+        input.restricted = output.restricted = false;
+        if (!input.same_as(fn.first) || output.base != Kind::Char || output.pointers != 2) return false;
+        ++pos;
+        if (!take(TK_LPAREN) || lookup() != symbols+globals || !take(TK_IDENT) ||
+            !take(TK_COMMA) || !take(TK_LPAREN)) return false;
+        Scalar pointer;
+        if (!type(pointer) || !pointer.same_as(output) || !take(TK_RPAREN)) return false;
+        // GNU __null is a pointer-sized zero. Only accept it beneath
+        // the verified explicit pointer cast, never as a general value.
+        if (kind() == TK_IDENT && spelling("__null")) {
+            ts.d_kind[pos] = TK_INT;
+            ts.d_val[pos] = 0;
+            ts.d_flags[pos++] = TF_LONG;
+        } else if (!null_literal()) return false;
+        if (!take(TK_COMMA) || !integer() || ts.d_len[pos-1] > 10 || ts.d_val[pos-1] > 0x7fffffffu ||
+            (ts.d_flags[pos-1] & (TF_UNSIGNED | TF_LONG | TF_LLONG)) ||
+            !take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        target->called = target->null_forwarded = true;
         return true;
     }
 
@@ -1390,6 +1442,11 @@ struct Parser {
                 Scalar t;
                 if (!type(t, !fn.cxx, true) || (!fn.cxx && t.bfloat())) return false;
                 if (t.layout_float()) layout_float = true;
+                if (t.restricted) {
+                    if (ts.d_kind[pos-1] != TK_RESTRICT) fn.inner_restrict = true;
+                    for (uint32_t i = arg; i+1 < pos; ++i)
+                        if (ts.d_kind[i] == TK_RESTRICT) fn.inner_restrict = true;
+                }
                 if (!arity && pos == arg + 1 && ts.d_kind[arg] == TK_VOID && kind() == TK_RPAREN) break;
                 if (arity == max_params || t.kind == Kind::Void) return false;
                 if (t.kind == Kind::NullPtr && (arity || kind() == TK_COMMA)) return false;
@@ -1416,7 +1473,7 @@ struct Parser {
                 if (kind() == TK_IDENT && !add(Value, t)) return false;
                 if (take(TK_LBRACK)) {
                     if (fn.cxx || prior || t.pointers || !field_bound()) return false;
-                    array_parameter = true;
+                    fn.array_parameter = array_parameter = true;
                 }
                 ++arity;
             } while (take(TK_COMMA));
@@ -1465,6 +1522,10 @@ struct Parser {
                 if (take(TK_RETURN)) {
                     if (returns_void) {
                         if (!take(TK_SEMI) && !expression(ReturnVoid, {}, no_calls)) return false;
+                    } else if (no_calls && pos+1 < ts.total_tokens &&
+                               ((kind() == TK_IDENT && ts.d_kind[pos+1] == TK_LPAREN && lookup()) ||
+                                (kind() == TK_LPAREN && ts.d_kind[pos+1] == TK_INT_KW))) {
+                        if (!conversion_call(fn, globals)) return false;
                     } else if (!expression(NeedValue, result, no_calls)) return false;
                     returned = true;
                     break;
