@@ -564,6 +564,35 @@ struct Writer {
         }
         // Direct constant dependencies precede the public writable descriptor.
         if (descriptor) append(shared);
+        // A retained pointer to a constant descriptor can reserve a
+        // custom section before the read-only initializer pool is packed.
+        // LLVM emits the descriptor and its pool before the pointer. A
+        // private padded record after the descriptor is address-significant
+        // only after the retained pointer has been materialized.
+        unsigned retained=0;
+        if (shared && owner==shared && !descriptor && !pointer_tables && !in[1].sh_size) {
+            unsigned g=first_global[shared], local=first_local[shared];
+            if (g && !next_sym[g] && syms[g].st_info==17 && !syms[g].st_value &&
+                local && !next_sym[local] && syms[local].st_info==1 &&
+                syms[local].st_value>=syms[g].st_size && syms[local].st_size>=8 &&
+                syms[local].st_value+syms[local].st_size==in[shared].sh_size) {
+                const auto* end=src+in[shared].sh_offset+in[shared].sh_size;
+                bool padded=true;
+                for (unsigned i=1; i<=8; ++i) padded&=end[-int(i)]==0;
+                for (unsigned k=SEC_FIRST_CUSTOM; padded && k<shared; ++k) {
+                    unsigned j=first_local[k], ri=first_rela[k];
+                    if (!j || first_global[k] || next_sym[j] || !significant[j] ||
+                        syms[j].st_info!=1 || syms[j].st_value || syms[j].st_size!=8 ||
+                        in[k].sh_type!=1 || in[k].sh_flags!=3 || in[k].sh_size!=8 ||
+                        module_asm(k) || !ri || next_rela[ri] || in[ri].sh_size!=sizeof(Rela)) continue;
+                    const auto& r=*(const Rela*)(src+in[ri].sh_offset);
+                    if (!r.r_offset && !r.r_addend && r.r_info==((uint64_t(g)<<32)|257)) {
+                        retained=k;
+                        break;
+                    }
+                }
+            }
+        }
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
             if ((i<=4 && deferred[i]) || (i==4 && late_bss)) continue;
@@ -576,12 +605,13 @@ struct Writer {
                     append(next);
                 }
             }
-            if (owner>2 && i==2) continue;
+            if (i==retained || (owner>2 && i==2)) continue;
             if (owner>2 && i==owner && !pointer_tables) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i)) append(i);
         }
+        if (retained) append(retained);
         if (pointer_tables) append(2);
         if (late_bss) append(4);
         if (reverse_data) {
@@ -1200,6 +1230,7 @@ struct Writer {
             for (unsigned i=sec[tab].sh_info; i<nsym; ++i) if (!address(i)) return 0;
             // Address significance follows the definitions, independent
             // of the order in which their names were first referenced.
+            if (retained && !address(new_sym[first_local[retained]])) return 0;
             if (descriptor || pointer_tables) {
                 if (pointer_tables && !address(new_sym[data_window.object])) return 0;
                 for (unsigned i=0; i<env.num_cdata_items; ++i) {

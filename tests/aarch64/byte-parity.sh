@@ -24,6 +24,14 @@ struct item root __attribute__((section(".roots"),aligned(64))) = {&root, 7};
 static struct item *hold __attribute__((used, section(".anchors"))) = &root;
 int scratch[11] __attribute__((aligned(64)));
 SRC
+cat >"$tmp/held.c" <<'SRC'
+struct record { unsigned tag; unsigned char bytes[16]; };
+struct info { const char *name; const unsigned char *data; };
+extern const struct info catalog;
+static const struct record entry = {1,{8,6,4,2}};
+const struct info catalog = {"letters",entry.bytes};
+static const struct info *keep __attribute__((used,section(".handles"))) = &catalog;
+SRC
 # Ordinary non-PIC readonly objects share a section and relocation
 # list. Keep a separate control with the same alignment and split data.
 cat >"$tmp/ro-pair.c" <<'SRC'
@@ -348,6 +356,8 @@ for stem, command in [
     ('retained-pairs', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                   '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('late', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+              '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('held', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
               '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
