@@ -12,7 +12,7 @@ struct A64Emitter {
     uint32_t pos, nr;
     bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic, logical_immediates;
     bool gnu_opt;
-    uint8_t folded_load_ops;
+    uint8_t folded_ops;
     uint32_t pending_cb;
     A64ExpressionSpills spills;
     A64FrameInfo* unwind;
@@ -213,6 +213,27 @@ struct A64Emitter {
         return false;
     }
 
+    // save_call_stack saves the exact expression cursor, even with an
+    // outstanding eight-byte push. SP is already x15 rounded down to 16.
+    // align_down(x15 - 16, 16) == SP - 16, so a pre-indexed store both
+    // reserves the slot and saves the cursor without writing below SP.
+    __device__ bool save_call_cursor(const IrOp* ops, unsigned n, unsigned i) {
+        const IrOp* p=ops+i;
+        if (p[0].flags || p[0].aux || p[0].imm ||
+            p[1].op!=IR_SUB_RI64 || p[1].r1!=RSP || p[1].r2 || p[1].imm!=16 ||
+            p[2].op!=IR_AND_RI64 || p[2].r1!=RSP || p[2].r2 || p[2].imm!=uint64_t(-16) ||
+            p[3].op!=IR_MOV_MR64 || p[3].r1!=RSP || p[3].r2!=R11 || p[3].imm) return false;
+        for (unsigned j=1;j<4;++j)
+            if (p[j].flags || p[j].aux) return false; // includes alternate entry
+        if (!flags_dead(ops,n,i+4)) return false; // SUBS supplied NZCV
+        emit(0xaa0f03eb); // mov x11,x15
+        emit(0xf81f0feb); // str x11,[sp,#-16]!
+        emit(0x910003ef); // mov x15,sp
+        fp_cmp=add_flags=false;
+        folded_ops=3;
+        return true;
+    }
+
     __device__ __noinline__ bool zero_branch(const IrOp* ops, unsigned n, unsigned i, unsigned d) {
         // Compare fusion can leave two NOPs before the branch. Register
         // allocation marks incoming edges with bit 0, including asm goto.
@@ -263,7 +284,11 @@ struct A64Emitter {
         int32_t v=(int32_t)o.imm;
         if (o.flags & 0x30) { error=-102; return; }
         // Shorter functions bypass register allocation and target marking.
-        if (folded_load_ops) { --folded_load_ops; return; }
+        if (folded_ops) { --folded_ops; return; }
+        if (gnu_opt && remaining>=4 && k==IR_MOV_RR64 && x==R11 && y==RSP) {
+            unsigned i=fm.ir_len-remaining;
+            if (save_call_cursor(&o-i,fm.ir_len,i)) return;
+        }
         if (gnu_opt && !strict && fm.ir_len>=4 &&
             (k==IR_MOV_RR64 || k==IR_ADD_RI64 || k==IR_SUB_RI64)) {
             unsigned i=fm.ir_len-remaining;

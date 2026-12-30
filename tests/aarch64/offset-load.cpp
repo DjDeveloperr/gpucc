@@ -21,7 +21,7 @@ static std::vector<uint32_t> lower(const Ops& ops, uint64_t flags=gnu) {
             a.lower(ops[i],fm.ir_len-i,fm,offsets.data());
             assert(!a.error);
         }
-        assert(!a.folded_load_ops && !a.pending_cb);
+        assert(!a.folded_ops && !a.pending_cb);
         if (pass) assert(a.pos==words.size());
         else words.resize(a.pos);
     }
@@ -86,7 +86,7 @@ int main() {
     a.entry(gnu,false);
     IrFuncMeta fm{0,4};
     a.lower(segmented[0],4,fm,nullptr);
-    assert(!a.folded_load_ops);
+    assert(!a.folded_ops);
     a.lower(segmented[1],3,fm,nullptr);
     assert(a.error==-102);
     auto reject=[&](unsigned i, IrOp other) {

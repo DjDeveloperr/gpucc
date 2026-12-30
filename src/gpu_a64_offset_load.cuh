@@ -50,7 +50,7 @@ __device__ __noinline__ bool fold(Emitter& a, const IrOp* ops, unsigned n, unsig
         a.add_flags=step.op==IR_ADD_RI64;
     }
     a.emit(word | base<<5 | dst);
-    a.folded_load_ops=j-i;
+    a.folded_ops=j-i;
     return true;
 }
 } // namespace a64_offset_load
