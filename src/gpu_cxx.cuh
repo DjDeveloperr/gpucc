@@ -12,7 +12,7 @@ namespace gpu_cxx {
 using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
-    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport, EnumType
+    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport, EnumType, UnaryOverload
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
@@ -102,7 +102,8 @@ struct Enumerator {
 };
 constexpr unsigned enum_buckets = 512, max_enumerators = 4096;
 constexpr unsigned enum_heads_bytes = enum_buckets * sizeof(uint32_t);
-constexpr unsigned source_tail = enum_heads_bytes + max_enumerators * sizeof(Enumerator) +
+constexpr unsigned abs_punctuation_bytes = sizeof("<0?-:") - 1;
+constexpr unsigned source_tail = abs_punctuation_bytes + enum_heads_bytes + max_enumerators * sizeof(Enumerator) +
                                  (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
                                  3 * sizeof("__attribute__((visibility(\"protected\")))");
 
@@ -114,7 +115,7 @@ struct Parser {
     bool short_wchar = false;
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
-    uint32_t attributes = 0;
+    uint32_t attributes = 0, integer_abs = 0;
     uint32_t visibility_off[4] = {};
     // Retain explicit tag spellings for the C declaration pass. A tag may
     // appear in several forward declarations but have only one definition.
@@ -182,7 +183,8 @@ struct Parser {
         Symbol* member = imported(lookup_in(uint16_t(s - symbols + 1)));
         // Parameters and automatic locals are never namespace members.
         if (!member || (member->role != Alias && member->role != Function &&
-                        member->role != Definition && member->role != ConstantQuery)) return nullptr;
+                        member->role != Definition && member->role != UnaryOverload &&
+                        member->role != ConstantQuery)) return nullptr;
         return member;
     }
 
@@ -257,7 +259,11 @@ struct Parser {
         sym.len = ts.d_len[pos];
         sym.role = role;
         sym.scope_id = scope_id;
-        if (overload) sym.nonempty = uint16_t(overload - symbols + 1);
+        if (overload) {
+            uint16_t previous = uint16_t(overload - symbols + 1);
+            if (role == UnaryOverload) sym.start = previous;
+            else sym.nonempty = previous;
+        }
         sym.type = type;
         if (scope_id && role == Alias && !alias_name(sym)) return false;
         if ((role == Record || role == Opaque) && !type.record) sym.type.record = uint16_t(count);
@@ -476,17 +482,51 @@ struct Parser {
         return true;
     }
 
+    // A checked signed absolute-value builtin reads only its nonvolatile
+    // parameter. Lower its four tokens to x < 0 ? -x : x, retaining the
+    // parameter spelling and hash even when the source overlaps the result.
+    static constexpr unsigned abs_marker = 4;
+    __device__ void emit_integer_abs(uint32_t dst, uint32_t arg, uint32_t punctuation) {
+        const uint8_t kinds[] = { TK_IDENT, TK_LT, TK_INT, TK_QUEST, TK_MINUS, TK_IDENT, TK_COLON, TK_IDENT };
+        uint32_t off = ts.d_off[arg], len = ts.d_len[arg];
+        uint64_t hash = ts.d_val[arg];
+        for (unsigned i = 0; i < 8; ++i, ++dst) {
+            bool id = kinds[i] == TK_IDENT;
+            ts.d_kind[dst] = kinds[i];
+            ts.d_flags[dst] = 0;
+            ts.d_off[dst] = id ? off : punctuation++;
+            ts.d_len[dst] = id ? len : 1;
+            ts.d_val[dst] = id ? hash : 0;
+        }
+    }
+
     // AAPCS64 wchar_t and char32_t are unsigned int. The short-wchar ABI
     // and char16_t need two C specifiers. Expand backwards before indexing
     // so the lexer spans stay valid and all token arrays move together.
     __device__ bool expand_types() {
-        if (!wide && !attributes) return true;
+        if (!wide && !attributes && !integer_abs) return true;
         if (ts.total_tokens > ts.cap_tokens || narrow > ts.cap_tokens - ts.total_tokens ||
             attributes > (ts.cap_tokens - ts.total_tokens - narrow) / 9) return false;
         uint32_t dst = ts.total_tokens + narrow + attributes * 9;
+        uint32_t punctuation = next_name;
+        if (integer_abs) {
+            if (integer_abs > (ts.cap_tokens - dst) / 4 ||
+                next_name >= ts.src_cap || ts.src_cap - next_name < abs_punctuation_bytes) return false;
+            dst += integer_abs * 4;
+            for (unsigned i = 0; i < abs_punctuation_bytes; ++i) ts.d_src[next_name++] = "<0?-:"[i];
+        }
         for (uint32_t src = ts.total_tokens; src;) {
             --src;
             unsigned vis = ts.d_flags[src] >> 8;
+            if (vis == abs_marker) {
+                if (!integer_abs || src < 3 || dst < 8 || ts.d_kind[src] != TK_RPAREN) return false;
+                --integer_abs;
+                dst -= 8;
+                emit_integer_abs(dst, src-1, punctuation);
+                src -= 3;
+                ts.total_tokens += 4;
+                continue;
+            }
             ts.d_flags[src] &= 0xff;
             bool mark = ts.d_kind[src] == TK_IDENT && (ts.d_flags[src] & TF_WIDE);
             bool half = mark && (ts.d_flags[src] & TF_UNSIGNED);
@@ -525,7 +565,7 @@ struct Parser {
             }
         }
         pos = ts.total_tokens - 1;
-        return !dst && !wide && !narrow && !attributes;
+        return !dst && !wide && !narrow && !attributes && !integer_abs;
     }
 
     __device__ void use_name(uint32_t token, uint32_t canonical) {
@@ -761,6 +801,32 @@ struct Parser {
         return true;
     }
 
+    // The chain consists of namespace definitions and an optional
+    // imported unary function. Only identity and promotion ranks are
+    // accepted. In particular the result type cannot break a tie.
+    __device__ bool unary_call(Symbol* fn, uint32_t callee, Scalar target) {
+        Symbol* arg = lookup();
+        if (!arg || arg->role != Value || ts.d_kind[arg->name+1] == TK_LBRACK ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        Kind actual = arg->type.kind;
+        Kind promoted = actual >= Kind::Bool && actual <= Kind::UShort ? Kind::Int :
+                        actual == Kind::Float ? Kind::Double : Kind::Invalid;
+        Symbol* best = nullptr;
+        for (;;) {
+            fn = imported(fn);
+            if (!fn) return false;
+            if (fn->first.kind == actual) { best = fn; break; }
+            if (fn->first.kind == promoted) best = fn;
+            if (fn->role != UnaryOverload || !fn->start) break;
+            fn = &symbols[fn->start-1];
+        }
+        if (!best || best->type.kind != target.kind) return false;
+        best->called = true;
+        if (best->inline_callee[0]) use_name(callee, best->inline_callee[0]);
+        else if (best->cxx) use_name(callee, best->name);
+        return true;
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false,
                                bool runtime = true) {
         if (target.kind == Kind::NullPtr || (target.pointers && spelling("nullptr")))
@@ -871,6 +937,8 @@ struct Parser {
                             void_call = true;
                         }
                         if (!take(TK_LPAREN)) return false;
+                        if (s->role == UnaryOverload)
+                            return qualified_start == start && use == NeedValue && unary_call(s, callee, target);
                         s->called = true;
                         if (!s->cxx && s->inline_callee[0]) use_name(callee, s->inline_callee[0]);
                         if (s->first.kind == Kind::Named)
@@ -2230,6 +2298,54 @@ struct Parser {
         return true;
     }
 
+    __device__ bool unary_type(Kind k) const {
+        return k == Kind::Int || k == Kind::Long || k == Kind::LongLong ||
+               k == Kind::Float || k == Kind::Double;
+    }
+
+    // Namespace inline definitions of T f(T x) with a single matching
+    // compiler builtin. Each body is kept under a private ABI name.
+    __device__ bool unary_inline() {
+        ts.d_kind[pos++] = TK_STATIC;
+        if (spelling("constexpr") && take(TK_IDENT)) ts.d_kind[pos-1] = TK_EXTENSION;
+        Scalar t, param;
+        if (!type(t) || t.is_const || !unary_type(t.kind)) return false;
+        Symbol* prior = lookup_in(scope_id);
+        for (Symbol* s = prior; s;) {
+            if (s->role == FunctionImport) {
+                s = imported(s);
+                if (!s || s->arity != 1 || s->prototype_only || s->alternate || s->nonempty ||
+                    s->array_parameter || s->inline_callee[0] || !unary_type(s->first.kind) ||
+                    !s->first.same_as(s->type) || s->first.kind == t.kind) return false;
+                break;
+            }
+            if (s->role != UnaryOverload || s->first.kind == t.kind) return false;
+            s = s->start ? &symbols[s->start-1] : nullptr;
+        }
+        if (!add(UnaryOverload, t, prior) || !take(TK_LPAREN) || !type(param) ||
+            !param.same_as(t)) return false;
+        Symbol& fn = symbols[count-1];
+        fn.cxx = fn.internal = true;
+        fn.arity = 1;
+        fn.first = param;
+        a64_mangle::Type sig{};
+        if (!param.signature(sig) || !mangle(fn, fn.name, fn.name, &sig) ||
+            !add(Value, param) || !take(TK_RPAREN) || !take(TK_LBRACE) ||
+            !take(TK_RETURN) || lookup()) return false;
+        const char* builtin = t.kind == Kind::Int ? "__builtin_abs" :
+                              t.kind == Kind::Long ? "__builtin_labs" :
+                              t.kind == Kind::LongLong ? "__builtin_llabs" :
+                              t.kind == Kind::Float ? "__builtin_fabsf" : "__builtin_fabs";
+        if (!spelling(builtin) || !take(TK_IDENT) || !take(TK_LPAREN) ||
+            lookup() != &symbols[count-1] || !take(TK_IDENT) || !take(TK_RPAREN)) return false;
+        --count;
+        if (t.kind != Kind::Float && t.kind != Kind::Double) {
+            ts.d_flags[pos-1] = abs_marker << 8;
+            ++integer_abs;
+        }
+        return take(TK_SEMI) && take(TK_RBRACE);
+    }
+
     // Inline namespaces may acquire members on reopening. Register the
     // name and its ABI tag, but reject any member until nested lookup and
     // tagged mangling are implemented.
@@ -2400,7 +2516,11 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_INLINE && scope_id) {
-                if (blocks != namespace_blocks || !inline_namespace()) return false;
+                if (blocks != namespace_blocks) return false;
+                ++pos;
+                bool space = spelling("namespace");
+                --pos;
+                if (!(space ? inline_namespace() : unary_inline())) return false;
                 continue;
             }
             if (!blocks && (kind() == TK_ATTRIBUTE || (kind() == TK_IDENT && spelling("constexpr")))) {

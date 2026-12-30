@@ -738,6 +738,56 @@ grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
 timeout 15 qemu-aarch64-static "$tmp/modes"
 
+cat >"$tmp/unary.cc" <<'SRC'
+extern "C" int score(int x) noexcept(true) __attribute__((__const__));
+extern "C++" {
+namespace math __attribute__((__visibility__("default"))) {
+    using ::score;
+    inline long score(long x) { return __builtin_labs(x); }
+    inline long long score(long long x) { return __builtin_llabs(x); }
+    inline constexpr double score(double x) { return __builtin_fabs(x); }
+    inline constexpr float score(float x) { return __builtin_fabsf(x); }
+}
+}
+extern "C" int small(short x) { return math::score(x); }
+extern "C" int word(int x) { return math::score(x); }
+extern "C" long wide(long x) { return math::score(x); }
+extern "C" long long wider(long long x) { return math::score(x); }
+extern "C" float single(float x) { return math::score(x); }
+extern "C" double twice(double x) { return math::score(x); }
+SRC
+cat >"$tmp/unary-main.c" <<'SRC'
+int score(int x) { return x + 13; }
+extern int small(short);
+extern int word(int);
+extern long wide(long);
+extern long long wider(long long);
+extern float single(float);
+extern double twice(double);
+int main(void) {
+    for (int i = -256; i <= 256; ++i) {
+        long x = (long)i * 0x100000007L;
+        long m = x < 0 ? -x : x;
+        if (small(i) != i + 13 || word(i) != i + 13 || wide(x) != m || wider(x) != m)
+            return 1;
+        if (single(i * 0.25f) != __builtin_fabsf(i * 0.25f) ||
+            twice(x * 0.5) != __builtin_fabs(x * 0.5)) return 2;
+    }
+    if (__builtin_signbit(single(-0.0f)) || __builtin_signbit(twice(-0.0))) return 3;
+    union { unsigned i; float f; } f = {0xffc00031u};
+    union { unsigned long i; double d; } d = {0xfff8000000000042ul};
+    f.f = single(f.f);
+    d.d = twice(d.d);
+    return f.i != 0x7fc00031u || d.i != 0x7ff8000000000042ul;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/unary.cc" -o "$tmp/unary.o"
+aarch64-linux-gnu-nm "$tmp/unary.o" >"$tmp/unary.nm"
+grep -Eq ' U score$' "$tmp/unary.nm"
+if grep -Eq ' U (__builtin_|llabs|labs|fabs)' "$tmp/unary.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -O2 -static "$tmp/unary.o" "$tmp/unary-main.c" -o "$tmp/unary"
+timeout 15 qemu-aarch64-static "$tmp/unary"
+
 cat >"$tmp/compare.cc" <<'SRC'
 extern "C" {
 typedef unsigned long Size;

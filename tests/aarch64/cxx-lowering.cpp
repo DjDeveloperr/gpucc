@@ -61,6 +61,15 @@ static bool lower(const std::string& source, const std::string& expected = "",
                    "__attribute__((visibility(" + value + ")))");
             visibility += value;
         }
+        if (kinds[i] == TK_INT && offsets[i] >= n) {
+            const uint8_t expected[] = { TK_IDENT, TK_LT, TK_INT, TK_QUEST, TK_MINUS, TK_IDENT, TK_COLON, TK_IDENT };
+            assert(i >= 2 && i+5 < ts.total_tokens && !memcmp(kinds.data()+i-2, expected, sizeof(expected)));
+            assert(text == "0" && values[i] == 0);
+            for (unsigned j : {i+3, i+5}) {
+                assert(offsets[j] == offsets[i-2] && lengths[j] == lengths[i-2]);
+                assert(values[j] == fnv1a_hash(bytes.data()+offsets[j], lengths[j]));
+            }
+        }
         if (kinds[i] == TK_INT && text == "(") {
             assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] <= 1);
         }
@@ -838,6 +847,60 @@ int shift(int x) { return x + 1; }
 extern "C" int run(int x) { return api::shift(api::read_code(x)); }
 )cpp", "_Z5shifti read_code _ZN3api5relayEi _Z5shifti read_code _Z5shifti run _Z5shifti read_code",
                  gpu_cxx::source_tail, false, false, "\"default\""));
+    const std::string unary = R"cpp(extern "C" int score(int x) noexcept(true) __attribute__((__const__));
+extern "C++" {
+namespace math __attribute__((__visibility__("default"))) {
+    using ::score;
+    inline long score(long x) { return __builtin_labs(x); }
+    inline long long score(long long x) { return __builtin_llabs(x); }
+    inline constexpr double score(double x) { return __builtin_fabs(x); }
+    inline constexpr float score(float x) { return __builtin_fabsf(x); }
+}
+}
+extern "C" int small(short x) { return math::score(x); }
+extern "C" int word(int x) { return math::score(x); }
+extern "C" long wide(long x) { return math::score(x); }
+extern "C" long long wider(long long x) { return math::score(x); }
+extern "C" float single(float x) { return math::score(x); }
+extern "C" double twice(double x) { return math::score(x); }
+)cpp";
+    assert(lower(unary, "score _ZN4mathL5scoreEl _ZN4mathL5scoreEx _ZN4mathL5scoreEd __builtin_fabs "
+                 "_ZN4mathL5scoreEf __builtin_fabsf small score word score wide _ZN4mathL5scoreEl "
+                 "wider _ZN4mathL5scoreEx single _ZN4mathL5scoreEf twice _ZN4mathL5scoreEd"));
+    assert(!lower(unary, "", gpu_cxx::source_tail, false, true));
+    assert(lower("namespace N { inline float f(float x) { return __builtin_fabsf(x); }"
+                 "inline double f(double x) { return __builtin_fabs(x); }"
+                 "float g(float x) { return f(x); } }",
+                 "_ZN1NL1fEf __builtin_fabsf _ZN1NL1fEd __builtin_fabs _ZN1N1gEf _ZN1NL1fEf"));
+    assert(lower("namespace N { inline int f(int x) { return __builtin_abs(x); }"
+                 "inline double f(double x) { return __builtin_fabs(x); }"
+                 "double g(float x) { return f(x); } }"
+                 "int test(char16_t x) { return 1; }",
+                 "_ZN1NL1fEi _ZN1NL1fEd __builtin_fabs _ZN1N1gEf _ZN1NL1fEd _Z4testDs"));
+    assert(lower("int f(int); namespace N { using ::f; inline long f(long y) { return __builtin_labs(y); } }"
+                 "int test(unsigned short y) { return N::f(y); }", "_Z1fi _ZN1NL1fEl _Z4testt _Z1fi"));
+    for (const char* bad : {
+        "namespace math { inline int score(int x) { return __builtin_abs(x); } }",
+        "namespace math { inline long score(long x) { return __builtin_labs(x); } }",
+        "int f(unsigned x) { return math::score(x); }",
+        "int f(long x) { return math::score(x); }",
+        "int f(int *x) { return math::score(x); }",
+        "int f(int x) { return math::score(x + 1); }",
+        "int f(int x) { return math::score(x, x); }",
+        "int f(int x) { return math::score(); }",
+        "int f(int x) { return math::score; }"
+    }) assert(!lower(unary + bad));
+    for (const char* bad : {
+        "inline long f(int x) { return __builtin_labs(x); }",
+        "inline long f(long x) { return __builtin_llabs(x); }",
+        "inline long f(long x) { return __builtin_labs(y); }",
+        "inline long f(long x) { return __builtin_labs(x++); }",
+        "inline long f(long x) { return __builtin_labs(x); return 1; }",
+        "inline float f(float x) { return __builtin_fabs(x); }",
+        "inline long double f(long double x) { return __builtin_fabsl(x); }",
+        "inline long f(long __builtin_labs) { return __builtin_labs(__builtin_labs); }",
+        "inline long f(volatile long x) { return __builtin_labs(x); }"
+    }) assert(!lower(std::string("namespace N { ") + bad + " }"));
     const std::string imported_search = R"cpp(char *find(char *,int) noexcept asm("entry");
 const char *find(const char *,int) noexcept asm("entry");
 namespace lookup { using ::find; }
