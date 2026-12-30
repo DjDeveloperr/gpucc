@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_a64_spills.cuh"
 #include "gpu_a64_logical.cuh"
+#include "gpu_a64_offset_load.cuh"
 
 // Arch D's recorder uses AMD64 register names. Translate those virtual
 // registers here. x0..7 carry scalar arguments, x8 is the accumulator,
@@ -10,14 +11,15 @@ struct A64Emitter {
     RelocRec* rel;
     uint32_t pos, nr;
     bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic, logical_immediates;
-    bool zero_branches;
+    bool gnu_opt;
+    uint8_t folded_load_ops;
     uint32_t pending_cb;
     A64ExpressionSpills spills;
     A64FrameInfo* unwind;
     const TuEnv* env;
     __device__ void entry(uint64_t flags, bool nonleaf) {
         optimize = flags & CF_A64_OPT;
-        zero_branches = optimize && (flags & CF_A64_GNU) && !(flags & CF_A64_COFF);
+        gnu_opt = optimize && (flags & CF_A64_GNU) && !(flags & CF_A64_COFF);
         tiny = flags & CF_A64_TINY;
         pic = flags & CF_A64_PIC;
         strict = flags & CF_STRICT_ALIGN;
@@ -261,7 +263,13 @@ struct A64Emitter {
         int32_t v=(int32_t)o.imm;
         if (o.flags & 0x30) { error=-102; return; }
         // Shorter functions bypass register allocation and target marking.
-        if (zero_branches && d!=31 && fm.ir_len>=4 &&
+        if (folded_load_ops) { --folded_load_ops; return; }
+        if (gnu_opt && !strict && fm.ir_len>=4 &&
+            (k==IR_MOV_RR64 || k==IR_ADD_RI64 || k==IR_SUB_RI64)) {
+            unsigned i=fm.ir_len-remaining;
+            if (a64_offset_load::fold(*this,&o-i,fm.ir_len,i)) return;
+        }
+        if (gnu_opt && d!=31 && fm.ir_len>=4 &&
             (((k==IR_TEST_RR64 || k==IR_TEST_RR32) && x==y) ||
              ((k==IR_CMP_RI64 || k==IR_CMP_RI32) && !o.imm))) {
             unsigned i=fm.ir_len-remaining;
@@ -297,9 +305,7 @@ struct A64Emitter {
             return;
         }
         if (k>=IR_MOV_RM64 && k<=IR_MOVZX_RM16) {
-            const uint32_t ops[] = {0xf8400000,0xb8400000,0xb8800000,0x38800000,
-                                    0x38400000,0x78800000,0x78400000};
-            mem(ops[k-IR_MOV_RM64],d,s,v);
+            mem(a64_offset_load::opcode(k),d,s,v);
             if (d==15) sync_sp();
             return;
         }
