@@ -259,6 +259,7 @@ enum SpecFlags : uint16_t {
     SF_PTR_DECL = 1 << 12,
     SF_PTR_CONST = 1 << 13,
     SF_THREAD = 1 << 14,
+    SF_AUTO = 1 << 15,
 };
 
 struct DeclAttrInfo {
@@ -3544,7 +3545,8 @@ static __device__ __noinline__ uint32_t parse_type_specifiers(
             case TK_REGISTER: fl |= SF_REGISTER; pos++; continue;
             case TK_CONST:    fl |= SF_CONST;   pos++; continue;
             case TK_VOLATILE: fl |= SF_VOLATILE; pos++; continue;
-            case TK_AUTO: case TK_RESTRICT: case TK_COMPLEX:
+            case TK_AUTO:     fl |= SF_AUTO; pos++; continue;
+            case TK_RESTRICT: case TK_COMPLEX:
                 pos++; continue;
             case TK_VOID:     has_void = true; pos++; continue;
             case TK_BOOL:     has_bool = true; pos++; continue;

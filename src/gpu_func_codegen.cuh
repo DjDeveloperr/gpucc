@@ -7606,7 +7606,13 @@ struct FuncCompilerT {
         DeclAttrInfo base_attr{};
         LocalTypedefTable lt = get_ltabs();
         uint32_t base_tid = parse_type_specifiers(cur, *env, flags, align_ov, 0, &lt, &base_attr);
-        if ((env->compile_flags & CF_AARCH64) && (flags & SF_THREAD)) err_code=-102;
+        const bool local_tls = (env->compile_flags & CF_AARCH64) && (flags & SF_THREAD);
+        // A synthetic static belongs to one function. Expanding its declaration
+        // at multiple inline sites would give each caller a separate TLS object.
+        if (local_tls && (inline_depth || !(flags & SF_STATIC) || cur.kind() == TK_SEMI ||
+                          (flags & (SF_AUTO | SF_EXTERN | SF_REGISTER | SF_TYPEDEF | SF_INLINE)) ||
+                          (env->compile_flags & (CF_A64_COFF | CF_A64_TINY))))
+            err_code = -102;
         if (cur.match(TK_SEMI)) return;
 
         while (cur.pos < cur.end && cur.kind() != TK_SEMI && cur.kind() != TK_EOF) {
@@ -7654,6 +7660,7 @@ struct FuncCompilerT {
             }
 
             if (is_vla) {
+                if (local_tls) err_code = -102;
                 needs_guard = true;
                 if (env->compile_flags & CF_ERR_VLA) err_code = -107;
                 else warnings |= env->warnings.enabled & AW_VLA;
@@ -7686,6 +7693,20 @@ struct FuncCompilerT {
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags, dalign = align_ov;
             skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
+
+            if (local_tls) {
+                // Accept implicit zero or an integer literal. The global initializer
+                // can otherwise turn a runtime expression into a zero placeholder.
+                const TypeRec& t = env->types[decl_tid];
+                bool init = cur.kind() == TK_ASSIGN;
+                uint8_t next = cur.kind(init ? 2 : 0);
+                if (name_tok == UINT32_MAX || !ty_is_int(t) || !t.size || !t.is_complete ||
+                    t.is_atomic || t.addr_space || dattr.sec_len || dattr.asm_len || dattr.alias_len ||
+                    dattr.mode_bytes || dattr.cleanup_len || (dflags & SF_WEAK) ||
+                    (init && cur.kind(1) != TK_INT && cur.kind(1) != TK_CHAR) ||
+                    (next != TK_COMMA && next != TK_SEMI))
+                    err_code = -102;
+            }
 
             if (name_tok != UINT32_MAX) {
                 uint64_t nh = cur.ts->d_val[name_tok];
@@ -7725,6 +7746,7 @@ struct FuncCompilerT {
                     }
                     const TypeRec& vt = env->types[decl_tid];
                     uint32_t al = (align_ov > vt.align) ? align_ov : (vt.align ? vt.align : 1);
+                    if (local_tls && dalign > al) al = dalign;
                     uint32_t sz = vt.size ? vt.size : 8;
                     if (has_init && vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, *env, decl_tid);
 
@@ -7754,6 +7776,9 @@ struct FuncCompilerT {
                     sr.type_id   = decl_tid;
                     sr.kind      = SYM_VAR;
                     sr.linkage   = LINK_STATIC;
+                    // The existing ELF section pass and symbol-address lowering
+                    // select .tbss/.tdata and TLSDESC or initial-exec by this bit.
+                    sr.is_tls = local_tls;
                     sr.is_defined = 1;
                     sr.object_align = al;
                     sr.explicit_align = dalign != 0;
