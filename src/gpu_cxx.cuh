@@ -15,7 +15,7 @@ enum Role : uint8_t {
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
-    OffsetClass, OffsetAlias, OffsetLocal
+    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -261,7 +261,7 @@ struct Parser {
                         member->role != PairImport && member->role != ConstantQuery &&
                         member->role != ScopedEnum && member->role != TraitAlias &&
                         member->role != EnumConversion && member->role != ClassAlias &&
-                        member->role != OffsetAlias)) return nullptr;
+                        member->role != OffsetAlias && member->role != IncompleteClass)) return nullptr;
         return member;
     }
 
@@ -429,7 +429,8 @@ struct Parser {
                 out.pointers = take(TK_STAR) ? 1 : 0;
                 return true;
             }
-            if (use == TypeUse::Query && sym && sym->role == ClassAlias && !prefix && !vol) {
+            if (use == TypeUse::Query && sym && !prefix && !vol &&
+                (sym->role == ClassAlias || sym->role == IncompleteClass)) {
                 // Only the pointer layout is observable. Never expose the
                 // representation as a field, a load or a function argument.
                 ts.d_kind[pos++] = TK_VOID;
@@ -1449,7 +1450,7 @@ struct Parser {
                         s->role == Alias || s->role == Opaque || s->role == Record ||
                         s->role == VaList || s->role == CallbackType || s->role == EnumType ||
                         s->role == ScopedEnum || s->role == TypeTrait || s->role == TraitAlias ||
-                        s->role == ClassTemplate || s->role == ClassAlias ||
+                        s->role == ClassTemplate || s->role == ClassAlias || s->role == IncompleteClass ||
                         s->role == OffsetClass || s->role == OffsetAlias || s->role == OffsetLocal ||
                         s->type.by_value() || s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
@@ -2045,6 +2046,23 @@ struct Parser {
         }
         if (!take(TK_SEMI) || !take(TK_RBRACE)) return false;
         cls->alternate |= bit;
+        return true;
+    }
+
+    // An injected class name supports pointer layout before its definition.
+    // Keep the declaring namespace distinct from an inline namespace whose
+    // members are also found by lookup in the enclosing scope.
+    __device__ bool incomplete_class(uint32_t owner = 0) {
+        uint32_t start = pos++;
+        if (Symbol* prior = lookup_in(scope_id)) {
+            if (prior->role != IncompleteClass || prior->start != owner || !take(TK_IDENT))
+                return false;
+        } else {
+            if (!add(IncompleteClass)) return false;
+            symbols[count-1].start = owner;
+        }
+        if (!take(TK_SEMI)) return false;
+        ts.d_kind[start] = ts.d_kind[start+1] = TK_SEMI;
         return true;
     }
 
@@ -4055,8 +4073,14 @@ struct Parser {
         if (!space || space->role != InlineNamespace || !take(TK_IDENT) || !take(TK_LBRACE))
             return false;
         for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
-        while (kind() == TK_IDENT && spelling("template"))
-            if (!template_declaration(uint32_t(space - symbols + 1))) return false;
+        uint32_t owner = uint32_t(space - symbols + 1);
+        while (kind() != TK_RBRACE) {
+            if (kind() == TK_IDENT && spelling("template")) {
+                if (!template_declaration(owner)) return false;
+            } else if (kind() == TK_STRUCT || (kind() == TK_IDENT && spelling("class"))) {
+                if (!incomplete_class(owner)) return false;
+            } else return false;
+        }
         if (!take(TK_RBRACE)) return false;
         ts.d_kind[pos-1] = TK_SEMI;
         return true;
@@ -4245,6 +4269,10 @@ struct Parser {
                 if (!scope_id || blocks != namespace_blocks || !attributed_enum_function(0)) return false;
                 // Direct uses instantiate the checked operation in place.
                 for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+                continue;
+            }
+            if (scope_id && (kind() == TK_STRUCT || (kind() == TK_IDENT && spelling("class")))) {
+                if (blocks != namespace_blocks || !incomplete_class()) return false;
                 continue;
             }
             if (kind() == TK_IDENT && spelling("template")) {

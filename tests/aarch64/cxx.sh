@@ -1154,6 +1154,7 @@ timeout 15 qemu-aarch64-static "$tmp/relative"
 
 cat >"$tmp/forwards.cc" <<'SRC'
 namespace storage {
+    class Handle;
     template<typename> class Pool;
     template<> class Pool<void>;
     template<class, typename> struct Linked;
@@ -1164,6 +1165,7 @@ namespace storage {
     template<> struct Codec<char32_t>;
 }
 namespace storage {
+    struct Handle;
     template<class X> class Pool;
     template<> class Pool<void>;
     template<typename A, class B> struct Linked;
@@ -1171,6 +1173,7 @@ namespace storage {
 namespace storage {
     inline namespace version __attribute__((__abi_tag__("v1"))) {}
     namespace version {
+        class Marker;
         template<class T, class Traits = Codec<T>, typename Alloc = Pool<T> >
         class Buffer;
     }
@@ -1187,13 +1190,14 @@ namespace storage {
     typedef Buffer<char> Text;
     typedef Stream<char> Channel;
 }
+static_assert(sizeof(storage::Handle*) == 8);
 static_assert(sizeof(storage::Text*) == 8);
 static_assert(alignof(storage::Units*) == 8);
-extern "C" unsigned long pointer_size() { return sizeof(storage::Channel*); }
+extern "C" unsigned long pointer_size() { return sizeof(storage::Channel*) + alignof(storage::Marker*); }
 SRC
 "${cc[@]}" -std=c++17 -O2 -c "$tmp/forwards.cc" -o "$tmp/forwards.o"
 test "$(aarch64-linux-gnu-nm -g --defined-only "$tmp/forwards.o" | awk '{print $3}')" = pointer_size
-echo 'extern unsigned long pointer_size(void); int main(void) { return pointer_size() != 8; }' >"$tmp/forwards-main.c"
+echo 'extern unsigned long pointer_size(void); int main(void) { return pointer_size() != 16; }' >"$tmp/forwards-main.c"
 aarch64-linux-gnu-gcc -static "$tmp/forwards.o" "$tmp/forwards-main.c" -o "$tmp/forwards"
 timeout 15 qemu-aarch64-static "$tmp/forwards"
 
@@ -1741,6 +1745,8 @@ reject 'extern "C" { void drop(struct First *); struct Other *make() __attribute
 reject 'extern "C" { typedef struct X A; typedef struct X B; void drop(A *); B *make() __attribute__((__malloc__(drop,1))); void bad(char *p) { drop(p); } }'
 reject 'int f(); namespace A { using A::f; }'
 reject 'namespace A { int f(); } namespace B { typedef int A; using A::f; }'
+reject 'namespace A { class Item; } int bad() { return sizeof(A::Item); }'
+reject 'namespace A { class Item; template<class> class Item; }'
 reject 'namespace A { template<typename> class Pool; template<class, class> class Pool; }'
 reject 'namespace A { template<> class Missing<void>; }'
 reject 'namespace A { template<class T, class U = Missing<T>> class X; }'

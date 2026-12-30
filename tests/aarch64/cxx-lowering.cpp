@@ -679,7 +679,7 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         "namespace A { int f(); } int g() { return f(); }", "namespace A {} A::T f();",
         "namespace A { typedef long T; } T f();", "namespace A { typedef int T; typedef long T; }",
         "namespace A { int f(int x) { return A::x; } }", "namespace A { extern \"C\" int f(); }",
-        "namespace A { thread_local int n; }", "namespace A { struct S; }",
+        "namespace A { thread_local int n; }", "namespace A { struct S {}; }",
         "namespace A { int f(); } int g() { return A: :f(); }",
         "namespace A { int f(); } int g() { return A::missing(); }"
     }) assert(!lower(bad));
@@ -1658,6 +1658,50 @@ extern "C" int explicit_drop(unsigned char x) {
         cursor + "int bad(long x) { cursors::Saved p(x); return p.stamp(); }",
         cursor + "int bad(cursors::Position p) { return 0; }"
     }) assert(!lower(bad));
+
+    assert(lower("namespace A { struct S; }"));
+    const std::string incomplete = R"cpp(namespace framing {
+        class Buffer;
+        struct Buffer;
+        inline namespace version __attribute__((__abi_tag__("v2"))) {}
+        namespace version {
+            class Sink;
+            template<class T> class Queue;
+        }
+    }
+    namespace framing {
+        class Buffer;
+        namespace version { struct Sink; }
+        typedef Queue<char> Bytes;
+    }
+    namespace other { class Buffer; }
+    static_assert(sizeof(framing::Buffer*) == 8);
+    static_assert(alignof(framing::Sink*) == 8);
+    extern "C" unsigned long pointer_width() { return sizeof(other::Buffer*); }
+    )cpp";
+    assert(lower(incomplete, "pointer_width", 0, false, true));
+    for (const char* bad : {
+        "namespace framing { class Buffer {}; }",
+        "namespace framing { struct Buffer { int value; }; }",
+        "namespace framing { template<class> class Buffer; }",
+        "namespace framing { class Queue; }",
+        "namespace framing { class Bytes; }",
+        "namespace framing { class Sink; }",
+        "namespace framing { namespace version { class Buffer; } }",
+        "namespace framing { typedef int Buffer; }",
+        "namespace framing { enum class Buffer; }",
+        "namespace framing { class int; }",
+        "namespace framing { class Next }",
+        "namespace framing { class Next : Buffer; }",
+        "namespace framing { union Buffer; }",
+        "namespace framing { int Buffer(); }",
+        "int bad(framing::Buffer);",
+        "int bad() { return framing::Buffer(); }",
+        "int bad() { return sizeof(framing::Buffer); }",
+        "int bad() { return alignof(framing::Sink); }",
+        "int bad() { return sizeof(framing::Absent*); }",
+        "static_assert(sizeof(framing::Buffer*) == 4);"
+    }) assert(!lower(incomplete + bad));
 
     const std::string forwards = R"cpp(namespace storage {
     template<typename> class Pool;
