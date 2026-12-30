@@ -51,6 +51,15 @@ assemble() {
         clang "${flags[@]}" -E -P "$1" | ./test >actual.o
     fi
 }
+# A long macro expansion must not split the remaining operands onto a new line.
+cat >comma.S <<'SRC'
+#define BIT_INDEX(n) (((n) & 1) + ((n) & 2) + ((n) & 4) + ((n) & 8) + ((n) & 16))
+.text
+.global select_bit
+select_bit:
+    ubfx w0, w1, #BIT_INDEX(7), #3
+    ret
+SRC
 cat >stack.S <<'SRC'
 #define FRAME 48
 .text
@@ -1343,7 +1352,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S varargs.S symbol-chain.S long-condition.S partial-align.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in comma.S suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S varargs.S symbol-chain.S long-condition.S partial-align.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o

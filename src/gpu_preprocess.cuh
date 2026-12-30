@@ -10185,7 +10185,7 @@ __device__ __forceinline__ void vfs_gap_bounds(
 __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
     const char* data, const uint32_t* d_hbloom,
     uint32_t gs, uint32_t len, uint32_t line0, uint32_t norm_tgt,
-    bool known_heavy, bool init_heavy,
+    bool known_heavy, bool init_heavy, bool assembly_pp,
     bool emit, VfsSubChunk* out, uint32_t out_base)
 {
     if (len <= 24u) {
@@ -10293,7 +10293,9 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
             p = j; continue;
         }
 
-        if (ch == ',' && cur_has_heavy && pdepth == 0 && last_non_ws == ')' && p + 1 < len) {
+        // Expansion terminates each piece with a newline. In assembly a
+        // comma can separate operands of the same instruction or directive.
+        if (!assembly_pp && ch == ',' && cur_has_heavy && pdepth == 0 && last_non_ws == ')' && p + 1 < len) {
             emit_piece(p + 1);
             last_non_ws = ',';
             p++; continue;
@@ -10635,7 +10637,7 @@ __global__ void k_vfs_presplit_small_count(
         d_gap_sub_cnt[gid] = 1u;
         return;
     }
-    d_gap_sub_cnt[gid] = pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h, false, nullptr, 0);
+    d_gap_sub_cnt[gid] = pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h, vfs.assembly_pp, false, nullptr, 0);
 }
 
 __global__ void k_vfs_presplit_small_emit(
@@ -10668,7 +10670,7 @@ __global__ void k_vfs_presplit_small_emit(
         d_subchunks[out_base] = {gs, glen, line0, CHK_NORMAL};
         return;
     }
-    pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h, true, d_subchunks, out_base);
+    pp_vfs_split_small_scan(vfs.d_data, d_hbloom, gs, glen, line0, norm_tgt, known_h, is_h, vfs.assembly_pp, true, d_subchunks, out_base);
 }
 
 struct GiantTileDesc {
