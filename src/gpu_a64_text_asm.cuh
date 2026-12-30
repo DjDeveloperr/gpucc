@@ -244,7 +244,7 @@ struct Expansion : Conditional {
         return !required;
     }
     __device__ bool next_iteration() {
-        if (++iterations>64 || !repeat_args.take(',')) return false;
+        if (++iterations>64 || (!repeat_args.take(',') && iterations==1)) return false;
         values[count-1]=repeat_args.token();
         body.p=repeat_start;
         return values[count-1].n!=0;
@@ -387,9 +387,9 @@ struct Plan {
     Export exports[max_exports];
     unsigned nexport, export_size;
     Macro macros[max_macros];
-    struct Alias { char name[64]; Reg reg; char vector_class; } aliases[64];
+    struct Alias { char name[64]; Reg reg; char vector_class; } aliases[96];
     Expansion frames[max_depth];
-    bool crc, mops, memtag, crypto, sha2;
+    bool crc, mops, memtag, crypto, sha2, sha3;
     // The main stream may be .text or a pushed section. A nested push
     // has its own instruction offsets. Popping a named main stream can
     // also resume the initially empty .text section.
@@ -434,7 +434,7 @@ struct Plan {
     bool secondary, kvm_exceptions, bug_table;
     uint8_t rodata[8192];
     unsigned rosize, roalign, rofirst;
-    bool romapped, roreferenced;
+    bool romapped, roreferenced, roactive, ro_before_text;
     a64_layout::NameTable<max_symbols+16> names;
 
     __device__ bool emit(unsigned op) {
@@ -729,6 +729,7 @@ struct Parser : Cursor {
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         // CALL26/JUMP26, CONDBR19, or TSTBR14 for global targets.
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : width==19 ? 280 : 279;
+        if ((op&~31u)==0x10000000) type=274; // ADR_PREL_LO21, word-aligned local targets
         a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
                          width,a.line,type,int(offset),a.secondary,a.stream};
         return a.emit(op);
@@ -740,7 +741,7 @@ struct Parser : Cursor {
         Token name=token();
         if (name.numeric() || a.nfix==max_fixups) return false;
         auto* s=a.symbol(name,true);
-        if (!s || s->constant || (s->defined && !s->global)) return false;
+        if (!s || s->constant || (s->defined && !s->global && !s->rodata)) return false;
         if (!name.local()) s->global=true;
         int addend=0;
         bool negative=take('-');
@@ -913,8 +914,16 @@ struct Parser : Cursor {
         }
         spaces();
         if (starts_immediate()) {
-            unsigned imm;
-            if (n.zero() || (flags ? d.sp : d.zero()) || !immediate(imm,true)) return false;
+            uint64_t value;
+            take('#');
+            if (n.zero() || (flags ? d.sp : d.zero()) || !expression(value)) return false;
+            // Negative immediates reverse addition and subtraction (CMP to CMN).
+            if (value>>63) {
+                value=0-value;
+                bits^=1u<<30;
+            }
+            if (value>0xfff000) return false;
+            unsigned imm=unsigned(value);
             if (take(',')) {
                 unsigned shift;
                 if (!word("lsl") || !immediate(shift,true) || (shift && shift!=12)) return false;
@@ -1078,7 +1087,8 @@ struct Parser : Cursor {
     }
     __device__ bool instruction(Token op) {
         spaces();
-        if (op.is("ld1") || op.is("st1") || op.is("ld1r") || op.is("umov"))
+        if (op.is("ld1") || op.is("st1") || op.is("ld1r") || op.is("ld2r") ||
+            op.is("ld3r") || op.is("ld4r") || op.is("umov") || op.is("smov") || op.is("sminv"))
             return vector_instruction(op);
         if (p<end && !(end-p>=2 && (*p=='x' || *p=='w') && is_digit_ch(p[1]))) {
             const char* suffix=p;
@@ -1227,6 +1237,8 @@ struct Parser : Cursor {
             unsigned bits=op.is("ret") ? 0xd65f0000 : op.is("br") ? 0xd61f0000 : 0xd63f0000;
             return reg(n,64) && a.emit(bits|(n.id<<5));
         }
+        if (op.is("adr"))
+            return reg(d,64) && take(',') && branch(0x10000000|d.id,19);
         if (op.is("adrp"))
             return reg(d,64) && take(',') &&
                    relocated(0x90000000|d.id,275); // R_AARCH64_ADR_PREL_PG_HI21
@@ -1252,9 +1264,13 @@ struct Parser : Cursor {
             op.is("cset") || op.is("csetm") || op.is("cinc") || op.is("cinv") || op.is("cneg"))
             return conditional_select(op);
         if (op.is("mov")) {
+            const char* args=p;
             if (!reg(d,0,true) || !take(',')) return false;
             if (starts_immediate()) return mov_immediate(d);
-            if (!reg(n,d.bits,true)) return false;
+            if (!reg(n,d.bits,true)) {
+                p=args;
+                return vector_instruction(op);
+            }
             if (d.sp || n.sp)
                 return !n.zero() && !d.zero() && a.emit(d.sf()|0x11000000|(n.id<<5)|d.id);
             return a.emit(d.sf()|0x2a0003e0|(n.id<<16)|d.id);
@@ -1287,6 +1303,9 @@ struct Parser : Cursor {
         if (op.is("rev")) return a.emit(bits|(d.bits==64 ? 0x5ac00c00 : 0x5ac00800));
         if (op.is("clz")) return a.emit(bits|0x5ac01000);
         if (!take(',')) return false;
+        if (op.is("ror"))
+            return immediate(imm,true) && imm<d.bits &&
+                   a.emit(bits|0x13800000|(d.bits==64 ? 1<<22 : 0)|(n.id<<16)|(imm<<10));
         if (op.is("ubfm") || op.is("sbfm") || op.is("bfm")) {
             unsigned high;
             if (!immediate(imm,true) || imm>=d.bits || !take(',') ||
@@ -1322,7 +1341,7 @@ struct Parser : Cursor {
     }
 
     __device__ bool label(Token name) {
-        if (a.alt_field || (a.secondary && !name.numeric())) return false;
+        if (a.alt_field || (a.secondary && !name.numeric() && !name.local())) return false;
         if (a.except_field && (!a.bug_table || !name.numeric() ||
             (a.except_field!=2 && a.except_field!=4))) return false;
         if (a.data_only() && (a.popped || !name.numeric())) return false;
@@ -1339,7 +1358,7 @@ struct Parser : Cursor {
             s->value=s->rodata ? a.rosize : a.nexcept*12;
             return true;
         }
-        if (a.roalign) {
+        if (a.roactive) {
             if (!name.local()) return false;
             s->rodata=s->defined=true;
             s->value=a.rosize;
@@ -1494,7 +1513,7 @@ struct Parser : Cursor {
         length=last->value-first->value;
         return true;
     }
-    // Only literal data and local labels are permitted in a trailing
+    // Only literal data and local labels are permitted in a
     // read-only section. A fill emits no LLVM mapping symbol by itself.
     __device__ bool read_only(Token op) {
         if (op.is(".align") || op.is(".p2align") || op.is(".balign")) {
@@ -1517,15 +1536,30 @@ struct Parser : Cursor {
             return true;
         }
         unsigned width=op.is(".byte") ? 1 : op.is(".short") ? 2 :
-                       (op.is(".word") || op.is(".long")) ? 4 : op.is(".quad") ? 8 : 0;
+                       (op.is(".word") || op.is(".long")) ? 4 : op.is(".quad") ? 8 :
+                       op.is(".octa") ? 16 : 0;
         if (!width) return false;
         if (!a.romapped) {
             a.romapped=true;
             a.rofirst=a.rosize;
         }
         do {
+            if (width>sizeof(a.rodata)-a.rosize) return false;
+            if (width==16) {
+                if (!literal("0x")) return false;
+                const char* begin=p;
+                while (p<end && is_xdigit_ch(*p)) ++p;
+                if (p==begin || p-begin>32) return false;
+                for (unsigned i=0; i<unsigned(p-begin); ++i) {
+                    char c=p[-1-int(i)];
+                    unsigned nibble=is_digit_ch(c) ? c-'0' : (c|32)-'a'+10;
+                    a.rodata[a.rosize+i/2]|=nibble<<((i&1)*4);
+                }
+                a.rosize+=16;
+                continue;
+            }
             uint64_t val;
-            if (width>sizeof(a.rodata)-a.rosize || !expression(val) ||
+            if (!expression(val) ||
                 (width<8 && val>>(8*width))) return false;
             for (unsigned i=0; i<width; ++i) a.rodata[a.rosize++]=uint8_t(val>>(8*i));
         } while (take(','));
@@ -1609,10 +1643,14 @@ struct Parser : Cursor {
         if (op.is(".section")) {
             Cursor section=*this;
             if (section.word(".rodata") || section.literal("\".rodata\"")) {
-                if (!a.count || a.section_flags || a.nested_flags || a.secondary || a.nexport || a.nalt || a.nexcept ||
+                if (a.section_flags || a.nested_flags || a.secondary || a.nexport || a.nalt || a.nexcept ||
                     !section.take(',') || !section.literal("\"a\"") || !section.done()) return false;
                 p=end;
-                a.roalign=1;
+                if (!a.roalign) {
+                    a.roalign=1;
+                    a.ro_before_text=!a.count;
+                }
+                a.roactive=true;
                 return true;
             }
         }
@@ -1621,7 +1659,7 @@ struct Parser : Cursor {
             return immediate(inst,true) && a.emit(inst);
         }
         if (op.is(".subsection")) {
-            if (!a.nalt || a.secondary || !word("1")) return false;
+            if (!a.count || a.secondary || !word("1")) return false;
             a.secondary=true;
             return true;
         }
@@ -1650,13 +1688,13 @@ struct Parser : Cursor {
             spaces();
             return (p<end && *p=='(' ? difference(right) : integer(right)) && left==right;
         }
-        if (a.secondary)
+        if (a.secondary && !op.is(".equ"))
             return (op.is(".align") || op.is(".p2align")) && word("2");
         if (op.is(".pushsection")) {
             bool kvm=word("__kvm_ex_table");
             bool bug=!kvm && word("__bug_table");
             if (kvm || bug || word("__ex_table")) {
-                if (!a.count || a.nested_flags || a.nexcept==max_exceptions || a.nexport ||
+                if (!a.count || a.roalign || a.nested_flags || a.nexcept==max_exceptions || a.nexport ||
                     (a.nexcept && (kvm!=a.kvm_exceptions || bug!=a.bug_table)) ||
                     !take(',') || !literal(bug ? "\"aw\"" : "\"a\"")) return false;
                 a.bug_table=bug;
@@ -1666,7 +1704,7 @@ struct Parser : Cursor {
                 return true;
             }
             if (word(".altinstructions")) {
-                if (!a.count || a.alignment<4 || a.nalt==max_alternatives ||
+                if (!a.count || a.roalign || a.alignment<4 || a.nalt==max_alternatives ||
                     (!a.nalt && (a.nexcept || a.nested_flags)) || a.nexport ||
                     !take(',') || !literal("\"a\"")) return false;
                 if (!a.nalt) a.alt_first=a.nsym;
@@ -1754,7 +1792,9 @@ struct Parser : Cursor {
             else if (word("aes")) a.crypto=true;
             else if (word("noaes")) a.crypto=false;
             else if (word("sha2")) a.sha2=true;
-            else if (word("nosha2")) a.sha2=false;
+            else if (word("nosha2")) a.sha2=a.sha3=false;
+            else if (word("sha3")) a.sha2=a.sha3=true;
+            else if (word("nosha3")) a.sha3=false;
             else if (word("mops")) a.mops=true;
             else if (word("nomops")) a.mops=false;
             else if (word("memtag")) a.memtag=true;
@@ -1769,13 +1809,14 @@ struct Parser : Cursor {
                 if ((!v85 && !word("armv8")) || !take('-') || !word("a")) return false;
             } else if (!word("generic")) return false;
             a.crc=v85;
-            a.mops=a.memtag=a.crypto=a.sha2=false;
+            a.mops=a.memtag=a.crypto=a.sha2=a.sha3=false;
             while (take('+')) {
                 if (word("crc")) a.crc=true;
                 else if (word("memtag")) a.memtag=true;
                 else if (word("crypto")) a.crypto=a.sha2=true;
                 else if (word("aes")) a.crypto=true;
                 else if (word("sha2")) a.sha2=true;
+                else if (word("sha3")) a.sha2=a.sha3=true;
                 else return false;
             }
             return true;
@@ -1833,7 +1874,7 @@ struct Parser : Cursor {
             }
             uint64_t value;
             if (word(".")) {
-                if (s->defined || !take('-')) return false;
+                if (a.secondary || s->defined || !take('-')) return false;
                 auto* start=a.symbol(token(),false);
                 if (!start || !start->defined || start->constant || start->section!=a.stream) return false;
                 value=4*a.count-start->value;
@@ -1947,13 +1988,21 @@ struct Parser : Cursor {
             if (!a.section_flags) return op.is(".pushsection") && directive(op);
             return data_record(op);
         }
-        if (a.roalign) return read_only(op);
+        if (a.roactive) {
+            if (op.is(".previous") || op.is(".text")) {
+                if (!a.rosize) return false;
+                a.roactive=false;
+                return true;
+            }
+            return read_only(op);
+        }
         if (a.alt_field) return alternative_field(op);
         if (a.except_field) return exception_field(op);
         if (*op.s=='.') return directive(op);
         if (word(".req")) {
             Reg r{},old;
-            if (op.n>=sizeof(a.aliases[0].name) || op.numeric() || a.nalias==64) return false;
+            if (op.n>=sizeof(a.aliases[0].name) || op.numeric() ||
+                a.nalias==sizeof(a.aliases)/sizeof(a.aliases[0])) return false;
             Cursor probe=*this;
             char kind=vector_class(probe.token(),r.id);
             if (kind) p=probe.p;
@@ -1988,6 +2037,16 @@ struct Parser : Cursor {
     __device__ bool conditional(Conditional& c, bool& skip) {
         Cursor probe=*this;
         Token op=probe.token();
+        // LLVM only parses a label before a conditional in an active arm.
+        if (!c.inactive && op.n && probe.take(':')) {
+            Token control=probe.token();
+            if (control.n<3 || !dev_streq_cstr(control.s,3,".if")) {
+                skip=c.inactive!=0;
+                return true;
+            }
+            if (!label(op)) return false;
+            op=control;
+        }
         skip=true;
         bool more=op.is(".elseif");
         if (op.is(".else") || op.is(".endif") || more) {
@@ -2009,7 +2068,7 @@ struct Parser : Cursor {
                 return true;
             }
             if (!more) return true;
-        } else if (op.is(".if") || op.is(".ifb") || op.is(".ifnb") ||
+        } else if (op.is(".if") || op.is(".ifeq") || op.is(".ifne") || op.is(".ifb") || op.is(".ifnb") ||
                    op.is(".ifc") || op.is(".ifnc") || op.is(".ifdef") || op.is(".ifndef")) {
             if (c.nesting==32) return false;
             ++c.nesting;
@@ -2032,11 +2091,11 @@ struct Parser : Cursor {
             if (!name.n || name.numeric() || !probe.done()) return false;
             auto* symbol=a.symbol(name,false);
             selected=bool(symbol && symbol->defined)==op.is(".ifdef");
-        } else if (op.is(".if") || more) {
+        } else if (op.is(".if") || op.is(".ifeq") || op.is(".ifne") || more) {
             static_cast<Cursor&>(*this)=probe;
             uint64_t v;
             if (!expression(v) || !done()) return false;
-            selected=v!=0;
+            selected=(v==0)==op.is(".ifeq");
         } else selected=probe.done()==op.is(".ifb");
         if (selected) c.matched|=bit;
         else c.inactive|=bit;
@@ -2062,8 +2121,12 @@ struct Parser : Cursor {
                 --depth;
                 continue;
             }
-            if (++steps>max_expanded_statements || !frame.substitute(frame.body.next(ignored),*this))
-                return false;
+            if (++steps>max_expanded_statements) return false;
+            Cursor stmt=frame.body.next(ignored), probe=stmt;
+            // An inactive .irp body has no bindings for its loop variable.
+            // Keep tracking conditional nesting until an arm can be taken.
+            if (frame.inactive && !probe.word(".elseif")) static_cast<Cursor&>(*this)=stmt;
+            else if (!frame.substitute(stmt,*this)) return false;
             bool skip;
             if (!conditional(frame,skip)) return false;
             if (skip) continue;
@@ -2305,6 +2368,11 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     if (pairs) tab[local++]={0,3,0,codeidx,0,0}; // STT_SECTION
     bool mapped=false;
     unsigned rosym=0, nestedsym=0;
+    if (a.ro_before_text) {
+        rosym=local;
+        if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
+        if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
+    }
     for (unsigned i=0; i<=a.nsym; ++i) {
         // The metadata sections may appear between named text labels.
         bool alt_here=a.nalt && i==a.alt_first, except_here=a.nexcept && i==a.except_first;
@@ -2337,7 +2405,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,section_index(s),s.value,s.size};
     }
     if (a.pool_offset) tab[local++]={names.offset[data_mapping],0,0,codeidx,a.pool_offset,0};
-    if (!a.bug_table) {
+    if (!a.bug_table && !a.ro_before_text) {
         rosym=local;
         if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
         if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};

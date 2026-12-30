@@ -760,6 +760,94 @@ mov dest.b[15], scratch.b[14]
 movi dest.2d, #0xff00ff00ff00ff00
 pmull2 dest.8h, scratch.16b, block.16b
 SRC
+cat >vector-more.S <<'SRC'
+.text
+.arch armv8-a+crypto+sha3
+sha256h q0,q1,v2.4s
+sha256h2 q0,q1,v2.4s
+sha256su0 v0.4s,v1.4s
+sha256su1 v0.4s,v1.4s,v2.4s
+sha512h q0,q1,v2.2d
+sha512h2 q0,q1,v2.2d
+sha512su0 v0.2d,v1.2d
+sha512su1 v0.2d,v1.2d,v2.2d
+ld4r {v0.4s-v3.4s},[x0]
+ld3r {v0.4s-v2.4s},[x0]
+ld2r {v0.4s-v1.4s},[x0]
+tbl v0.16b,{v1.16b-v4.16b},v5.16b
+trn1 v1.2d,v2.2d,v3.2d
+trn2 v1.2d,v2.2d,v3.2d
+pmull v0.1q,v1.1d,v2.1d
+pmull2 v0.1q,v1.2d,v2.2d
+ror w1,w2,#13
+ror x1,x2,#24
+fmov d16,x8
+fmov s1,w2
+ld2r {v31.2d,v0.2d},[x2],#16
+ld4r {v8.4s-v11.4s},[sp],x3
+tbx v0.8b,{v31.16b,v0.16b,v1.16b},v2.8b
+sshr v1.16b,v2.16b,#7
+pmul v0.8b,v1.8b,v2.8b
+sminv b4,v31.16b
+sminv h4,v31.4h
+sminv s4,v31.4s
+smov w0,v3.b[5]
+smov x5,v8.s[3]
+mov w6,v1.s[2]
+mov x4,v13.d[0]
+cmeq v3.16b,v1.16b,v2.16b
+mvn v4.8b,v3.8b
+stp d8,d9,[sp,#-64]!
+ldp d8,d9,[sp],#64
+cmp w3,#64 - (5 << 4)
+sub x7,x2,#-4096
+cmp x3,#-16
+cmp x1,1-2
+adr x12,1f
+adr x13,external
+1: adr x11,1b
+.macro repeat_ops mode
+    .ifeq \mode
+        .irp reg, v1.16b v2.16b, v3.16b
+            mov \reg, v0.16b
+        .endr
+    .endif
+2: .ifne \mode
+    b 3f
+    .subsection 1
+    .equ .Lnumber, 2
+3:  mov x2, #.Lnumber
+    b .Lreturn\@
+.Lreturn\@: ret
+    .previous
+    .endif
+.endm
+repeat_ops 0
+repeat_ops 1
+.if 0
+.Lskip: nop
+.ifne 1
+    nop
+.endif
+    nop
+.endif
+.Lskip: ret
+SRC
+cat >vector-constants.S <<'SRC'
+.text
+.section ".rodata", "a"
+.align 4
+.Lfirst: .octa 0x0123456789abcdef9876543210fedcba
+.text
+adrp x0,.Lfirst
+ldr q4,[x0,:lo12:.Lfirst]
+.section ".rodata", "a"
+.Lsecond: .word 1,2
+.previous
+ldr s2,[x0,:lo12:.Lsecond]
+str d1,[x0,:lo12:.Lsecond]
+ret
+SRC
 cat >readonly.S <<'SRC'
 .text
 .globl entry
@@ -970,7 +1058,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S vector-more.S vector-constants.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1151,7 +1239,7 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
 done
 
 for stmt in '.quad missing' '.fill 8193,1,0' '.fill 8192,1,0; .byte 0' '.byte 256' \
-            '.align 32' '.short 65536' '.word 0x100000000' '.text; ret' '.Litem: nop' \
+            '.octa 0x1ffffffffffffffffffffffffffffffff' '.octa 0x' '.align 32' '.short 65536' '.word 0x100000000' '.text; ret' '.Litem: nop' \
             '.Litem: .quad 0; .Litem: .quad 1' '.fill 1,1,256' '.word 1,'; do
     printf 'ret\n.section ".rodata","a"\n%s\n' "$stmt" >bad.S
     reject
@@ -1166,6 +1254,15 @@ for stmt in 'add x0,x1,x2,sxtw' 'add x1,x2,w3,uxtw 5' 'add x1,x2,w3,lsl #1' \
             'b .Ldata; .section ".rodata","a"; .Ldata: .word 7' 'scratch .req v0; add x1,scratch,x2' 'tmp .req v0; tmp .req v1' \
             'tmp .req x0; add tmp.4s,v2.4s,v3.4s' 'tmp .req s0; mov tmp.16b,v1.16b' \
             'ldr s4,[x5, #3]' 'ldr s3,[x4, #16384]' 'ldr q1,[xzr]' 'str d3,[x2,#8]!' \
+            'sha256h q1,q2,v3.4s' '.arch armv8-a+crypto; sha512h q1,q2,v3.2d' \
+            '.arch armv8-a+sha3; sha512h q1,q2,v3.4s' '.arch armv8-a+sha3; sha256su0 v0.2s,v1.2s' \
+            'ld2r {v2.8b},[x0]' 'ld3r {v0.4s-v2.4s},[x0],#16' 'ld4r {v0.4s-v4.4s},[x0]' \
+            'tbl v1.8b,{v2.16b-v6.16b},v1.8b' 'tbx v0.8b,{v31.16b,v2.16b},v2.8b' \
+            'trn1 v1.2d,v1.2d,v2.4s' 'ld1 {v0.1q},[x1]' 'pmull v0.1q,v1.1d,v2.1d' \
+            '.arch armv8-a+aes; pmull2 v1.1q,v2.1d,v3.1d' 'pmul v0.4h,v0.4h,v1.4h' \
+            'fmov s0,x0' 'mov w0,v0.h[1]' 'mov sp,v0.d[1]' 'smov x0,v1.d[1]' 'smov w1,v1.s[0]' \
+            'sminv s0,v0.2s' 'sminv b1,v2.8h' 'sshr v2.4s,v1.4s,#33' 'ror x1,x2,#64' \
+            'cmp x3,#-4097' 'stp d0,d1,[sp,8],16' 'ldp s2,s3,[sp],#6' 'adr w2,1f; 1: ret' \
             'sha1c q0,s1,v2.4s' '.arch armv8-a+aes; sha1m q1,s2,v3.4s' \
             '.arch armv8-a+crypto; sha1c q0,d1,v2.4s' '.arch armv8-a+crypto; sha1p q0,s1,v2.2s' \
             '.arch armv8-a+crypto; sha1su0 v0.8h,v1.8h,v2.8h' \
@@ -1217,7 +1314,7 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             '.if 0; .ifzz 1; .endif; .endif' '.ifdef; .endif' 'mov x0, #(1/0)' 'mov x0, #(4%0)' \
             'stxr w1,w1,[x2]' 'stlxr w0,x1,[x0]' 'ldaxr x2,[x3,#8]' 'ldxr w2,[xzr]' \
             'stxr x1,x2,[x3]' '.unreq absent' '.set .Lab, .Lmissing' 'tlbi vaae1, w0' \
-            'neg w0,w1,lsl 32' 'cmp x1,1-2' 'add x0,x0,4294967295+2' \
+            'neg w0,w1,lsl 32' 'cmp x1,1-4098' 'add x0,x0,4294967295+2' \
             'smc #65536' 'svc -1' 'hvc #4 extra' 'bne .Lmissing' 'b .Lmissing' 'cbnz x3,1f' 'b 2b' '.Lx: nop; .Lx: ret' 'b.eq .Lmissing' \
             'ldr x1, =123' 'ldr x2, =.Lmissing' 'ldr w3, =bare' 'ldr x0, =foo; .ltorg; ret' \
             'msr id_aa64mmfr1_el1,x0' 'msr oslsr_el1,x2' 'msr spsel,#2' 'sbfx w1,w2,1,32' \
