@@ -1694,6 +1694,15 @@ static __global__ void k_arch_d_lower_a64(
     A64Leaf leaf{};
     bool simple = !a.error && !sequence && (quad_abs || (env.compile_flags & (CF_A64_OPT | CF_A64_COFF))) && !sibling &&
         leaf.match(env,ft,ops,fm.ir_len);
+    // A typedef or record preceding a scalar sign operation can hide
+    // volatile accesses or a complex type from the shared IR. Inspect
+    // earlier declarations only after a match, declining opaque PCHs.
+    if (simple && (ft.base==TID_F32 || ft.base==TID_F64)) {
+        unsigned first=tus[job.tu_id].tok_start;
+        if (env.pch_src || first>job.body_start || job.body_end>=ts.total_tokens) simple=false;
+        for (unsigned i=first; simple && i<job.body_end; ++i)
+            if (kinds[i]==TK_VOLATILE || kinds[i]==TK_COMPLEX) simple=false;
+    }
     // The shared IR does not track volatile qualifiers on stack spills.
     // Retain the ordinary frame if any explicit access might be volatile.
     // Subtraction summaries already checked both bodies for volatile

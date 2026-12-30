@@ -5687,7 +5687,7 @@ struct FuncCompilerT {
             return true;
         }
         if (op != TK_PLUS && op != TK_MINUS && op != TK_STAR && op != TK_AMP && op != TK_PIPE && op != TK_CARET &&
-            (op < TK_LT || op > TK_NE)) return false;
+            (op < TK_LT || op > TK_NE) && !(op == TK_SLASH && (env->compile_flags & CF_AARCH64))) return false;
         uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
         bool is64 = (env->types[ctid].size == 8);
         bool is_u = (env->types[ctid].is_unsigned != 0);
@@ -5705,7 +5705,14 @@ struct FuncCompilerT {
             out_v = c ? 1 : 0; out_tid = TID_I32; return true;
         }
         uint64_t res = 0;
-        if (op == TK_PLUS) res = a64 + b64;
+        if (op == TK_SLASH) {
+            // Apply the common unsigned width before testing the divisor
+            // or dividing. A signed int operand may have been sign extended.
+            if (!is_u) return false;
+            if (!is64) { a64 = uint32_t(a64); b64 = uint32_t(b64); }
+            if (!b64) return false;
+            res = a64 / b64;
+        } else if (op == TK_PLUS) res = a64 + b64;
         else if (op == TK_MINUS) res = a64 - b64;
         else if (op == TK_STAR) res = a64 * b64;
         else if (op == TK_AMP) res = a64 & b64;

@@ -6,6 +6,7 @@
 #include "gpu_a64_lookup.cuh"
 #include "gpu_a64_fields.cuh"
 #include "gpu_a64_zero_return.cuh"
+#include "gpu_a64_sign.cuh"
 
 // Select short, frameless integer expressions after register allocation.
 // Value IDs describe the low 32 bits. Track zero-extension separately:
@@ -174,6 +175,10 @@ struct A64Leaf {
                 code[count++]=word;
                 return true;
             }
+        }
+        if ((ft.base==TID_F32 || ft.base==TID_F64) && a64_sign::clear(env,ft,ops,n)) {
+            code[count++]=ft.base==TID_F32 ? 0x1e20c000 : 0x1e60c000; // fabs s0,s0 or d0,d0
+            return true;
         }
         if (n==1 && ops[0].op==IR_A64_FABS128) {
             // Only bit 127 changes, even for subnormals and signaling NaNs.
