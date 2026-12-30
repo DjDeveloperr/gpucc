@@ -222,8 +222,12 @@ int main(int argc, char **argv) {
 
     if (!stop_cmd) {
         char cwdbuf[4096];
-        const char *cwd = getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
-        if (!buf_str(&req, cwd, strlen(cwd))) { close(fd); _exit(1); }
+        if (!getcwd(cwdbuf, sizeof(cwdbuf))) {
+            perror("gpucc-client: cannot determine working directory");
+            close(fd);
+            _exit(1);
+        }
+        if (!buf_str(&req, cwdbuf, strlen(cwdbuf))) { close(fd); _exit(1); }
 
         const size_t nkeys = sizeof(ENV_KEYS) / sizeof(ENV_KEYS[0]);
         const char *vals[sizeof(ENV_KEYS) / sizeof(ENV_KEYS[0])];

@@ -2067,8 +2067,12 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
 
     if (!stop_cmd) {
         char cwdbuf[4096];
-        std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
-        write_str(req, cwd);
+        if (!::getcwd(cwdbuf, sizeof(cwdbuf))) {
+            perror("gpucc --client: cannot determine working directory");
+            ::close(fd);
+            return 1;
+        }
+        write_str(req, cwdbuf);
 
         static const char* ENV_KEYS[] = {
             "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
@@ -2176,10 +2180,24 @@ static int run_daemon_server(const std::string& sock_path) {
         for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
         if (!ok) { ::close(cfd); continue; }
 
-        // Apply client env & cwd
+        // A missing mount or removed directory must never redirect an input
+        // or output into the preceding request's working directory.
+        const bool absolute = !cwd.empty() && cwd[0] == '/' && cwd.find('\0') == std::string::npos;
+        if (!absolute || ::chdir(cwd.c_str()) != 0) {
+            const int error = absolute ? errno : EINVAL;
+            std::vector<uint8_t> resp;
+            write_u32(resp, 1);
+            write_str(resp, "");
+            write_str(resp, std::string("gpucc --daemon: cannot enter client working directory: ") +
+                            strerror(error) + "\n");
+            write_all_fd(cfd, resp.data(), resp.size());
+            ::close(cfd);
+            continue;
+        }
+
+        // Apply client environment
         for (const char* k : ENV_KEYS) ::unsetenv(k);
         for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
 
         // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
         if (::ftruncate(mf_out, 0) != 0) {}
