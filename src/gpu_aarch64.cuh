@@ -832,6 +832,41 @@ static __device__ inline bool a64_zero_data(const uint8_t* p, unsigned size) {
     return true;
 }
 
+// A forward declaration can put a public descriptor before the private
+// integer array it points to in the symbol list. Clang emits this pair in
+// definition order. Move the complete item so the ELF packer still derives
+// both the symbol value and the relocation site from the original staging.
+static __device__ inline void a64_order_rodata_pair(TuEnv& env, unsigned sec) {
+    if (env.num_cdata_items!=2 || env.num_data_relocs!=1) return;
+    CustomDataItem& owner = env.cdata_items[0];
+    CustomDataItem& table = env.cdata_items[1];
+    if (owner.sec_idx!=sec-SEC_FIRST_CUSTOM || table.sec_idx!=owner.sec_idx ||
+        owner.sym_id>=env.num_syms || table.sym_id>=env.num_syms ||
+        owner.data_off>env.data_size || owner.size>env.data_size-owner.data_off ||
+        table.data_off>=owner.data_off || table.size>owner.data_off-table.data_off) return;
+    const RelocRec& r = env.data_relocs[0];
+    if (r.src_sec!=sec || r.type_hi || r.type!=R_X86_64_64 || r.target_kind!=REL_SYM ||
+        r.target_id!=table.sym_id || r.addend || owner.size<8 ||
+        r.offset<owner.data_off || r.offset-owner.data_off>owner.size-8) return;
+    const SymRec& pub = env.syms[owner.sym_id];
+    const SymRec& local = env.syms[table.sym_id];
+    if (pub.linkage!=LINK_GLOBAL || pub.is_weak || local.linkage!=LINK_STATIC ||
+        pub.explicit_section || local.explicit_section || pub.type_id>=env.num_types ||
+        local.type_id>=env.num_types || env.types[pub.type_id].kind!=TY_STRUCT) return;
+    const TypeRec& array = env.types[local.type_id];
+    if (array.kind!=TY_ARRAY || array.base>=env.num_types || !table.size ||
+        array.size!=table.size) return;
+    const TypeRec& elem = env.types[array.base];
+    if (!ty_is_int(elem) || !elem.size || elem.size>8 || table.size%elem.size) return;
+    // Clang can replace a constant array ending in eight or more zero
+    // elements with a packed aggregate, leaving the descriptor first.
+    unsigned tail = 8 * elem.size;
+    if (table.size>=tail && a64_zero_data(env.data+table.data_off+table.size-tail,tail)) return;
+    CustomDataItem tmp = table;
+    table = owner;
+    owner = tmp;
+}
+
 // Assign final, live symbols to individual sections after the declaration
 // and function parsers have finished allocating their TU-local storage.
 static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed,
@@ -1039,6 +1074,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         }
         tu_upsert_cdata_item(env,id,begin,size,align,sec,true);
     }
+    if (prune && rodata_sec) a64_order_rodata_pair(env,rodata_sec);
     // Initializers use .data as staging storage, including custom sections.
     // Keep the backing buffer for the ELF writer but omit unused sections'
     // payloads. Anonymous compound literals have section-relative references.

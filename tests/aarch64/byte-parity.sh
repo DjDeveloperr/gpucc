@@ -47,6 +47,16 @@ extern const struct group group;
 static const struct row rows[] = {{"hello", 1}, {"world", 2}};
 const struct group group = {"group",rows};
 SRC
+# The definition order differs from the declaration order. Seven trailing
+# zeros retain an integer array, eight can produce a packed initializer.
+for length in 9 10; do
+cat >"$tmp/ro-array-$length.c" <<SRC
+struct group { const unsigned *values; unsigned char count; };
+extern const struct group entry;
+static const unsigned values[$length] = {3,5};
+const struct group entry = {values, sizeof(values) / sizeof(values[0])};
+SRC
+done
 cat >"$tmp/callback.c" <<'SRC'
 struct hook { int (*check)(void *); };
 static int available(void *data) { return 0; }
@@ -292,6 +302,9 @@ for stem, command in [
                       '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('ro-forward', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                     '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    *[(f'ro-array-{length}', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
+                              '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables',
+                              '-fno-unwind-tables']) for length in (9, 10)],
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                   '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                   '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
