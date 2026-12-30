@@ -523,6 +523,15 @@ typedef struct {
     char data[2 * (3 + sizeof(char)) / (4 - 2) - 3];
 } Mask;
 extern "C" int mask_size() { return sizeof(Mask); }
+typedef union {
+    __extension__ unsigned long long whole;
+    struct { unsigned low; unsigned high; } halves;
+} Counter;
+struct State;
+struct State { Counter flag; struct State *next; int lock; };
+union Slot { struct State data; char reserve[16]; };
+typedef struct { union Slot queue[2]; unsigned tail; } Buffer;
+extern "C" int buffer_size() { return sizeof(Buffer); }
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC
@@ -530,7 +539,8 @@ cat >"$tmp/modes-main.cc" <<'SRC'
 long fold(long, unsigned long);
 extern "C" int mode_size();
 extern "C" int mask_size();
-int main() { return fold(0x100000000L, 3) != 0x100000003L || mode_size() != 15 || mask_size() != 152; }
+extern "C" int buffer_size();
+int main() { return fold(0x100000000L, 3) != 0x100000003L || mode_size() != 15 || mask_size() != 152 || buffer_size() != 56; }
 SRC
 "${cc[@]}" -std=gnu++17 -c "$tmp/modes.cc" -o "$tmp/modes.o"
 aarch64-linux-gnu-nm "$tmp/modes.o" >"$tmp/modes.nm"

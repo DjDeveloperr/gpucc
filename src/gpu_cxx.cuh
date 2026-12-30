@@ -101,6 +101,7 @@ struct Parser {
     // appear in several forward declarations but have only one definition.
     uint32_t tag_names[64] = {};
     unsigned tag_count = 0, last_tag = 0;
+    uint64_t complete_tags = 0;
     uint16_t va_list_id = 0, scope_id = 0;
 
     __device__ TokKind kind() const {
@@ -983,12 +984,14 @@ struct Parser {
         unsigned depth = 1;
         bases[0] = count;
         for (;;) {
+            if (take(TK_EXTENSION) && kind() == TK_RBRACE) return false;
             const uint32_t field_start = pos;
             Scalar field{};
             if (take(TK_RBRACE)) {
                 if (count == bases[depth-1]) return false;
                 count = bases[--depth];
                 if (!depth) {
+                    if (owner) complete_tags |= 1ull << (owner - 1);
                     if (!alias) return true;
                     if (!add(Record)) return false;
                     symbols[count-1].tag_id = owner;
@@ -996,9 +999,15 @@ struct Parser {
                 }
             } else if (take(TK_STRUCT) || take(TK_UNION)) {
                 if (kind() == TK_IDENT) {
-                    if (!tag() || !take(TK_STAR)) return false;
-                    for (unsigned pointers = 1; take(TK_STAR); ++pointers)
-                        if (pointers == 8) return false;
+                    if (!tag()) return false;
+                    // Pointers can refer to a forward declaration, but
+                    // embedded fields require a previously closed record.
+                    if (!take(TK_STAR)) {
+                        if (!(complete_tags & (1ull << (last_tag - 1)))) return false;
+                    } else {
+                        for (unsigned pointers = 1; take(TK_STAR); ++pointers)
+                            if (pointers == 8) return false;
+                    }
                 } else {
                     if (depth == 8 || !take(TK_LBRACE)) return false;
                     bases[depth++] = count;

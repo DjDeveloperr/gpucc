@@ -591,6 +591,30 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         "void f(){ (static_cast<void>(unknown())); }", "int f(float x){return __builtin_bswap32(x);}",
         "unsigned f(unsigned x){ return __builtin_bswap64(x); }"
     }) assert(!lower(bad));
+    assert(lower(R"cpp(typedef union {
+    __extension__ unsigned long long whole;
+    struct { unsigned low; unsigned high; } halves;
+} Counter;
+struct State;
+struct State { Counter flag; struct State *next; int lock; };
+union Slot { struct State data; char reserve[16]; };
+typedef struct { union Slot queue[2]; unsigned tail; } Buffer;
+extern "C" int buffer_size() { return sizeof(Buffer); }
+)cpp", "buffer_size"));
+    std::string forward_tags;
+    for (int i = 1; i < 64; ++i)
+        forward_tags += "struct Forward" + std::to_string(i) + ";";
+    assert(lower(forward_tags + "struct Last { int x; }; typedef struct { struct Last v; } Box;"));
+    assert(!lower(forward_tags + "struct Last; typedef struct { struct Last v; } Box;"));
+    for (const char* bad : {
+        "struct A; struct B { struct A value; };",
+        "struct A { struct A value; };",
+        "struct A { struct { struct A value; } nested; };",
+        "struct A { int x; }; struct B { union A value; };",
+        "struct A { int x; __extension__ };",
+        "struct A { __extension__ int method(); };",
+        "struct A { __extension__ int x; int x; };"
+    }) assert(!lower(bad));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";
