@@ -180,6 +180,16 @@ static void check_attributes() {
 
 int main() {
     check_attributes();
+    {
+        TuEnv target{};
+        target.compile_flags=CF_AARCH64 | CF_KERNEL_MODEL;
+        assert(!decl_section_const(target, SF_PTR_DECL | SF_CONST));
+        assert(decl_section_const(target, SF_PTR_DECL | SF_PTR_CONST));
+        assert(decl_section_const(target, SF_PTR_DECL | SF_PTR_CONST | SF_CONST));
+        assert(!decl_section_const(target, SF_PTR_DECL));
+        assert(decl_section_const(target, SF_CONST));
+        assert(!decl_section_const(target, 0));
+    }
     // The second assignment starts in lane 31 and spans the window boundary.
     // Its run crosses an implicit-only window before several more resets.
     std::vector<Enumerator> mixed(48);

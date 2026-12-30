@@ -265,6 +265,14 @@ enum SpecFlags : uint16_t {
     SF_AUTO = 1 << 15,
 };
 
+// On AArch64 a mutable pointer to a const target still requires writable
+// storage. Preserve the existing section policy for other targets.
+__device__ inline bool decl_section_const(const TuEnv& env, uint32_t flags) {
+    if ((env.compile_flags & CF_AARCH64) && (flags & SF_PTR_DECL))
+        return (flags & SF_PTR_CONST)!=0;
+    return (flags & SF_CONST)!=0;
+}
+
 struct DeclAttrInfo {
     uint32_t sec_off;
     uint32_t sec_len;
@@ -5613,7 +5621,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         env.syms[sid].object_align = al;
                         env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                         uint16_t vsec = (dattr.sec_len > 0)
-                            ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
+                            ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, decl_section_const(env, dflags), false, al)
                             : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
                         uint32_t doff = tu_alloc_data(env, sz, al);
                         uint32_t gi_start = cur.pos;
@@ -5645,7 +5653,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         env.syms[sid].object_align = al;
                         env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                         uint16_t vsec = (dattr.sec_len > 0)
-                            ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
+                            ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, decl_section_const(env, dflags), true, al)
                             : SEC_BSS;
                         env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
                         env.syms[sid].section = vsec;
@@ -11016,7 +11024,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.syms[sid].object_align = al;
                                 env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                                 uint16_t vsec = (dattr.sec_len > 0)
-                                    ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
+                                    ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, decl_section_const(env, dflags), false, al)
                                     : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
 
                                 if ((env.compile_flags & CF_KERNEL_MODEL) && link==LINK_STATIC &&
@@ -11347,7 +11355,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 env.syms[sid].object_align = al;
                                 env.syms[sid].read_only = (dflags & SF_PTR_DECL) ? (dflags & SF_PTR_CONST) != 0 : (dflags & SF_CONST) != 0;
                                 uint16_t vsec = (dattr.sec_len > 0)
-                                    ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, true, al)
+                                    ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, decl_section_const(env, dflags), true, al)
                                     : SEC_BSS;
                                 env.syms[sid].linkage = (dflags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
                                 env.syms[sid].section = vsec;

@@ -26,6 +26,10 @@ static int *a __attribute__((used,section(".anchors"))) = &first;
 static int *b __attribute__((used,section(".anchors"))) = &second;
 static int *c __attribute__((used,section(".anchors"))) = &third;
 SRC
+cat >"$tmp/tail-align.c" <<'SRC'
+int item __attribute__((section(".items"))) = 23;
+unsigned char storage[17] __attribute__((aligned(32)));
+SRC
 cat >"$tmp/late.c" <<'SRC'
 struct item { struct item *next; int value; };
 struct item root __attribute__((section(".roots"),aligned(64))) = {&root, 7};
@@ -387,6 +391,8 @@ for stem, command in [
     ('retained-pairs', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                   '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('late', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+              '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('tail-align', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
               '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('held', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
               '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
