@@ -1573,26 +1573,6 @@ struct Writer {
                         old = target;
                     out[j].r_info = ((uint64_t)new_sym[old] << 32) | (uint32_t)ref.r_info;
                 }
-                // Parallel initializer lanes can finish descriptor fields
-                // in either order. These ABS64 references all target private
-                // arrays, so sorting the final records cannot affect symbol
-                // interning. The dependency scan bounds count squared.
-                if (descriptor && in[old_sec[i]].sh_info==descriptor) {
-                    unsigned count=sec[i].sh_size/sizeof(Rela);
-                    if (count>env.num_cdata_items ||
-                        uint64_t(count)*count>MAX_CDATA_ITEMS_TU*16u) return 0;
-                    for (unsigned j=1; j<count; ++j) {
-                        Rela cur=out[j];
-                        unsigned k=j;
-                        while (k && out[k-1].r_offset>cur.r_offset) {
-                            out[k]=out[k-1];
-                            --k;
-                        }
-                        if ((k && out[k-1].r_offset+8>cur.r_offset) ||
-                            (k<j && cur.r_offset+8>out[k+1].r_offset)) return 0;
-                        out[k]=cur;
-                    }
-                }
             }
         if (sig) {
             sec[sig].sh_link = tab;
