@@ -889,6 +889,72 @@ static __device__ inline bool a64_zero_data(const uint8_t* p, unsigned size) {
     return true;
 }
 
+static __device__ inline bool a64_dense_integer_table(const TuEnv& env, const CustomDataItem& table,
+                                                       const SymRec& local) {
+    const TypeRec& array = env.types[local.type_id];
+    if (array.kind!=TY_ARRAY || array.base>=env.num_types || !table.size ||
+        array.size!=table.size) return false;
+    const TypeRec& elem = env.types[array.base];
+    if (!ty_is_int(elem) || !elem.size || elem.size>8 || table.size%elem.size) return false;
+    // Clang can replace a constant array ending in eight or more zero
+    // elements with a packed aggregate, leaving the descriptor first.
+    unsigned tail = 8 * elem.size;
+    if (table.size>=tail && a64_zero_data(env.data+table.data_off+table.size-tail,tail)) return false;
+    return true;
+}
+
+// Clang defers private constants until a public initializer references
+// them, in pointer-field order. For a single read-only custom
+// section, prove a one-to-one mapping before changing the packing order.
+static __device__ inline void a64_order_custom_tables(TuEnv& env) {
+    unsigned n=env.num_data_relocs;
+    if (!n || env.num_custom_secs!=1 || n>=env.max_cdata_items ||
+        env.num_cdata_items!=n+1 || env.num_compound_literals) return;
+    auto& sec=env.custom_secs[0];
+    if (sec.is_write || sec.is_exec || sec.is_nobits || sec.is_tls || sec.asm_data || sec.merge_strings) return;
+    auto* items=env.cdata_items;
+    unsigned end=0;
+    for (unsigned i=0; i<=n; ++i) {
+        auto& it=items[i];
+        if (it.sec_idx || it.sym_id>=env.num_syms || it.data_off<end ||
+            it.data_off>env.data_size || it.size>env.data_size-it.data_off) return;
+        const auto& s=env.syms[it.sym_id];
+        if (s.kind!=SYM_VAR || !s.is_defined || s.is_weak || !s.read_only || !s.explicit_section ||
+            s.retain_object || s.section!=SEC_FIRST_CUSTOM || s.val!=it.data_off || s.type_id>=env.num_types) return;
+        if (i<n) {
+            if (s.linkage!=LINK_STATIC || !a64_dense_integer_table(env,it,s)) return;
+        } else if (s.linkage!=LINK_GLOBAL || env.types[s.type_id].kind!=TY_STRUCT || it.size<8) return;
+        end=it.data_off+it.size;
+        it.sec_off=0; // Temporary destination index until the ELF packer assigns offsets.
+    }
+    unsigned next=items[n].data_off;
+    for (unsigned i=0; i<n; ++i) {
+        const auto& r=env.data_relocs[i];
+        if (r.src_sec!=SEC_FIRST_CUSTOM || r.type_hi || r.type!=R_X86_64_64 ||
+            r.target_kind!=REL_SYM || r.target_id>=env.num_syms || r.addend ||
+            r.offset<next || r.offset>end-8) return;
+        next=r.offset+8;
+        unsigned lo=0, hi=n;
+        while (lo<hi) {
+            unsigned mid=lo+(hi-lo)/2;
+            if (items[mid].data_off<env.syms[r.target_id].val) lo=mid+1;
+            else hi=mid;
+        }
+        if (lo==n || items[lo].sym_id!=r.target_id || items[lo].sec_off) return;
+        items[lo].sec_off=i+1;
+    }
+    // Each index occurs once. Each swap places one item in its final slot.
+    for (unsigned i=0; i<n; ++i) {
+        while (items[i].sec_off!=i+1) {
+            unsigned j=items[i].sec_off-1;
+            CustomDataItem tmp=items[i];
+            items[i]=items[j];
+            items[j]=tmp;
+        }
+    }
+    sec.ordered_tables=1;
+}
+
 // A forward declaration can put a public descriptor before the private
 // integer array it points to in the symbol list. Clang emits this pair in
 // definition order. Move the complete item so the ELF packer still derives
@@ -910,15 +976,7 @@ static __device__ inline void a64_order_rodata_pair(TuEnv& env, unsigned sec) {
     if (pub.linkage!=LINK_GLOBAL || pub.is_weak || local.linkage!=LINK_STATIC ||
         pub.explicit_section || local.explicit_section || pub.type_id>=env.num_types ||
         local.type_id>=env.num_types || env.types[pub.type_id].kind!=TY_STRUCT) return;
-    const TypeRec& array = env.types[local.type_id];
-    if (array.kind!=TY_ARRAY || array.base>=env.num_types || !table.size ||
-        array.size!=table.size) return;
-    const TypeRec& elem = env.types[array.base];
-    if (!ty_is_int(elem) || !elem.size || elem.size>8 || table.size%elem.size) return;
-    // Clang can replace a constant array ending in eight or more zero
-    // elements with a packed aggregate, leaving the descriptor first.
-    unsigned tail = 8 * elem.size;
-    if (table.size>=tail && a64_zero_data(env.data+table.data_off+table.size-tail,tail)) return;
+    if (!a64_dense_integer_table(env,table,local)) return;
     CustomDataItem tmp = table;
     table = owner;
     owner = tmp;
@@ -933,7 +991,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     auto fail = [&]() { atomicMin(failed, blockIdx.x); };
     if (a64_decl_overflow(env) || env.num_data_relocs > env.max_data_relocs ||
         env.num_custom_secs > env.max_custom_secs) { fail(); return; }
-    bool keep_data = false, keep_bss = false;
+    bool keep_data = false, keep_bss = false, live_code = false;
     const bool split = env.compile_flags & CF_DATA_SECTIONS;
     const bool gnu_split = split && (env.compile_flags & CF_A64_GNU);
     bool prune = (env.compile_flags & CF_A64_OPT) && !env.num_top_asms && !env.has_real_asm;
@@ -955,6 +1013,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         const TuDesc& td = tus[blockIdx.x];
         for (unsigned i=0; i<td.func_count; ++i) {
             const FuncJob& job = jobs[td.func_start+i];
+            if (!(job.func_flags & (16u|64u)) && job.code_len) live_code=true;
             if (job.bug_head) literals = true;
             for (unsigned j=0; j<job.reloc_count; ++j) mark(relocs[job.reloc_off+j]);
         }
@@ -1132,6 +1191,9 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         tu_upsert_cdata_item(env,id,begin,size,align,sec,true);
     }
     if (prune && rodata_sec) a64_order_rodata_pair(env,rodata_sec);
+    else if (prune && llvm && !split && !live_code && !keep_data && !keep_bss && !env.rodata_size &&
+             (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_PIC | CF_A64_DWARF4)))
+        a64_order_custom_tables(env);
     // Initializers use .data as staging storage, including custom sections.
     // Keep the backing buffer for the ELF writer but omit unused sections'
     // payloads. Anonymous compound literals have section-relative references.

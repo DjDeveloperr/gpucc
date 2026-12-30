@@ -373,10 +373,13 @@ struct Writer {
         unsigned owner = llvm && anonymous ?
             pool.llvm_owner(src,in,h.e_shnum,env,syms,ns,code_section,code_first) : 0;
         if (owner && (module_asm(owner) || named(owner,".note.GNU-stack"))) owner=0;
+        bool ordered_tables=llvm && env.num_custom_secs==1 && env.max_custom_secs &&
+                            env.custom_secs[0].ordered_tables;
         unsigned shared=0;
         if (llvm && (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & CF_DATA_SECTIONS))
             for (unsigned i=SEC_FIRST_CUSTOM; i<table; ++i)
-                if (in[i].sh_type==1 && in[i].sh_flags==2 && named(i,".rodata") && !module_asm(i))
+                if (in[i].sh_type==1 && in[i].sh_flags==2 &&
+                    (named(i,".rodata") || (ordered_tables && i==SEC_FIRST_CUSTOM)) && !module_asm(i))
                     shared=i;
         // LLVM MC resolves absolute pointers to ordinary local definitions
         // through their section symbol. Keep the original symbol separately
@@ -654,7 +657,21 @@ struct Writer {
         // declarations switch back to a previous section. Link subsequent
         // objects after the most recently introduced section's first
         // object. Keep each symbol's own section index.
-        if (llvm) {
+        if (ordered_tables) {
+            // Native symbols are partitioned in declaration order. Rebuild
+            // the private chain in the order proven during section packing.
+            if (!shared || env.num_cdata_items>env.max_cdata_items || env.num_cdata_items<2) return 0;
+            unsigned head=0;
+            for (unsigned i=env.num_cdata_items-1; i-- > 0;) {
+                unsigned id=env.cdata_items[i].sym_id;
+                if (id>=env.num_syms || id>=env.max_syms) return 0;
+                unsigned j=sym_map[id];
+                if (!j || j>=first_nonlocal || syms[j].st_shndx!=shared || syms[j].st_info!=1) return 0;
+                next_sym[j]=head;
+                head=j;
+            }
+            first_local[shared]=head;
+        } else if (llvm) {
             // A global-only section also introduces a mapping symbol. The
             // custom initializer list preserves order across the local and
             // global partitions of the ELF symbol table. Defer the next
@@ -1107,7 +1124,7 @@ struct Writer {
             for (unsigned i=sec[tab].sh_info; i<nsym; ++i) if (!address(i)) return 0;
             // Address significance follows the definitions, independent
             // of the order in which their names were first referenced.
-            if (shared) {
+            if (shared && !ordered_tables) {
                 for (unsigned j=1; j<first_nonlocal; ++j)
                     if (syms[j].st_info==2 && !address(new_sym[j])) return 0;
                 for (unsigned j=1; j<first_nonlocal; ++j)

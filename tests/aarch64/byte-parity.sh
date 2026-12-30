@@ -57,6 +57,16 @@ static const unsigned values[$length] = {3,5};
 const struct group entry = {values, sizeof(values) / sizeof(values[0])};
 SRC
 done
+# Private arrays in one explicit read-only section are materialized
+# at first use. Exercise a three-cycle and two nonzero section addends.
+cat >"$tmp/ro-custom.c" <<'SRC'
+struct group { const unsigned char *x, *y, *z; };
+extern const struct group entry;
+static const unsigned char a[] __attribute__((section(".const.tables"))) = {1,2,3,4,5};
+static const unsigned char b[] __attribute__((section(".const.tables"))) = {7,8};
+static const unsigned char c[] __attribute__((section(".const.tables"))) = {9,10,11};
+const struct group entry __attribute__((section(".const.tables"))) = {b,c,a};
+SRC
 cat >"$tmp/callback.c" <<'SRC'
 struct hook { int (*check)(void *); };
 static int available(void *data) { return 0; }
@@ -305,6 +315,8 @@ for stem, command in [
     *[(f'ro-array-{length}', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
                               '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables',
                               '-fno-unwind-tables']) for length in (9, 10)],
+    ('ro-custom', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                   '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                   '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                   '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
