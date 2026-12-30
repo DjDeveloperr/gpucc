@@ -31,6 +31,7 @@ build/gpucc: $(OBJS)
 test: all
 	./tests/lexer-dfa.sh
 	./tests/host-pin.sh
+	./tests/pinned-transfer.sh
 	./tests/daemon-cwd.sh
 	./tests/preprocess-stringify.sh
 	./tests/expression-depth.sh
@@ -91,3 +92,16 @@ test-aarch64: all
 	./tests/aarch64/maytrap.sh
 	./tests/aarch64/neon32.sh
 	./tests/aarch64/neon-widen.sh
+	./tests/aarch64/call-stack.sh
+	./tests/aarch64/constant-store.sh
+	./tests/aarch64/indexed-pair.sh
+	./tests/aarch64/integer-fold.sh
+	./tests/aarch64/kernel-leaf.sh
+	./tests/aarch64/large-zero.sh
+	./tests/aarch64/literal-pool.sh
+	./tests/aarch64/local-statics.sh
+	./tests/aarch64/offset-load.sh
+	./tests/aarch64/prepend-bool.sh
+	./tests/aarch64/stdio.sh
+	./tests/aarch64/vararg-forward.sh
+	./tests/aarch64/zero-branch.sh
