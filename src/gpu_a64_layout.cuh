@@ -15,7 +15,7 @@ constexpr unsigned extra_bytes = 8192;
 // Each split section can also have its own relocation section.
 constexpr unsigned max_sec = 2 * MAX_CUSTOM_SECS_TU + 128, max_sym = 16384, max_names = max_sec + max_sym;
 
-// GNU AArch64 pools narrow strings in increasing initializer address
+// AArch64 pools narrow strings in increasing initializer address
 // order, interspersed with object pointers. Require one ABS64
 // reference to the start of each string. Any interior pointer, embedded
 // NUL, wide string, named object or code reference keeps the native pool.
@@ -149,17 +149,10 @@ struct LiteralPool {
             refs[i]=reloc+i;
         }
         sort(slots,false);
+        strings=strings && literals==expected;
+        if (strings) return pack(src+in[2].sh_offset,1);
         for (unsigned i=1; i<count; ++i)
             if (refs[order[i]]->r_offset<refs[order[i-1]]->r_offset+8) return false;
-        strings=strings && literals==expected;
-        if (strings) {
-            for (unsigned i=0; i<count; ++i) {
-                const auto& ref=*refs[order[i]];
-                if ((ref.r_info>>32)!=2) continue;
-                offset[i]=size;
-                size+=dev_strlen((const char*)src+in[2].sh_offset+ref.r_addend)+1;
-            }
-        }
         return true;
     }
 
@@ -221,7 +214,19 @@ struct LiteralPool {
         const auto* data=src+in[2].sh_offset;
         if (!complete_strings(data,in)) return false;
         sort(slots,false);
-        for (unsigned i=0; i<count; ++i) slots[i]=0;
+        return pack(data,8);
+    }
+
+    // Both layouts intern complete narrow literals by first use. The
+    // GNU string section aligns each distinct string to eight bytes,
+    // whereas LLVM packs them without intervening padding. Reuse the
+    // merge scratch as a hash table with at most half its slots full.
+    __device__ __noinline__ bool pack(const uint8_t* data, unsigned align) {
+        static_assert((limit&(limit-1))==0, "hash capacity must fit the merge scratch");
+        unsigned capacity=2;
+        while (capacity<2*count) capacity*=2;
+        for (unsigned i=0; i<capacity; ++i) slots[i]=0;
+        size=0;
         for (unsigned i=0; i<count; ++i) {
             const auto& ref=*refs[order[i]];
             if (i && group[order[i-1]]==group[order[i]] &&
@@ -230,18 +235,18 @@ struct LiteralPool {
             const auto* p=data+ref.r_addend;
             unsigned hash=2166136261u, len=0;
             while (p[len]) hash=(hash^p[len++])*16777619u;
-            unsigned slot=hash%(2*limit);
+            unsigned slot=hash&(capacity-1);
             while (slots[slot]) {
                 unsigned prev=slots[slot]-1;
                 const auto* q=data+refs[order[prev]]->r_addend;
                 unsigned k=0;
                 while (p[k] && p[k]==q[k]) ++k;
                 if (p[k]==q[k]) { offset[i]=offset[prev]; break; }
-                slot=(slot+1)%(2*limit);
+                slot=(slot+1)&(capacity-1);
             }
             if (!slots[slot]) {
                 slots[slot]=i+1;
-                offset[i]=(size+7)&~7u;
+                offset[i]=(size+align-1)&~(align-1);
                 size=offset[i]+len+1;
             }
         }
@@ -1030,6 +1035,7 @@ struct Writer {
             ordered=0;
             repack=false;
         }
+        if (repack) sec[new_sec[2]].sh_size=pool.size;
         auto relocation = [&](unsigned old, unsigned index) -> const Rela& {
             if (local_callbacks && pool.begin[old]) return *pool.refs[pool.order[pool.begin[old]-1+index]];
             if (pooled || (ordered && old==ordered)) return *pool.refs[pool.order[pool.begin[old]+index]];

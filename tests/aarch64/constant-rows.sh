@@ -34,6 +34,12 @@ static const struct row values[] = {{4,"a1"},{2,"b3"}};
 static const struct point coords[] = {{3,5}};
 const struct descriptor registry = {values, &ops, coords, 2};
 SRC
+cat >"$tmp/shared.c" <<'SRC'
+struct record { const char *name, *kind, *suffix, *empty; const int *owner; };
+extern const int owner;
+const struct record left = {"left", "category", "gory", "", &owner};
+const struct record right = {"right", "category", "gory", "", &owner};
+SRC
 python3 - "$tmp" <<'PY'
 import json, pathlib, subprocess, sys
 root = pathlib.Path(sys.argv[1]).resolve()
