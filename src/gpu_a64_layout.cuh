@@ -1377,20 +1377,33 @@ struct Writer {
                 for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k)
                     if (!intern(rel[k].r_info>>32)) return 0;
             }
-            // A single public wrapper defines its label before referring
-            // to the callee, even if the prototype came first in the source.
-            bool direct_call=false;
-            unsigned ri=first_rela[1];
-            if (ri && !next_rela[ri] && in[ri].sh_size==sizeof(Rela) &&
-                !env.num_custom_secs && !in[2].sh_size && !in[3].sh_size && !in[4].sh_size) {
-                const auto& r=*(const Rela*)(src+in[ri].sh_offset);
-                unsigned j=r.r_info>>32;
-                direct_call=uint32_t(r.r_info)==283 && !r.r_addend && j>=first_nonlocal &&
-                            j<ns && !syms[j].st_shndx;
+            // A single public wrapper defines its label before the
+            // external callees, which appear in first-call order even
+            // if the prototypes appeared in a different order.
+            if (!custom_code && !env.num_top_asms && !first_local[1] &&
+                first_global[1] && !next_sym[first_global[1]]) {
+                unsigned ri=first_rela[1];
+                if (ri && !next_rela[ri] && in[ri].sh_size && !(in[ri].sh_size%sizeof(Rela)) &&
+                    !env.num_custom_secs && !in[2].sh_size && !in[3].sh_size && !in[4].sh_size) {
+                    const auto* rel=(const Rela*)(src+in[ri].sh_offset);
+                    unsigned count=in[ri].sh_size/sizeof(Rela);
+                    bool calls=true;
+                    for (unsigned i=0; i<count; ++i) {
+                        unsigned j=rel[i].r_info>>32;
+                        if (uint32_t(rel[i].r_info)!=283 || rel[i].r_addend || j<first_nonlocal ||
+                            j>=ns || syms[j].st_shndx || (i && rel[i-1].r_offset>=rel[i].r_offset)) {
+                            calls=false;
+                            break;
+                        }
+                    }
+                    if (calls) {
+                        if (!intern(first_global[1])) return 0;
+                        for (unsigned i=0; i<count; ++i)
+                            if (!intern(rel[i].r_info>>32)) return 0;
+                    }
+                }
+                if (address_argument && !intern(first_global[1])) return 0;
             }
-            if ((address_argument || direct_call) && !custom_code && !env.num_top_asms &&
-                !first_local[1] && first_global[1] && !next_sym[first_global[1]] &&
-                !intern(first_global[1])) return 0;
             // Patch-site relocations only reference the section symbol,
             // as checked in group(). Other uses can intern labels early.
             if (in[1].sh_size && !first_rela[1] && first_global[1] && !custom_patch) {

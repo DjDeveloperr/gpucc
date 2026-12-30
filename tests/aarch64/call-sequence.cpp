@@ -76,6 +76,16 @@ static void write_object(unsigned j, const char* ident, const char* filename, co
         elf_write_sym_64(syms,next,name(fn),16,0,0,0,0);
         map[fn]=next++;
     }
+    // Exercise native declaration order with the two external functions
+    // declared in the reverse of their call order.
+    if (job.reloc_count==2 && !env.rodata_size) {
+        for (int i=1;i>=0;--i) {
+            unsigned fn=rel[job.reloc_off+i].target_id;
+            assert(!env.syms[fn].is_defined);
+            elf_write_sym_64(syms,next,name(fn),16,0,0,0,0);
+            map[fn]=next++;
+        }
+    }
     elf_write_sym_64(syms,next++,name(job.sym_id),18,0,sec,8,job.code_len-8);
     for (unsigned i=0;i<job.reloc_count;++i) {
         auto& r=rel[job.reloc_off+i];
@@ -162,6 +172,7 @@ int main(int argc,char** argv) {
     bool pointer=std::atoi(argv[1])==1;
     bool array=std::atoi(argv[1])==3;
     bool store_void=std::atoi(argv[1])==5;
+    bool guarded=std::atoi(argv[1])==8;
     bool select=std::atoi(argv[1])==6;
     bool store=std::atoi(argv[1])==4 || store_void;
     assert(tu.func_count==(pointer ? 2 : 1));
@@ -193,7 +204,22 @@ int main(int argc,char** argv) {
         }
     }
     unsigned nops=meta[j].ir_len;
-    auto& target=types[syms[ops[meta[j].ir_off+(array ? nops-4 : pointer ? 20 : store ? 16 : 9)].imm].type_id];
+    auto& target=types[syms[ops[meta[j].ir_off+(array ? nops-4 : pointer ? 20 : store ? 16 : guarded ? 13 : 9)].imm].type_id];
+    if (guarded) {
+        for (int edge : {17,19,33,35,37}) {
+            ++ops[edge].imm; assert(!fold()); --ops[edge].imm;
+        }
+        unsigned shift=ops[6].r2;
+        ops[6].r2=0; assert(!fold());
+        ops[6].r2=64; assert(!fold()); ops[6].r2=shift;
+        auto& other=types[syms[ops[27].imm].type_id];
+        target.base=TID_I32; assert(!fold()); target.base=TID_BOOL;
+        other.base=TID_U32; assert(!fold()); other.base=TID_I32;
+        for (auto* ft : {&target,&other,&types[jobs[j].type_id]}) {
+            auto& arg=params[ft->members_start].type_id;
+            arg=TID_U32; assert(!fold()); arg=TID_U64;
+        }
+    }
     if (select) {
         auto result=target.base;
         target.base=TID_U64; assert(!fold()); target.base=result;
@@ -275,8 +301,8 @@ int main(int argc,char** argv) {
     RelocRec rel[8]{};
     threadIdx.x=j;
     k_arch_d_lower_a64(jobs,tu.func_count,&env,ops,meta,positions,code,bumps,sizeof(code),rel,8,ts,&tu,nullptr);
-    assert(!jobs[j].error_code && jobs[j].reloc_count==(store ? 5 : (j==1 || select) ? 1 : 3));
-    assert(jobs[j].frame_bytes==16 && (jobs[j].warnings & AW_FRAME));
+    assert(!jobs[j].error_code && jobs[j].reloc_count==(guarded ? 2 : store ? 5 : (j==1 || select) ? 1 : 3));
+    assert(jobs[j].frame_bytes==(guarded ? 32u : 16u) && (jobs[j].warnings & AW_FRAME));
     if (store) {
         assert(meta[j].ir_len==4 && ops[0].r1==2);
         assert((ops[0].imm==0)==store_void);

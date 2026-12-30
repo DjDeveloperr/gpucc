@@ -1954,7 +1954,7 @@ static __global__ void k_arch_d_lower_a64(
     // The fixed frame includes the x29/x30 pair, aligned locals and
     // register saves after allocation. Frameless paths bypass this IR.
     if (sequence && (env.warnings.enabled & AW_FRAME)) {
-        job.frame_bytes=16;
+        job.frame_bytes=ops[0].r1==4 ? 32 : 16;
         if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
     } else if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
         for (unsigned i=0; i<fm.ir_len; ++i) {

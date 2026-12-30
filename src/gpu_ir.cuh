@@ -93,6 +93,7 @@ enum IrOpcode : uint8_t {
                           // r1=1 passes an array address, imm count, x1+aux and r2 byte.
                           // r1=2 stores a pointer, imm=0 for void or a negative null status.
                           // r1=3 compares w0 with aux, selecting imm or zero by r2.
+                          // r1=4 tests x0 shifted by r2, then optionally tests x0 unshifted.
     IR_A64_FWRITE // r1 = stream register, aux = byte count, then literal address and direct call
 };
 

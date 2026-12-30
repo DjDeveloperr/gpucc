@@ -329,6 +329,50 @@ __device__ inline void emit_select(A64Emitter& a, const IrOp& op) {
     else a.emit(equal ? 0x1a9f0100 : 0x1a8803e0); // csel w0,w8,wzr,eq or swapped operands
 }
 
+// Preserve the original argument in x19 while testing a shifted copy.
+// The second call must run only when the first returns false. Both
+// destinations remain ordinary IR calls so reachability sees both.
+__device__ __noinline__ bool guarded_call(const TuEnv& env, const TokenStreamSoA& ts,
+                                          const TuDesc& tu, const FuncJob& f, IrOp* p) {
+    const TypeRec& ft=env.types[f.type_id];
+    if (!ts.d_kind || env.pch_src || ft.members_start>=env.num_params ||
+        env.params[ft.members_start].type_id!=TID_U64 ||
+        !frame(p,40,32) || !op(p[3],IR_NOP) ||
+        !op(p[4],IR_MOV_MR64,RBP,RDI,uint64_t(-16)) ||
+        !op(p[5],IR_MOV_RM64,RAX,RBP,uint64_t(-16)) ||
+        !op(p[6],IR_SHL_I64,RAX,p[6].r2) || !p[6].r2 || p[6].r2>=64 ||
+        !op(p[7],IR_MOV_MR64,RBP,RAX,uint64_t(-24)) ||
+        !op(p[15],IR_MOVZX_RR8,RAX,RAX) || !op(p[16],IR_TEST_RR64,RAX,RAX) ||
+        !op(p[17],IR_JCC,CC_E,0,20) || !op(p[18],IR_MOV_RI64,RAX) ||
+        !op(p[19],IR_JMP,0,0,38) || !op(p[20],IR_MOV_RM64,RAX,RBP,uint64_t(-16)) ||
+        !op(p[21],IR_MOV_MR64,RBP,RAX,uint64_t(-24)) ||
+        !op(p[29],IR_MOVSXD_RR,RAX,RAX) || !op(p[30],IR_TEST_RR64,RAX,RAX) ||
+        !op(p[31],IR_SETCC,CC_E,RAX) || !op(p[32],IR_TEST_RR64,RAX,RAX) ||
+        !op(p[33],IR_JCC,CC_E,0,36) || !op(p[34],IR_MOV_RI64,RAX,0,1) ||
+        !op(p[35],IR_JMP,0,0,38) || !op(p[36],IR_MOV_RI64,RAX) ||
+        !op(p[37],IR_JMP,0,0,38)) return false;
+    const TypeRec* first=call(env,p+8,true);
+    const TypeRec* second=call(env,p+22,true);
+    if (!first || !second || first->base!=TID_BOOL || second->base!=TID_I32 ||
+        env.params[first->members_start].type_id!=TID_U64 ||
+        env.params[second->members_start].type_id!=TID_U64) return false;
+    // A volatile or atomic spill cannot be replaced by a saved register.
+    // Require a plain integer parameter, with no typedef or qualifiers.
+    const auto* k=ts.d_kind;
+    unsigned i=f.body_start;
+    if (i<tu.tok_start+4 || i>=f.body_end || f.body_end>=ts.total_tokens ||
+        k[i-1]!=TK_RPAREN || k[i-2]!=TK_IDENT || !a64_forward::integer_spec(k[i-3])) return false;
+    i-=3;
+    while (i>tu.tok_start && a64_forward::integer_spec(k[i-1])) --i;
+    if (i<=tu.tok_start || k[i-1]!=TK_LPAREN) return false;
+    for (i=f.body_start+1; i<f.body_end; ++i)
+        if (k[i]==TK_VOLATILE || k[i]==TK_ASM) return false;
+    p[0]={IR_A64_CALL_SEQUENCE,4,p[6].r2,0,0,0};
+    p[1]=p[13];
+    p[2]=p[27];
+    return true;
+}
+
 __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, const TuDesc& tu,
                                  const FuncJob* jobs, IrOp* ir, IrFuncMeta* meta, unsigned j) {
     const FuncJob& f=jobs[j];
@@ -338,6 +382,10 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
     if (f.error_code || (f.func_flags&(1u|16u|64u|256u|512u|1024u)) || n<13 || n>62 ||
         ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count>2) return false;
     IrOp* p=ir+meta[j].ir_off;
+    if (n==40 && ft.members_count==1 && ft.base==TID_I32 && guarded_call(env,ts,tu,f,p)) {
+        meta[j].ir_len=3;
+        return true;
+    }
     if (!ft.members_count && ft.base==TID_I32 && (n==22 || n==24) &&
         select_result(env,ts,tu,f,p,n)) {
         meta[j].ir_len=2;
@@ -375,6 +423,27 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
 }
 
 __device__ inline void emit(A64Emitter& a, const IrOp* ops, unsigned n) {
+    if (ops[0].r1==4) {
+        unsigned shift=ops[0].r2;
+        a.emit(0xa9be7bfd); // stp x29,x30,[sp,#-32]!
+        a.emit(0xf9000bf3); // str x19,[sp,#16]
+        a.emit(0xaa0003f3); // mov x19,x0
+        a.emit(0xd3400000 | (64-shift)<<16 | (63-shift)<<10); // lsl x0,x0,#shift
+        a.emit(0x910003fd); // mov x29,sp
+        a.reloc(ops[1],283); a.emit(0x94000000);
+        a.emit(0x36000060); // tbz w0,#0,second
+        a.emit(0x2a1f03e0); // mov w0,wzr
+        a.emit(0x14000005); // b restore
+        a.emit(0xaa1303e0); // second: mov x0,x19
+        a.reloc(ops[2],283); a.emit(0x94000000);
+        a.emit(0x7100001f); // cmp w0,#0
+        a.emit(0x1a9f17e0); // cset w0,eq
+        a.emit(0xf9400bf3); // restore: ldr x19,[sp,#16]
+        a.emit(0xa8c27bfd); // ldp x29,x30,[sp],#32
+        if (a.sign_return) a.emit(0xd50323bf);
+        a.emit(0xd65f03c0);
+        return;
+    }
     a.emit(0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
     unsigned first=1, end=n;
     if (ops[0].r1==2) {

@@ -98,7 +98,33 @@ int classify(void) {
 }
 SRC
 compare 6
+cat >sample.c <<'SRC'
+extern _Bool skip(unsigned long);
+extern int probe(unsigned long);
+int available(unsigned long value) {
+    if (skip(value << 11)) return 0;
+    if (!probe(value)) return 1;
+    return 0;
+}
+SRC
+for shift in 1 14 63 11; do
+    sed -i "s/<< [0-9]*/<< $shift/" sample.c
+    compare 8
+done
+sed 's/unsigned long value/volatile unsigned long value/' sample.c | ./emit 7 "$ident"
 cat >check.c <<'SRC'
+extern int available(unsigned long);
+static unsigned calls;
+static unsigned long original;
+_Bool skip(unsigned long shifted) {
+    if (shifted != (original << 11)) __builtin_trap();
+    return original == 1;
+}
+int probe(unsigned long value) {
+    if (value != original) __builtin_trap();
+    ++calls;
+    return value ? -17 : 0;
+}
 struct record { unsigned long data[3]; unsigned char v; };
 static struct record r;
 static unsigned result;
@@ -116,6 +142,11 @@ void a(void) { result=result*10+1; }
 void b(void) { result=result*10+2; }
 void c(void) { result=result*10+3; }
 void _start(void) {
+    if (available(0)!=1 || calls!=1) __builtin_trap();
+    original=1;
+    if (available(original) || calls!=1) __builtin_trap();
+    original=~0ul;
+    if (available(original) || calls!=2) __builtin_trap();
     dispatch(&r,buffer);
     w(&r);
     d();
@@ -127,5 +158,5 @@ void _start(void) {
     asm volatile("svc #0" :: "r"(status),"r"(exit_nr) : "memory");
 }
 SRC
-clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o 3.o 6.o -o check
+clang --target=aarch64-linux-gnu -fuse-ld=lld -nostdlib -static -O2 check.c 1.o 2.o 3.o 6.o 8.o -o check
 timeout 10 qemu-aarch64-static ./check
