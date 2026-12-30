@@ -564,6 +564,14 @@ extern "C" {
     void arrange(void *, unsigned long, CompareAlias) __attribute__((__nonnull__(1,3)));
     void arrange_with(void *, unsigned long, CompareWith, void *);
 }
+typedef unsigned int Index;
+namespace integer {
+    using ::Word;
+    using ::Index;
+    Word offset(Word n, Index i) { return n + i; }
+}
+namespace integer { using ::Word; }
+integer::Word adjust(integer::Word n) { return integer::offset(n, 3); }
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC
@@ -581,6 +589,7 @@ extern "C" void *resize(void *p, unsigned long count, unsigned long size) noexce
     return std::realloc(p, count * size);
 }
 extern "C" void *request(unsigned long);
+long adjust(long);
 long fold(long, unsigned long);
 extern "C" int mode_size();
 extern "C" int mask_size();
@@ -589,6 +598,7 @@ extern "C" int lock_size();
 int same_lock(const volatile int *, const volatile int *);
 int other_lock(volatile int *, volatile int *);
 int main() {
+    if (adjust(0x100000000L) != 0x100000003L) return 4;
     void *p = request(32);
     if (!p || calls != 2) return 3;
     std::free(p);
@@ -602,6 +612,7 @@ SRC
 "${cc[@]}" -std=gnu++17 -c "$tmp/modes.cc" -o "$tmp/modes.o"
 aarch64-linux-gnu-nm "$tmp/modes.o" >"$tmp/modes.nm"
 grep -Eq ' T _Z4foldlm$' "$tmp/modes.nm"
+grep -Eq ' T _ZN7integer6offsetElj$' "$tmp/modes.nm"
 grep -Eq ' T _Z9same_lockPVKiS0_$' "$tmp/modes.nm"
 grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"

@@ -64,6 +64,11 @@ static bool lower(const std::string& source, const std::string& expected = "",
         if (kinds[i] == TK_INT && text == "(") {
             assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] == 0);
         }
+        if (text == "using" && kinds[i] != TK_SEMI) {
+            assert(i+4 < ts.total_tokens && kinds[i] == TK_TYPEDEF && kinds[i+1] == TK_EXTENSION);
+            assert(kinds[i+2] == TK_IDENT && kinds[i+3] == TK_IDENT && kinds[i+4] == TK_SEMI);
+            assert(offsets[i+2] < n && offsets[i+3] >= n);
+        }
         if (text == "__null") assert(kinds[i] == TK_INT && values[i] == 0 && flags[i] == TF_LONG);
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
         if (kinds[i] != TK_SEMI && (text == "char16_t" || text == "wchar_t" || text == "char32_t")) {
@@ -701,6 +706,25 @@ int value(volatile int);
         "void *f(void (*c)(int)) __attribute__((__alloc_size__(1)));",
         "extern \"C++\" int f(void (*c)(int));"
     }) assert(!lower(std::string("extern \"C\" {") + bad + "}"));
+    assert(lower(R"cpp(typedef int Word __attribute__((mode(word)));
+typedef unsigned int Index;
+namespace integer {
+    using ::Word;
+    using ::Index;
+    Word offset(Word n, Index i) { return n + i; }
+}
+namespace integer { using ::Word; }
+integer::Word adjust(integer::Word n) { return integer::offset(n, 3); }
+)cpp", "_ZN7integer6offsetElj _Z6adjustl _ZN7integer6offsetElj"));
+    assert(lower("typedef int I; namespace A { using ::I; } namespace B { using ::I; }"
+                 "int f(A::I, B::I);", "_Z1fii"));
+    for (const char* bad : {
+        "namespace A { using ::missing; }", "namespace A { using : :I; }",
+        "namespace A { using I; }", "namespace A { using ::I }",
+        "namespace A { using ::I::J; }", "namespace A { typedef long I; using ::I; }",
+        "namespace A { using ::I; typedef long I; }", "namespace A { int I(); using ::I; }",
+        "namespace A { using ::I; } namespace B { int f(B::I); }"
+    }) assert(!lower(std::string("typedef int I;") + bad));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";

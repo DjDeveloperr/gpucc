@@ -1707,6 +1707,27 @@ struct Parser {
         return true;
     }
 
+    // Import an existing global typedef. Keep a real backend typedef in
+    // the namespace's private spelling so qualified and unqualified uses
+    // resolve to the same type, including any original mode attributes.
+    __device__ bool using_alias() {
+        uint32_t start = pos++;
+        if (!take(TK_COLON) || !take(TK_COLON) || ts.d_off[start+1]+1 != ts.d_off[start+2])
+            return false;
+        Symbol* source = lookup_in(0);
+        if (!source || source->role != Alias) return false;
+        if (Symbol* prior = lookup_in(scope_id)) {
+            if (prior->role != Alias || !prior->type.same_as(source->type)) return false;
+            use_name(pos++, prior->name);
+        } else if (!add(Alias, source->type)) return false;
+        if (!take(TK_SEMI)) return false;
+        ts.d_kind[start] = TK_TYPEDEF;
+        ts.d_kind[start+1] = TK_EXTENSION;
+        ts.d_kind[start+2] = TK_IDENT;
+        use_name(start+2, source->name);
+        return true;
+    }
+
     // Inline namespaces may acquire members on reopening. Register the
     // name and its ABI tag, but reject any member until nested lookup and
     // tagged mangling are implemented.
@@ -1853,6 +1874,10 @@ struct Parser {
             }
             if (kind() == TK_IDENT && spelling("static_assert")) {
                 if (!static_assertion()) return false;
+                continue;
+            }
+            if (kind() == TK_IDENT && spelling("using")) {
+                if (!scope_id || blocks || !using_alias()) return false;
                 continue;
             }
             if (kind() == TK_INLINE && scope_id) {
