@@ -120,6 +120,7 @@ __device__ __noinline__ Value evaluate(const IrOp* ops, unsigned n, unsigned bit
 #include "gpu_a64_digit.cuh"
 #include "gpu_a64_subtract.cuh"
 #include "gpu_a64_predicate.cuh"
+#include "gpu_a64_byte_transfer.cuh"
 
 namespace a64_count {
 // A warp owns one translation unit. Each round reads only summaries
@@ -131,12 +132,35 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
     const TuEnv& env=envs[blockIdx.x];
     unsigned lane=threadIdx.x, count=0;
     if ((env.compile_flags&CF_A64_OPT3) && !(env.compile_flags&CF_A64_COFF)) {
+        unsigned load=UINT32_MAX,store=UINT32_MAX;
+        bool combine=(env.compile_flags&CF_A64_GNU) && !(env.compile_flags&CF_STRICT_ALIGN);
         for (unsigned k=lane;k<tu.func_count;k+=32) {
             unsigned j=tu.func_start+k;
             if (meta[j].ir_len>=16 && meta[j].ir_len<=48 && !(jobs[j].func_flags&1u))
                 a64_predicate::fold(env,ts,tu,jobs,ir,meta,j);
+            if (combine && (jobs[j].func_flags&1u) && meta[j].ir_len>=24 && meta[j].ir_len<=64) {
+                auto kind=a64_byte_transfer::classify(env,ts,tu,jobs[j],ir,meta[j]);
+                if (kind==a64_byte_transfer::Load && jobs[j].sym_id<load) load=jobs[j].sym_id;
+                if (kind==a64_byte_transfer::Store && jobs[j].sym_id<store) store=jobs[j].sym_id;
+            }
         }
         __syncwarp();
+        // Choose by declaration ID, independent of lane and scheduling order.
+        if (combine && __any_sync(0xffffffffu,load!=UINT32_MAX || store!=UINT32_MAX)) {
+            for (unsigned bit=16;bit;bit>>=1) {
+                unsigned x=__shfl_xor_sync(0xffffffffu,load,bit);
+                unsigned y=__shfl_xor_sync(0xffffffffu,store,bit);
+                if (x<load) load=x;
+                if (y<store) store=y;
+            }
+            for (unsigned k=lane;k<tu.func_count;k+=32) {
+                unsigned j=tu.func_start+k;
+                if (!jobs[j].error_code && !(jobs[j].func_flags&(16u|256u|512u|1024u)) &&
+                    meta[j].ir_len>=7 && meta[j].ir_len<=1024)
+                    a64_byte_transfer::replace(ir+meta[j].ir_off,meta[j].ir_len,load,store);
+            }
+            __syncwarp();
+        }
     }
     bool subtract_helper=false;
     for (unsigned pass=0; pass<3; ++pass) {
