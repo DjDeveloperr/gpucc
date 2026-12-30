@@ -396,7 +396,7 @@ struct Plan {
     Macro macros[max_macros];
     struct Alias { char name[64]; Reg reg; char vector_class; } aliases[96];
     Expansion frames[max_depth];
-    bool crc, mops, memtag, crypto, sha2, sha3;
+    bool crc, mops, memtag, crypto, sha2, sha3, lse;
     // The main stream may be .text or a pushed section. A nested push
     // has its own instruction offsets. Popping a named main stream can
     // also resume the initially empty .text section.
@@ -1186,7 +1186,20 @@ struct Parser : Cursor {
             unsigned base=load ? 0x885f7c00 : 0x88007c00|(m.id<<16);
             return a.emit(base|(d.bits==64 ? 1u<<30 : 0)|(op.n==5 ? 1u<<15 : 0)|(n.id<<5)|d.id);
         }
+        if (a.lse && op.n>=5 && op.n<=7 && op.s[0]=='s' && op.s[1]=='t') {
+            bool release=op.s[op.n-1]=='l';
+            Token kind{op.s+2,op.n-2-unsigned(release)};
+            unsigned form=kind.is("add") ? 0 : kind.is("clr") ? 1 : kind.is("eor") ? 2 :
+                          kind.is("set") ? 3 : kind.is("smax") ? 4 : kind.is("smin") ? 5 :
+                          kind.is("umax") ? 6 : kind.is("umin") ? 7 : 8;
+            if (form<8)
+                return reg(d) && take(',') && take('[') && reg(n,64,true) && !n.zero() &&
+                       take(']') && a.emit(0xb820001f|(d.bits==64 ? 1u<<30 : 0)|
+                                          (unsigned(release)<<22)|(d.id<<16)|(form<<12)|(n.id<<5));
+        }
         if (op.is("tlbi")) {
+            if (word("vae1")) return take(',') && reg(n,64) && a.emit(0xd5088720|n.id);
+            if (word("vale1")) return take(',') && reg(n,64) && a.emit(0xd50887a0|n.id);
             if (word("vaae1")) return take(',') && reg(n,64) && a.emit(0xd5088760|n.id);
             if (word("alle2")) return a.emit(0xd50c871f);
             if (word("alle1")) return a.emit(0xd50c879f);
@@ -1204,7 +1217,10 @@ struct Parser : Cursor {
         }
         if (op.is("movz") || op.is("movn") || op.is("movk")) {
             if (!reg(d) || !take(',')) return false;
-            if (take(':')) {
+            Cursor relocation=*this;
+            relocation.take('#');
+            if (relocation.take(':')) {
+                p=relocation.p;
                 Token modifier=token();
                 uint64_t v;
                 if (!take(':') || !expression(v)) return false;
@@ -1857,6 +1873,8 @@ struct Parser : Cursor {
             else if (word("nosha2")) a.sha2=a.sha3=false;
             else if (word("sha3")) a.sha2=a.sha3=true;
             else if (word("nosha3")) a.sha3=false;
+            else if (word("lse")) a.lse=true;
+            else if (word("nolse")) a.lse=false;
             else if (word("mops")) a.mops=true;
             else if (word("nomops")) a.mops=false;
             else if (word("memtag")) a.memtag=true;
@@ -1870,10 +1888,11 @@ struct Parser : Cursor {
                 v85=word("armv8.5");
                 if ((!v85 && !word("armv8")) || !take('-') || !word("a")) return false;
             } else if (!word("generic")) return false;
-            a.crc=v85;
+            a.crc=a.lse=v85;
             a.mops=a.memtag=a.crypto=a.sha2=a.sha3=false;
             while (take('+')) {
                 if (word("crc")) a.crc=true;
+                else if (word("lse")) a.lse=true;
                 else if (word("memtag")) a.memtag=true;
                 else if (word("crypto")) a.crypto=a.sha2=true;
                 else if (word("aes")) a.crypto=true;

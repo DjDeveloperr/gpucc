@@ -865,6 +865,26 @@ ldr s2,[x0,:lo12:.Lsecond]
 str d1,[x0,:lo12:.Lsecond]
 ret
 SRC
+cat >extensions.S <<'SRC'
+.arch_extension lse
+stset x4,[x7]
+stsetl w9,[sp]
+stadd w0,[x1]
+stclrl x1,[sp]
+steor w3,[x4]
+stsmaxl x2,[x3]
+stsmin w2,[x3]
+stumax x1,[x2]
+stuminl w0,[x1]
+.arch_extension nolse
+.arch armv8-a+lse
+stset x3,[x5]
+tlbi vae1, x8
+tlbi vale1, xzr
+movk x5, #:abs_g2_nc:(-0x12340000 >> 12)
+movk x5, #:abs_g1_nc:(-0x12340000 >> 12)
+movk x5, #:abs_g0_nc:(-0x12340000 >> 12)
+SRC
 cat >literal-vectors.S <<'SRC'
 .text
 .align 4
@@ -1157,7 +1177,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1438,7 +1458,10 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
     printf '.text\nnop\n%s\n' "$stmt" >bad.S
     reject
 done
-for stmt in 'ldr q1,[x2],#-257' 'str q1,table' 'ldr d1,[x2,#4],#8' \
+for stmt in 'stset x0,[x1]' '.arch_extension lse; .arch_extension nolse; stadd x2,[sp]' \
+            '.arch_extension lse; stset x1,[xzr]' '.arch_extension lse; stclr x1,[x2,#3]' \
+            '.arch_extension lse; stsetl sp,[x3]' 'tlbi vae1,w2' 'tlbi vale1' \
+            'ldr q1,[x2],#-257'  'str q1,table' 'ldr d1,[x2,#4],#8' \
             'cmtst v1.2d,v2.4s,v3.2d' 'bsl v0.2d,v1.2d,v2.2d' 'not v0.4s,v1.4s' \
             'adc w1,w2,x3' 'adcs sp,x2,x3' 'sbc x0,x1,#4' 'sbcs x1,x2,x3,lsl #1' \
             '.extern' '.extern 1' '.extern a,b' '.type .Lbad, %unknown' \
