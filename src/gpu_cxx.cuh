@@ -901,28 +901,58 @@ struct Parser {
         }
     }
 
-    // Keep array expressions in the stream for the declaration pass.
-    // Bound the positive result here using known AAPCS64 scalar sizes.
+    // Leave the expression intact for backend layout. Validate parentheses
+    // and precedence without recursion. Keeping every intermediate in the
+    // range [0,65535] avoids signed overflow and unsigned wraparound.
     __device__ bool field_bound() {
-        unsigned total = 0;
-        bool subtract = false;
-        for (unsigned i = 0; i < 16; ++i) {
-            if (!integer() || ts.d_val[pos-1] > 65535) return false;
-            unsigned term = unsigned(ts.d_val[pos-1]);
-            if (take(TK_STAR)) {
-                Scalar t;
-                if (!take(TK_SIZEOF) || !take(TK_LPAREN) || !type(t, false, true) || !take(TK_RPAREN))
-                    return false;
-                unsigned bytes = scalar_layout(t);
-                if (!bytes) return false;
-                term *= bytes;
+        struct Frame {
+            unsigned total, term;
+            bool subtract, divide;
+        };
+        Frame outer[8], f{0, 1, false, false};
+        unsigned depth = 0;
+        for (unsigned i = 0; i < 32; ++i) {
+            while (take(TK_LPAREN)) {
+                // All supported scalar sizes fit in int.
+                if (take(TK_INT_KW)) {
+                    if (!take(TK_RPAREN) || kind() != TK_SIZEOF) return false;
+                    break;
+                }
+                if (depth == 8) return false;
+                outer[depth++] = f;
+                f = {0, 1, false, false};
             }
-            if (subtract && term > total) return false;
-            total = subtract ? total - term : total + term;
-            if (total > 65535) return false;
-            if (take(TK_RBRACK)) return total != 0;
-            subtract = take(TK_MINUS);
-            if (!subtract && !take(TK_PLUS)) return false;
+            unsigned value;
+            if (take(TK_SIZEOF)) {
+                Scalar t;
+                if (!take(TK_LPAREN) || !type(t, false, true) || !take(TK_RPAREN)) return false;
+                value = scalar_layout(t);
+                if (!value) return false;
+            } else {
+                // A longer spelling may already have wrapped in the lexer.
+                if (!integer() || ts.d_len[pos-1] > 16 || ts.d_val[pos-1] > 65535) return false;
+                value = unsigned(ts.d_val[pos-1]);
+            }
+            for (;;) {
+                if (f.divide && !value) return false;
+                f.term = f.divide ? f.term / value : f.term * value;
+                if (f.term > 65535) return false;
+                f.divide = take(TK_SLASH);
+                if (f.divide || take(TK_STAR)) break;
+                if (f.subtract && f.term > f.total) return false;
+                f.total = f.subtract ? f.total - f.term : f.total + f.term;
+                if (f.total > 65535) return false;
+                if (!depth && take(TK_RBRACK)) return f.total != 0;
+                if (depth && take(TK_RPAREN)) {
+                    value = f.total;
+                    f = outer[--depth];
+                    continue;
+                }
+                f.subtract = take(TK_MINUS);
+                if (!f.subtract && !take(TK_PLUS)) return false;
+                f.term = 1;
+                break;
+            }
         }
         return false;
     }

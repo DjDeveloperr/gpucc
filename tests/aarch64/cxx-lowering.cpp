@@ -488,6 +488,9 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         int flags:24;
         char code[1];
         char scratch[12 * sizeof(int) - 5 * sizeof(void *)];
+        unsigned long words[(1024 / (8 * sizeof(unsigned long int)))];
+        char bytes[1024 / (8 * (int) sizeof(long))];
+        char data[2 * (3 + sizeof(char)) / (4 - 2) - 3];
     };
     typedef struct Slice *SlicePtr;
     typedef SlicePtr Handle;
@@ -773,6 +776,13 @@ extern "C" const void *search(const void *s, int c, unsigned long n) { return sc
         "struct A; union A;", "struct A { int n; }; struct A { int n; };",
         "struct A { struct A item; };", "struct A { int bits:0; };", "struct A { int bits:33; };",
         "struct A { double bits:8; };", "struct A { char b[2 - 3]; };",
+        "struct A { int b[(8 / (4 - 4))]; };", "struct A { int b[8 / 0]; };",
+        "struct A { int b[(8 / (2 * sizeof(long)))]; };", "struct A { int b[12 / ()]; };",
+        "struct A { int b[8 / (2 * 2]; };", "struct A { int b[8 / 2)]; };",
+        "struct A { int b[18446744073709551617ULL]; };", "struct A { int b[64 / (int)]; };",
+        "struct A { int b[2 * 32768]; };", "struct A { int b[0 - 3 + 4]; };",
+        "struct A { int b[2 * (3 + sizeof(char)) / (4 - 2) - 4]; };",
+        "struct A { int b[(((((((((1)))))))))]; };",
         "struct A { char b[9 * sizeof(void)]; };", "struct A { char b[10 * f()]; };",
         "struct A { int g(); };", "struct A { int n = 3; };", "struct { int n; };",
         "typedef void F(void,int);", "typedef int F(int x,int x);", "typedef int F(int,...);",

@@ -517,13 +517,20 @@ static_assert(sizeof(Byte) == 1);
 static_assert(sizeof(Half) == 2);
 static_assert(sizeof(Unit) == 4);
 static_assert(sizeof(DoubleWord) == 8);
+typedef struct {
+    unsigned long words[(1024 / (8 * sizeof(unsigned long int)))];
+    char bytes[1024 / (8 * (int) sizeof(long))];
+    char data[2 * (3 + sizeof(char)) / (4 - 2) - 3];
+} Mask;
+extern "C" int mask_size() { return sizeof(Mask); }
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC
 cat >"$tmp/modes-main.cc" <<'SRC'
 long fold(long, unsigned long);
 extern "C" int mode_size();
-int main() { return fold(0x100000000L, 3) != 0x100000003L || mode_size() != 15; }
+extern "C" int mask_size();
+int main() { return fold(0x100000000L, 3) != 0x100000003L || mode_size() != 15 || mask_size() != 152; }
 SRC
 "${cc[@]}" -std=gnu++17 -c "$tmp/modes.cc" -o "$tmp/modes.o"
 aarch64-linux-gnu-nm "$tmp/modes.o" >"$tmp/modes.nm"
