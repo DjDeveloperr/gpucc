@@ -789,6 +789,7 @@ aarch64-linux-gnu-gcc -O2 -static "$tmp/compare.o" "$tmp/compare-main.c" -o "$tm
 timeout 15 qemu-aarch64-static "$tmp/compare"
 
 cat >"$tmp/parse.cc" <<'SRC'
+#include <stddef.h>
 extern "C" {
     extern long parse(const char *__restrict src, char **__restrict end, int radix)
         noexcept(true) __attribute__((__nonnull__(1)));
@@ -798,7 +799,7 @@ extern "C" {
     extern long wide(const char *) noexcept(true);
     extern __inline __attribute__((__gnu_inline__)) int
     __attribute__((__leaf__)) small(const char *s) noexcept(true) {
-        return (int)parse(s, (char **)__null, 10);
+        return (int)parse(s, (char **)NULL, 10);
     }
     extern inline __attribute__((__gnu_inline__)) long
     __attribute__((__leaf__)) wide(const char *s) noexcept(true) {
