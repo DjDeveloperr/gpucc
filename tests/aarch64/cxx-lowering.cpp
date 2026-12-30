@@ -817,6 +817,32 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         "void f(unsigned long *x) { *x = 02000000000000000000000; }",
         "void f(unsigned long *x) { *x = 18446744073709551616UL; }"
     }) assert(!lower(bad));
+    assert(lower(R"cpp(extern "C" {
+        unsigned width(unsigned n) { return n ? 32 - __builtin_clz(n) : 0; }
+        unsigned signed_width(int n) {
+            if (n >= 0) return width(n);
+            else return width(~(unsigned)n);
+        }
+        typedef unsigned long Word;
+        Word field(unsigned start, unsigned count) {
+            if (count == 64) return ~(Word)0;
+            return (((Word)1 << count) - 1) << start;
+        }
+    })cpp", "width signed_width width width field"));
+    for (const char *bad : {
+        "unsigned f(int n) { if (n >= 0) return 1; }",
+        "unsigned f(int n) { if (n >= 0) return 1; else 0; }",
+        "unsigned f(int n) { if (n = 0) return 1; return 0; }",
+        "unsigned f(int *n) { if (n >= 0) return 1; return 0; }",
+        "unsigned f(float n) { if (n >= 0) return 1; return 0; }",
+        "unsigned f(int n) { if (n >= 0) return missing(n); return 0; }",
+        "unsigned f(int n) { if (n >= 0) return g(~(float)n); return 0; }",
+        "unsigned f(int n) { if (n >= 0) return g(n,n); return 0; }",
+        "unsigned f(long n) { if (n >= 0) return g(n); return 0; }",
+        "unsigned f(int n) { if (n >= 0) return g(unknown); return 0; }",
+        "unsigned f(int n) { if (n >= 0) return 1; return 0; return 2; }",
+        "unsigned f(unsigned n) { if (n == 32) return ~0; return 1u << 32; }"
+    }) assert(!lower(std::string("extern \"C\" unsigned g(unsigned); ") + bad));
     assert(lower("static inline unsigned swap(unsigned x) { (static_cast<void>(0));"
                  "return __builtin_bswap32(x); } unsigned trigger() { return swap(3); }",
                  "_ZL4swapj _Z7triggerv _ZL4swapj"));

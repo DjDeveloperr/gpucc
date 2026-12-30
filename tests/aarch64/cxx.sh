@@ -1729,8 +1729,17 @@ void take_run(unsigned long *bits, int *index, int *width) {
     *width = __builtin_ffsll(~(*bits >> *index)) - 1;
     *bits &= ~(((1UL << *width) - 1) << *index);
 }
-int high(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
+unsigned high(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
 int high64(unsigned long x) { return x ? 64 - __builtin_clzll(x) : 0; }
+unsigned signed_width(int n) {
+    if (n >= 0) return high(n);
+    else return high(~(unsigned)n);
+}
+typedef unsigned long Word;
+Word field(unsigned start, unsigned length) {
+    if (length == 64) return ~(Word)0;
+    return (((Word)1 << length) - 1) << start;
+}
 int low(unsigned x) { return x ? __builtin_ctz(x) : -1; }
 int low64(unsigned long x) { return x ? __builtin_ctzl(x) : -1; }
 int weight(unsigned x) { return __builtin_popcount(x); }
@@ -1740,8 +1749,11 @@ SRC
 cat >"$tmp/bits-check.c" <<'SRC'
 extern int take_first(unsigned *);
 extern void take_run(unsigned long *, int *, int *);
-extern int high(unsigned), low(unsigned), weight(unsigned);
+extern unsigned high(unsigned);
+extern int low(unsigned), weight(unsigned);
 extern int high64(unsigned long), low64(unsigned long), weight64(unsigned long);
+extern unsigned signed_width(int);
+extern unsigned long field(unsigned, unsigned);
 int main(void) {
     unsigned long x = 0;
     for (unsigned i = 0; i < 1024; ++i) {
@@ -1749,6 +1761,8 @@ int main(void) {
         else if (i > 64) x = ~0UL << (i - 65);
         else if (i) x = 1UL << (i - 1);
         unsigned u = x, p = u;
+        unsigned magnitude = (int)u < 0 ? ~u : u;
+        if (signed_width((int)u) != (magnitude ? 32 - __builtin_clz(magnitude) : 0)) return 6;
         if (take_first(&p) != __builtin_ffs(u) - 1 || p != (u & (u - 1))) return 1;
         if (low(u) != __builtin_ffs(u) - 1 || low64(x) != __builtin_ffsl(x) - 1) return 2;
         if (high(u) != (u ? 32 - __builtin_clz(u) : 0) ||
@@ -1760,6 +1774,7 @@ int main(void) {
         while (end < 64 && ((x >> end) & 1)) expected ^= 1UL << end++;
         take_run(&bits, &start, &count);
         if (start != first || count != end - first || bits != expected) return 5;
+        if (field(start, count) != (x ^ expected)) return 7;
     }
     return 0;
 }

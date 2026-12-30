@@ -1585,6 +1585,49 @@ struct Parser {
         return take(TK_RETURN) && take(TK_SEMI) && take(TK_RBRACE);
     }
 
+    // A branch may return a mask, a small constant, or a direct
+    // unsigned unary call. Preserve both the cast and the complement
+    // so that a negative input is converted at the source width.
+    __device__ bool word_return(Kind result) {
+        if (!take(TK_RETURN)) return false;
+        Symbol* fn = lookup();
+        if (fn && (fn->role == Function || fn->role == Definition)) {
+            if (fn->cxx || fn->prototype_only || fn->variadic || fn->arity != 1 ||
+                fn->type.kind != result || !unsigned_word(fn->first.kind) ||
+                fn->inline_callee[1] || fn->no_return) return false;
+            uint32_t callee = pos++;
+            if (!take(TK_LPAREN)) return false;
+            take(TK_TILDE);
+            if (take(TK_LPAREN)) {
+                Scalar cast;
+                if (!type(cast) || cast.kind != fn->first.kind || !take(TK_RPAREN)) return false;
+            }
+            if (word_bits(word_operand()) != word_bits(fn->first.kind) || !take(TK_RPAREN) ||
+                !take(TK_SEMI) || !mark_called(*fn, callee)) return false;
+            if (fn->inline_callee[0]) use_name(callee, fn->inline_callee[0]);
+            return true;
+        }
+        uint32_t literal = pos + (kind() == TK_TILDE);
+        if (literal+1 < ts.total_tokens && ts.d_kind[literal] == TK_INT &&
+            ts.d_kind[literal+1] == TK_SEMI) {
+            pos = literal;
+            uint32_t n;
+            return shift_literal(n) && take(TK_SEMI);
+        }
+        return mask_expression(word_bits(result), false) && take(TK_SEMI);
+    }
+
+    __device__ bool word_branches(Kind result) {
+        if (!unsigned_word(result) || !take(TK_IF) || !take(TK_LPAREN) ||
+            word_operand() == Kind::Invalid ||
+            (!take(TK_GE) && !take(TK_GT) && !take(TK_LE) &&
+             !take(TK_LT) && !take(TK_EQ) && !take(TK_NE))) return false;
+        uint32_t n;
+        if (!shift_literal(n) || !take(TK_RPAREN) || !word_return(result)) return false;
+        take(TK_ELSE);
+        return word_return(result);
+    }
+
     __device__ bool same_parameter(Scalar a, Scalar b) const {
         a.restricted = b.restricted = false;
         return a.same_as(b);
@@ -4278,6 +4321,11 @@ struct Parser {
                                 (kind() == TK_LPAREN && ts.d_kind[pos+1] == TK_INT_KW))) {
                         if (!conversion_call(fn, globals)) return false;
                     } else if (!expression(NeedValue, result, no_calls)) return false;
+                    returned = true;
+                    break;
+                }
+                if (kind() == TK_IF && !returns_void) {
+                    if (no_calls || !word_branches(result.kind)) return false;
                     returned = true;
                     break;
                 }
