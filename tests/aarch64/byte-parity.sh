@@ -285,6 +285,26 @@ const struct group lower = { "lower", entries };
 static const struct entry extra[] = { { "high", "same", indices } };
 const struct group upper = { "upper", extra };
 SRC
+cat >"$tmp/wrappers.c" <<'SRC'
+extern long pull(void);
+long get(void) { return pull(); }
+extern void drain(void);
+void flush(void) { drain(); }
+extern int close_handle(int);
+void release(int h) { close_handle(h); }
+extern int *locate(void *, unsigned);
+int *find(void *p, unsigned i) { return locate(p, i); }
+extern long step(long, long);
+void run(long a, long b) { step(a,b); }
+extern int send_buf(int, const void *, unsigned long, int);
+int send_all(int f, const void *s, unsigned long n, int flags) { return send_buf(f,s,n,flags); }
+extern void write_buf(void *, long, unsigned, int);
+void store(void *s, long n, unsigned d, int e) { write_buf(s,n,d,e); }
+extern unsigned mix(int, unsigned, long, void *, unsigned long, unsigned);
+unsigned combine(int a, unsigned b, long c, void *p, unsigned long d, unsigned e) { return mix(a,b,c,p,d,e); }
+extern void draw(int, unsigned, long, void *, unsigned long, unsigned);
+void paint(int a, unsigned b, long c, void *p, unsigned long d, unsigned e) { draw(a,b,c,p,d,e); }
+SRC
 cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
 float normal(double d) { return convert(d, 0); }
@@ -370,6 +390,7 @@ for stem, command in [
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('strings', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('mixed', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
+    ('wrappers', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden']),
     ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden']),
     ('ro-pair', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),

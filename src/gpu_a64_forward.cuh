@@ -1,9 +1,116 @@
 #pragma once
 
-// Prove a pointer wrapper can branch to its callee with x0 unchanged.
-// Only the original pointer and a null pointer may flow through registers
-// and aligned frame slots. Never elide an access through the argument.
 namespace a64_forward {
+// Both matchers require the recorder's complete stack alignment sequence.
+// The saved SP must be at [sp], with no outgoing stack arguments.
+__device__ inline bool align_call(const IrOp* s, unsigned n) {
+    return n>=4 && s[0].op==IR_MOV_RR64 && s[0].r1==R11 && s[0].r2==RSP &&
+           s[1].op==IR_SUB_RI64 && s[1].r1==RSP && s[1].imm==16 &&
+           s[2].op==IR_AND_RI64 && s[2].r1==RSP && s[2].imm==uint64_t(-16) &&
+           s[3].op==IR_MOV_MR64 && s[3].r1==RSP && s[3].r2==R11 && !s[3].imm &&
+           !((s[0].flags | s[1].flags | s[2].flags | s[3].flags) & 0x30);
+}
+
+// Four bits per register or aligned eight-byte slot. Zero is unknown,
+// bits 0..2 identify an input and bit 3 proves its high word is intact.
+// A wider reload never recovers bits lost to an earlier 32-bit copy.
+struct Identities {
+    uint64_t bits;
+
+    __device__ unsigned get(unsigned i) const { return (bits >> (4*i)) & 15; }
+    __device__ void set(unsigned i, unsigned id) {
+        bits=(bits & ~(15ull << (4*i))) | (uint64_t(id) << (4*i));
+    }
+};
+
+__device__ inline unsigned scalar_width(const TuEnv& env, unsigned id) {
+    if (id>=env.num_types) return 0;
+    const TypeRec& t=env.types[id];
+    if (t.is_atomic || t.addr_space) return 0;
+    if (t.kind==TY_PTR) return t.size==8 ? 8 : 0;
+    return ty_is_int(t) && (t.size==4 || t.size==8) ? t.size : 0;
+}
+
+__device__ inline bool fixed_signature(const TuEnv& env, const TypeRec& f) {
+    return f.kind==TY_FUNC && !f.is_variadic && f.members_count<=6 &&
+           f.members_start<=env.num_params && f.members_count<=env.num_params-f.members_start &&
+           (f.base==TID_VOID || scalar_width(env,f.base));
+}
+
+__device__ __noinline__ const IrOp* unchanged(const TuEnv& env, const TypeRec& ft,
+                                             const IrOp* ops, unsigned n) {
+    if (n<11 || n>64 || !fixed_signature(env,ft) ||
+        ops[0].op!=IR_PUSH || ops[0].r1!=RBP || ops[1].op!=IR_MOV_RR64 ||
+        ops[1].r1!=RBP || ops[1].r2!=RSP || ops[2].op!=IR_PROLOGUE_SUB_RSP ||
+        ops[2].r1!=RSP || (ops[2].imm&15) || ops[2].imm>UINT32_MAX ||
+        ops[n-2].op!=IR_LEAVE || ops[n-1].op!=IR_RET) return nullptr;
+    constexpr unsigned args[]={RDI,RSI,RDX,RCX,R8,R9};
+    Identities regs{}, slots{};
+    for (unsigned j=0; j<ft.members_count; ++j) {
+        unsigned width=scalar_width(env,env.params[ft.members_start+j].type_id);
+        if (!width) return nullptr;
+        regs.set(args[j],j+1+(width==8 ? 8 : 0));
+    }
+    const Identities inputs=regs;
+    bool frame=false;
+    for (unsigned i=3; i<n-2; ++i) {
+        const IrOp& op=ops[i];
+        unsigned a=op.r1, b=op.r2;
+        if (op.flags & 0x30) return nullptr;
+        if (op.op==IR_NOP) continue;
+        if (a>=16 || b>=16) return nullptr;
+        if (!frame && align_call(ops+i,n-i)) {
+            frame=true;
+            regs.set(R11,0);
+            i+=3;
+            continue;
+        }
+        if (op.op==IR_CALL_SYM) {
+            if (!frame || b!=REL_SYM || op.aux || op.imm>=env.num_syms) return nullptr;
+            const SymRec& sym=env.syms[op.imm];
+            if (sym.kind!=SYM_FUNC || sym.no_return || sym.type_id>=env.num_types) return nullptr;
+            const TypeRec& to=env.types[sym.type_id];
+            if (!fixed_signature(env,to) || to.members_count!=ft.members_count ||
+                (ft.base!=TID_VOID && ft.base!=to.base)) return nullptr;
+            for (unsigned j=0; j<to.members_count; ++j) {
+                unsigned width=scalar_width(env,env.params[to.members_start+j].type_id);
+                unsigned id=inputs.get(args[j]);
+                if (width!=((id&8) ? 8u : 4u) || regs.get(args[j])!=id) return nullptr;
+            }
+            const IrOp& restore=ops[++i];
+            if (restore.op!=IR_MOV_RM64 || restore.r1!=RSP || restore.r2!=RSP ||
+                restore.imm || (restore.flags & 0x30)) return nullptr;
+            ++i;
+            // A 32-bit result may be normalized before return or discard.
+            if (scalar_width(env,to.base)==4 && ops[i].r1==RAX && ops[i].r2==RAX &&
+                (ops[i].op==IR_MOVSXD_RR || ops[i].op==IR_MOV_RR32)) ++i;
+            if (i==n-2 && ft.base==TID_VOID) return &op;
+            return i==n-3 && ops[i].op==IR_JMP && ops[i].imm==n-2 ? &op : nullptr;
+        }
+        if (ir_is_store_local(op.op) || ir_is_load_local(op.op)) {
+            bool store=ir_is_store_local(op.op);
+            uint64_t off=0-op.imm;
+            if ((store ? a : b)!=RBP || !off || (off&7) || off>128 || off>ops[2].imm ||
+                (!store && (a==RSP || a==RBP))) return nullptr;
+            unsigned slot=unsigned(off/8)-1;
+            unsigned id=store ? regs.get(b) : slots.get(slot);
+            if (!id) return nullptr;
+            if (store) slots.set(slot,op.op==IR_MOV_MR64 ? id : id&7);
+            else regs.set(a,op.op==IR_MOV_RM64 ? id : id&7);
+        } else if (a==RSP || a==RBP) return nullptr;
+        else if (op.op==IR_MOV_RR64 || op.op==IR_MOV_RR32 || op.op==IR_MOVSXD_RR) {
+            unsigned id=regs.get(b);
+            if (!id) return nullptr;
+            regs.set(a,op.op==IR_MOV_RR64 ? id : id&7);
+        } else if (a==RAX && (op.op==IR_MOV_RI32 || op.op==IR_MOV_RI64) && !op.imm) {
+            // Clear AL for a zero-parameter call, or discard a constant zero.
+            regs.set(RAX,0);
+        } else return nullptr;
+    }
+    return nullptr;
+}
+
+// The unary pointer path also permits a first-field address and an extra null.
 struct Values {
     unsigned pointer, zero;
 
@@ -55,14 +162,7 @@ __device__ __noinline__ const IrOp* match(const TuEnv& env, const TypeRec& ft,
             return op.op==IR_LEAVE && i+1<n && ops[i+1].op==IR_RET ? call : nullptr;
         }
 
-        // Consume the recorder's stack alignment sequence as a unit. A
-        // stack argument, second call frame or stack guard must stay intact.
-        if (!frame && op.op==IR_MOV_RR64 && a==R11 && b==RSP && i+3<n) {
-            const IrOp *s=ops+i;
-            if (s[1].op!=IR_SUB_RI64 || s[1].r1!=RSP || s[1].imm!=16 ||
-                s[2].op!=IR_AND_RI64 || s[2].r1!=RSP || int(s[2].imm)!=-16 ||
-                s[3].op!=IR_MOV_MR64 || s[3].r1!=RSP || s[3].r2!=R11 || s[3].imm ||
-                ((s[1].flags | s[2].flags | s[3].flags) & 0x30)) return nullptr;
+        if (!frame && align_call(ops+i,n-i)) {
             regs.copy(1u<<R11,{},0);
             frame=true;
             i+=3;

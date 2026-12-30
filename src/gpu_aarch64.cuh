@@ -1415,16 +1415,19 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
 #include "gpu_a64_call_sequence.cuh"
 
 // A leaf wrapper can reuse its caller's LR when its only effect is a
-// direct call with the same result type. Prove that the original pointer
-// or FP argument survives any spills and that an additional argument is
-// constant. Keep accesses through pointers, conversions and stack guards.
+// direct call forwarding its inputs. The unary pointer and floating-point
+// matchers additionally handle a constant argument.
 struct A64SiblingCall {
     const IrOp* call;
     unsigned value;
-    bool has_integer, null_second;
+    bool has_integer, null_second, unchanged;
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                       const IrOp* ops, unsigned n) {
+        if ((env.compile_flags & CF_A64_GNU) && !(env.compile_flags & CF_A64_COFF)) {
+            call=a64_forward::unchanged(env,ft,ops,n);
+            if (call) { unchanged=true; return true; }
+        }
         if (n > 64 || ft.is_variadic || ft.members_count != 1 || ft.members_start >= env.num_params)
             return false;
         unsigned tid = env.params[ft.members_start].type_id;
@@ -1696,7 +1699,7 @@ static __global__ void k_arch_d_lower_a64(
     if (sibling || (simple && !quad_abs && ops[0].op!=IR_A64_SUB_COUNT)) {
         if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
         else {
-            if (kinds[job.body_start+1] != TK_RETURN) sibling=false;
+            if (!tail.unchanged && kinds[job.body_start+1] != TK_RETURN) sibling=false;
             unsigned start = job.body_start;
             while (start && kinds[start-1] != TK_SEMI && kinds[start-1] != TK_RBRACE) --start;
             for (unsigned i=start; i<job.body_end; ++i)
