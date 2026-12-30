@@ -1850,8 +1850,10 @@ struct HostVfsBuilder {
             "#define __UINT64_TYPE__ unsigned long\n"
             "#define __DATE__ \"Dec 26 2026\"\n"
             "#define __TIME__ \"00:00:00\"\n"
-            "#define _Pragma(x)\n"
-            "#define static_assert _Static_assert\n";
+            "#define _Pragma(x)\n";
+        // C++ parses static_assert as a keyword, including queries that are
+        // evaluated only in a constant-expression context.
+        if (!cxx) pd += "#define static_assert _Static_assert\n";
         if ((compile_flags & CF_AARCH64) && !(compile_flags & CF_A64_COFF)) {
             // Publish the probe to #ifdef and defined(). A self-referential
             // expansion preserves the argument for the conditional evaluator

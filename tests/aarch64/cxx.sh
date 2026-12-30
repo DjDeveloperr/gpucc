@@ -151,6 +151,9 @@ inline namespace revision __attribute__((__abi_tag__("r1"))) {}
 __attribute__((__always_inline__))
 constexpr inline bool querying() noexcept { return __builtin_is_constant_evaluated(); }
 }
+#ifdef static_assert
+#error static_assert must not be predefined as a macro in C++
+#endif
 static_assert(versioned::querying(), "constant query required");
 static_assert(__builtin_is_constant_evaluated());
 extern "C" bool runtime() { return versioned::querying(); }
