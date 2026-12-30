@@ -386,7 +386,8 @@ struct Writer {
             if (!shared || i!=shared || uint32_t(r.r_info)!=257 || !j || j>=first_nonlocal) return 0;
             const auto& s=syms[j];
             unsigned k=s.st_shndx;
-            if (!((s.st_info==1 && k==shared) || (s.st_info==2 && k==1)) ||
+            if (!((s.st_info==1 && (k==shared || j==data_window.object)) ||
+                  (s.st_info==2 && k==1)) ||
                 k>=ns || syms[k].st_info!=3 || syms[k].st_shndx!=k) return 0;
             return k;
         };
@@ -776,8 +777,10 @@ struct Writer {
             // In shared data the label at offset zero comes before the
             // section and mapping symbols. Further labels are interned at
             // first use, even for forward references to later definitions.
-            if (shared && old==shared && first_local[old] && syms[first_local[old]].st_shndx==old &&
-                !syms[first_local[old]].st_value && !new_sym[first_local[old]]) {
+            bool first_in_window=old==3 && data_window.object && first_local[old]==data_window.object;
+            if (((shared && old==shared && first_local[old] && !syms[first_local[old]].st_value) ||
+                 (first_in_window && needed[old])) && syms[first_local[old]].st_shndx==old &&
+                !new_sym[first_local[old]]) {
                 unsigned j=first_local[old];
                 Symbol s=syms[j];
                 s.st_shndx=i;
@@ -1024,7 +1027,10 @@ struct Writer {
                     unsigned local=local_section(in[old_sec[i]].sh_info,ref);
                     if (local) {
                         if (!new_sym[local]) return 0;
-                        out[j].r_addend=uint64_t(ref.r_addend)+syms[old].st_value;
+                        // A compacted writable object starts at offset zero.
+                        // Keep an interior pointer's original relative addend.
+                        if (old!=data_window.object)
+                            out[j].r_addend=uint64_t(ref.r_addend)+syms[old].st_value;
                         old=local;
                     }
                     if (site) out[j].r_offset=0;

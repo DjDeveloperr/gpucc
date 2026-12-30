@@ -21,6 +21,11 @@ struct entry { unsigned long value; struct entry *next; };
 struct entry active = { 17, &active };
 static const char tag[] __attribute__((used, section(".tags"), aligned(1))) = "tag";
 SRC
+cat >"$tmp/writable-ref.c" <<'SRC'
+static unsigned entries[] = {9, 17, 25, 33};
+struct range { unsigned *begin; unsigned *end; };
+const struct range selection = { entries, entries + 3 };
+SRC
 cat >"$tmp/ro-forward.c" <<'SRC'
 struct row { const char *key; unsigned code; };
 struct group { const char *key; const struct row *rows; };
@@ -264,6 +269,8 @@ for stem, command in [
                   '-fdata-sections', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('staged', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                 '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('writable-ref', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                      '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('ro-forward', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                     '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
