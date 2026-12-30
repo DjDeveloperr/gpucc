@@ -1274,6 +1274,83 @@ static __device__ inline void a64_order_rodata_pair(TuEnv& env, unsigned sec) {
     owner = tmp;
 }
 
+static __device__ inline bool a64_discardable_readonly(const SymRec& s) {
+    return s.linkage==LINK_STATIC && s.read_only && !s.is_weak &&
+           !s.is_referenced && !s.retain_object;
+}
+
+// An extern declaration reserves a symbol but does not emit its bytes.
+// When every constant definition is immediately followed by a retained
+// pointer and a module-assembly reference, their staging offsets recover
+// definition order independently of the original symbol IDs.
+static __device__ inline void a64_pack_retained_constants(TuEnv& env) {
+    unsigned n=env.num_cdata_items;
+    if (env.num_custom_secs!=2 || n<4 || n>256 || n%2 || n>env.max_cdata_items ||
+        env.num_data_relocs!=n || env.rodata_size || env.num_compound_literals) return;
+    for (unsigned k=0; k<2; ++k) {
+        const auto& sec=env.custom_secs[k];
+        if (sec.is_write!=(k==0) || sec.is_exec || sec.is_nobits || sec.is_tls ||
+            sec.merge_strings || sec.align!=8) return;
+    }
+    unsigned objects=0;
+    for (unsigned i=0; i<env.num_syms; ++i) {
+        const auto& s=env.syms[i];
+        if (!s.is_defined || s.kind!=SYM_VAR) continue;
+        if (s.is_alias || s.is_weak || s.is_tls || s.section<SEC_DATA || s.section==SEC_BSS) return;
+        objects+=s.section==SEC_DATA && !a64_discardable_readonly(s);
+    }
+    if (objects!=n/2) return;
+    // Use sec_off as scratch until the ELF packer computes final offsets.
+    // Relocations may arrive in any lane order. Bound the pair scan above.
+    unsigned end=0, packed=0;
+    for (unsigned i=0; i<n; ++i) {
+        auto& it=env.cdata_items[i];
+        if (it.sec_idx!=(i&1) || it.sym_id>=env.num_syms || it.size<8 ||
+            it.data_off<end || it.data_off>env.data_size || it.size>env.data_size-it.data_off) return;
+        const auto& local=env.syms[it.sym_id];
+        if (local.linkage!=LINK_STATIC || local.kind!=SYM_VAR || !local.is_defined ||
+            local.section!=SEC_FIRST_CUSTOM+it.sec_idx || local.val!=it.data_off) return;
+        unsigned j=0;
+        while (j<n && env.data_relocs[j].offset!=it.data_off+it.size-8) ++j;
+        if (j==n) return;
+        const auto& r=env.data_relocs[j];
+        if (r.src_sec!=local.section || r.type_hi || r.type!=R_X86_64_64 || r.addend ||
+            r.target_kind!=REL_SYM || r.target_id>=env.num_syms) return;
+        if (i&1) {
+            if (local.used_object || r.target_id!=env.cdata_items[i-1].sec_off) return;
+        } else {
+            if (!local.used_object || it.size!=8 || local.type_id>=env.num_types ||
+                env.types[local.type_id].kind!=TY_PTR) return;
+            const auto& s=env.syms[r.target_id];
+            if (s.kind!=SYM_VAR || !s.is_defined || s.linkage!=LINK_GLOBAL || s.section!=SEC_DATA ||
+                s.explicit_section || !s.read_only || s.type_id>=env.num_types ||
+                s.val<end || s.val>it.data_off) return;
+            const auto& type=env.types[s.type_id];
+            unsigned align=s.object_align ? s.object_align : type.align;
+            if (type.kind!=TY_STRUCT || !type.size || (s.elf_size && s.elf_size!=type.size) ||
+                type.size>it.data_off-s.val || !align || align>16 || (align & (align-1))) return;
+            if (packed>UINT32_MAX-(align-1)) return;
+            packed=(packed+align-1)&~(align-1);
+            if (packed>env.rodata_cap || type.size>env.rodata_cap-packed) return;
+            it.sec_off=r.target_id;
+            env.cdata_items[i+1].sec_off=packed;
+            packed+=type.size;
+        }
+        end=it.data_off+it.size;
+    }
+    for (unsigned i=0; i<n; i+=2) {
+        auto& s=env.syms[env.cdata_items[i].sec_off];
+        unsigned dest=env.cdata_items[i+1].sec_off;
+        unsigned size=env.types[s.type_id].size;
+        for (unsigned j=env.rodata_size; j<dest; ++j) env.rodata[j]=0;
+        memcpy(env.rodata+dest,env.data+s.val,size);
+        s.section=SEC_RODATA;
+        s.val=dest;
+        env.rodata_size=dest+size;
+    }
+    env.custom_secs[0].retained_constants=1;
+}
+
 // Assign final, live symbols to individual sections after the declaration
 // and function parsers have finished allocating their TU-local storage.
 static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed,
@@ -1287,10 +1364,6 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     const bool split = env.compile_flags & CF_DATA_SECTIONS;
     const bool gnu_split = split && (env.compile_flags & CF_A64_GNU);
     bool prune = (env.compile_flags & CF_A64_OPT) && !env.num_top_asms && !env.has_real_asm;
-    auto discardable = [](const SymRec& s) {
-        return s.linkage == LINK_STATIC && s.read_only && !s.is_weak &&
-               !s.is_referenced && !s.retain_object;
-    };
     if (prune) {
         // Consult final code and initializer relocations, including TUs
         // with no functions (which skip post-IR reachability). Section
@@ -1324,7 +1397,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         if (prune && env.num_data_relocs) {
             for (unsigned i=0; i<env.num_syms && env.num_data_relocs; ++i) {
                 const SymRec& s = env.syms[i];
-                if (!s.is_defined || s.kind!=SYM_VAR || s.section!=SEC_DATA || !discardable(s)) continue;
+                if (!s.is_defined || s.kind!=SYM_VAR || s.section!=SEC_DATA || !a64_discardable_readonly(s)) continue;
                 if (s.type_id>=env.num_types) { fail(); return; }
                 unsigned begin = (unsigned)s.val;
                 unsigned size = s.elf_size ? s.elf_size : env.types[s.type_id].size;
@@ -1351,7 +1424,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         unsigned ordinal=0;
         for (unsigned i=env.num_syms; i-- > 0;) {
             SymRec& s=env.syms[i];
-            if (!s.function_static || (prune && discardable(s))) continue;
+            if (!s.function_static || (prune && a64_discardable_readonly(s))) continue;
             unsigned digits=1;
             for (unsigned n=ordinal; n>=10; n/=10) ++digits;
             if (!s.name_len || s.name_len>UINT32_MAX-digits-2) { fail(); return; }
@@ -1377,6 +1450,9 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     if (llvm && !split && (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & CF_A64_PIC))
         for (unsigned r=0; r<env.num_data_relocs; ++r)
             if (env.data_relocs[r].src_sec<SEC_FIRST_CUSTOM) { shared_rodata=true; break; }
+    if (prune && llvm && !split && !shared_rodata && !live_code &&
+        (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_PIC|CF_A64_DWARF4)))
+        a64_pack_retained_constants(env);
     unsigned rodata_sec=0;
     for (unsigned id = 0; id < env.num_syms; ++id) {
         SymRec& symbol = env.syms[id];
@@ -1450,7 +1526,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
                 bss = true;
                 begin = UINT32_MAX;
             }
-            if (prune && !reloc && discardable(symbol)) {
+            if (prune && !reloc && a64_discardable_readonly(symbol)) {
                 symbol.is_defined = 0;
                 symbol.linkage = LINK_LOCAL;
                 continue;

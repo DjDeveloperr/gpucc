@@ -149,6 +149,7 @@ struct CustomSecRec {
     uint8_t  merge_strings : 1;
     uint8_t  pointer_tables : 1; // Writable pointer array targets private read-only records
     uint8_t  nested_tables : 1;  // Public descriptor and private tables in separate sections
+    uint8_t  retained_constants : 1; // Fixed constants interleaved with retained pointers
     uint8_t  ordered_tables : 1; // LLVM local tables packed in initializer use order
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
@@ -1036,7 +1037,7 @@ __device__ inline uint16_t tu_get_or_add_custom_sec(
     cs.is_tls    = 0;
     cs.asm_data = asm_data;
     cs.merge_strings = merge_strings;
-    cs.ordered_tables = cs.nested_tables = cs.pointer_tables = 0;
+    cs.retained_constants = cs.ordered_tables = cs.nested_tables = cs.pointer_tables = 0;
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;

@@ -1616,6 +1616,25 @@ struct Writer {
                 dst[pos++] = value;
                 return true;
             };
+            // Fixed read-only records were packed in definition order.
+            // Use the retained pointer relocation, since extern declarations
+            // can put the native global symbols in a different order.
+            if (llvm && env.num_custom_secs==2 && env.max_custom_secs>=2 &&
+                env.custom_secs[0].retained_constants) {
+                unsigned ri=first_rela[SEC_FIRST_CUSTOM], n=env.num_cdata_items;
+                if (!ri || next_rela[ri] || !sym_map || n>env.max_cdata_items || n%2 ||
+                    in[ri].sh_size!=sizeof(Rela)*(n/2)) return 0;
+                auto refs=(const Rela*)(src+in[ri].sh_offset);
+                for (unsigned i=0; i<n/2; ++i) {
+                    unsigned id=env.cdata_items[2*i].sym_id;
+                    if (id>=env.num_syms || id>=env.max_syms) return 0;
+                    unsigned l=sym_map[id], g=refs[i].r_info>>32;
+                    if (l>=ns || g>=ns || !significant[l] || !significant[g] ||
+                        refs[i].r_offset!=8*i || refs[i].r_addend || uint32_t(refs[i].r_info)!=257 ||
+                        syms[g].st_shndx!=SEC_RODATA || syms[l].st_value!=8*i ||
+                        !address(new_sym[g]) || !address(new_sym[l])) return 0;
+                }
+            }
             if (alternating) {
                 unsigned g=first_global[shared];
                 for (unsigned l=first_local[alternating]; l; l=next_sym[l],g=next_sym[g])

@@ -40,6 +40,20 @@ static const void *a __attribute__((used,section(".anchors"))) = &labels;
 const unsigned widths[3] = {3, 5, 4};
 static const void *b __attribute__((used,section(".anchors"))) = &widths;
 SRC
+cat >"$tmp/records.c" <<'SRC'
+static const _Bool unused = 1;
+struct record { unsigned tag, value; _Bool active; };
+extern const struct record zed, alpha, beta;
+const struct record beta = { 3, 22, 1 };
+static const void *p __attribute__((used,section(".anchors"))) = &beta;
+asm(".section \".export_symbol\",\"a\" ; __export_symbol_beta: ; .asciz \"\" ; .ascii \"\" \"\\0\" ; .balign 8 ; .quad beta ; .previous");
+const struct record zed = { 1, 33 };
+static const void *q __attribute__((used,section(".anchors"))) = &zed;
+asm(".section \".export_symbol\",\"a\" ; __export_symbol_zed: ; .asciz \"\" ; .ascii \"\" \"\\0\" ; .balign 8 ; .quad zed ; .previous");
+const struct record alpha = { 2, 44, 1 };
+static const void *r __attribute__((used,section(".anchors"))) = &alpha;
+asm(".section \".export_symbol\",\"a\" ; __export_symbol_alpha: ; .asciz \"\" ; .ascii \"\" \"\\0\" ; .balign 8 ; .quad alpha ; .previous");
+SRC
 cat >"$tmp/retained-pairs.c" <<'SRC'
 int first, second, third;
 static int *a __attribute__((used,section(".anchors"))) = &first;
@@ -498,6 +512,9 @@ for stem, command in [
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                   '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                   '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('records', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
+                        '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
+                        '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
 ]:
     source = stem + '.c'
     args = command + ['-c', source, '-o', stem + '.o']
