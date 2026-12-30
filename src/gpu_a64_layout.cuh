@@ -340,6 +340,47 @@ struct Writer {
         sym[nsym++] = s;
     }
 
+    // A retained pointer can reserve its section before the shared
+    // constants are packed. Recover the original alternating definitions
+    // using staging offsets, independent of any earlier extern declarations.
+    __device__ __noinline__ unsigned retained_constants(const uint8_t* src, const Section* in,
+            const Symbol* syms, unsigned ns, unsigned shared, const TuEnv& env,
+            const unsigned* sym_map) {
+        if (!sym_map || first_local[shared] || !first_global[shared] ||
+            env.num_cdata_items>env.max_cdata_items) return 0;
+        unsigned k=0;
+        for (unsigned i=SEC_FIRST_CUSTOM; i<shared; ++i) {
+            if (new_sec[i]) continue; // already emitted module assembly
+            if (k || in[i].sh_type!=1 || in[i].sh_flags!=3 || first_global[i] ||
+                !first_local[i] || !first_rela[i] || next_rela[first_rela[i]]) return 0;
+            k=i;
+        }
+        if (!k || in[k].sh_size<16 || in[k].sh_size%8 || in[k].sh_size>8ull*ns ||
+            in[first_rela[k]].sh_size!=in[k].sh_size/8*sizeof(Rela)) return 0;
+        // The name offsets are not needed until the final string-table pass.
+        auto* offset=names.offset;
+        for (unsigned j=0; j<ns; ++j) offset[j]=UINT32_MAX;
+        for (unsigned i=0; i<env.num_cdata_items; ++i) {
+            const auto& item=env.cdata_items[i];
+            if (item.sym_id>=env.num_syms || item.sym_id>=env.max_syms) return 0;
+            unsigned j=sym_map[item.sym_id];
+            if (!j || j>=ns || offset[j]!=UINT32_MAX) return 0;
+            offset[j]=item.data_off;
+        }
+        auto refs=(const Rela*)(src+in[first_rela[k]].sh_offset);
+        unsigned l=first_local[k], g=first_global[shared];
+        for (unsigned i=0; i<in[k].sh_size/8; ++i) {
+            if (!l || !g || !significant[l] || syms[l].st_info!=1 ||
+                syms[l].st_size!=8 || syms[l].st_value!=8*i || syms[g].st_info!=17 ||
+                !syms[g].st_size || refs[i].r_offset!=8*i || refs[i].r_addend ||
+                refs[i].r_info!=((uint64_t(g)<<32)|257) || offset[l]==UINT32_MAX ||
+                offset[g]>=offset[l] || (next_sym[g] && offset[l]>=offset[next_sym[g]])) return 0;
+            g=next_sym[g];
+            l=next_sym[l];
+        }
+        return !l && !g ? k : 0;
+    }
+
     // Order private callback pointers within block statics by field offset.
     // Require whole private functions and disjoint ABS64 slots. Designated
     // initializers may be written in any order.
@@ -767,8 +808,10 @@ struct Writer {
         // LLVM emits the descriptor and its pool before the pointer. A
         // private padded record after the descriptor is address-significant
         // only after the retained pointer has been materialized.
-        unsigned retained=0;
+        unsigned retained=0, alternating=0;
         if (shared && owner==shared && !descriptor && !pointer_tables && !in[1].sh_size) {
+            alternating=retained_constants(src,in,syms,ns,shared,env,sym_map);
+            if (alternating) retained=alternating;
             unsigned g=first_global[shared], local=first_local[shared];
             if (g && !next_sym[g] && syms[g].st_info==17 && !syms[g].st_value &&
                 local && !next_sym[local] && syms[local].st_info==1 &&
@@ -1548,6 +1591,11 @@ struct Writer {
                 dst[pos++] = value;
                 return true;
             };
+            if (alternating) {
+                unsigned g=first_global[shared];
+                for (unsigned l=first_local[alternating]; l; l=next_sym[l],g=next_sym[g])
+                    if (!address(new_sym[g]) || !address(new_sym[l])) return 0;
+            }
             if (callbacks) {
                 // LLVM records function addresses in definition order,
                 // then the three runs of globals in initializer order.

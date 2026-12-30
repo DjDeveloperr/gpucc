@@ -32,6 +32,14 @@ int first(void) { return 7; }
 int second(void) { return 2; }
 int third(void) { return 9; }
 SRC
+cat >"$tmp/alternating.c" <<'SRC'
+extern const char *const labels[3];
+extern const unsigned widths[3];
+const char *const labels[3] = {"red", "green", "blue"};
+static const void *a __attribute__((used,section(".anchors"))) = &labels;
+const unsigned widths[3] = {3, 5, 4};
+static const void *b __attribute__((used,section(".anchors"))) = &widths;
+SRC
 cat >"$tmp/retained-pairs.c" <<'SRC'
 int first, second, third;
 static int *a __attribute__((used,section(".anchors"))) = &first;
@@ -417,6 +425,9 @@ for stem, command in [
     ('sign-clear', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
                     '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('prototypes', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
+                        '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
+                        '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('alternating', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                         '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                         '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('retained-pairs', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
