@@ -387,9 +387,14 @@ extern "C" bool read_on() { const bool b = bits::on(); return b; }
         "__attribute__((__leaf__)) value(const char *p) noexcept { return ";
     const std::string valid = "(int)parse(p,(char **)__null,10); } }";
     assert(lower(parse + convert + valid, "parse value _Z_gnu_inline_value parse"));
+    assert(lower(parse + convert + "(int)parse(p,(char **)((void *)0),10); } }",
+                 "parse value _Z_gnu_inline_value parse"));
     assert(lower(parse + convert + "(int)parse(p,(char **)nullptr,16); } }",
                  "parse value _Z_gnu_inline_value parse"));
     for (const char* bad : {
+        "(int)parse(p,(char **)((void *)1),10); } }", "(int)parse(p,(char **)(void *)p,10); } }",
+        "(int)parse(p,(char **)((int *)0),10); } }", "(int)parse(p,((void *)0),10); } }",
+        "(int)parse(p,(char **)((void *)18446744073709551616ULL),10); } }",
         "parse(p,(char **)__null,10); } }", "(int)parse(p,(char *)__null,10); } }",
         "(int)parse(p,(const char **)__null,10); } }", "(int)parse(p,__null,10); } }",
         "(int)parse(p,(char **)1,10); } }", "(int)parse(p,(char **)p,10); } }",
@@ -1019,6 +1024,8 @@ void *route(const void *key, const void *start, Size n, Size step, Compare test)
                  "probe _Z_gnu_inline_probe compare route _Z_gnu_inline_probe"));
     assert(lower(edited_loop("items >>= 1", "items >>= 3"), compare_names));
     assert(lower(edited_loop("return __null", "return nullptr"), compare_names));
+    assert(lower(edited_loop("return __null", "return ((void *)0)"), compare_names));
+    assert(lower(edited_loop("return __null", "return (void *)0L"), compare_names));
     for (const auto& bad : {
         edited_loop("typedef int (*Compare)", "typedef long (*Compare)"),
         edited_loop("(*Compare)(const void *, const void *)", "(*Compare)(void *, const void *)"),
@@ -1039,6 +1046,10 @@ void *route(const void *key, const void *start, Size n, Size step, Compare test)
         edited_loop("return (void *)mid", "return mid"),
         edited_loop("return (void *)mid", "return (void *)stride"),
         edited_loop("return __null", "return (void *)mid"),
+        edited_loop("return __null", "return ((void *)1)"),
+        edited_loop("return __null", "return ((char *)0)"),
+        edited_loop("return __null", "return ((void *)0 + 1)"),
+        edited_loop("return __null", "return ((void *)0"),
         edited_loop("items >>= 1;", ""), edited_loop("items >>= 1", "items >>= 0"),
         edited_loop("items >>= 1", "stride >>= 1"), edited_loop("--items;", "--items; --items;"),
         edited_loop("--items;", "while (items) { --items; }"),

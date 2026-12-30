@@ -743,7 +743,7 @@ probe(const void *needle, const void *base, Size items, Size stride, Predicate c
         }
         items >>= 1;
     }
-    return __null;
+    return ((void *)0);
 }
 void *route(const void *key, const void *start, Size n, Size step, Compare test) {
     return probe(key, start, n, step, test);
@@ -811,7 +811,7 @@ extern "C" {
     double real_value(const char *) noexcept(true);
     extern inline __attribute__((__gnu_inline__)) double
     __attribute__((__leaf__)) real_value(const char *s) noexcept(true) {
-        return decimal(s, (char **)__null);
+        return decimal(s, (char **)((void *)0));
     }
     double decode_real(const char *s) { return real_value(s); }
     int decode(const char *s) { return small(s); }

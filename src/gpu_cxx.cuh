@@ -1570,6 +1570,16 @@ struct Parser {
     // GNU __null is a pointer-sized zero. Only lower it when the
     // enclosing cast or return type already requires a pointer.
     __device__ bool null_pointer() {
+        // A void pointer cast is valid for a void* return and beneath
+        // the explicit output-pointer cast. Preserve it for the backend.
+        if (take(TK_LPAREN)) {
+            unsigned groups = 0;
+            while (take(TK_LPAREN)) if (++groups > 8) return false;
+            if (!take(TK_VOID) || !take(TK_STAR) || !take(TK_RPAREN) ||
+                !integer() || ts.d_len[pos-1] > 16 || ts.d_val[pos-1]) return false;
+            for (unsigned i = 0; i < groups; ++i) if (!take(TK_RPAREN)) return false;
+            return true;
+        }
         if (kind() != TK_IDENT || !spelling("__null")) return null_literal();
         ts.d_kind[pos] = TK_INT;
         ts.d_flags[pos] = TF_LONG;
