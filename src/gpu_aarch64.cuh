@@ -955,6 +955,110 @@ static __device__ inline void a64_order_custom_tables(TuEnv& env) {
     sec.ordered_tables=1;
 }
 
+// These bounded table groups use sec_off as a temporary sort key.
+// The ELF packer recomputes the aligned section offsets afterwards.
+static __device__ inline void a64_sort_table_items(CustomDataItem* items, unsigned n) {
+    for (unsigned i=1; i<n; ++i) {
+        CustomDataItem next=items[i];
+        unsigned j=i;
+        while (j && items[j-1].sec_off>next.sec_off) {
+            items[j]=items[j-1];
+            --j;
+        }
+        items[j]=next;
+    }
+}
+
+// A public constant descriptor can reference both a writable pointer
+// array and a read-only list of strings. The pointer array's targets are
+// deferred until after the descriptor. LLVM materializes zero aggregates
+// first, then replaces the nonzero initializers that require tail padding.
+static __device__ inline void a64_order_pointer_tables(TuEnv& env, unsigned shared) {
+    unsigned n=env.num_cdata_items;
+    if (shared!=SEC_FIRST_CUSTOM || env.num_custom_secs!=1 || n<3 || n>env.max_cdata_items ||
+        !env.rodata_size || env.num_compound_literals ||
+        uint64_t(n)*env.num_data_relocs>MAX_CDATA_ITEMS_TU*16u) return;
+    unsigned pointers=UINT32_MAX, owner=n, strings=n, size=0, begin=0;
+    for (unsigned i=0; i<env.num_syms; ++i) {
+        const auto& s=env.syms[i];
+        if (s.kind!=SYM_VAR || !s.is_defined || s.section!=SEC_DATA || s.linkage==LINK_LOCAL) continue;
+        if (pointers!=UINT32_MAX || s.linkage!=LINK_STATIC || s.retain_object || s.explicit_section ||
+            s.type_id>=env.num_types || s.val<0 || s.val>env.data_size) return;
+        const auto& a=env.types[s.type_id];
+        if (a.kind!=TY_ARRAY || a.base>=env.num_types || env.types[a.base].kind!=TY_PTR ||
+            a.size<8 || a.size%8 || a.size>env.data_size-s.val) return;
+        pointers=i;
+        begin=s.val;
+        size=a.size;
+    }
+    if (pointers==UINT32_MAX) return;
+    auto* items=env.cdata_items;
+    for (unsigned i=0; i<n; ++i) {
+        auto& it=items[i];
+        if (it.sec_idx || it.sym_id>=env.num_syms || !it.size || it.data_off>env.data_size ||
+            it.size>env.data_size-it.data_off) return;
+        const auto& s=env.syms[it.sym_id];
+        if (s.kind!=SYM_VAR || s.is_weak || s.retain_object || !s.read_only || s.explicit_section ||
+            s.type_id>=env.num_types || s.val!=it.data_off || s.section!=shared) return;
+        const auto& a=env.types[s.type_id];
+        if (s.linkage==LINK_GLOBAL) {
+            if (owner!=n || a.kind!=TY_STRUCT || it.size<16) return;
+            owner=i;
+            it.sec_off=1;
+            continue;
+        }
+        if (s.linkage!=LINK_STATIC || a.kind!=TY_ARRAY || a.base>=env.num_types) return;
+        const auto& elem=env.types[a.base];
+        if (elem.kind==TY_PTR) {
+            if (strings!=n || it.size%8) return;
+            strings=i;
+            it.sec_off=0;
+            continue;
+        }
+        if (elem.kind!=TY_STRUCT || !elem.members_count || elem.members_start>=env.num_fields ||
+            elem.members_count>env.num_fields-elem.members_start || !elem.size || it.size%elem.size) return;
+        const auto& last=env.fields[elem.members_start+elem.members_count-1];
+        if (last.bit_width || last.type_id>=env.num_types || last.offset>=elem.size ||
+            env.types[last.type_id].size>=elem.size-last.offset) return;
+        it.sec_off=UINT32_MAX;
+    }
+    if (owner==n || strings==n) return;
+    unsigned data_ref=UINT32_MAX, string_ref=UINT32_MAX, slots=0, prev=0;
+    const auto& pub=items[owner];
+    const auto& names=items[strings];
+    for (unsigned i=0; i<env.num_data_relocs; ++i) {
+        const auto& r=env.data_relocs[i];
+        if (r.type_hi || r.type!=R_X86_64_64 || r.addend) return;
+        if (r.target_kind==REL_RODATA) {
+            if (r.src_sec!=shared || slots>=names.size/8 || r.offset!=names.data_off+slots*8 ||
+                r.target_id>=env.rodata_size) return;
+            ++slots;
+            continue;
+        }
+        if (r.target_kind!=REL_SYM || r.target_id>=env.num_syms) return;
+        if (r.src_sec==shared) {
+            if (r.offset<pub.data_off || r.offset-pub.data_off>pub.size-8) return;
+            if (r.target_id==pointers && data_ref==UINT32_MAX) data_ref=r.offset;
+            else if (r.target_id==names.sym_id && string_ref==UINT32_MAX) string_ref=r.offset;
+            else if (env.syms[r.target_id].kind!=SYM_FUNC || env.syms[r.target_id].is_defined) return;
+            continue;
+        }
+        if (r.src_sec>=SEC_FIRST_CUSTOM || r.offset<begin || r.offset-begin>size-8 ||
+            (r.offset-begin)%8 || r.offset<prev) return;
+        prev=r.offset+8;
+        unsigned j=0;
+        while (j<n && items[j].sym_id!=r.target_id) ++j;
+        if (j==n || items[j].sec_off!=UINT32_MAX) return;
+        auto& it=items[j];
+        bool zero=a64_zero_data(env.data+it.data_off,it.size);
+        it.sec_off=2+(r.offset-begin)/8+(zero ? 0 : size/8);
+    }
+    if (slots!=names.size/8 || data_ref>=string_ref || string_ref==UINT32_MAX) return;
+    for (unsigned i=0; i<n; ++i) if (items[i].sec_off==UINT32_MAX) return;
+    a64_sort_table_items(items,n);
+    env.custom_secs[0].pointer_tables=1;
+}
+
 // A writable descriptor may reference a private table of callbacks and
 // additional constants. LLVM emits direct dependencies, then the descriptor,
 // then constants reached through the callbacks. A non-default union record
@@ -1042,15 +1146,7 @@ static __device__ inline void a64_order_nested_tables(TuEnv& env, unsigned share
         }
         items[parent].sec_off=items[0].size+1;
     }
-    for (unsigned i=1; i<n; ++i) {
-        CustomDataItem next=items[i];
-        unsigned j=i;
-        while (j && items[j-1].sec_off>next.sec_off) {
-            items[j]=items[j-1];
-            --j;
-        }
-        items[j]=next;
-    }
+    a64_sort_table_items(items,n);
     env.custom_secs[shared-root].nested_tables=1;
 }
 
@@ -1291,8 +1387,10 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
     }
     if (prune && rodata_sec) {
         a64_order_rodata_pair(env,rodata_sec);
-        if (!live_code && !keep_data && !keep_bss && !(env.compile_flags & CF_A64_DWARF4))
-            a64_order_nested_tables(env,rodata_sec);
+        if (!live_code && !keep_bss && !(env.compile_flags & CF_A64_DWARF4)) {
+            if (keep_data) a64_order_pointer_tables(env,rodata_sec);
+            else a64_order_nested_tables(env,rodata_sec);
+        }
     }
     else if (prune && llvm && !split && !live_code && !keep_data && !keep_bss && !env.rodata_size &&
              (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_PIC | CF_A64_DWARF4)))

@@ -109,6 +109,21 @@ struct group entry __attribute__((section(".data.groups"))) = {
 };
 SRC
 done
+# The writable pointer array refers to padded records. The zero table
+# is defined before the nonzero tables despite appearing last at first use.
+cat >"$tmp/padded.c" <<'SRC'
+struct config { unsigned x,y,z; unsigned char a,b; };
+typedef int (*callback)(void);
+extern int run(void);
+struct group { const struct config **cfg; const char *const *names; unsigned count; callback start; };
+extern const struct group info;
+static const struct config big[] = {{2,3,4,5,6},{7,8,9,1,2},{0}};
+static const struct config small[] = {{4,5,6,0,7},{0}};
+static const struct config empty[] = {{0}};
+static const struct config *configs[] = {big, 0, small, empty};
+static const char *const labels[] = {"marker"};
+const struct group info = {configs, labels, 1, run};
+SRC
 cat >"$tmp/callback.c" <<'SRC'
 struct hook { int (*check)(void *); };
 static int available(void *data) { return 0; }
@@ -368,6 +383,8 @@ for stem, command in [
     *[(f'nested-{member}', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
                             '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables',
                             '-fno-unwind-tables']) for member in ('first','alternate')],
+    ('padded', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                   '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                   '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),

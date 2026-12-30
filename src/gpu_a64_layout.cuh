@@ -385,12 +385,16 @@ struct Writer {
         unsigned descriptor=shared==SEC_FIRST_CUSTOM+1 && env.num_custom_secs==2 &&
                             env.max_custom_secs>=2 && env.custom_secs[1].nested_tables ?
                             SEC_FIRST_CUSTOM : 0;
+        bool pointer_tables=shared==SEC_FIRST_CUSTOM && env.num_custom_secs==1 &&
+                            env.max_custom_secs && env.custom_secs[0].pointer_tables &&
+                            owner==shared && data_window.object;
         // LLVM MC resolves absolute pointers to ordinary local definitions
         // through their section symbol. Keep the original symbol separately
         // for address significance, including nonzero offsets and addends.
         auto local_section = [&](unsigned i, const Rela& r) -> unsigned {
             unsigned j=r.r_info>>32;
-            if (!shared || (i!=shared && i!=descriptor) || uint32_t(r.r_info)!=257 || !j || j>=first_nonlocal) return 0;
+            if (!shared || (i!=shared && i!=descriptor && !(pointer_tables && i==SEC_DATA)) ||
+                uint32_t(r.r_info)!=257 || !j || j>=first_nonlocal) return 0;
             const auto& s=syms[j];
             unsigned k=s.st_shndx;
             if (!((s.st_info==1 && (k==shared || j==data_window.object)) ||
@@ -573,11 +577,12 @@ struct Writer {
                 }
             }
             if (owner>2 && i==2) continue;
-            if (owner>2 && i==owner) append(2);
+            if (owner>2 && i==owner && !pointer_tables) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i)) append(i);
         }
+        if (pointer_tables) append(2);
         if (late_bss) append(4);
         if (reverse_data) {
             // An extern declaration reserves a symbol before its actual
@@ -685,7 +690,7 @@ struct Writer {
         // declarations switch back to a previous section. Link subsequent
         // objects after the most recently introduced section's first
         // object. Keep each symbol's own section index.
-        if (ordered_tables || descriptor) {
+        if (ordered_tables || descriptor || pointer_tables) {
             // Rebuild the chain in packing order. When a variant record
             // follows a writable descriptor, its first use is after that
             // descriptor's mapping symbol.
@@ -889,6 +894,21 @@ struct Writer {
                 }
                 if (offset<sec[i].sh_size)
                     symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, offset, 0});
+            }
+            // Intern the writable table's local targets at first use.
+            // Their definitions can follow in a different packing order.
+            if (pointer_tables && old==SEC_DATA) {
+                unsigned id=first_rela[old];
+                if (!id || next_rela[id]) return 0;
+                for (unsigned k=0; k<in[id].sh_size/sizeof(Rela); ++k) {
+                    const auto& ref=relocation(id,k);
+                    if (local_section(old,ref)!=shared) return 0;
+                    unsigned j=ref.r_info>>32;
+                    if (new_sym[j]) continue;
+                    Symbol s=syms[j];
+                    s.st_shndx=new_sec[shared];
+                    symbol(str+s.st_name,s,j);
+                }
             }
             if (!patch || old!=1) code_constants(sec[i].sh_size);
             // GNU as interns the local object name at its first use,
@@ -1180,7 +1200,8 @@ struct Writer {
             for (unsigned i=sec[tab].sh_info; i<nsym; ++i) if (!address(i)) return 0;
             // Address significance follows the definitions, independent
             // of the order in which their names were first referenced.
-            if (descriptor) {
+            if (descriptor || pointer_tables) {
+                if (pointer_tables && !address(new_sym[data_window.object])) return 0;
                 for (unsigned i=0; i<env.num_cdata_items; ++i) {
                     unsigned j=sym_map[env.cdata_items[i].sym_id];
                     if (j<first_nonlocal && !address(new_sym[j])) return 0;
