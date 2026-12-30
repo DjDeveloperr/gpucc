@@ -13,7 +13,8 @@ using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
-    EnumType, UnaryOverload, PairOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion, ClassTemplate, ClassAlias
+    EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
+    EnumConversion, ClassTemplate, ClassAlias
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -67,6 +68,7 @@ struct Scalar {
 struct Symbol {
     uint32_t name, start;
     uint32_t off, len; // original spelling, even after rewriting token 'name'
+    // label also stores the one-based original symbol index for PairImport.
     uint32_t label, alternate; // assembler string and second overload's name token
     // C uses slot zero for a private inline definition and slot one for
     // a unary constant query, a three-argument conditional body or the
@@ -74,6 +76,7 @@ struct Symbol {
     // slots for forwarding targets, indexed by pointee const. Scoped
     // enums use them for the left and right shift trait indices instead.
     // Class templates store defaults for the second and third parameters.
+    // Integer-pair records store the two field names in declaration order.
     uint32_t inline_callee[2];
     Scalar type, first, trailing[2];
     uint32_t scope_id : 10; // one-based index of the namespace, zero for global
@@ -213,7 +216,7 @@ struct Parser {
         if (!member || (member->role != Alias && member->role != Opaque && member->role != Record &&
                         member->role != Function && member->role != Definition &&
                         member->role != UnaryOverload && member->role != PairOverload &&
-                        member->role != ConstantQuery &&
+                        member->role != PairImport && member->role != ConstantQuery &&
                         member->role != ScopedEnum && member->role != TraitAlias &&
                         member->role != EnumConversion && member->role != ClassAlias)) return nullptr;
         return member;
@@ -292,7 +295,7 @@ struct Parser {
         sym.scope_id = scope_id;
         if (overload) {
             uint16_t previous = uint16_t(overload - symbols + 1);
-            if (role == UnaryOverload || role == PairOverload) sym.start = previous;
+            if (role == UnaryOverload || role == PairOverload || role == PairImport) sym.start = previous;
             else sym.nonempty = previous;
         }
         sym.type = type;
@@ -2164,8 +2167,16 @@ struct Parser {
                 if (!depth) {
                     if (owner) complete_tags |= 1ull << (owner - 1);
                     if (!alias) return true;
+                    // add() reuses the first field's temporary symbol.
+                    uint32_t first = pair ? symbols[count].name : 0;
+                    uint32_t second = pair ? symbols[count+1].name : 0;
                     if (!add(Record)) return false;
-                    if (pair) symbols[count-1].first = component;
+                    if (pair) {
+                        Symbol& record = symbols[count-1];
+                        record.first = component;
+                        record.inline_callee[0] = first;
+                        record.inline_callee[1] = second;
+                    }
                     symbols[count-1].tag_id = owner;
                     return true;
                 }
@@ -2971,6 +2982,39 @@ struct Parser {
                fn.first.same_as(fn.trailing[0]) && pair_type(fn.type, fn.first);
     }
 
+    // A namespace import introduces an additional overload without
+    // modifying the candidate set or ABI identity in the source namespace.
+    __device__ Symbol* pair_candidate(Symbol* item) {
+        if (item->role == PairImport) return symbols + (item->label-1);
+        if (item->role == PairOverload) return item;
+        if (item->role != FunctionImport) return nullptr;
+        Symbol* target = imported(item);
+        return target && pair_target(*target) ? target : nullptr;
+    }
+
+    // Keep the actual local, signed arithmetic and field stores in the
+    // backend. Verify that both fields are initialized exactly once and
+    // that the original arguments are the operands in both expressions.
+    __device__ bool pair_arithmetic(const Symbol& fn, uint32_t globals) {
+        Scalar result;
+        if (!take(TK_LBRACE) || !type(result, true) || !result.same_as(fn.type) ||
+            !add(Value, result) || !take(TK_SEMI)) return false;
+        const Symbol& record = symbols[result.record-1];
+        Symbol* local = symbols + globals+2;
+        for (unsigned i=0; i<2; ++i) {
+            if (lookup() != local || !take(TK_IDENT) || !take(TK_DOT) ||
+                kind() != TK_IDENT || !same(pos, record.inline_callee[i])) return false;
+            ++pos;
+            if (!take(TK_ASSIGN) || lookup() != symbols+globals || !take(TK_IDENT) ||
+                !take(i ? TK_PERCENT : TK_SLASH) || lookup() != symbols+globals+1 ||
+                !take(TK_IDENT) || !take(TK_SEMI)) return false;
+        }
+        if (!take(TK_RETURN) || lookup() != local || !take(TK_IDENT) ||
+            !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        count = globals;
+        return true;
+    }
+
     // The complete return statement must pass the two original parameters
     // in order. Do not use return type to choose an overload.
     __device__ bool pair_body(Symbol& fn, uint32_t globals) {
@@ -2978,11 +3022,11 @@ struct Parser {
         Symbol* target = resolve();
         if (!target || target == &fn) return false;
         if (!fn.cxx) {
-            if (target->role != PairOverload) return false;
-            if (!fn.first.same_as(target->first)) {
-                if (!target->start) return false;
-                target = imported(symbols + target->start-1);
-                if (!target || !pair_target(*target)) return false;
+            for (Symbol* item = target;; item = symbols + (item->start-1)) {
+                target = pair_candidate(item);
+                if (!target) return false;
+                if (fn.first.same_as(target->first)) break;
+                if (item->role == FunctionImport || !item->start) return false;
             }
         } else if (!pair_target(*target)) return false;
         if (!target->first.same_as(fn.first) || !target->type.same_as(fn.type) ||
@@ -3007,7 +3051,7 @@ struct Parser {
         if (prior && prior->role != FunctionImport) return false;
         if (!add(PairOverload, result, prior) || !take(TK_LPAREN)) return false;
         Symbol& fn = symbols[count-1];
-        fn.cxx = fn.internal = fn.nothrow = true;
+        fn.cxx = fn.internal = true;
         fn.arity = 2;
         uint32_t globals = count;
         a64_mangle::Type sig[2]{};
@@ -3020,9 +3064,12 @@ struct Parser {
             Symbol* other = imported(prior);
             if (!other || !pair_target(*other) || other->first.same_as(fn.first)) return false;
         }
-        if (!take(TK_RPAREN) || !spelling("noexcept") || !take(TK_IDENT)) return false;
+        if (!take(TK_RPAREN) || !mangle(fn, fn.name, fn.name, sig)) return false;
+        if (kind() == TK_LBRACE) return pair_arithmetic(fn, globals);
+        if (!spelling("noexcept") || !take(TK_IDENT)) return false;
         ts.d_kind[pos-1] = TK_EXTENSION;
-        return mangle(fn, fn.name, fn.name, sig) && pair_body(fn, globals);
+        fn.nothrow = true;
+        return pair_body(fn, globals);
     }
 
     enum Linkage { Inherit, C, Cxx };
@@ -3357,6 +3404,21 @@ struct Parser {
             source = imported(lookup_in(scope));
             if (!source) return false;
             same_scope = scope == scope_id;
+        }
+        if (source->role == PairOverload) {
+            // Only a single candidate may be added. Reject all signature
+            // collisions, including those with an imported C prototype.
+            if (source->start) return false;
+            Symbol* prior = lookup_in(scope_id);
+            for (Symbol* item = prior; item; item = item->start ? symbols + (item->start-1) : nullptr) {
+                Symbol* other = pair_candidate(item);
+                if (!other || other->first.same_as(source->first)) return false;
+                if (item->role == FunctionImport) break;
+            }
+            if (!add(PairImport, source->type, prior) || !take(TK_SEMI)) return false;
+            symbols[count-1].label = uint32_t(source - symbols + 1);
+            for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+            return true;
         }
         if (source->role == Function || source->role == Definition) {
             if (source->nonempty || spelling("main")) return false;

@@ -1045,10 +1045,25 @@ namespace math {
     using ::expand;
     inline Large split(long x, long y) noexcept { return expand(x, y); }
 }
+typedef struct { long long whole; long long fraction; } Wide;
+namespace extra {
+    using ::Wide;
+    inline Wide split(long long x, long long y) {
+        Wide out;
+        out.whole = x / y;
+        out.fraction = x % y;
+        return out;
+    }
+}
+namespace math { using ::extra::split; }
 extern "C" Small compact(int x, int y) { return math::split(x, y); }
 extern "C" Large full(long x, long y) { return math::split(x, y); }
+extern "C" Wide combined(long long x, long long y) { return math::split(x, y); }
+extern "C" Wide original(long long x, long long y) { return extra::split(x, y); }
 )cpp";
-    assert(lower(pair_source, "split expand _ZN4mathL5splitEll expand compact split full _ZN4mathL5splitEll"));
+    assert(lower(pair_source, "split expand _ZN4mathL5splitEll expand _ZN5extraL5splitExx "
+                 "compact split full _ZN4mathL5splitEll combined _ZN5extraL5splitExx "
+                 "original _ZN5extraL5splitExx"));
     assert(!lower(pair_source, "", 0));
     auto reject_pair = [&](const std::string& from, const std::string& to) {
         std::string source = pair_source;
@@ -1079,6 +1094,27 @@ extern "C" Large full(long x, long y) { return math::split(x, y); }
     reject_pair("full(long x, long y)", "full(long x, int y)");
     reject_pair("full(long x, long y)", "full(long x, long y, long z)");
     reject_pair("Large full", "Small full");
+    reject_pair("Wide out;", "Large out;");
+    reject_pair("long long fraction;", "long fraction;");
+    reject_pair("out.whole =", "out.fraction =");
+    reject_pair("out.fraction =", "out.whole =");
+    reject_pair("out.fraction =", "out.unknown =");
+    reject_pair("out.fraction = x % y;", "");
+    reject_pair("out.whole = x / y;", "out.whole = x / x;");
+    reject_pair("x % y", "y % x");
+    reject_pair("x % y", "x / y");
+    reject_pair("return out;", "return x;");
+    reject_pair("using ::extra::split;", "using ::extra::split; using ::extra::split;");
+    reject_pair("using ::extra::split;", "using ::missing::split;");
+    reject_pair("using ::extra::split;", "");
+    reject_pair("Wide combined", "Large combined");
+    reject_pair("long long x, long long y) { return extra", "long x, long y) { return extra");
+    reject_pair("namespace math { using ::extra::split; }",
+                "namespace math { using ::extra::split; } namespace more { using ::math::split; }");
+    std::string collision = pair_source;
+    for (size_t i; (i = collision.find("long long")) != std::string::npos;)
+        collision.replace(i, 9, "long");
+    assert(!lower(collision));
     const std::string unary = R"cpp(extern "C" int score(int x) noexcept(true) __attribute__((__const__));
 extern "C++" {
 namespace math __attribute__((__visibility__("default"))) {

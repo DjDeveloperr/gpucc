@@ -1343,8 +1343,21 @@ namespace math {
     using ::expand;
     inline Large split(long x, long y) noexcept { return expand(x, y); }
 }
+typedef struct { long long whole; long long fraction; } Wide;
+namespace extra {
+    using ::Wide;
+    inline Wide split(long long x, long long y) {
+        Wide out;
+        out.whole = x / y;
+        out.fraction = x % y;
+        return out;
+    }
+}
+namespace math { using ::extra::split; }
 extern "C" Small compact(int x, int y) { return math::split(x, y); }
 extern "C" Large full(long x, long y) { return math::split(x, y); }
+extern "C" Wide combined(long long x, long long y) { return math::split(x, y); }
+extern "C" Wide original(long long x, long long y) { return extra::split(x, y); }
 SRC
 cat >"$tmp/pair-main.c" <<'SRC'
 typedef struct { int left, right; } Small;
@@ -1353,6 +1366,9 @@ Small split(int x, int y) { return (Small){x - y, y + 5}; }
 Large expand(long x, long y) { return (Large){x + 7, y - x}; }
 extern Small compact(int, int);
 extern Large full(long, long);
+typedef struct { long long whole, fraction; } Wide;
+extern Wide combined(long long, long long);
+extern Wide original(long long, long long);
 int main(void) {
     for (int i = -128; i <= 128; ++i) {
         Small s = compact(i, i * 3);
@@ -1360,6 +1376,10 @@ int main(void) {
         Large l = full(x, y);
         if (s.left != -2*i || s.right != 3*i + 5) return 1;
         if (l.left != x + 7 || l.right != y - x) return 2;
+        long long divisor = 2*i + 1;
+        Wide a = combined(x, divisor), b = original(x, divisor);
+        if (a.whole != x/divisor || a.fraction != x%divisor ||
+            b.whole != a.whole || b.fraction != a.fraction) return 3;
     }
     return 0;
 }
