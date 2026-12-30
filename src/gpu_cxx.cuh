@@ -74,7 +74,7 @@ struct Symbol {
     bool cxx, nothrow, internal;
     bool records, prototype_only, variadic;
     bool called : 1, takes_pointer : 1, requires_second : 1, array_parameter : 1;
-    bool null_forwarded : 1, inner_restrict : 1;
+    bool null_forwarded : 1, inner_restrict : 1, must_use : 1, no_return : 1;
 };
 constexpr unsigned max_symbols = 512;
 static_assert(sizeof(Symbol) * max_symbols <= 48 * 1024, "C++ symbol table exceeds static shared memory");
@@ -790,7 +790,7 @@ struct Parser {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
                     } else {
                         const uint32_t callee = pos - 1;
-                        if (no_calls) return false;
+                        if (no_calls || (s->must_use && use == Discard && !depth)) return false;
                         if (!s->scope_id && dev_streq_cstr(ts.d_src + s->off, s->len, "main")) return false;
                         if (s->type.kind == Kind::Void) {
                             if (use == NeedValue || qualified_start != start) return false;
@@ -1111,7 +1111,7 @@ struct Parser {
     // contracts. They do not change the call ABI. Keep the attributes in
     // the token stream and reject unknown names, arguments and definitions.
     __device__ bool prototype_suffix(Symbol& fn, bool prior, bool needs_label, bool entry, bool inlined,
-                                     uint64_t strings) {
+                                     uint64_t strings, uint64_t integral) {
         const uint32_t start = pos;
         bool nothrow = kind() == TK_IDENT && spelling("noexcept");
         if (prior && nothrow != fn.nothrow) return false;
@@ -1160,13 +1160,40 @@ struct Parser {
                 if (!fmt || fmt > fn.arity || !(strings & (1ull << (fmt-1)))) return false;
                 if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != (fn.variadic ? fn.arity+1u : 0u) ||
                     !take(TK_RPAREN)) return false;
+            } else if (spelling("__warn_unused_result__")) {
+                if (fn.type.kind == Kind::Void) return false;
+                fn.must_use = true;
+                ++pos;
+            } else if (spelling("__noreturn__")) {
+                if (fn.type.kind != Kind::Void || fn.role == Definition) return false;
+                fn.no_return = true;
+                ++pos;
+            } else if (fn.type.pointers && (spelling("__alloc_size__") || spelling("__alloc_align__"))) {
+                bool size = spelling("__alloc_size__");
+                ++pos;
+                if (!take(TK_LPAREN)) return false;
+                // These indices count fixed parameters from one. A size
+                // may be the product of two integral arguments.
+                for (unsigned i = 0; ; ++i) {
+                    if (!integer() || ts.d_len[pos-1] > 16) return false;
+                    uint64_t index = ts.d_val[pos-1];
+                    if (!index || index > fn.arity || !(integral & (1ull << (index-1)))) return false;
+                    if (take(TK_RPAREN)) break;
+                    if (!size || i || !take(TK_COMMA)) return false;
+                }
             } else if (fn.type.pointers && spelling("__malloc__")) {
                 ++pos;
                 if (take(TK_LPAREN)) {
                     Symbol* release = lookup();
                     if (release) {
-                        if (release == &fn || release->cxx || release->arity != 1 || !release->takes_pointer ||
+                        // A reallocating function can be its own
+                        // deallocator once its prototype is in scope.
+                        if ((release == &fn ? !prior : release->arity != 1) ||
+                            release->cxx || !release->takes_pointer ||
                             (release->role != Function && release->role != Definition)) return false;
+                        Scalar p = release->first;
+                        p.is_const = p.restricted = false;
+                        if (!(p.pointers == 1 && p.base == Kind::Void) && !p.same_as(fn.type)) return false;
                     } else if (!spelling("__builtin_free")) return false;
                     ++pos;
                     if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != 1 || !take(TK_RPAREN))
@@ -1484,7 +1511,7 @@ struct Parser {
         a64_mangle::Type params[max_params];
         Scalar first{};
         bool array_parameter = false, variadic = false;
-        uint64_t strings = 0;
+        uint64_t strings = 0, integral = 0;
         unsigned arity = 0;
         if (result.by_value()) fn.prototype_only = true;
         if (kind() != TK_RPAREN) {
@@ -1530,6 +1557,8 @@ struct Parser {
                 if (take(TK_LBRACK)) {
                     if (fn.cxx || prior || t.pointers || !field_bound()) return false;
                     fn.array_parameter = array_parameter = true;
+                } else if (t.kind >= Kind::Bool && t.kind <= Kind::ULongLong) {
+                    integral |= 1ull << arity;
                 }
                 ++arity;
             } while (take(TK_COMMA));
@@ -1542,7 +1571,8 @@ struct Parser {
         if (!inlined) fn.start = start;
         fn.arity = arity;
         bool different = fn.cxx && !result.same_as(fn.type);
-        if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings)) return false;
+        if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings, integral)) return false;
+        if (fn.no_return && kind() != TK_SEMI) return false;
         if (terminal && (!fn.nothrow || fn.label || kind() != TK_SEMI)) return false;
         if (layout_only && ((!fn.cxx && result.bfloat()) || fn.label || inlined)) return false;
         if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;

@@ -541,10 +541,32 @@ static_assert(alignof(Readonly) == 4);
 int same_lock(const Alias *a, const volatile int *b) { return a == b; }
 int other_lock(volatile int *a, int volatile *b) { return a != b; }
 extern "C" int lock_size() { return sizeof(Lock) + alignof(Readonly); }
+extern "C" {
+    typedef unsigned long Size;
+    void *allocate(Size, Size) noexcept __attribute__((__malloc__))
+        __attribute__((__alloc_align__(1))) __attribute__((__alloc_size__(2)));
+    void *resize(void *, Size, Size) noexcept __attribute__((__warn_unused_result__))
+        __attribute__((__alloc_size__(2,3)));
+    void fail() noexcept __attribute__((__noreturn__)) __attribute__((__cold__));
+    void *request(Size n) { return resize(allocate(16, n), 2, n); }
+}
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC
 cat >"$tmp/modes-main.cc" <<'SRC'
+#include <cstdlib>
+static unsigned calls;
+extern "C" void *allocate(unsigned long align, unsigned long size) noexcept {
+    if (align != 16 || size != 32) std::abort();
+    ++calls;
+    return std::aligned_alloc(align, size);
+}
+extern "C" void *resize(void *p, unsigned long count, unsigned long size) noexcept {
+    if (!p || count != 2 || size != 32) std::abort();
+    ++calls;
+    return std::realloc(p, count * size);
+}
+extern "C" void *request(unsigned long);
 long fold(long, unsigned long);
 extern "C" int mode_size();
 extern "C" int mask_size();
@@ -553,6 +575,9 @@ extern "C" int lock_size();
 int same_lock(const volatile int *, const volatile int *);
 int other_lock(volatile int *, volatile int *);
 int main() {
+    void *p = request(32);
+    if (!p || calls != 2) return 3;
+    std::free(p);
     volatile int a{}, b{};
     if (lock_size() != 8 || !same_lock(&a, &a) || same_lock(&a, &b)) return 1;
     if (other_lock(&a, &a) || !other_lock(&a, &b)) return 2;

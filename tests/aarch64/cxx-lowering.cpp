@@ -640,6 +640,41 @@ int value(volatile int);
         "int work() { Lock n = 1; return n; }", "struct A { Lock n; };",
         "typedef int *Ptr; typedef volatile Ptr VP;"
     }) assert(!lower(std::string("typedef volatile int Lock;") + bad));
+    assert(lower(R"cpp(extern "C" {
+    typedef unsigned long Size;
+    void *allocate(Size, Size) noexcept __attribute__((__malloc__))
+        __attribute__((__alloc_align__(1))) __attribute__((__alloc_size__(2)));
+    void *resize(void *, Size, Size) noexcept __attribute__((__warn_unused_result__))
+        __attribute__((__alloc_size__(2,3)));
+    void fail() noexcept __attribute__((__noreturn__)) __attribute__((__cold__));
+    void *request(Size n) { return resize(allocate(16, n), 2, n); }
+}
+)cpp", "allocate resize fail request resize allocate"));
+    assert(lower(R"cpp(extern "C" {
+    typedef unsigned long Size;
+    void *resize(void *, Size, Size) noexcept __attribute__((__warn_unused_result__))
+        __attribute__((__alloc_size__(2,3))) __attribute__((__malloc__(__builtin_free, 1)));
+    void *resize(void *, Size, Size) noexcept __attribute__((__malloc__(resize, 1)));
+}
+)cpp", "resize resize"));
+    for (const char* bad : {
+        "void *f(int) __attribute__((__alloc_size__(0)));",
+        "void *f(int) __attribute__((__alloc_size__(2)));",
+        "void *f(int) __attribute__((__alloc_size__()));",
+        "void *f(int) __attribute__((__alloc_size__(1,1,1)));",
+        "void *f(int) __attribute__((__alloc_align__(1,1)));",
+        "void *f(int *) __attribute__((__alloc_size__(1)));",
+        "void *f(int a[2]) __attribute__((__alloc_size__(1)));",
+        "void *f(int,double) __attribute__((__alloc_size__(1,2)));",
+        "void *f(float) __attribute__((__alloc_align__(1)));",
+        "int f(int) __attribute__((__alloc_size__(1)));",
+        "void *f(void *) __attribute__((__malloc__(f,1)));",
+        "void release(int *); char *f(int) __attribute__((__malloc__(release,1)));",
+        "void f() __attribute__((__warn_unused_result__));",
+        "int f() __attribute__((__warn_unused_result__)); int f(); void g() { f(); }",
+        "int f() __attribute__((__noreturn__));",
+        "void f() __attribute__((__noreturn__)); void f() { return; }"
+    }) assert(!lower(std::string("extern \"C\" {") + bad + "}"));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";
