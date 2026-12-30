@@ -187,6 +187,107 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
     return false;
 }
 
+// A pure definition can still be interposed. Only publish local and hidden
+// summaries, and require any earlier declarations to be plain prototypes.
+// In particular, attributes such as noinline can occur on a prototype alone.
+__device__ __noinline__ bool publishable(const TuEnv& env, const TokenStreamSoA& ts,
+                                        const TuDesc& tu, const FuncJob& job) {
+    if (job.sym_id>=env.num_syms || job.body_start<tu.tok_start || job.body_start>=ts.total_tokens) return false;
+    const auto& sym=env.syms[job.sym_id];
+    bool hidden=sym.elf_visibility ? sym.elf_visibility==3 : (env.compile_flags&CF_VIS_HIDDEN)!=0;
+    if (sym.kind!=SYM_FUNC || !sym.is_defined || sym.section!=SEC_TEXT || sym.is_alias ||
+        sym.is_weak || sym.asm_name_len || sym.no_return || sym.explicit_section ||
+        sym.type_id!=job.type_id || (sym.linkage!=LINK_STATIC &&
+        (sym.linkage!=LINK_GLOBAL || !hidden))) return false;
+    if (!sym.prior_declaration) return true;
+    // eligible() already proved a unary, named, scalar parameter.
+    const auto* k=ts.d_kind;
+    unsigned end=job.body_start, name=end;
+    while (name>tu.tok_start && end-name<6 && k[name-1]!=TK_LPAREN) --name;
+    if (name-tu.tok_start<3 || k[name-1]!=TK_LPAREN || k[name-2]!=TK_IDENT ||
+        k[name-3]!=TK_BOOL || ts.d_val[name-2]!=sym.name_hash) return false;
+    name-=2;
+    for (unsigned j=name;j>tu.tok_start && name-j<4096;) {
+        --j;
+        if (k[j]!=TK_IDENT || ts.d_val[j]!=sym.name_hash) continue;
+        if (j==tu.tok_start || k[j-1]!=TK_BOOL ||
+            (j>tu.tok_start+1 && k[j-2]!=TK_SEMI && k[j-2]!=TK_RBRACE) ||
+            name-j<=end-name || k[j+(end-name)]!=TK_SEMI) return false;
+        for (unsigned a=1;a<end-name;++a)
+            if (k[j+a]!=k[name+a] || (k[j+a]==TK_IDENT && a+2!=end-name &&
+                ts.d_val[j+a]!=ts.d_val[name+a])) return false;
+        if (ts.d_off[j]==sym.name_off) return true;
+    }
+    return false;
+}
+
+struct Guard {
+    unsigned sym;
+    uint64_t set;
+};
+
+__device__ inline unsigned width(uint64_t bits) {
+#ifdef __CUDA_ARCH__
+    return 64-__clzll(bits);
+#else
+    return 64-__builtin_clzll(bits);
+#endif
+}
+
+// Match the last operand of "condition || !predicate(argument)". Keep
+// evaluation of the argument, both writes of the boolean result, and the
+// test that overwrites flags at their join. No other branch may enter
+// the private call frame or consume a partially computed predicate.
+__device__ __noinline__ void replace_guards(IrOp* ops, unsigned n, const Guard* guards, unsigned count) {
+    if (n>1024) return;
+    for (unsigned i=5;i+10<n;++i) {
+        if (ops[i].op!=IR_CALL_SYM) continue;
+        unsigned g=0;
+        while (g<count && ops[i].imm!=guards[g].sym) ++g;
+        if (g==count) continue;
+        unsigned begin=i-5, fail=begin+14;
+        uint64_t slot=ops[i-1].imm;
+        Reader in(ops+begin,n-begin);
+        if (!slot || (slot&7) || 0-slot>INT32_MAX ||
+            !in.take(IR_MOV_RR64,R11,RSP) || !in.take(IR_SUB_RI64,RSP,0,16) ||
+            !in.take(IR_AND_RI64,RSP,0,~uint64_t(15)) || !in.take(IR_MOV_MR64,RSP,R11) ||
+            !in.take(IR_MOV_RM64,RDI,RBP,slot) || !in.take(IR_CALL_SYM,0,0,guards[g].sym) ||
+            !in.take(IR_MOV_RM64,RSP,RSP) || !in.take(IR_MOVZX_RR8,RAX,RAX) ||
+            !in.take(IR_TEST_RR64,RAX,RAX) || !in.take(IR_SETCC,CC_E,RAX) ||
+            !in.take(IR_TEST_RR64,RAX,RAX) || !in.take(IR_JCC,CC_NE,0,fail) ||
+            !in.take(IR_MOV_RI32,RAX) || !in.take(IR_JMP,0,0,fail+1) ||
+            !in.take(IR_MOV_RI32,RAX,0,1) || !in.take(IR_TEST_RR64,RAX,RAX)) continue;
+        bool safe=true;
+        for (unsigned j=begin;j<=fail+1;++j) if (ops[j].flags || ops[j].aux) safe=false;
+        for (unsigned j=0;j<n && safe;++j) {
+            unsigned op=ops[j].op;
+            if ((op==IR_JMP || op==IR_JCC || op==IR_A64_JUMP_LABEL) &&
+                ops[j].imm>begin && ops[j].imm<begin+12) safe=false;
+        }
+        if (!safe) continue;
+        uint64_t bits=guards[g].set;
+        unsigned p=begin;
+        ops[p++]=ops[i-1];
+        if (!bits) ops[p++]={IR_JMP,0,0,0,0,fail};
+        else {
+            unsigned lo=a64_logical::first_bit(bits);
+            bits>>=lo;
+            if (lo) ops[p++]={IR_SUB_RI32,RDI,0,0,0,lo};
+            ops[p++]={IR_CMP_RI32,RDI,0,0,0,width(bits)-1};
+            ops[p++]={IR_JCC,CC_A,0,0,0,fail};
+            if (bits&(bits+1)) {
+                ops[p++]={IR_MOV_RR64,RCX,RDI,0,0,0};
+                ops[p++]={IR_MOV_RI64,RAX,0,0,0,bits};
+                ops[p++]={IR_SHR_CL64,RAX,0,0,0,0};
+                ops[p++]={IR_AND_RI32,RAX,0,0,0,1};
+                ops[p++]={IR_TEST_RR32,RAX,RAX,0,0,0};
+                ops[p++]={IR_JCC,CC_E,0,0,0,fail};
+            }
+        }
+        while (p<begin+12) ops[p++]={};
+    }
+}
+
 // After subtracting the smallest member, an unsigned bounds check also
 // excludes negative inputs. AArch64 masks variable shifts, so a sparse set
 // always needs an independent bound, even when its width is 64.
@@ -200,11 +301,7 @@ __device__ inline unsigned select(uint64_t set, uint32_t* code) {
         return 2;
     }
     unsigned n=0;
-#ifdef __CUDA_ARCH__
-    unsigned width=64-__clzll(set);
-#else
-    unsigned width=64-__builtin_clzll(set);
-#endif
+    unsigned width=a64_predicate::width(set);
     if (lo) code[n++]=0x51000000 | lo<<10;
     if (!(set&(set+1))) {
         code[n++]=0x7100001f | (width-1)<<10;
