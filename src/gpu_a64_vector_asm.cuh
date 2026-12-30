@@ -148,6 +148,9 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
         if (!take(']') || offset<0 || unsigned(offset)%d.bytes() || (offset>>d.size)>=4096) return false;
         return a.emit(code|((unsigned(offset)>>d.size)<<10));
     }
+    if (op.is("mov") && d.scalar && d.size<=3)
+        return n.parse(*this) && n.size==d.size && n.lane(*this,imm) &&
+               a.emit(0x5e000400|(imm<<16)|(n.id<<5)|d.id);
     if (op.is("fmov") && d.scalar && (d.size==2 || d.size==3))
         return reg(r,d.size==3 ? 64 : 32) &&
                a.emit((d.size==3 ? 0x9e670000 : 0x1e270000)|(r.id<<5)|d.id);

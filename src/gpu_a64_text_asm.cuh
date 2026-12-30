@@ -92,7 +92,7 @@ struct Symbol {
     unsigned alias_of, section;
     uint64_t absolute;
     bool global, declared, defined, function, constant, sized, weak, export_label;
-    bool named_label, alias, secondary, rodata, metadata;
+    bool named_label, alias, secondary, rodata, metadata, object;
 };
 struct Export {
     unsigned label, target, offset, size;
@@ -440,7 +440,18 @@ struct Plan {
     unsigned alt_first, except_first;
     bool secondary, kvm_exceptions, bug_table;
     uint8_t rodata[8192];
-    unsigned rosize, roalign, rofirst, ro_start, ro_mark, text_mark;
+    unsigned rosize, roalign, rofirst, ro_start, ro_mark;
+    // LLVM inserts a mapping symbol on every code/data transition.
+    // Keep insertion order for consecutive transitions with no labels.
+    struct Mapping { unsigned mark, offset; bool data; } mappings[64];
+    unsigned nmapping;
+    __device__ bool map_text(bool data) {
+        if (stream || secondary) return !data;
+        if (nmapping && mappings[nmapping-1].data==data) return true;
+        if (nmapping==sizeof(mappings)/sizeof(mappings[0])) return false;
+        mappings[nmapping++]={nsym,4*count,data};
+        return true;
+    }
     bool romapped, roreferenced, roactive, ro_before_text;
     a64_layout::NameTable<max_symbols+16> names;
 
@@ -1545,17 +1556,28 @@ struct Parser : Cursor {
             for (unsigned i=0; i<n; ++i) a.rodata[a.rosize++]=uint8_t(byte);
             return true;
         }
+        return constants(op,false);
+    }
+    __device__ bool constants(Token op, bool in_text) {
         unsigned width=op.is(".byte") ? 1 : op.is(".short") ? 2 :
                        (op.is(".word") || op.is(".long")) ? 4 : op.is(".quad") ? 8 :
                        op.is(".octa") ? 16 : 0;
         if (!width) return false;
-        if (!a.romapped) {
+        if (!in_text && !a.romapped) {
             a.romapped=true;
             a.rofirst=a.rosize;
             a.ro_mark=a.nsym;
         }
         do {
-            if (width>sizeof(a.rodata)-a.rosize) return false;
+            uint8_t* dst;
+            if (in_text) {
+                dst=(uint8_t*)(a.code+a.count);
+                for (unsigned i=0; i<width/4; ++i) if (!a.emit(0)) return false;
+            } else {
+                if (width>sizeof(a.rodata)-a.rosize) return false;
+                dst=a.rodata+a.rosize;
+                a.rosize+=width;
+            }
             if (width==16) {
                 if (!literal("0x")) return false;
                 const char* begin=p;
@@ -1564,15 +1586,14 @@ struct Parser : Cursor {
                 for (unsigned i=0; i<unsigned(p-begin); ++i) {
                     char c=p[-1-int(i)];
                     unsigned nibble=is_digit_ch(c) ? c-'0' : (c|32)-'a'+10;
-                    a.rodata[a.rosize+i/2]|=nibble<<((i&1)*4);
+                    dst[i/2]|=nibble<<((i&1)*4);
                 }
-                a.rosize+=16;
                 continue;
             }
             uint64_t val;
             if (!expression(val) || (width<8 && val>>(8*width) &&
                 0-val>(uint64_t(1)<<(8*width-1)))) return false;
-            for (unsigned i=0; i<width; ++i) a.rodata[a.rosize++]=uint8_t(val>>(8*i));
+            for (unsigned i=0; i<width; ++i) dst[i]=uint8_t(val>>(8*i));
         } while (take(','));
         return true;
     }
@@ -1669,9 +1690,31 @@ struct Parser : Cursor {
             }
         }
         if (op.is(".inst")) {
-            if (!a.count && !a.stream) a.text_mark=a.nsym;
+            if (!a.map_text(false)) return false;
             unsigned inst;
             return immediate(inst,true) && a.emit(inst);
+        }
+        if (op.is(".quad") || op.is(".word") || op.is(".long") ||
+            op.is(".octa") || op.is(".asciz")) {
+            if (a.section_flags || a.nested_flags || a.nalt || a.nexcept || a.nexport ||
+                a.nliterals || !a.map_text(true)) return false;
+            if (op.is(".asciz")) {
+                if (!take('"')) return false;
+                const char* start=p;
+                while (p<end && *p!='"') {
+                    if (*p<32 || *p>126 || *p=='\\') return false;
+                    ++p;
+                }
+                if (p==end || ((p-start+1)&3)) return false;
+                for (const char* q=start; q<p; q+=4) {
+                    unsigned v=0;
+                    for (unsigned i=0; i<4 && q+i<p; ++i) v|=unsigned(q[i])<<(8*i);
+                    if (!a.emit(v)) return false;
+                }
+                ++p;
+                return true;
+            }
+            return constants(op,true);
         }
         if (op.is(".subsection")) {
             if (!a.count || a.secondary || !word("1")) return false;
@@ -1854,6 +1897,9 @@ struct Parser : Cursor {
         }
         Token name=token();
         if (name.numeric()) return false;
+        // An unused external declaration creates no ELF symbol. References
+        // create their own undefined symbols in order of first use.
+        if (op.is(".extern")) return name.n && *name.s!='.';
         if (op.is(".unreq")) {
             for (unsigned i=0; i<a.nalias; ++i) if (name.is(a.aliases[i].name)) {
                 --a.nalias;
@@ -1918,16 +1964,23 @@ struct Parser : Cursor {
             s->constant=s->defined=true;
             return true;
         }
-        auto* s=a.symbol(name,op.is(".type") && !name.local());
+        auto* s=a.symbol(name,op.is(".type"));
         if (!s || s->weak || s->alias || s->constant) return false;
         if (op.is(".type")) {
             if (!s->global && !name.local()) s->named_label=true;
             take(',');
             if (word("STT_NOTYPE")) return !s->function;
-            s->function=word("STT_FUNC") || (take('%') && word("function"));
-            return s->function;
+            bool elf=take('%');
+            if (elf ? word("function") : word("STT_FUNC")) {
+                if (s->object) return false;
+                s->function=true;
+                return true;
+            }
+            if (!elf || !name.local() || s->function || !word("object")) return false;
+            s->object=true;
+            return true;
         }
-        if (!op.is(".size") || (!s->global && !s->named_label) ||
+        if (!op.is(".size") || (!s->global && !s->named_label && !s->object) ||
             !s->defined || s->sized || s->section!=a.stream || !take(',')) return false;
         s->sized=true;
         if (word(".")) {
@@ -2038,8 +2091,7 @@ struct Parser : Cursor {
             alias.vector_class=kind;
             return true;
         }
-        if (!a.count && !a.stream) a.text_mark=a.nsym;
-        return instruction(op);
+        return a.map_text(false) && instruction(op);
     }
     __device__ bool statement(Token& op) {
         if (done()) return true;
@@ -2291,7 +2343,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned data=a.data_prefix ? names.add(".data") : 0;
     uint16_t codeidx=a.data_prefix ? 4 : a.section_flags ? 3 : 2;
     unsigned code_name=a.section_flags ? names.add(a.rela_name+5) : text;
-    unsigned mapping=names.add(a.data_only() ? "$d" : "$x");
+    bool just_data=a.data_only() || (a.nmapping==1 && a.mappings[0].data);
+    unsigned mapping=names.add(just_data ? "$d" : "$x");
     unsigned rela=a.nrel ? names.add(a.section_flags ? a.rela_name : ".rela.text") : 0;
     unsigned altidx=codeidx+(a.nrel ? 2 : 1);
     unsigned exceptidx=altidx+(a.nalt ? 2 : 0);
@@ -2317,7 +2370,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
                              a.kvm_exceptions ? ".rela__kvm_ex_table" : ".rela__ex_table");
     }
     unsigned pairs=a.nalt+a.nexcept;
-    unsigned data_mapping=(pairs || a.nexport || a.romapped || a.pool_offset || a.nested_pool) ? names.add("$d") : 0;
+    bool need_data=a.nmapping>1 || pairs || a.nexport || a.romapped || a.pool_offset || a.nested_pool;
+    unsigned data_mapping=just_data ? mapping : need_data ? names.add("$d") : 0;
     unsigned exp=0, exprela=0;
     if (a.nexport) {
         exp=names.add(".export_symbol");
@@ -2333,6 +2387,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
                     +unsigned(a.roreferenced)+unsigned(a.romapped)+unsigned(a.pool_offset!=0)
                     +unsigned(a.nested_flags!=0)+unsigned(a.nested_referenced)
                     +unsigned(a.resumed.count!=0)+unsigned(a.nested_pool!=0);
+    if (a.nmapping) nlocal+=a.nmapping-1;
     unsigned first_global=names.count, nsyms=nlocal;
     for (unsigned i=0; i<a.nsym; ++i) {
         auto& s=a.symbols[i];
@@ -2409,23 +2464,28 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     // LLVM inserts $x when the first instruction is encountered.
     unsigned local=1;
     if (pairs) tab[local++]={0,3,0,codeidx,0,0}; // STT_SECTION
-    unsigned rosym=0, nestedsym=0;
+    unsigned rosym=0, nestedsym=0, next_mapping=0;
+    auto insert_mappings=[&](unsigned i) {
+        if (!a.nmapping && !i) tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
+        while (next_mapping<a.nmapping && a.mappings[next_mapping].mark==i) {
+            auto& m=a.mappings[next_mapping++];
+            tab[local++]={names.offset[m.data ? data_mapping : mapping],0,0,codeidx,m.offset,0};
+        }
+    };
     for (unsigned i=0; i<=a.nsym; ++i) {
         // The metadata sections may appear between named text labels.
         bool alt_here=a.nalt && i==a.alt_first, except_here=a.nexcept && i==a.except_first;
         bool nested_here=a.nested_flags && i==a.nested.first;
         bool named=i<a.nsym && a.symbols[i].named_label && !a.symbols[i].global;
         bool ro_here=!a.bug_table && a.rosize && i==a.ro_start;
-        if (i==a.text_mark && !a.ro_before_text)
-            tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
+        if (!a.ro_before_text) insert_mappings(i);
         if (ro_here && a.roreferenced) {
             rosym=local;
             tab[local++]={0,3,0,uint16_t(roidx),0,0};
         }
         if (!a.bug_table && a.romapped && i==a.ro_mark)
             tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
-        if (i==a.text_mark && a.ro_before_text)
-            tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
+        if (a.ro_before_text) insert_mappings(i);
         if (alt_here) tab[local++]={names.offset[data_mapping],0,0,uint16_t(altidx),0,0};
         if (except_here) tab[local++]={names.offset[data_mapping],0,0,uint16_t(exceptidx),0,0};
         if (except_here && a.bug_table) {

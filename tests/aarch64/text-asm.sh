@@ -865,6 +865,42 @@ ldr s2,[x0,:lo12:.Lsecond]
 str d1,[x0,:lo12:.Lsecond]
 ret
 SRC
+cat >inline-data.S <<'SRC'
+.text
+.extern unused
+.extern call_target
+.Lentry:
+    adr x3,.Ltable
+    bl call_target
+    ret
+    .align 4
+.type .Ltable,%object
+.Ltable:
+    .quad 0x2a,0x100000000
+    .long 11,12
+    .size .Ltable,.-.Ltable
+    .asciz "abc"
+    .align 4
+    mov d3,v2.d[1]
+    mov s5,v8.s[2]
+    ret
+.macro add_constant value
+    .word \value
+    nop
+.endm
+add_constant 3
+SRC
+cat >inline-start.S <<'SRC'
+.text
+first: .octa 0x80000102030405060011223344556677
+second: .word -17
+    adr x2,first
+    ret
+SRC
+cat >inline-only.S <<'SRC'
+.text
+.word 7
+SRC
 cat >table.S <<'SRC'
 .text
 adrp x0, shorts
@@ -1093,7 +1129,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1365,16 +1401,22 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             '.macro f a,b; nop; .endm; f c=x0' '.macro f a,b; nop; .endm; f a=x0,x1' \
             '.macro f a,b; nop; .endm; f x0,a=x1' '.macro f a,a; nop; .endm' \
             '.macro f a; mov x0,\ab; .endm; f x1' '.macro f a; nop; .endm; f (1' \
-            '.macro f a; nop; .endm; f x0,' '.macro f; nop; .endm; .word 3; f' \
-            '.macro f; nop; .word 3; .endm; f' '.macro f; nop; .endm; f; bad' \
+            '.macro f a; nop; .endm; f x0,' '.macro f; nop; .endm; .word missing; f' \
+            '.macro f; nop; .word 0x100000000; .endm; f' '.macro f; nop; .endm; f; bad' \
             '.macro f a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q; nop; .endm' \
             '.macro f; g; .endm; .macro g; f; .endm; f' \
             '.macro f; f; .endm; f' '.irp x,1,2; nop' 'pmull v0.1q,v1.1d,v2.1d' \
-            '.section .data' '.word 7' '.balign 3' '.p2align 13' '.size missing,.-missing'; do
+            '.section .data' '.word 7,' '.balign 3' '.p2align 13' '.size missing,.-missing'; do
     printf '.text\nnop\n%s\n' "$stmt" >bad.S
     reject
 done
-for stmt in 'and x1,x2,#0' 'tst w1,#-1' 'orr x0,x1,#0xffffffffffffffff' \
+for stmt in '.extern' '.extern 1' '.extern a,b' '.type .Lbad, %unknown' \
+            '.quad 0x10000000000000000' '.long -2147483649' '.asciz "bad\\n"' \
+            'mov d3,v4.s[1]' 'mov s2,v1.s[4]' 'mov q0,v1.d[1]'; do
+    printf '.text\nnop\n%s\n' "$stmt" >bad.S
+    reject
+done
+for stmt in 'and x1,x2,#0'  'tst w1,#-1' 'orr x0,x1,#0xffffffffffffffff' \
             'bic w0,w1,#0' 'eor x0,x1,#0x101' 'ands w3,w4,#0x83838381' \
             'and w1,w2,#0x100000001' 'orr x1,x2,#0x10000000000000001' \
             'mov x1,#18446744073709551616' 'mov x1,#(1 << )' 'mov sp,#0' \
