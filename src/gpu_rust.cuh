@@ -6,7 +6,7 @@
 // No macro expansion, implicit declarations, or pass-through Rust tokens.
 namespace gpu_rust {
 constexpr unsigned max_functions = 32, max_params = 8, max_depth = 8, max_expr = 64;
-constexpr unsigned max_aliases = 32;
+constexpr unsigned max_aliases = 32, max_constants = 64;
 enum Scalar { Invalid, I32, U32, I64, U64, ISize, USize };
 
 struct Parser {
@@ -22,6 +22,12 @@ struct Parser {
     struct Alias { unsigned off, len; Scalar target; };
     Alias aliases[max_aliases]{};
     unsigned nalias = 0;
+
+    // Keep the initializer token index only until resolution. The name
+    // and value must survive in-place compaction of the declarations.
+    struct Constant { unsigned off, len; Scalar type; unsigned init; uint64_t value; };
+    Constant constants[max_constants]{};
+    unsigned nconst = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -123,7 +129,6 @@ struct Parser {
         return result;
     }
     __device__ bool type_alias() {
-        word("pub");
         if (!word("type") || nalias == max_aliases || !name(true) || lookup_scalar()) return false;
         unsigned id = pos++;
         if (!take(TK_ASSIGN)) return false;
@@ -157,22 +162,102 @@ struct Parser {
         emit(TK_UNSIGNED, at);
         emit(wide() ? TK_LONG : TK_INT_KW, at);
     }
-    __device__ bool literal(bool negative) {
+    __device__ bool literal(uint64_t& value, bool negative, bool allow_suffix = true) const {
+        if (kind() != TK_INT && kind() != TK_FLOAT) return false;
         const char* s = ts.d_src + ts.d_off[pos];
         unsigned len = ts.d_len[pos];
         bool hex = len > 2 && s[0] == '0' && s[1] == 'x';
-        unsigned base = hex ? 16 : 10, first = hex ? 2 : 0, i = first;
+        unsigned base = hex ? 16 : 10, i = hex ? 2 : 0;
         uint64_t limit = wide() ? UINT64_MAX : UINT32_MAX;
         if (signed_type()) limit = (limit >> 1) + negative;
-        uint64_t value = 0;
-        while (i < len && (hex ? is_xdigit_ch(s[i]) : is_digit_ch(s[i]))) {
+        value = 0; // Rust leading zeroes are decimal.
+        bool digits = false;
+        while (i < len) {
+            if (s[i] == '_') { ++i; continue; }
+            if (!(hex ? is_xdigit_ch(s[i]) : is_digit_ch(s[i]))) break;
+            digits = true;
             unsigned c = s[i++], digit = c <= '9' ? c-'0' : (c|32u)-'a'+10;
             if (value > (limit-digit)/base) return false;
             value = value*base + digit;
         }
-        if (i == first) return false;
-        if (i < len && primitive(s+i, len-i) != type) return false;
-        ts.d_val[pos] = value; // Rust leading zeroes are decimal.
+        return digits && (i == len || (allow_suffix && primitive(s+i, len-i) == type));
+    }
+
+    __device__ const Constant* lookup_constant() const {
+        if (kind() != TK_IDENT) return nullptr;
+        for (unsigned i = 0; i < nconst; ++i) {
+            const Constant& c = constants[i];
+            if (dev_streq(ts.d_src + ts.d_off[pos], ts.d_len[pos], ts.d_src + c.off, c.len))
+                return &c;
+        }
+        return nullptr;
+    }
+    __device__ bool constant_item() {
+        if (!word("const") || nconst == max_constants || !name(true) || lookup_constant())
+            return false;
+        unsigned id = pos++;
+        if (!take(TK_COLON)) return false;
+        Scalar declared = scalar();
+        if (!declared || !take(TK_ASSIGN)) return false;
+        unsigned init = pos;
+        while (kind() != TK_SEMI) {
+            if (kind() == TK_EOF || pos-init == max_expr) return false;
+            ++pos;
+        }
+        ++pos;
+        constants[nconst++] = {ts.d_off[id], ts.d_len[id], declared, init, 0};
+        return true;
+    }
+
+    // Fold a bit mask as a union of optionally shifted scalar operands.
+    // Leave init set when blocked on a forward reference. No result is
+    // committed until all terms have passed type and width checks.
+    __device__ bool initializer(Constant& c) {
+        pos = c.init;
+        type = c.type;
+        uint64_t mask = wide() ? UINT64_MAX : UINT32_MAX;
+        uint64_t result = 0;
+        do {
+            bool negative = take(TK_MINUS);
+            if (negative && !signed_type()) return false;
+            bool invert = !negative && take(TK_BANG);
+            uint64_t term;
+            if (kind() == TK_IDENT) {
+                const Constant* ref = lookup_constant();
+                if (!ref || ref->type != type) return false;
+                if (ref->init) return true;
+                term = ref->value;
+                if (negative && term == (mask >> 1) + 1) return false; // negating MIN
+            } else if (!literal(term, negative)) return false;
+            ++pos;
+            if (negative) term = 0 - term;
+            if (invert) term = ~term;
+            if (take(TK_SHL)) {
+                uint64_t shift;
+                if (!literal(shift, false, false) || shift >= (wide() ? 64u : 32u)) return false;
+                ++pos;
+                term <<= shift;
+            }
+            result |= term;
+        } while (take(TK_PIPE));
+        if (!take(TK_SEMI)) return false;
+        c.value = result & mask;
+        c.init = 0;
+        return true;
+    }
+    __device__ bool resolve_constants() {
+        unsigned end = pos, pending = nconst;
+        while (pending) {
+            unsigned before = pending;
+            for (unsigned i = 0; i < nconst; ++i) {
+                Constant& c = constants[i];
+                if (!c.init) continue;
+                if (!initializer(c)) return false;
+                if (!c.init) --pending;
+            }
+            if (before == pending) return false; // cycle, even in unused constants
+        }
+        pos = end;
         return true;
     }
 
@@ -199,9 +284,15 @@ struct Parser {
                     // usize/isize literals as an exponent. Reparse the
                     // entire spelling and emit only verified integers.
                     if (k == TK_INT || k == TK_FLOAT) {
-                        if (!literal(negative)) return false;
+                        if (!literal(ts.d_val[pos], negative)) return false;
                         k = TK_INT;
-                    } else if (k != TK_IDENT || !contains(params, nargs)) return false;
+                    } else if (k != TK_IDENT) return false;
+                    else if (!contains(params, nargs)) {
+                        const Constant* c = lookup_constant();
+                        if (!c || c->type != type) return false;
+                        ts.d_val[pos] = c->value;
+                        k = TK_INT;
+                    }
                     operand = false;
                 }
             } else if (k == TK_RPAREN && depth) {
@@ -307,13 +398,15 @@ struct Parser {
         }
         if (!exported || !word("pub") || !word("extern") || !separated() || !word("\"C\"") ||
             !separated() || !word("fn") || !name() ||
-            (enabled && (nfunc == max_functions || contains(functions, nfunc)))) return false;
+            (enabled && (nfunc == max_functions || contains(functions, nfunc) || lookup_constant())))
+            return false;
         unsigned fn = pos++;
         if (!take(TK_LPAREN)) return false;
         nargs = 0;
         type = Invalid;
         while (kind() != TK_RPAREN) {
-            if (nargs == max_params || !name() || contains(params, nargs)) return false;
+            if (nargs == max_params || !name() || contains(params, nargs) || lookup_constant())
+                return false;
             params[nargs++] = pos++;
             if (!take(TK_COLON)) return false;
             Scalar arg = scalar();
@@ -356,7 +449,13 @@ struct Parser {
         pos = 0;
         if (!take(TK_HASH) || !take(TK_BANG) || !take(TK_LBRACK) ||
             !word("no_std") || !take(TK_RBRACK)) return false;
-        while (spelling("type") || spelling("pub")) if (!type_alias()) return false;
+        while (spelling("type") || spelling("const") || spelling("pub")) {
+            word("pub");
+            if (spelling("const")) {
+                if (!constant_item()) return false;
+            } else if (!type_alias()) return false;
+        }
+        if (!resolve_constants()) return false;
         while (kind() != TK_EOF) if (!function()) return false;
         if (!nfunc) return false;
         emit(TK_EOF, pos);

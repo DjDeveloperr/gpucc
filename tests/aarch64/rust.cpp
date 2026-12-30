@@ -239,9 +239,69 @@ static void alias_tests() {
            numbers.kinds[1] == TK_FLOAT);
 }
 
+static void constant_tests() {
+    const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
+    const std::string id = api + "id(x:u32)->u32{x}";
+    const std::string decls =
+        "type Word = u32; pub const FLAGS:Word = KIND << 24 | 1 << 9 | LOW;"
+        "const LOW:u32 = 0x_00_0f_u32; const KIND:Word = 0x81;"
+        "const COUNT:usize = LIMIT; type Length = usize; const LIMIT:Length = 1_024usize;"
+        "const MIN:i32 = -2_147_483_648i32; const NEG:i64 = -5_000;"
+        "const HIGH:u64 = 0xab << 5_6; const CLEAR:Word = !FLAGS;";
+    // Use both forward and backward references, including after compaction
+    // has overwritten the declarations. Check the actual scalar token bits.
+    check(pre + decls + api + "filter(x:Word)->u32{(x & CLEAR) | FLAGS}" +
+          api + "size(x:usize)->Length{return COUNT + x;}" +
+          api + "min()->i32{MIN}" + api + "delta()->i64{NEG}" +
+          api + "high()->u64{HIGH}" + api + "direct()->u32{0x12_34 + 5_000_u32}",
+          "unsigned int filter(unsigned int x){return (x & 2130705904U) | 2164261391U;}"
+          "unsigned long size(unsigned long x){return 1024UL + x;}"
+          "unsigned int min(void){return 2147483648U;}"
+          "unsigned long delta(void){return 18446744073709546616UL;}"
+          "unsigned long high(void){return 12321848580485677056UL;}"
+          "unsigned int direct(void){return 4660U + 5000U;}");
+    check(pre + "const TOP:i32=1<<31; const V:i32=TOP<<1 | 7;" +
+          api + "f()->i32{if cfg!(any()) {TOP} else {V}}",
+          "unsigned int f(void){return 7U;}");
+    check(pre + "const V:usize=0xffff_ffff_ffff_ffffusize;" + api + "f()->usize{V}",
+          "unsigned long f(void){return 18446744073709551615UL;}");
+    check(pre + decls);
+    check(pre + id + decls);
+    check(pre + decls + api + "FLAGS()->u32{1}");
+    check(pre + decls + api + "f(FLAGS:u32)->u32{FLAGS}");
+    check(pre + decls + api + "f()->u64{COUNT}");
+    check(pre + decls + api + "f()->u32{if cfg!(all()){FLAGS}else{MIN}}");
+    check(pre + decls + "#[cfg(any())]" + api + "bad()->u32{COUNT}" + id);
+    for (auto bad : {"const X:u32=X;", "const X:u32=1|Y; const Y:u32=X<<2;",
+                     "const X:u32=MISSING;", "const X:u32=1; pub const X:u32=2;",
+                     "const X:usize=Y; const Y:u64=2;", "const X:u32=1i32;",
+                     "const X:u32=0x___u32;", "const X:u32=4_294_967_296;",
+                     "const X:i64=-9_223_372_036_854_775_809;", "const X:u32=-1;",
+                     "const X:i32=-Y; const Y:i32=-2147483648;",
+                     "const X:u32=1<<32;", "const X:u64=1<<64;", "const X:u32=1<<-1;",
+                     "const X:u32=1<<2u32;", "const X:u32=1<<;", "const X:u32=1|;",
+                     "const X:u32=1+2;", "const X:u32=call();", "const X:u32=1.0;",
+                     "const X=1;", "const X:u8=1;", "const _:u32=1;", "const X:u32=;",
+                     "const X:u32=2", "#[cfg(any())] const X:u32=3;"})
+        check(pre + bad + id);
+
+    std::string chain = pre;
+    for (unsigned i = 0; i < gpu_rust::max_constants; ++i) {
+        chain += "const K" + std::to_string(i) + ":u32=";
+        chain += i+1 == gpu_rust::max_constants ? "42;" : "K" + std::to_string(i+1) + ";";
+    }
+    check(chain + api + "f()->u32{K0}", "unsigned int f(void){return 42U;}");
+    check(chain + "const MORE:u32=0;" + id);
+    std::string mask = pre + "const X:u32=!0";
+    for (unsigned i = 2; i < gpu_rust::max_expr; i += 2) mask += "|1";
+    check(mask + ";" + api + "f()->u32{X}", "unsigned int f(void){return 4294967295U;}");
+    check(mask + "|1;" + id);
+}
+
 int main() {
     cfg_tests();
     alias_tests();
+    constant_tests();
     const std::string pre = "#![no_std]\n", api = "#[no_mangle]\npub extern \"C\" fn ";
     const std::string f = api + "f(x:i32)->i32{x}", body = pre + api + "f(x:i32)->i32{";
     check(pre + f, "# 1 \"file\"\nunsigned int f(unsigned int x){return x;}");
@@ -264,7 +324,7 @@ int main() {
                       "let y = x; y", "x as i32", "if x {1} else {2}", "x / 2", "x << 1",
                       "x && x", "x == x", "((x)", "x)", "()", "x @", "x \\", "x /*",
                       "0x", "3u", "3u32", "123abc", "1.0", "1e2", "2147483648", "-2147483649",
-                      "1_0", "x /* nested /* */", "((((( ((((x)))) )))))"})
+                      "1_i_32", "x /* nested /* */", "((((( ((((x)))) )))))"})
         check(body + expr + "}");
     for (auto sig : {"f(a:u32)->i32{a}", "f(a:u32,b:i32)->u32{a}", "f(x:i32,x:i32)->i32{x}",
                      "f(_:u32)->u32{1}", "f(mut x:i32)->i32{x}", "f(a:&i32)->i32{*a}",
