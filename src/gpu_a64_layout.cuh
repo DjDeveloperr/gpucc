@@ -583,9 +583,10 @@ struct Writer {
             !first_local[4] && !next_sym[zero] && !first_rela[4] &&
             !significant[zero] && !needed[zero] && !needed[4] &&
             syms[zero].st_info==17 && !syms[zero].st_value &&
-            syms[zero].st_size && syms[zero].st_size<=in[4].sh_size &&
-            align[4] && !(align[4] & (align[4]-1)) &&
-            in[4].sh_size%align[4]==0 && in[4].sh_size-syms[zero].st_size<align[4];
+            (syms[zero].st_size==in[4].sh_size ||
+             (syms[zero].st_size && syms[zero].st_size<in[4].sh_size &&
+              align[4] && !(align[4] & (align[4]-1)) &&
+              in[4].sh_size%align[4]==0 && in[4].sh_size-syms[zero].st_size<align[4]));
         if (late_bss) {
             for (unsigned i=SEC_FIRST_CUSTOM; i<h.e_shnum && late_bss; ++i) {
                 if (in[i].sh_flags & 4) late_bss=false;
