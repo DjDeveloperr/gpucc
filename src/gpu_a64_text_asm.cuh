@@ -440,7 +440,7 @@ struct Plan {
     unsigned alt_first, except_first;
     bool secondary, kvm_exceptions, bug_table;
     uint8_t rodata[8192];
-    unsigned rosize, roalign, rofirst;
+    unsigned rosize, roalign, rofirst, ro_start, ro_mark, text_mark;
     bool romapped, roreferenced, roactive, ro_before_text;
     a64_layout::NameTable<max_symbols+16> names;
 
@@ -749,7 +749,7 @@ struct Parser : Cursor {
         if (name.numeric() || a.nfix==max_fixups) return false;
         auto* s=a.symbol(name,true);
         if (!s || s->constant || (s->defined && !s->global && !s->rodata)) return false;
-        if (!name.local()) s->global=true;
+        if (!name.local() && !s->rodata) s->global=true;
         int addend=0;
         bool negative=take('-');
         if (negative || take('+')) {
@@ -1366,7 +1366,9 @@ struct Parser : Cursor {
             return true;
         }
         if (a.roactive) {
-            if (!name.local()) return false;
+            if (name.numeric() || s->declared || s->function || s->constant) return false;
+            s->global=false;
+            s->named_label=!name.local();
             s->rodata=s->defined=true;
             s->value=a.rosize;
             return true;
@@ -1525,7 +1527,8 @@ struct Parser : Cursor {
     __device__ bool read_only(Token op) {
         if (op.is(".align") || op.is(".p2align") || op.is(".balign")) {
             unsigned align;
-            if (!integer(align)) return false;
+            bool paren=take('(');
+            if (!integer(align) || (paren && !take(')'))) return false;
             if (!op.is(".balign")) {
                 if (align>12) return false;
                 align=1u<<align;
@@ -1549,6 +1552,7 @@ struct Parser : Cursor {
         if (!a.romapped) {
             a.romapped=true;
             a.rofirst=a.rosize;
+            a.ro_mark=a.nsym;
         }
         do {
             if (width>sizeof(a.rodata)-a.rosize) return false;
@@ -1566,8 +1570,8 @@ struct Parser : Cursor {
                 continue;
             }
             uint64_t val;
-            if (!expression(val) ||
-                (width<8 && val>>(8*width))) return false;
+            if (!expression(val) || (width<8 && val>>(8*width) &&
+                0-val>(uint64_t(1)<<(8*width-1)))) return false;
             for (unsigned i=0; i<width; ++i) a.rodata[a.rosize++]=uint8_t(val>>(8*i));
         } while (take(','));
         return true;
@@ -1651,10 +1655,13 @@ struct Parser : Cursor {
             Cursor section=*this;
             if (section.word(".rodata") || section.literal("\".rodata\"")) {
                 if (a.section_flags || a.nested_flags || a.secondary || a.nexport || a.nalt || a.nexcept ||
-                    !section.take(',') || !section.literal("\"a\"") || !section.done()) return false;
+                    !section.take(',') || !section.literal("\"a\"")) return false;
+                if (section.take(',') && (!section.take('%') || !section.word("progbits"))) return false;
+                if (!section.done()) return false;
                 p=end;
                 if (!a.roalign) {
                     a.roalign=1;
+                    a.ro_start=a.nsym;
                     a.ro_before_text=!a.count;
                 }
                 a.roactive=true;
@@ -1662,6 +1669,7 @@ struct Parser : Cursor {
             }
         }
         if (op.is(".inst")) {
+            if (!a.count && !a.stream) a.text_mark=a.nsym;
             unsigned inst;
             return immediate(inst,true) && a.emit(inst);
         }
@@ -2001,6 +2009,11 @@ struct Parser : Cursor {
                 a.roactive=false;
                 return true;
             }
+            if (op.is(".set") || op.is(".equ")) {
+                Cursor args=*this;
+                if (!args.token().local() || !args.take(',') || args.word(".")) return false;
+                return directive(op);
+            }
             return read_only(op);
         }
         if (a.alt_field) return alternative_field(op);
@@ -2025,6 +2038,7 @@ struct Parser : Cursor {
             alias.vector_class=kind;
             return true;
         }
+        if (!a.count && !a.stream) a.text_mark=a.nsym;
         return instruction(op);
     }
     __device__ bool statement(Token& op) {
@@ -2237,7 +2251,29 @@ struct Parser : Cursor {
                     a.nested_flags || a.section_flags || !export_record(src,line)) return false;
                 continue;
             }
-            if (op.is(".macro") || op.is(".irp")) {
+            if (a.roactive && op.is(".rept")) {
+                // Reuse the bounded expansion loop so each iteration reads
+                // the updated local constants from the preceding iteration.
+                unsigned times;
+                if (!integer(times) || !times || times>sizeof(a.rodata) || !done()) return false;
+                auto& frame=a.frames[0];
+                frame.count=frame.nesting=frame.inactive=frame.seen_else=frame.matched=0;
+                frame.repeat_args={};
+                frame.body.p=frame.repeat_start=src.p;
+                frame.remaining=times-1;
+                frame.invocation=a.invocations;
+                for (;;) {
+                    if (src.p==src.end) return false;
+                    frame.body.end=src.p;
+                    Cursor stmt=src.next(line);
+                    if (stmt.word(".endr")) {
+                        if (!stmt.done()) return false;
+                        break;
+                    }
+                    if (stmt.word(".rept") || stmt.word(".irp") || stmt.word(".macro")) return false;
+                }
+                if (!expand() || !a.roactive) return false;
+            } else if (op.is(".macro") || op.is(".irp")) {
                 if (!block(op,src,line)) return false;
             } else if (auto* macro=lookup(op)) {
                 if (!a.frames[0].bind(*macro,*this,a.invocations++) || !expand()) return false;
@@ -2266,7 +2302,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned nestedname=a.nested_flags ? names.add(a.nested_name+5) : 0;
     unsigned nestedrela=a.nested_rels ? names.add(a.nested_name) : 0;
     auto section_index=[&](const Symbol& s) -> uint16_t {
-        return s.section==Plan::Nested ? nestedidx : s.section==Plan::Resumed ? 2 : codeidx;
+        return s.rodata ? roidx : s.section==Plan::Nested ? nestedidx : s.section==Plan::Resumed ? 2 : codeidx;
     };
     unsigned roname=a.rosize ? names.add(a.bug_table ? ".rodata.str" : ".rodata") : 0;
     unsigned alt=0, altrela=0;
@@ -2373,22 +2409,23 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     // LLVM inserts $x when the first instruction is encountered.
     unsigned local=1;
     if (pairs) tab[local++]={0,3,0,codeidx,0,0}; // STT_SECTION
-    bool mapped=false;
     unsigned rosym=0, nestedsym=0;
-    if (a.ro_before_text) {
-        rosym=local;
-        if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
-        if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
-    }
     for (unsigned i=0; i<=a.nsym; ++i) {
         // The metadata sections may appear between named text labels.
         bool alt_here=a.nalt && i==a.alt_first, except_here=a.nexcept && i==a.except_first;
         bool nested_here=a.nested_flags && i==a.nested.first;
         bool named=i<a.nsym && a.symbols[i].named_label && !a.symbols[i].global;
-        if (!mapped && (i==a.nsym || alt_here || except_here || nested_here || (named && a.symbols[i].value))) {
+        bool ro_here=!a.bug_table && a.rosize && i==a.ro_start;
+        if (i==a.text_mark && !a.ro_before_text)
             tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
-            mapped=true;
+        if (ro_here && a.roreferenced) {
+            rosym=local;
+            tab[local++]={0,3,0,uint16_t(roidx),0,0};
         }
+        if (!a.bug_table && a.romapped && i==a.ro_mark)
+            tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
+        if (i==a.text_mark && a.ro_before_text)
+            tab[local++]={names.offset[mapping],0,0,codeidx,0,0};
         if (alt_here) tab[local++]={names.offset[data_mapping],0,0,uint16_t(altidx),0,0};
         if (except_here) tab[local++]={names.offset[data_mapping],0,0,uint16_t(exceptidx),0,0};
         if (except_here && a.bug_table) {
@@ -2412,11 +2449,6 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
         tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,section_index(s),s.value,s.size};
     }
     if (a.pool_offset) tab[local++]={names.offset[data_mapping],0,0,codeidx,a.pool_offset,0};
-    if (!a.bug_table && !a.ro_before_text) {
-        rosym=local;
-        if (a.roreferenced) tab[local++]={0,3,0,uint16_t(roidx),0,0};
-        if (a.romapped) tab[local++]={names.offset[data_mapping],0,0,uint16_t(roidx),a.rofirst,0};
-    }
     // Relocation offsets are relative to the beginning of each table.
     auto* pairrel=(Elf64_Rela_Dev*)(dst+altreloff);
     for (unsigned i=0; i<pairs; ++i) {

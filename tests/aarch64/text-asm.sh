@@ -865,6 +865,24 @@ ldr s2,[x0,:lo12:.Lsecond]
 str d1,[x0,:lo12:.Lsecond]
 ret
 SRC
+cat >table.S <<'SRC'
+.text
+adrp x0, shorts
+ldr s2,[x0,:lo12:shorts]
+adrp x1, bytes
+add x1,x1,:lo12:bytes
+ret
+.section ".rodata","a",%progbits
+.align (5)
+bytes:
+.set .Li,0
+.rept 128
+    .byte (.Li - 64)
+    .set .Li,.Li + 1
+.endr
+shorts: .short -32768,32767
+other: .word -2147483648,2147483647
+SRC
 cat >readonly.S <<'SRC'
 .text
 .globl entry
@@ -1075,7 +1093,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1255,7 +1273,8 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in '.quad missing' '.fill 8193,1,0' '.fill 8192,1,0; .byte 0' '.byte 256' \
+for stmt in '.rept 2; .byte 0' '.rept 8193; .byte 0; .endr' '.rept 2; invalid; .endr' \
+            '.byte -129' '.short -32769' '.word -2147483649' '.quad missing' '.fill 8193,1,0' '.fill 8192,1,0; .byte 0' '.byte 256' \
             '.octa 0x1ffffffffffffffffffffffffffffffff' '.octa 0x' '.align 32' '.short 65536' '.word 0x100000000' '.text; ret' '.Litem: nop' \
             '.Litem: .quad 0; .Litem: .quad 1' '.fill 1,1,256' '.word 1,'; do
     printf 'ret\n.section ".rodata","a"\n%s\n' "$stmt" >bad.S
