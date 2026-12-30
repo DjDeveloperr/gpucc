@@ -9,6 +9,11 @@ trap 'rm -rf "$tmp"' EXIT
 sed -n '
     /#include <cub/d
     1,/^struct PpIfVal {/ { /^struct PpIfVal {/!p; }
+    /^struct PpIfVal {/,/^};/p
+    /^__device__ __noinline__ bool pp_parse_simple_int_lit(/,/^}/p
+    /^__device__ __noinline__ void pp_strip_comments_and_splice(/,/^}/p
+    /^__device__ __noinline__ uint32_t vfs_parse_define_shared(/,/^}/p
+    /^__global__ void k_vfs_classify_macros(/,/^}/p
     /^static constexpr uint32_t STAGE_TAG_HCACHE/p
     /^#include "pp_checkpoint.cuh"/,/^\/\/ Phase 2b:/p
 ' src/gpu_preprocess.cuh >"$tmp/pp-device.hpp"
@@ -24,6 +29,9 @@ if [[ ${1:-} == --host-only ]]; then exit 0; fi
 cc=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu -O2 --elf-layout=llvm -c -MD)
 mkdir "$tmp/inc"
 cat >"$tmp/inc/shared.h" <<'SRC'
+#define PLUS(x) (x+1)
+enum { late_token = 7 };
+int nested = PLUS(PLUS(PLUS(PLUS(PLUS(PLUS(PLUS(PLUS(PLUS(PLUS(late_token))))))))));
 #define ALIAS TAG
 #define INDIRECT ALIAS
 int private_value = INDIRECT;
@@ -47,6 +55,9 @@ int selected = LIVE;
 #undef LIVE
 #define LIVE 42
 int later = LIVE;
+#if TAG == 7
+#define late_token 99
+#endif
 SRC
 echo '#define LIVE 3' >"$tmp/inc/left.h"
 echo '#define LIVE 9' >"$tmp/inc/right.h"
@@ -63,8 +74,11 @@ GPUCC_NO_PCH=1 "${cc[@]}" "${args[@]}" --outdir "$tmp/plain"
 GPUCC_TRACE=1 "${cc[@]}" "${args[@]}" --outdir "$tmp/reuse" 2>&1 | tee "$tmp/trace"
 if grep -Fq '[CUDA ERROR]' "$tmp/trace"; then exit 1; fi
 grep -Eq 'TRACE-PP-CHECKPOINT.* restored=[1-9]' "$tmp/trace"
+echo 'extern int nested; int main(void) { return nested != 17; }' >"$tmp/check.c"
 for unit in a b c d; do
     cmp "$tmp/plain/$unit.o" "$tmp/reuse/$unit.o"
+    aarch64-linux-gnu-gcc -static "$tmp/check.c" "$tmp/reuse/$unit.o" -o "$tmp/check"
+    timeout 10 qemu-aarch64-static "$tmp/check"
     deps="$tmp/reuse/$unit.d"
     grep -Fq "$tmp/inc/shared.h" "$deps"
     case "$unit" in

@@ -2827,10 +2827,23 @@ struct PpIterFrame {
 };
 static_assert(sizeof(PpIterFrame) <= 200u, "PpIterFrame must be <= 200B for 16 blocks/SM in 64KB SMEM");
 
+// A function argument can need both a substitution frame and a scan
+// frame. Keep the common prefix in shared memory and use a disjoint
+// slice of this worker's scratch for deeper calls. Never move a live
+// frame, since inline arguments may point into their parent frame.
+static constexpr int PP_ITER_FRAME_LIMIT = 64;
+struct PpIterStack {
+    PpIterFrame* hot;
+    PpIterFrame* spill;
+    __device__ __forceinline__ PpIterFrame& operator[](int i) const {
+        return i < PP_ITER_MAX_STK ? hot[i] : spill[i - PP_ITER_MAX_STK];
+    }
+};
+
 // Outlined helper: push macro body frame (ITF_NRSEG or ITF_SUBST) onto stk[parent_sp + 1]
 // Eliminates 3x lambda inlining (~50KB SASS!) inside pp_expand_iter!
 __device__ __noinline__ bool pp_iter_start_macro_body_ni(
-    PpExpCtx& ctx, PpIterFrame* stk, int parent_sp, uint8_t pop_act, uint32_t cur_line, int32_t mid,
+    PpExpCtx& ctx, PpIterStack stk, int parent_sp, uint8_t pop_act, uint32_t cur_line, int32_t mid,
     const char* arg_buf, const uint32_t* arg_off, const uint32_t* arg_len, int nargs,
     uint32_t s_aoff0, uint32_t s_alen0, bool use_inline_1p,
     PpOutBuf& dst_out, const int32_t* eff_hs, int eff_hs_len,
@@ -2850,8 +2863,11 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
         if (pp_try_paste_suffix_ni(m, sh, arg_buf, a0o, a0l, dst_out)) return false;
     }
 
+    if (parent_sp + 1 >= PP_ITER_FRAME_LIMIT) {
+        ctx.incomplete = true;
+        return false;
+    }
     if ((m.flags & VMD_FUNC_NO_RESCAN) && sh.nr_segs && m.nr_seg_cnt > 0) {
-        if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
         PpIterFrame& nf = stk[parent_sp + 1];
         nf.kind = ITF_NRSEG; nf.pop_act = pop_act; nf.depth = depth; nf.sub_flags = 0;
         nf.cur_line = cur_line; nf.scr_mark = 0; nf.i = 0; nf.in_len = m.nr_seg_cnt;
@@ -2869,7 +2885,6 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     }
 
     if (m.num_params < 0 && !(m.flags & VMD_HAS_HASH)) {
-        if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
         uint32_t smark = scr.mark();
         uint32_t hcap = 0;
         int32_t* new_hs = (int32_t*)scr.alloc(PP_MAX_HIDESET * sizeof(int32_t), hcap);
@@ -2902,7 +2917,6 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
         return true;
     }
 
-    if (parent_sp + 1 >= PP_ITER_MAX_STK) return false;
     uint32_t smark = scr.mark();
     uint32_t arg_bytes = 0;
     if (use_inline_1p) arg_bytes = s_alen0;
@@ -2945,7 +2959,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
 }
 
 // Outlined cold helper: attempt 1 hop of C99 trailing `(` chain
-__device__ __noinline__ bool pp_iter_try_trail_hop_ni(PpExpCtx& ctx, PpIterFrame* stk, int parent_sp) {
+__device__ __noinline__ bool pp_iter_try_trail_hop_ni(PpExpCtx& ctx, PpIterStack stk, int parent_sp) {
     const PpTuState&   st    = *ctx.st;
     const PpVfsShared& sh    = *ctx.sh;
     const uint32_t*    bloom = ctx.bloom;
@@ -3137,7 +3151,7 @@ __device__ __forceinline__ bool pp_slice_needs_expand_fast(
 // Outlined cold helper: dispatch function-like macro call from ITF_SCAN!
 // Split from object-like dispatch so neither path pays the other's register/spill footprint!
 __device__ __noinline__ bool pp_iter_dispatch_func_ni(
-    PpExpCtx& ctx, PpIterFrame* stk, int& sp, PpOutBuf& out,
+    PpExpCtx& ctx, PpIterStack stk, int& sp, PpOutBuf& out,
     uint32_t& cur_line, uint32_t& i, uint32_t j, uint32_t next_sk_s,
     int32_t mid, const int32_t* eff_hs, int eff_hs_len, uint32_t alias_hs_mark, bool& pushed)
 {
@@ -3310,7 +3324,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
             scr.restore(arg_mark); scr.restore(alias_hs_mark);
             i = k; return true;
         }
-        if (sp + 1 < PP_ITER_MAX_STK) {
+        if (sp + 1 < PP_ITER_FRAME_LIMIT) {
             f.u.scan.call_arg_mark   = arg_mark;
             f.u.scan.call_alias_mark = alias_hs_mark;
             f.u.scan.call_flags      = paren_wrap_mode ? CF_PAREN_WRAP : 0u;
@@ -3323,10 +3337,13 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
             cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
             sp++; pushed = true; return true;
         }
+        ctx.incomplete = true;
+        i = k;
+        return true;
     }
 
     if ((m.flags & VMD_FUNC_NO_RESCAN) && sh.nr_segs && m.nr_seg_cnt > 0 &&
-        no_trail_paren && arg_lines == 0 && sp + 1 < PP_ITER_MAX_STK) {
+        no_trail_paren && arg_lines == 0 && sp + 1 < PP_ITER_FRAME_LIMIT) {
         out.putc(PP_PAD);
         f.u.scan.call_arg_mark   = arg_mark;
         f.u.scan.call_alias_mark = alias_hs_mark;
@@ -3437,7 +3454,7 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
 
 // Outlined lean helper: dispatch non-trivial object-like macro call from ITF_SCAN!
 __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
-    PpExpCtx& ctx, PpIterFrame* stk, int& sp, PpOutBuf& out,
+    PpExpCtx& ctx, PpIterStack stk, int& sp, PpOutBuf& out,
     uint32_t& cur_line, uint32_t& i, uint32_t j, uint32_t next_sk_s,
     int32_t mid, bool& pushed)
 {
@@ -3538,7 +3555,7 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
 }
 
 // Outlined cold helper: handle POP_OBJ_DONE / POP_FUNC_DONE / POP_TRAIL_DONE
-__device__ __noinline__ void pp_iter_pop_call_ni(PpExpCtx& ctx, PpIterFrame* stk, int& sp, uint8_t pact) {
+__device__ __noinline__ void pp_iter_pop_call_ni(PpExpCtx& ctx, PpIterStack stk, int& sp, uint8_t pact) {
     PpScratch& scr = *ctx.scr;
     PpIterFrame& p = stk[sp];
     if (pact == POP_OBJ_DONE || pact == POP_FUNC_DONE) {
@@ -3595,11 +3612,11 @@ __device__ __noinline__ void pp_iter_pop_call_ni(PpExpCtx& ctx, PpIterFrame* stk
     }
 }
 
-// 100% Non-Recursive Explicit-Stack Iterative Macro Expander (L1-resident stack, ~0 hot spills!)
+// Non-recursive macro expander with a shared stack and worker-local spill frames.
 __device__ __forceinline__ void pp_expand_iter(
     PpExpCtx& ctx, uint32_t line_no,
     const char* root_in, uint32_t root_in_len,
-    PpOutBuf& root_out, PpIterFrame* stk)
+    PpOutBuf& root_out, PpIterFrame* hot)
 {
     const PpTuState&   st    = *ctx.st;
     const PpVfsShared& sh    = *ctx.sh;
@@ -3608,6 +3625,11 @@ __device__ __forceinline__ void pp_expand_iter(
     uint32_t           epoch = ctx.epoch;
     uint32_t           hmask = st.hash_cap - 1u;
 
+    uint32_t bytes = 0;
+    constexpr uint32_t extra = (PP_ITER_FRAME_LIMIT - PP_ITER_MAX_STK) * sizeof(PpIterFrame);
+    auto* spill = reinterpret_cast<PpIterFrame*>(scr.alloc(extra, bytes));
+    if (bytes != extra) { ctx.incomplete = true; return; }
+    PpIterStack stk{hot, spill};
     int sp = 0;
     {
         PpIterFrame& f0 = stk[0];
@@ -3619,15 +3641,12 @@ __device__ __forceinline__ void pp_expand_iter(
     }
 
     while (sp >= 0) {
+        if (ctx.incomplete) return;
         PpIterFrame& f = stk[sp];
 
         if (f.kind == ITF_SCAN) {
             PpOutBuf out = f.out;
             uint32_t cur_line = f.cur_line;
-            if (f.depth > 20u) {
-                pp_out_puts_fast(out, f.in + f.i, f.in_len - f.i);
-                f.i = f.in_len;
-            }
             const char* __restrict__ in = f.in;
             uint32_t in_len = f.in_len;
             uint32_t i = f.i;
@@ -3854,7 +3873,7 @@ __device__ __forceinline__ void pp_expand_iter(
                         } else if (!pp_slice_needs_expand_fast(a, al, st, bloom, ctx.gbloom, ctx.deps, hmask)) {
                             pp_out_puts_fast(out, a, al);
                             if (pidx < 6) { f.u.nrseg.p_off[pidx] = aoff; f.u.nrseg.p_len[pidx] = al; f.u.nrseg.p_st[pidx] = 1; }
-                        } else if (sp + 1 < PP_ITER_MAX_STK) {
+                        } else if (sp + 1 < PP_ITER_FRAME_LIMIT) {
                             f.i = s; f.out = out;
                             f.u.nrseg.cur_pidx = (uint8_t)pidx;
                             f.u.nrseg.arg_s0   = out.len;
@@ -3867,6 +3886,9 @@ __device__ __forceinline__ void pp_expand_iter(
                             cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
                             cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
                             sp++; pushed = true; break;
+                        } else {
+                            ctx.incomplete = true;
+                            return;
                         }
                     }
                 }
@@ -4070,7 +4092,7 @@ __device__ __forceinline__ void pp_expand_iter(
                                         f.u.subst.arg_memo_len[pidx] = alen;
                                         f.u.subst.arg_memo_st[pidx]  = mst;
                                     }
-                                } else if (sp + 1 < PP_ITER_MAX_STK) {
+                                } else if (sp + 1 < PP_ITER_FRAME_LIMIT) {
                                     f.sub_flags = (f.sub_flags & ~2u);
                                     f.u.subst.cur_pidx = (uint8_t)pidx;
                                     f.u.subst.arg_s0   = s0;
@@ -4085,6 +4107,9 @@ __device__ __forceinline__ void pp_expand_iter(
                                     cf.u.scan.skips = nullptr; cf.u.scan.num_skips = 0; cf.u.scan.sk_idx = 0; cf.u.scan.next_sk_s = UINT32_MAX;
                                     cf.u.scan.last_fmid = -1; cf.u.scan.last_fout_l = 0;
                                     sp++; pushed = true; break;
+                                } else {
+                                    ctx.incomplete = true;
+                                    return;
                                 }
                             }
                         }
@@ -11433,7 +11458,8 @@ struct PpCounters {
 __global__ void k_pp_counter_bases(const uint32_t* offsets, uint32_t num_tus,
                                     uint32_t initial, const uint32_t* counts,
                                     uint32_t* bases, uint32_t* replay, uint32_t* size,
-                                    const PpExpansion* expansions) {
+                                    const PpExpansion* expansions,
+                                    const uint64_t* stages, uint32_t* restored_replays) {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
     if (tu >= num_tus) return;
     uint32_t next = initial;
@@ -11443,6 +11469,8 @@ __global__ void k_pp_counter_bases(const uint32_t* offsets, uint32_t num_tus,
         // changed prefix can also move a nonzero base back to zero.
         if (next != (expansions ? expansions[i].base : 0u)) {
             bases[i] = next;
+            if (restored_replays && (stages[i] >> 32) == STAGE_TAG_HCACHE)
+                atomicAdd(restored_replays, 1u);
             replay[atomicAdd(size, 1u)] = i;
         }
         next += counts[i];
@@ -11450,7 +11478,7 @@ __global__ void k_pp_counter_bases(const uint32_t* offsets, uint32_t num_tus,
 }
 
 // Phase 2b: Zero-divergence 1-thread-per-warp TU-Sorted L2-Friendly Macro Expander (<<<min(misses, 984), 1>>>)!
-// Zero __syncthreads() barrier stalls (100% worker utilization!), 64KB L1/SM, 100% pure LDS/STS SMEM s_stk,
+// The first 20 frames stay in shared memory,
 // and TU-grouped d_sorted_cids keeps only ~10 TUs active at once -> bloom + hash_head + macros fit 100% in 6MB L2!
 __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
     GpuVfs vfs, PpVfsShared sh, PpHdrCacheDev hc,
@@ -12943,7 +12971,7 @@ inline bool run_gpu_preprocessor(
         total_chunks >= 256 && total_chunks <= 262144 && h_tu_coff[1] && !getenv("GPUCC_NO_PCH");
     bool restore = checkpoint && C.checkpoint.num_chunks && C.checkpoint.macro_end_line == vfs.macro_end_line;
     PpExpansion* expansions = checkpoint ? C.expansions.ensure<PpExpansion>(total_chunks) : nullptr;
-    uint32_t num_misses = 0, candidates = 0, counter_replays = 0;
+    uint32_t num_misses = 0, candidates = 0, counter_replays = 0, restored_replays = 0;
     uint32_t tr_nh = 0, tr_nu = 0, tr_nd = 0, tr_nr = 0;
     cudaEvent_t et_fr = nullptr, et_exp1 = nullptr;
     if (tr) { cudaEventCreate(&et_fr); cudaEventCreate(&et_exp1); }
@@ -13084,10 +13112,15 @@ inline bool run_gpu_preprocessor(
             }
             if (vfs.strict_pp) {
                 uint32_t* bases = C.split_cnt.ensure<uint32_t>(total_chunks);
+                // Slot 16 is free once the miss counts have been consumed.
+                uint32_t* overlaps = tr && restore ? d_cnts + 16 : nullptr;
+                if (overlaps) CUDA_CHECK(cudaMemsetAsync(overlaps, 0, sizeof(uint32_t)));
                 k_pp_counter_bases<<<(num_tus+31)/32,32>>>(d_tu_coff, num_tus, C.tmpl_counter,
-                    counters.counts, bases, d_miss_cids, d_cnts + 17, expansions);
-                uint32_t n = 0;
-                CUDA_CHECK(cudaMemcpy(&n, d_cnts + 17, sizeof(n), cudaMemcpyDeviceToHost));
+                    counters.counts, bases, d_miss_cids, d_cnts + 17, expansions, d_stage_off, overlaps);
+                uint32_t stats[2];
+                CUDA_CHECK(cudaMemcpy(stats, d_cnts + 16, sizeof(stats), cudaMemcpyDeviceToHost));
+                if (overlaps) restored_replays = stats[0];
+                uint32_t n = stats[1];
                 counter_replays = n;
                 if (n) {
                     counters.bases = bases;
@@ -13142,8 +13175,9 @@ inline bool run_gpu_preprocessor(
     }
     if (checkpoint) {
         pp_save_checkpoint(C, vfs, sh, h_states[0], d_flat_chunks, h_tu_coff[1], expansions, d_cout_off, ts.d_src);
+        if (tr) fprintf(stderr, "[TRACE-PP-REBASE] restored_then_replayed=%u\n", restored_replays);
         if (tr) fprintf(stderr, "[TRACE-PP-CHECKPOINT] candidates=%u restored=%u replay=%u saved=%u\n",
-                        candidates, candidates - num_misses, counter_replays, C.checkpoint.num_chunks);
+                        candidates, candidates - num_misses - restored_replays, counter_replays, C.checkpoint.num_chunks);
     }
     k_pp_fill_tu_offsets<<<(num_tus + 63) / 64, 64>>>(d_tu_coff, d_tu_ccnt, d_cout_off, num_tus, d_tus);
 

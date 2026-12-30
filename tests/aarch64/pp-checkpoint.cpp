@@ -86,6 +86,63 @@ static void private_lookups() {
     check("\"TAG\" __COUNTER__", 3, false, "\"TAG\"0");
 }
 
+// A later definition sets the TU bloom even though it is invisible at
+// the expansion epoch. Neither that hint nor the stack boundary may
+// change the argument at an earlier use.
+static void nested_arguments() {
+    char text[512]{};
+    VfsMacroDef defs[8]{};
+    VfsMacroParam params[8]{};
+    VfsNrSeg segs[32]{};
+    uint32_t global[PP_GBLOOM_WORDS]{}, nd=0, np=0, nt=0, ns=0;
+    for (auto d : {"F(x) (x+1)", "later 99"})
+        vfs_parse_define_shared(d, strlen(d), defs, &nd, 8, params, &np, 8, text, &nt, 512, global);
+    for (unsigned i=0; i<nd; ++i) {
+        blockIdx.x=i;
+        k_vfs_classify_macros(defs, nd, params, text, global, nullptr, segs, &ns, 32);
+    }
+    blockIdx.x=0;
+    assert(nd==2 && (defs[0].flags & VMD_FUNC_NO_RESCAN));
+    PpVfsShared sh{defs, params, text, nullptr, 0, nullptr, segs};
+    GpuVfs vfs{};
+    vfs.strict_pp=true;
+    for (unsigned wave : {0u,1u}) {
+        uint16_t heads[32];
+        memset(heads, 0xff, sizeof(heads));
+        alignas(16) PpMacroVer versions[4]{};
+        uint32_t bloom[PP_BLOOM_WORDS]{};
+        PpTuState st{heads, 32, 0, versions, 0, 4, bloom};
+        pp_install_macro_def(st, sh, 0);
+        if (!wave) pp_install_macro_def(st, sh, 1);
+        for (bool segments : {true,false}) {
+            sh.nr_segs = segments ? segs : nullptr;
+            for (unsigned n : {9u,10u,11u,32u,33u}) {
+                std::string source="later", expected=source;
+                for (unsigned j=0; j<n; ++j) {
+                    source="F("+source+")";
+                    expected="("+expected+"+1)";
+                }
+                alignas(16) char scratch[1048576]{};
+                char output[2048]{};
+                PpScratch scr{scratch, 0, sizeof(scratch)};
+                PpOutBuf out{output, sizeof(output)};
+                PpExpCtx ctx{&st, &sh, &vfs, bloom, &scr, nullptr, global};
+                ctx.epoch=1;
+                PpIterFrame frames[PP_ITER_MAX_STK]{};
+                pp_expand_iter(ctx, 1, source.data(), source.size(), out, frames);
+                if (n>32 || (n==32 && (!wave || !segments))) {
+                    assert(ctx.incomplete);
+                    continue;
+                }
+                assert(!ctx.incomplete && !out.overflow);
+                std::string result;
+                for (unsigned i=0; i<out.len; ++i) if (!pp_is_gap(output[i])) result+=output[i];
+                assert(result==expected);
+            }
+        }
+    }
+}
+
 static void macro_history() {
     char text[64] = "TAG\0" "13\0" "FN\0" "a\0" "b\0" "a+1";
     char next[64];
@@ -213,21 +270,23 @@ static void restore_and_replay() {
                                 &remaining, lengths, stage, counts, current);
     assert(remaining == 1 && misses[0] == 0 && !counts[0] && !lengths[0]);
     assert(lengths[1] == 11 && stage[1] == uint64_t(STAGE_TAG_HCACHE) << 32 && counts[1] == 2);
-    uint32_t bases[2]{}, replay[2]{}, size = 0;
+    uint32_t bases[2]{}, replay[2]{}, size = 0, overlaps = 0;
     blockIdx.x = 1;
-    k_pp_counter_bases(starts, 2, 8, counts, bases, replay, &size, current);
-    assert(!size);
-    k_pp_counter_bases(starts, 2, 0, counts, bases, replay, &size, current);
-    assert(size == 1 && replay[0] == 1 && bases[1] == 0);
+    k_pp_counter_bases(starts, 2, 8, counts, bases, replay, &size, current, stage, &overlaps);
+    assert(!size && !overlaps);
+    k_pp_counter_bases(starts, 2, 0, counts, bases, replay, &size, current, stage, &overlaps);
+    assert(size == 1 && replay[0] == 1 && bases[1] == 0 && overlaps == 1);
     size = 0;
-    k_pp_counter_bases(starts, 2, 9, counts, bases, replay, &size, current);
-    assert(size == 1 && bases[1] == 9);
+    stage[1] = 0;
+    k_pp_counter_bases(starts, 2, 9, counts, bases, replay, &size, current, stage, &overlaps);
+    assert(size == 1 && bases[1] == 9 && overlaps == 1);
     vfs.data_size = 64u << 20;
     pp_save_checkpoint(cache, vfs, {}, first, &chunk, 1, &saved, offsets, output);
     assert(cache.checkpoint.num_chunks == 0);
 }
 
 int main() {
+    nested_arguments();
     private_lookups();
     macro_history();
     restore_and_replay();

@@ -79,6 +79,10 @@ test-aarch64: all
 	./tests/aarch64/alternatives.sh
 	./tests/aarch64/alt-load.sh --gpu
 	./tests/aarch64/constant-rows.sh
+	./tests/aarch64/compound-array.sh
+	./tests/aarch64/call-sequence.sh
+	./tests/aarch64/initcall.sh
+	./tests/aarch64/pp-checkpoint.sh
 	./tests/aarch64/sysreg-asm.sh
 	./tests/aarch64/generic-call.sh
 	./tests/aarch64/maytrap.sh
