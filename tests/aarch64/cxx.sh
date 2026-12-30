@@ -88,6 +88,38 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/arity.cc" <<'SRC'
+namespace checks {
+extern "C++" __attribute__((__noreturn__)) __attribute__((__cold__))
+void report(const char*, int) noexcept;
+__attribute__((__always_inline__, __visibility__("default")))
+inline void report() {}
+}
+extern "C" void route(const char* x) { checks::report(x, 8); }
+extern "C" int touch(int n) { checks::report(); return n + 1; }
+SRC
+cat >"$tmp/arity-main.cc" <<'SRC'
+extern "C" void route(const char *);
+extern "C" int touch(int);
+extern "C" __attribute__((__noreturn__)) void _Exit(int);
+namespace checks {
+    __attribute__((__noreturn__)) void report(const char *s, int n) noexcept {
+        _Exit(*s == 'Q' && n == 8 ? 0 : 1);
+    }
+}
+int main() {
+    if (touch(5) != 6) return 1;
+    route("Q");
+    return 1;
+}
+SRC
+"${cc[@]}" -std=c++17 -fvisibility=hidden -c "$tmp/arity.cc" -o "$tmp/arity.o"
+aarch64-linux-gnu-nm "$tmp/arity.o" >"$tmp/arity.nm"
+grep -Eq ' U _ZN6checks6reportEPKci$' "$tmp/arity.nm"
+if grep -Eq 'reportEv$' "$tmp/arity.nm"; then exit 1; fi
+aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/arity-main.cc" "$tmp/arity.o" -o "$tmp/arity"
+timeout 15 qemu-aarch64-static "$tmp/arity"
+
 cat >"$tmp/query.cc" <<'SRC'
 namespace versioned {
 inline namespace revision __attribute__((__abi_tag__("r1"))) {}
@@ -518,6 +550,7 @@ reject $'#pragma GCC visibility push(unsupported)\nint bad();\n#pragma GCC visib
 reject 'extern "C++" __attribute__((__noreturn__,__always_inline__)) inline void f() noexcept { void g() noexcept; g(); }'
 reject 'static_assert(!__builtin_is_constant_evaluated());'
 reject 'namespace outer { inline namespace inner __attribute__((__abi_tag__("r1"))) { int f(); } }'
+reject 'void f(int); __attribute__((__always_inline__)) inline void f() { f(1); }'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'

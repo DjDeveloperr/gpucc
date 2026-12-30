@@ -55,6 +55,7 @@ struct Symbol {
     uint32_t inline_callee[2];
     Scalar type, first, trailing[2];
     uint16_t scope_id; // one-based index of the namespace, zero for global
+    uint16_t nonempty; // one-based index of the overload taking arguments
     uint8_t arity, tag_id, visibility;
     Role role;
     bool cxx, nothrow, internal;
@@ -186,8 +187,9 @@ struct Parser {
         }
         return false;
     }
-    __device__ bool add(Role role, Scalar type = {}) {
-        if (kind() != TK_IDENT || count == max_symbols || lookup_in(scope_id) || reserved()) return false;
+    __device__ bool add(Role role, Scalar type = {}, Symbol* overload = nullptr) {
+        if (kind() != TK_IDENT || count == max_symbols || lookup_in(scope_id) != overload || reserved())
+            return false;
         Symbol& sym = symbols[count++];
         sym = {};
         sym.name = pos;
@@ -195,6 +197,7 @@ struct Parser {
         sym.len = ts.d_len[pos];
         sym.role = role;
         sym.scope_id = scope_id;
+        if (overload) sym.nonempty = uint16_t(overload - symbols + 1);
         sym.type = type;
         if (scope_id && role == Alias && !alias_name(sym)) return false;
         if ((role == Record || role == Opaque) && !type.record) sym.type.record = uint16_t(count);
@@ -710,6 +713,8 @@ struct Parser {
                 } else if (k == TK_IDENT) {
                     const uint32_t qualified_start = pos;
                     Symbol* s = resolve();
+                    if (s && s->nonempty && pos+2 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN &&
+                        ts.d_kind[pos+2] != TK_RPAREN) s = &symbols[s->nonempty-1];
                     if (!s || s->role == Namespace || s->role == InlineNamespace ||
                         s->role == Alias || s->role == Opaque || s->role == Record ||
                         s->role == VaList || s->type.by_value() || s->type.kind == Kind::NullPtr ||
@@ -1280,7 +1285,7 @@ struct Parser {
         const uint32_t name = pos;
         Symbol* prior = lookup_in(scope_id);
         if (prior) {
-            if (terminal || (prior->role != Function && prior->role != Definition)) return false;
+            if (terminal || prior->nonempty || (prior->role != Function && prior->role != Definition)) return false;
             if (prior->cxx && prior->inline_callee[0] && !prior->alternate) return false;
             if (linkage != Inherit && (linkage == Cxx) != prior->cxx) return false;
             if (internal && !prior->internal) return false;
@@ -1447,10 +1452,44 @@ struct Parser {
         return true;
     }
 
-    __device__ bool constant_query() {
-        if (take(TK_ATTRIBUTE) && (!take(TK_LPAREN) || !take(TK_LPAREN) ||
-            !spelling("__always_inline__") || !take(TK_IDENT) || !take(TK_RPAREN) ||
-            !take(TK_RPAREN))) return false;
+    // An empty argument list uniquely selects this overload. Default
+    // arguments, variadic C++ prototypes and taking addresses are outside
+    // the grammar. Keep the body for the backend's empty-call inliner.
+    __device__ bool empty_inline() {
+        if (!take(TK_INLINE)) return false;
+        ts.d_kind[pos-1] = TK_STATIC;
+        if (!take(TK_VOID) || (!scope_id && spelling("main"))) return false;
+        Symbol* prior = lookup_in(scope_id);
+        if (prior && ((prior->role != Function && prior->role != Definition) ||
+                      !prior->cxx || !prior->arity || prior->alternate || prior->prototype_only ||
+                      prior->internal || prior->label)) return false;
+        Scalar result{};
+        result.kind = Kind::Void;
+        if (!add(Definition, result, prior) || !take(TK_LPAREN) || !take(TK_RPAREN) ||
+            !take(TK_LBRACE) || !take(TK_RBRACE)) return false;
+        Symbol& fn = symbols[count-1];
+        fn.cxx = fn.internal = true;
+        return mangle(fn, fn.name, fn.name, nullptr);
+    }
+
+    __device__ bool inline_helper() {
+        bool always = false, visible = false;
+        while (take(TK_ATTRIBUTE)) {
+            if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
+            do {
+                if (!always && spelling("__always_inline__")) {
+                    always = true;
+                    ++pos;
+                } else if (!visible && spelling("__visibility__")) {
+                    visible = true;
+                    ++pos;
+                    if (!take(TK_LPAREN) || (!spelling("\"default\"") && !spelling("\"hidden\"") &&
+                        !spelling("\"protected\"")) || !take(TK_STR) || !take(TK_RPAREN)) return false;
+                } else return false;
+            } while (take(TK_COMMA));
+            if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+        }
+        if (kind() == TK_INLINE) return always && empty_inline();
         if (!spelling("constexpr") || !take(TK_IDENT)) return false;
         ts.d_kind[pos-1] = TK_STATIC;
         Scalar result;
@@ -1523,7 +1562,7 @@ struct Parser {
                 continue;
             }
             if (!blocks && (kind() == TK_ATTRIBUTE || (kind() == TK_IDENT && spelling("constexpr")))) {
-                if (!constant_query()) return false;
+                if (!inline_helper()) return false;
                 continue;
             }
             if (kind() == TK_IDENT && spelling("namespace")) {

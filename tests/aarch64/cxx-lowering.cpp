@@ -88,8 +88,18 @@ static bool lower(const std::string& source, const std::string& expected = "",
     env.sym_hash = table.data();
     std::string names;
     for (unsigned i = 0; i + 1 < ts.total_tokens; ++i) {
-        if (kinds[i] != TK_IDENT || kinds[i+1] != TK_LPAREN ||
-            (i >= 3 && kinds[i-3] == TK_ATTRIBUTE)) continue;
+        if (kinds[i] == TK_ATTRIBUTE) {
+            assert(kinds[i+1] == TK_LPAREN);
+            unsigned depth = 0;
+            do {
+                ++i;
+                assert(i < ts.total_tokens);
+                if (kinds[i] == TK_LPAREN) ++depth;
+                else if (kinds[i] == TK_RPAREN) --depth;
+            } while (depth);
+            continue;
+        }
+        if (kinds[i] != TK_IDENT || kinds[i+1] != TK_LPAREN) continue;
         assert(offsets[i] + lengths[i] <= ts.src_cap);
         const char* p = ts.d_src + offsets[i];
         assert(fnv1a_hash(p, lengths[i]) == values[i]);
@@ -116,6 +126,37 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    const std::string empty_overload = R"cpp(namespace checks {
+extern "C++" __attribute__((__noreturn__)) __attribute__((__cold__))
+void report(const char*, int) noexcept;
+__attribute__((__always_inline__, __visibility__("default")))
+inline void report() {}
+}
+extern "C" void route(const char* x) { checks::report(x, 8); }
+extern "C" int touch(int n) { checks::report(); return n + 1; }
+)cpp";
+    assert(lower(empty_overload, "_ZN6checks6reportEPKci _ZN6checksL6reportEv route "
+                 "_ZN6checks6reportEPKci touch _ZN6checksL6reportEv"));
+    assert(lower("int select(int x) { return x; }"
+                 "__attribute__((__always_inline__)) inline void select() {} "
+                 "int call(int x) { select(); return select(x); }",
+                 "_Z6selecti _ZL6selectv _Z4calli _ZL6selectv _Z6selecti"));
+    for (const char* bad : {
+        "int test() { return checks::report(); }",
+        "void test() { checks::report(1); }",
+        "void test() { checks::report(1, 2, 3); }",
+        "namespace checks { __attribute__((__always_inline__)) inline void report() {} }",
+        "namespace checks { void report(); }", "namespace checks { void report(int); }",
+        "__attribute__((__always_inline__)) inline void f() { checks::report(); }",
+        "__attribute__((__always_inline__)) inline void f() { return; }",
+        "__attribute__((__visibility__(\"default\"))) inline void f() {}",
+        "__attribute__((__always_inline__,__visibility__(\"unknown\"))) inline void f() {}",
+        "__attribute__((__always_inline__,__unknown__)) inline void f() {}",
+        "__attribute__((__always_inline__)) inline void f(int) {}",
+        "void f(); __attribute__((__always_inline__)) inline void f() {}",
+        "extern \"C\" void f(int); __attribute__((__always_inline__)) inline void f() {}",
+        "typedef int f; __attribute__((__always_inline__)) inline void f() {}"
+    }) assert(!lower(empty_overload + bad));
     const std::string query = R"cpp(namespace versioned {
 inline namespace revision __attribute__((__abi_tag__("r1"))) {}
 __attribute__((__always_inline__))
