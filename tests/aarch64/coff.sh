@@ -187,10 +187,11 @@ sed -n -e '/^__device__ .*bool lex_is_/p' \
 # A different register and expression length make a stray reference to
 # the first location list distinguishable from a relocated W0 list.
 echo 'double before(double x) { return -x; }' >"$tmp/before.c"
-debug=(-O2 -gdwarf-4 -g -ffp-exception-behavior=maytrap -c)
+debug=(-O2 -gdwarf-4 -g -fno-builtin -fno-strict-aliasing -ffp-exception-behavior=maytrap -c)
 clang --target=aarch64-windows "${debug[@]}" "$tmp/before.c" -o "$tmp/before.obj"
-debug_cases=(leaf identity ignore zero high)
-declare -A debug_entry=([leaf]=debug_answer [identity]=forward_int [ignore]=ignore [zero]=clear_value [high]=maximum)
+debug_cases=(leaf identity ignore zero high pass passf neg negf abs absf)
+declare -A debug_entry=([leaf]=debug_answer [identity]=forward_int [ignore]=ignore [zero]=clear_value [high]=maximum
+                        [pass]=pass [passf]=passf [neg]=negate [negf]=flip [abs]=magnitude [absf]=magf)
 inspect_debug() {
     local obj=$tmp/$1.obj exe=$tmp/$1.exe entry=$2 addr
     llvm-dwarfdump --verify "$obj" >"$tmp/$1.verify"
@@ -224,6 +225,10 @@ for mode in plain ms gnu; do
         if [[ $case_name == identity ]]; then
             grep -q 'DW_AT_location.*DW_OP_reg0 W0' "$tmp/debug-actual"
             test "$(grep -Fc '/identity.c:260:2' "$tmp/debug-actual")" = 1
+        elif [[ $case_name == pass* ]]; then
+            grep -q 'DW_AT_location.*DW_OP_regx B0' "$tmp/debug-actual"
+            llvm-readobj --sections "$tmp/$name.obj" >"$tmp/$name.sections"
+            if grep -q 'Name: .debug_loc' "$tmp/$name.sections"; then exit 1; fi
         elif [[ $case_name == leaf ]]; then
             test "$(grep -Fc '/leaf.c:132:5' "$tmp/debug-actual")" = 2
         else
@@ -233,14 +238,23 @@ for mode in plain ms gnu; do
                 llvm-objcopy --dump-section ".debug_loc=$tmp/$obj.loc" "$tmp/$obj.obj" "$tmp/dump.obj"
             done
             cmp "$tmp/$name.loc" "$tmp/ref-$name.loc"
-            grep -q '): DW_OP_reg0 W0$' "$tmp/debug-actual"
-            grep -q 'DW_OP_GNU_entry_value(DW_OP_reg0 W0), DW_OP_stack_value' "$tmp/debug-actual"
+            reg="DW_OP_reg0 W0"
+            if [[ $case_name == neg* || $case_name == abs* ]]; then
+                reg="DW_OP_regx B0"
+                test "$(wc -c <"$tmp/$name.loc")" = 59
+                if [[ $case_name == abs ]]; then
+                    grep -Fq '/abs.c:134:5' "$tmp/debug-actual"
+                    grep -Fq '/abs.c:3:3' "$tmp/debug-actual"
+                fi
+            fi
+            grep -q "): $reg$" "$tmp/debug-actual"
+            grep -Fq "DW_OP_GNU_entry_value($reg), DW_OP_stack_value" "$tmp/debug-actual"
         fi
     done
 done
-# Clang accepts all three C inputs rejected by the device writer. Even
+# Clang accepts these C inputs rejected by the device writer. Even
 # identical instructions need not imply the same parameter type or source spelling.
-for name in convert positive octal; do
+for name in convert positive octal paren volatile narrow; do
     clang --target=aarch64-windows "${debug[@]}" "$tmp/$name.c" -o "$tmp/ref-$name.obj"
     llvm-dwarfdump --verify "$tmp/ref-$name.obj" >"$tmp/ref-$name.verify"
     llvm-dwarfdump --debug-info "$tmp/ref-$name.obj" >"$tmp/ref-$name.dwarf"
@@ -248,6 +262,7 @@ done
 grep -q 'DW_AT_type.*"unsigned int"' "$tmp/ref-convert.dwarf"
 grep -q 'DW_AT_location.*DW_OP_reg0 W0' "$tmp/ref-positive.dwarf"
 grep -q 'entry_value.*DW_OP_reg0' "$tmp/ref-octal.dwarf"
+grep -q 'entry_value.*DW_OP_regx B0' "$tmp/ref-paren.dwarf"
 echo 'ARM64 COFF DWARF 4 parameter scope, location lists, types, relocations and linked statements passed'
 
 if (( $# )); then
@@ -278,8 +293,8 @@ if (( $# )); then
         inspect_debug "$case_name-device" "$entry" >"$tmp/debug-actual"
         diff -u "$tmp/debug-reference" "$tmp/debug-actual"
     done
-    for name in convert positive octal; do
-        reject --target=aarch64-windows "${debug[@]}" "$tmp/$name.c"
+    for name in convert positive octal paren volatile narrow; do
+        reject --target=aarch64-windows -fasync-exceptions -ffunction-sections "${debug[@]}" "$tmp/$name.c"
     done
     reject "${async[@]}" -g "$tmp/leaf.c"
     reject "${async[@]}" -gdwarf-4 -g "$src/fixture.c"

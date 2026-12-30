@@ -187,6 +187,13 @@ struct A64Leaf {
                 return true;
             }
         }
+        if ((env.compile_flags & CF_A64_COFF) && (ft.base==TID_F32 || ft.base==TID_F64)) {
+            unsigned word;
+            if (a64_sign::coff_unary(env,ft,ops,n,word)) {
+                if (word) code[count++]=word;
+                return true;
+            }
+        }
         if ((ft.base==TID_F32 || ft.base==TID_F64) && a64_sign::clear(env,ft,ops,n)) {
             code[count++]=ft.base==TID_F32 ? 0x1e20c000 : 0x1e60c000; // fabs s0,s0 or d0,d0
             return true;

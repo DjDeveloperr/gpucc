@@ -19,6 +19,7 @@ struct DebugPlan {
     unsigned param_len, param_line, code_len, clobber_pc;
     unsigned path_len, name_len, decl_line, stmt_line, column;
     unsigned first, symbol_base, text_symbol;
+    unsigned type_id, op_line, op_column;
 
     __device__ unsigned section_count() const { return clobber_pc ? 4 : 3; }
 
@@ -34,14 +35,20 @@ struct DebugPlan {
                           const FuncJob& j, const uint8_t* code) {
         const TypeRec& ft=e.types[j.type_id];
         const unsigned args=ft.members_count;
-        if (args>1 || ft.base!=TID_I32 || e.types[TID_I32].kind!=TY_I32 ||
-            e.types[TID_I32].is_unsigned) return false;
+        type_id=ft.base;
+        const bool fp=type_id==TID_F32 || type_id==TID_F64;
+        if (type_id>=e.num_types) return false;
+        const TypeRec& result=e.types[type_id];
+        if (fp) {
+            if (args!=1 || result.kind!=(type_id==TID_F32 ? TY_F32 : TY_F64)) return false;
+        } else if (args>1 || type_id!=TID_I32 || result.kind!=TY_I32 || result.is_unsigned) return false;
         if (!in.tu || in.tu->error_code || !in.files || !in.paths || !in.data || in.tu->vfs_file_id<0 ||
             unsigned(in.tu->vfs_file_id)>=in.num_files || in.tu->tu_id || in.tu->tok_start ||
-            in.tu->tok_count!=11+args || ts.total_tokens!=in.tu->tok_count || !ts.d_off || !ts.d_len ||
+            in.tu->tok_count<11+args || in.tu->tok_count>(fp ? 15u : 11+args) ||
+            ts.total_tokens!=in.tu->tok_count || !ts.d_off || !ts.d_len ||
             in.tu->func_start || in.tu->func_count!=1 || e.num_syms!=1 ||
             e.data_size || e.rodata_size || e.bss_size || e.num_data_relocs ||
-            j.body_start!=5+args || j.body_end!=9+args || (j.func_flags & (16u|256u)) ||
+            j.body_start!=5+args || j.body_end!=ts.total_tokens-2 || (j.func_flags & (16u|256u)) ||
             j.reloc_count || (j.code_len!=4 && j.code_len!=8) || j.frame.frameless!=1 || (j.code_off & 3) ||
             j.frame.pac || j.frame.save_base || j.frame.leave_pc ||
             j.debug_file!=unsigned(in.tu->vfs_file_id) || !j.debug_line) return false;
@@ -50,7 +57,7 @@ struct DebugPlan {
         if (s.linkage!=LINK_GLOBAL || s.name_off!=ts.d_off[1] || s.name_len!=ts.d_len[1])
             return false;
         code_len=j.code_len;
-        clobber_pc=0;
+        clobber_pc=op_line=op_column=0;
         if (instruction(code+code_len-4)!=0xd65f03c0) return false; // ret x30
         const VfsFileEntry& f=in.files[in.tu->vfs_file_id];
         if (!f.path_len || f.path_len>4096 || !range(f.path_off,f.path_len,in.paths_size) ||
@@ -85,17 +92,23 @@ struct DebugPlan {
                 !dev_streq(ts.d_src+off,len,src+at,len) ||
                 (spelling && !dev_streq_cstr(src+at,len,spelling))) return false;
             if (kind==TK_RETURN) { stmt_line=line; column=at-start+1; }
+            if (fp && t==j.body_start+2 && code_len==8) { op_line=line; op_column=at-start+1; }
             at+=len;
             ++t;
             return true;
         };
-        if (!take(TK_INT_KW,"int") || !take(TK_IDENT,nullptr,true)) return false;
+        auto take_type=[&] {
+            if (type_id==TID_F32) return take(TK_FLOAT_KW,"float");
+            if (type_id==TID_F64) return take(TK_DOUBLE,"double");
+            return take(TK_INT_KW,"int");
+        };
+        if (!take_type() || !take(TK_IDENT,nullptr,true)) return false;
         decl_line=line;
         if (!take(TK_LPAREN,"(")) return false;
         if (args) {
-            if (!take(TK_INT_KW,"int") || !take(TK_IDENT,nullptr,true)) return false;
+            if (!take_type() || !take(TK_IDENT,nullptr,true)) return false;
             const FuncParamRec& p=e.params[ft.members_start];
-            if (p.type_id!=TID_I32 || p.name_off!=ts.d_off[t-1] || p.name_len!=ts.d_len[t-1] ||
+            if (p.type_id!=type_id || p.name_off!=ts.d_off[t-1] || p.name_len!=ts.d_len[t-1] ||
                 p.name_len>255 || !ts.d_val || p.name_hash!=ts.d_val[t-1]) return false;
             param=ts.d_src+p.name_off;
             param_len=p.name_len;
@@ -109,11 +122,24 @@ struct DebugPlan {
         } else if (!take(TK_VOID,"void")) return false;
         if (!take(TK_RPAREN,")") || !take(TK_LBRACE,"{") || !take(TK_RETURN,"return"))
             return false;
+        auto use_param=[&](bool separated) {
+            return take(TK_IDENT,nullptr,separated) && ts.d_val[t-1]==e.params[ft.members_start].name_hash &&
+                   dev_streq(param,param_len,ts.d_src+ts.d_off[t-1],ts.d_len[t-1]);
+        };
         if (args && code_len==4) {
-            // With RET as the only instruction, the incoming W0 still
-            // holds this parameter everywhere in the subprogram.
-            if (!take(TK_IDENT,nullptr,true) || ts.d_val[t-1]!=e.params[ft.members_start].name_hash ||
-                !dev_streq(param,param_len,ts.d_src+ts.d_off[t-1],ts.d_len[t-1])) return false;
+            // RET alone preserves the incoming parameter for the whole function.
+            if (!use_param(true)) return false;
+        } else if (fp) {
+            const bool single=type_id==TID_F32;
+            unsigned op=instruction(code);
+            if (op==(single ? 0x1e214000u : 0x1e614000u)) {
+                if (!take(TK_MINUS,"-") || !use_param(false)) return false;
+            } else if (op==(single ? 0x1e20c000u : 0x1e60c000u)) {
+                if (!take(TK_IDENT,single ? "__builtin_fabsf" : "__builtin_fabs",true) ||
+                    ts.d_val[t-1]!=fnv1a_hash(ts.d_src+ts.d_off[t-1],ts.d_len[t-1]) ||
+                    !take(TK_LPAREN,"(") || !use_param(false) || !take(TK_RPAREN,")")) return false;
+            } else return false;
+            clobber_pc=4;
         } else {
             if (code_len!=8 || !take(TK_INT,nullptr,true)) return false;
             unsigned len=ts.d_len[t-1], value=0;
@@ -157,6 +183,14 @@ struct DebugPlan {
             d.word(0);
             if (type==14) d.word(0);
         };
+        // W0 is DWARF register 0. Both S0 and D0 occupy the low bits
+        // of V0 (DWARF register 64, displayed by LLVM as B0).
+        const bool fp=type_id!=TID_I32;
+        const unsigned reg_size=fp ? 2 : 1;
+        auto reg=[&](A64DwarfBytes& bytes) {
+            if (fp) { bytes.byte(0x90); bytes.leb(64); } // DW_OP_regx
+            else bytes.byte(0x50); // DW_OP_reg0
+        };
         d.word(0); d.byte(4); d.byte(0); ref(symbol_base,8); d.byte(8);
         d.byte(1); d.string("gpucc",5); d.byte(0x1d); d.byte(0); // C11
         d.string(path,path_len);
@@ -171,7 +205,7 @@ struct DebugPlan {
         if (param_len) {
             d.byte(4);
             if (clobber_pc) ref(symbol_base+6,8); // DW_FORM_sec_offset into .debug_loc
-            else { d.byte(1); d.byte(0x50); } // DW_FORM_exprloc, DW_OP_reg0
+            else { d.byte(reg_size); reg(d); } // DW_FORM_exprloc
             d.string(param,param_len); d.byte(1); d.leb(param_line);
             param_type=d.pos;
             d.word(0);
@@ -181,7 +215,12 @@ struct DebugPlan {
             put(d.out+result_type,d.pos);
             if (param_type) put(d.out+param_type,d.pos);
         }
-        d.byte(3); d.string("int",3); d.byte(5); d.byte(4);
+        d.byte(3);
+        if (type_id==TID_F64) d.string("double",6);
+        else if (type_id==TID_F32) d.string("float",5);
+        else d.string("int",3);
+        d.byte(fp ? 4 : 5); // DW_ATE_float or DW_ATE_signed
+        d.byte(type_id==TID_F64 ? 8 : 4);
         d.byte(0); d.length(0);
         info.size=d.pos;
 
@@ -191,31 +230,40 @@ struct DebugPlan {
         for (uint8_t b : header) l.byte(b);
         l.string(path,path_len); l.word(0); // directory, mtime, size, end of file table
         l.length(6);
-        l.byte(5); l.leb(column);
+        l.byte(5); l.leb(op_line ? op_column : column);
         l.byte(10); // DW_LNS_set_prologue_end
         l.byte(0); l.byte(9); l.byte(2); // DW_LNE_set_address
         line.count=1;
         if (out) fixup(out+line.rel,l.pos,text_symbol,14);
         l.word(0); l.word(0);
-        l.byte(3); l.sleb(stmt_line-1); l.byte(1); // advance_line, copy
-        l.byte(2); l.leb(code_len); // advance_pc
+        l.byte(3); l.sleb((op_line ? op_line : stmt_line)-1); l.byte(1);
+        if (op_line) {
+            // The sign operation belongs to the expression. RET points
+            // back to 'return', possibly on an earlier source line.
+            l.byte(2); l.leb(clobber_pc);
+            l.byte(5); l.leb(column);
+            if (stmt_line==op_line) l.byte(6); // DW_LNS_negate_stmt
+            else { l.byte(3); l.sleb(int64_t(stmt_line)-op_line); }
+            l.byte(1);
+        }
+        l.byte(2); l.leb(op_line ? code_len-clobber_pc : code_len);
         l.byte(0); l.byte(1); l.byte(1); // end_sequence
         l.length(0);
         line.size=l.pos;
 
         if (clobber_pc) {
             // DWARF 4 ranges are relative to the CU low_pc. Only the DIE's
-            // section offset is relocated. At RET the live W0 is the result,
-            // so recover the original argument from the entry value of W0.
+            // section offset is relocated. At RET the live register is the
+            // result, so recover the original argument from its entry value.
             Section& loc=sec[first+3];
             A64DwarfBytes v{out ? out+loc.raw : nullptr,0};
             auto offset=[&](unsigned pc) { v.word(pc); v.word(0); };
             offset(0); offset(clobber_pc);
-            v.byte(1); v.byte(0); // two-byte expression length
-            v.byte(0x50); // DW_OP_reg0
+            v.byte(reg_size); v.byte(0); // two-byte expression length
+            reg(v);
             offset(clobber_pc); offset(code_len);
-            v.byte(4); v.byte(0);
-            v.byte(0xf3); v.byte(1); v.byte(0x50); // DW_OP_GNU_entry_value(DW_OP_reg0)
+            v.byte(reg_size+3); v.byte(0);
+            v.byte(0xf3); v.byte(reg_size); reg(v); // DW_OP_GNU_entry_value
             v.byte(0x9f); // DW_OP_stack_value
             offset(0); offset(0); // end of list
             loc.size=v.pos;

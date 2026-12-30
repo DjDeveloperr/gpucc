@@ -66,7 +66,16 @@ __device__ inline bool supported_tokens(const TokenStreamSoA& ts) {
             // Reject unclassified extension keywords such as __declspec,
             // __vectorcall, _Atomic and SEH constructs (__try, __except,
             // __finally, __leave), even in unreachable code.
-            if (p[0]=='_' && (depth || !cdecl_declaration(ts,start,i))) return false;
+            if (p[0]=='_' && (depth || !cdecl_declaration(ts,start,i))) {
+                // The frontend recognizes explicit scalar fabs even under
+                // -fno-builtin. Allow only a direct return of this call,
+                // never a declaration or another extension identifier.
+                if (!i || i+4>=ts.total_tokens || ts.d_kind[i-1]!=TK_RETURN ||
+                    ts.d_kind[i+1]!=TK_LPAREN || ts.d_kind[i+2]!=TK_IDENT ||
+                    ts.d_kind[i+3]!=TK_RPAREN || ts.d_kind[i+4]!=TK_SEMI ||
+                    (!dev_streq_cstr(p,n,"__builtin_fabs") && !dev_streq_cstr(p,n,"__builtin_fabsf")))
+                    return false;
+            }
         }
     }
     return true;

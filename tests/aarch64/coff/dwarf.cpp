@@ -16,7 +16,7 @@ static void save(const std::string& path, const void* buf, unsigned size) {
 }
 
 static void check(const std::string& dir, const std::string& label, std::string source,
-                  std::string pp, bool identity, bool supported=true) {
+                  std::string pp, bool identity, a64_coff::Error expected=a64_coff::ok) {
     using namespace a64_coff;
     std::string path=dir+"/"+label+".c";
     save(path,source.data(),source.size());
@@ -33,7 +33,7 @@ static void check(const std::string& dir, const std::string& label, std::string 
     assert(n<=128);
     pp.resize(n+128);
     uint8_t kinds[128]{};
-    unsigned offsets[128]{}, lengths[128]{}, match[128], open=0;
+    unsigned offsets[128]{}, lengths[128]{}, match[128], open[128], depth=0;
     uint16_t flags[128]{};
     uint64_t values[128]{};
     TokenStreamSoA ts{};
@@ -45,9 +45,13 @@ static void check(const std::string& dir, const std::string& label, std::string 
     for (unsigned i=0; i<ts.total_tokens; ++i) {
         lex_classify_and_store_one(ts.d_src,i,kinds[i],flags[i],offsets[i],lengths[i],
                                    kinds,offsets,lengths,values,flags);
-        if (kinds[i]==TK_LPAREN || kinds[i]==TK_LBRACE) open=i;
-        if (kinds[i]==TK_RPAREN || kinds[i]==TK_RBRACE) { match[i]=open; match[open]=i; }
+        if (kinds[i]==TK_LPAREN || kinds[i]==TK_LBRACE) open[depth++]=i;
+        if (kinds[i]==TK_RPAREN || kinds[i]==TK_RBRACE) {
+            assert(depth);
+            match[i]=open[--depth]; match[match[i]]=i;
+        }
     }
+    assert(!depth);
     TuEnv e{};
     TypeRec types[64]{};
     FuncParamRec params[4]{};
@@ -55,7 +59,8 @@ static void check(const std::string& dir, const std::string& label, std::string 
     int heads[TU_SYM_HASH_CAP];
     std::fill_n(heads,TU_SYM_HASH_CAP,-1);
     e.sym_hash=heads; e.wave_src=ts.d_src; e.single_threaded=1;
-    e.compile_flags=required | CF_A64_OPT | CF_A64_DWARF4 | CF_A64_COFF_MAYTRAP;
+    e.compile_flags=required | CF_A64_OPT | CF_A64_DWARF4 | CF_A64_COFF_MAYTRAP |
+                    CF_NO_BUILTIN | CF_FUNC_SECTIONS | CF_A64_COFF_ASYNC;
     e.types=types; e.max_types=64;
     e.syms=syms; e.max_syms=4;
     e.params=params; e.max_params=4;
@@ -69,7 +74,8 @@ static void check(const std::string& dir, const std::string& label, std::string 
 
     IrOp ir[32]{};
     IrFuncMeta meta{};
-    if (identity) {
+    const bool fp=ft.base==TID_F32 || ft.base==TID_F64;
+    if (identity && !fp) {
         // Post-allocation IR. The signed int spill and reload have been
         // promoted to RBX. The leaf selector must eliminate both moves.
         meta.ir_len=7;
@@ -83,7 +89,8 @@ static void check(const std::string& dir, const std::string& label, std::string 
         ir[6]={IR_RET};
     } else {
         // A constant return never reloads its incoming spill, so it cannot
-        // meet the allocator's two-use threshold. Lower the recorded IR.
+        // meet the allocator's two-use threshold. The allocator excludes
+        // FP spills from integer promotion. Lower the recorded IR.
         scratch.dscr.init();
         std::fill_n(scratch.local_hash,256,-1);
         FuncCompilerT<X64IrRec,false,false> fc{};
@@ -97,12 +104,34 @@ static void check(const std::string& dir, const std::string& label, std::string 
         assert(!fc.err_code && !fc.a.overflow && fc.cur.pos==j.body_end+1);
         meta.ir_len=fc.a.pos;
     }
+    if (fp && expected!=split_frame) {
+        unsigned word;
+        auto matches=[&] { return a64_sign::coff_unary(e,ft,ir,meta.ir_len,word); };
+        assert(matches() && (word==0)==identity);
+        ir[meta.ir_len-2].flags=1; // branch target marked by the allocator
+        assert(matches());
+        for (unsigned i=0; i<meta.ir_len; ++i) {
+            auto saved=ir[i];
+            ir[i].op=IR_CALL_SYM; assert(!matches()); ir[i]=saved;
+            ir[i].flags=16; assert(!matches()); ir[i]=saved;
+            ir[i].imm^=1; assert(!matches()); ir[i]=saved;
+            ir[i].r2^=1; assert(!matches()); ir[i]=saved;
+        }
+        if (!identity) {
+            auto op=ir[5].r1;
+            ir[5].r1=A64Fp::Sqrt; assert(!matches()); ir[5].r1=op;
+        }
+        e.compile_flags&=~CF_A64_COFF; assert(!matches()); e.compile_flags|=CF_A64_COFF;
+        e.compile_flags|=CF_NO_SSE; assert(!matches()); e.compile_flags&=~CF_NO_SSE;
+    }
     unsigned bumps[48]{}, positions[32]{};
-    alignas(16) uint8_t code[16]{};
+    alignas(16) uint8_t code[256]{};
     RelocRec reloc{};
     blockDim.x=1;
     k_arch_d_lower_a64(&j,1,&e,ir,&meta,positions,code,bumps,sizeof(code),&reloc,1,ts,&tu,nullptr);
-    assert(!j.error_code && j.code_len==(identity ? 4 : 8) && j.frame.frameless);
+    assert(!j.error_code && j.code_len);
+    if (expected==split_frame) assert(!j.frame.frameless && j.code_len>8);
+    else assert(j.code_len==(identity ? 4 : 8) && j.frame.frameless);
     uint8_t out[capacity];
     auto run=[&](unsigned cap=capacity) {
         auto r=write(e,ts,&j,1,code,sizeof(code),&reloc,1,out,cap,in);
@@ -110,7 +139,7 @@ static void check(const std::string& dir, const std::string& label, std::string 
         return r;
     };
     auto reject=[&]() { assert(run().error==debug_source); };
-    if (!supported) { reject(); return; }
+    if (expected!=ok) { assert(run().error==expected); return; }
     for (auto mode : {"plain","ms","gnu"}) {
         e.compile_flags&=~(CF_FUNC_SECTIONS|CF_A64_COFF_MINGW|CF_A64_COFF_ASYNC);
         if (strcmp(mode,"plain")) e.compile_flags|=CF_FUNC_SECTIONS;
@@ -136,6 +165,27 @@ static void check(const std::string& dir, const std::string& label, std::string 
         p.name_len=0; reject(); p=saved;
         p.name_hash^=1; reject(); p=saved;
         ts.d_val=nullptr; reject(); ts.d_val=values;
+        if (fp) {
+            unsigned op=instruction(code);
+            if (!identity) {
+                put(code,op ^ 0x400000); reject(); // wrong precision
+                put(code,op ^ (0x1e214000 ^ 0x1e20c000)); reject(); // wrong sign operation
+                put(code,0xd65f03c0); j.code_len=4; reject();
+                j.code_len=8; put(code,op);
+            }
+            unsigned use=identity ? 8 : kinds[8]==TK_MINUS ? 9 : 10;
+            values[use]^=1; reject(); values[use]^=1;
+            auto raw_use=source.rfind(pp.substr(offsets[use],lengths[use]));
+            assert(raw_use!=std::string::npos);
+            source[raw_use]^=1; reject(); source[raw_use]^=1;
+            if (use==10) {
+                values[8]^=1; reject(); values[8]^=1;
+                auto& suffix=pp[offsets[8]+lengths[8]-1];
+                suffix^=1; assert(run().error==abi); suffix^=1;
+            }
+            assert(run().error==ok);
+            return;
+        }
         if (!identity) {
             // The location change needs a verified W0 write, even if a
             // different prefix would also pass the leaf unwind checks.
@@ -220,11 +270,30 @@ int main(int argc, char** argv) {
           "int clear_value(int arg){return 0;}",false);
     check(argv[1],"high","int maximum(int in_9) { return 65535; }",
           "int maximum(int in_9){return 65535;}",false);
+    check(argv[1],"pass","double pass(double value) { return value; }",
+          "double pass(double value){return value;}",true);
+    check(argv[1],"passf","float passf(float x) { return x; }",
+          "float passf(float x){return x;}",true);
+    check(argv[1],"neg","double negate(double x) { return -x; }",
+          "double negate(double x){return-x;}",false);
+    check(argv[1],"negf","float flip(float y) {\n  return\n    -y;\n}",
+          "float flip(float y){return -y;}",false);
+    check(argv[1],"abs","double magnitude(double value)\n{\n  return\n"+
+          std::string(130,'\n')+"    __builtin_fabs(value);\n}",
+          "double magnitude(double value){return __builtin_fabs(value);}",false);
+    check(argv[1],"absf","float magf(float x) { return __builtin_fabsf(x); }",
+          "float magf(float x){return __builtin_fabsf(x);}",false);
     // Valid C, but different types or expressions.
     std::string u="int convert(unsigned x) { return x; }";
     std::string plus="int positive(int x) { return +x; }";
     std::string octal="int octal(int x) { return 052; }";
-    check(argv[1],"convert",u,u,true,false);
-    check(argv[1],"positive",plus,plus,true,false);
-    check(argv[1],"octal",octal,octal,false,false);
+    std::string paren="double paren(double x) { return -(x); }";
+    std::string vol="double observe(volatile double x) { return -x; }";
+    std::string narrow="double narrow(double x) { return __builtin_fabsf(x); }";
+    check(argv[1],"volatile",vol,vol,false,a64_coff::split_frame);
+    check(argv[1],"narrow",narrow,narrow,false,a64_coff::split_frame);
+    check(argv[1],"paren",paren,paren,false,a64_coff::debug_source);
+    check(argv[1],"convert",u,u,true,a64_coff::debug_source);
+    check(argv[1],"positive",plus,plus,true,a64_coff::debug_source);
+    check(argv[1],"octal",octal,octal,false,a64_coff::debug_source);
 }

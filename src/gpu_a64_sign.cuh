@@ -1,20 +1,49 @@
 #pragma once
 
 namespace a64_sign {
-// Prove a bit reinterpretation through two disjoint, private frame slots.
-// The only address taken is that of the second slot. It stays on the
-// expression stack until the integer store, then dies before the FP reload.
-__device__ __noinline__ bool clear(const TuEnv& e, const TypeRec& ft, const IrOp* ops, unsigned n) {
-    if (n<16 || n>32 || !(e.compile_flags & CF_AARCH64) || (e.compile_flags & CF_NO_SSE) ||
+__device__ inline bool unary_type(const TuEnv& e, const TypeRec& ft) {
+    if (!(e.compile_flags & CF_AARCH64) || (e.compile_flags & CF_NO_SSE) ||
         ft.kind!=TY_FUNC || ft.base>=e.num_types || ft.base>=e.max_types ||
         ft.is_variadic || ft.members_count!=1 || ft.members_start>=e.num_params ||
         ft.members_start>=e.max_params || (ft.base!=TID_F32 && ft.base!=TID_F64) ||
         e.params[ft.members_start].type_id!=ft.base) return false;
     const bool wide=ft.base==TID_F64;
-    const unsigned width=wide ? 8 : 4;
     const TypeRec& type=e.types[ft.base];
-    if (type.kind!=(wide ? TY_F64 : TY_F32) || type.size!=width || type.addr_space || type.is_atomic)
-        return false;
+    return type.kind==(wide ? TY_F64 : TY_F32) && type.size==(wide ? 8 : 4) &&
+           !type.addr_space && !type.is_atomic;
+}
+
+// A scalar Windows argument and result share V0. Eliminate only an
+// unobserved spill/reload pair around an identity or one sign operation.
+// The caller also checks for volatile, complex and asm tokens.
+__device__ inline bool coff_unary(const TuEnv& e, const TypeRec& ft, const IrOp* ops,
+                                  unsigned n, unsigned& word) {
+    if ((n!=8 && n!=9) || !(e.compile_flags & CF_A64_COFF) || !unary_type(e,ft)) return false;
+    const bool single=ft.base==TID_F32;
+    auto match=[&](unsigned i, unsigned op, unsigned a=0, unsigned b=0, uint64_t imm=0) {
+        const IrOp& o=ops[i];
+        return o.op==op && o.r1==a && o.r2==b && o.imm==imm && !o.aux &&
+               (!o.flags || (i==n-2 && o.flags==1));
+    };
+    if (!match(0,IR_PUSH,RBP) || !match(1,IR_MOV_RR64,RBP,RSP) ||
+        !match(2,IR_PROLOGUE_SUB_RSP,RSP,0,16) ||
+        !match(3,single ? IR_MOVSS_MX : IR_MOVSD_MX,RBP,XMM0,-8) ||
+        !match(4,single ? IR_MOVSS_XM : IR_MOVSD_XM,XMM0,RBP,-8) ||
+        !match(n-3,IR_JMP,0,0,n-2) || !match(n-2,IR_LEAVE) || !match(n-1,IR_RET)) return false;
+    if (n==8) word=0;
+    else if (match(5,IR_A64_FP,A64Fp::Neg,single)) word=single ? 0x1e214000 : 0x1e614000;
+    else if (match(5,IR_A64_FP,A64Fp::Abs,single)) word=single ? 0x1e20c000 : 0x1e60c000;
+    else return false;
+    return true;
+}
+
+// Prove a bit reinterpretation through two disjoint, private frame slots.
+// The only address taken is that of the second slot. It stays on the
+// expression stack until the integer store, then dies before the FP reload.
+__device__ __noinline__ bool clear(const TuEnv& e, const TypeRec& ft, const IrOp* ops, unsigned n) {
+    if (n<16 || n>32 || !unary_type(e,ft)) return false;
+    const bool wide=ft.base==TID_F64;
+    const unsigned width=wide ? 8 : 4;
     const unsigned spill=wide ? IR_MOVSD_MX : IR_MOVSS_MX;
     const unsigned reload=wide ? IR_MOVSD_XM : IR_MOVSS_XM;
     const unsigned store=wide ? IR_MOV_MR64 : IR_MOV_MR32;

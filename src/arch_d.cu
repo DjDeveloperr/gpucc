@@ -7004,8 +7004,9 @@ static void run_arch_d_pipeline(
         prof.gpu_elf_build_ms=fms;
         if (info.error || !info.bytes || info.bytes>a64_coff::capacity) {
             const char* reason=info.error==a64_coff::abi ? "unsupported C type, attribute or ABI" :
-                               info.error==a64_coff::debug_source ? "DWARF 4 requires one external int f(void) or int f(int x) returning "
-                                                                    "a decimal constant (0..65535) or the unchanged parameter" :
+                               info.error==a64_coff::debug_source ? "DWARF 4 requires one external leaf returning an int parameter or "
+                                                                    "decimal constant (0..65535), or a float/double parameter unchanged, "
+                                                                    "negated or passed to the matching explicit fabs builtin" :
                                info.error==a64_coff::fp_sequence ? "unverified instructions for -ffp-exception-behavior=maytrap" :
                                info.error==a64_coff::split_frame ? "-ffunction-sections requires verified frameless functions" :
                                info.error==a64_coff::async_frame ? "cannot verify frameless code for -fasync-exceptions" :
