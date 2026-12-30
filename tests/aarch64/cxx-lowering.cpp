@@ -920,6 +920,74 @@ unsigned scaled(enum Shade s, unsigned flag, unsigned n) {
     const std::string end_cases = "return 1; default: return 0; } } }";
     assert(lower(labels + cases + end_cases, "pick"));
     assert(!lower(labels + cases + "case Key256:" + end_cases));
+    const std::string compare = R"cpp(extern "C" {
+typedef unsigned long Size;
+typedef int (*Compare)(const void *, const void *);
+typedef Compare Predicate;
+extern void *probe(const void *, const void *, Size, Size, Predicate)
+    __attribute__((__nonnull__(1,2,5)));
+extern __inline __attribute__((__gnu_inline__)) void *
+probe(const void *needle, const void *base, Size items, Size stride, Predicate compare) {
+    const void *mid;
+    int diff;
+    while (items) {
+        mid = (const void *)(((const char *)base) + ((items >> 1) * stride));
+        diff = (*compare)(needle, mid);
+        if (diff == 0) { return (void *)mid; }
+        if (diff > 0) {
+            base = ((const char *)mid) + stride;
+            --items;
+        }
+        items >>= 1;
+    }
+    return __null;
+}
+void *route(const void *key, const void *start, Size n, Size step, Compare test) {
+    return probe(key, start, n, step, test);
+}
+}
+)cpp";
+    const char* compare_names = "probe _Z_gnu_inline_probe route _Z_gnu_inline_probe";
+    assert(lower(compare, compare_names));
+    auto edited_loop = [&](const std::string& old, const std::string& replacement) {
+        std::string edited = compare;
+        auto i = edited.find(old);
+        assert(i != std::string::npos);
+        return edited.replace(i, old.size(), replacement);
+    };
+    assert(lower(edited_loop("(*compare)", "compare"),
+                 "probe _Z_gnu_inline_probe compare route _Z_gnu_inline_probe"));
+    assert(lower(edited_loop("items >>= 1", "items >>= 3"), compare_names));
+    assert(lower(edited_loop("return __null", "return nullptr"), compare_names));
+    for (const auto& bad : {
+        edited_loop("typedef int (*Compare)", "typedef long (*Compare)"),
+        edited_loop("(*Compare)(const void *, const void *)", "(*Compare)(void *, const void *)"),
+        edited_loop("(*Compare)(const void *, const void *)", "(*Compare)(const void *)"),
+        edited_loop("(*Compare)(const void *, const void *)", "(*Compare)(const void *, const void *, int)"),
+        edited_loop("Size, Size, Predicate)", "Size, int, Predicate)"),
+        edited_loop("Size, Size, Predicate)", "Size, Size, Compare)"),
+        edited_loop("(*compare)(needle, mid)", "(*compare)(needle)"),
+        edited_loop("(*compare)(needle, mid)", "(*unknown)(needle, mid)"),
+        edited_loop("(*compare)(needle, mid)", "(*compare)(stride, mid)"),
+        edited_loop("(*compare)(needle, mid)", "(*compare)(needle, mid, mid)"),
+        edited_loop("mid = (const void *)", "base = (const void *)"),
+        edited_loop("if (diff > 0)", "if (stride > 0)"),
+        edited_loop("while (items)", "while (needle)"),
+        edited_loop("((items >> 1) * stride)", "((items >> 64) * stride)"),
+        edited_loop("((items >> 1) * stride)", "((items >> 1) * mid)"),
+        edited_loop("const char *)base", "const void *)base"),
+        edited_loop("return (void *)mid", "return mid"),
+        edited_loop("return (void *)mid", "return (void *)stride"),
+        edited_loop("return __null", "return (void *)mid"),
+        edited_loop("items >>= 1;", ""), edited_loop("items >>= 1", "items >>= 0"),
+        edited_loop("items >>= 1", "stride >>= 1"), edited_loop("--items;", "--items; --items;"),
+        edited_loop("--items;", "while (items) { --items; }"),
+        edited_loop("n, step, test);", "step, n, test);"),
+        edited_loop("n, step, test);", "n, step, nullptr);"),
+        edited_loop("return probe(", "return route("),
+        edited_loop("mid = (const void *)", "mid = " + std::string(17, '(') + "base" +
+                    std::string(17, ')') + "; mid = (const void *)")
+    }) assert(!lower(bad));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";

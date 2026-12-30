@@ -701,6 +701,72 @@ grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
 timeout 15 qemu-aarch64-static "$tmp/modes"
 
+cat >"$tmp/compare.cc" <<'SRC'
+extern "C" {
+typedef unsigned long Size;
+typedef int (*Compare)(const void *, const void *);
+typedef Compare Predicate;
+extern void *probe(const void *, const void *, Size, Size, Predicate)
+    __attribute__((__nonnull__(1,2,5)));
+extern __inline __attribute__((__gnu_inline__)) void *
+probe(const void *needle, const void *base, Size items, Size stride, Predicate compare) {
+    const void *mid;
+    int diff;
+    while (items) {
+        mid = (const void *)(((const char *)base) + ((items >> 1) * stride));
+        diff = (*compare)(needle, mid);
+        if (diff == 0) { return (void *)mid; }
+        if (diff > 0) {
+            base = ((const char *)mid) + stride;
+            --items;
+        }
+        items >>= 1;
+    }
+    return __null;
+}
+void *route(const void *key, const void *start, Size n, Size step, Compare test) {
+    return probe(key, start, n, step, test);
+}
+}
+SRC
+cat >"$tmp/compare-main.c" <<'SRC'
+typedef struct { int key, detail, serial; } Row;
+typedef int (*Compare)(const void *,const void *);
+extern void *route(const void *, const void *, unsigned long, unsigned long, Compare);
+static unsigned calls;
+static int compare(const void *needle, const void *item) {
+    ++calls;
+    return *(const int *)needle - ((const Row *)item)->key;
+}
+static int reverse(const void *needle, const void *item) {
+    return -compare(needle, item);
+}
+int main(void) {
+    Row rows[32];
+    for (int direction = 0; direction != 2; ++direction) {
+        for (int i = 0; i < 32; ++i) rows[i].key = 2 * (direction ? 31 - i : i);
+        for (int n = 0; n <= 32; ++n) {
+            for (int key = -1; key <= 63; ++key) {
+                calls = 0;
+                Row *p = route(&key, rows, n, sizeof(Row), direction ? reverse : compare);
+                Row *expected = 0;
+                for (int i = 0; i < n; ++i) if (rows[i].key == key) expected = rows + i;
+                if (p != expected || calls > 6 || ((calls == 0) != (n == 0))) return 1;
+            }
+        }
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/compare.cc" -o "$tmp/compare.o"
+aarch64-linux-gnu-nm "$tmp/compare.o" >"$tmp/compare.nm"
+grep -Eq ' T route$' "$tmp/compare.nm"
+if grep -Eq ' [UT] (probe|_Z_gnu_inline_probe)$' "$tmp/compare.nm"; then exit 1; fi
+aarch64-linux-gnu-objdump -d "$tmp/compare.o" >"$tmp/compare.dis"
+grep -Eq '[[:space:]]blr[[:space:]]+x[0-9]+' "$tmp/compare.dis"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/compare.o" "$tmp/compare-main.c" -o "$tmp/compare"
+timeout 15 qemu-aarch64-static "$tmp/compare"
+
 cat >"$tmp/parse.cc" <<'SRC'
 extern "C" {
     extern long parse(const char *__restrict src, char **__restrict end, int radix)

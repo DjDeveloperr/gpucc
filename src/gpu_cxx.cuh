@@ -282,7 +282,7 @@ struct Parser {
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
     __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false,
-                         bool* callback_alias = nullptr) {
+                         Symbol** callback_alias = nullptr) {
         bool prefix = take(TK_CONST);
         bool vol = take(TK_VOLATILE);
         if (vol && !prefix) prefix = take(TK_CONST);
@@ -331,7 +331,7 @@ struct Parser {
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
             if (sym && sym->role == CallbackType && callback_alias && !prefix && !vol) {
-                *callback_alias = true;
+                *callback_alias = symbols + sym->start;
                 ++pos;
                 return true;
             }
@@ -1344,7 +1344,7 @@ struct Parser {
 
     // Keep the full callback signature for backend type indexing and
     // give names in its parameter list prototype scope.
-    __device__ bool callback_parameters() {
+    __device__ bool callback_parameters(Symbol* signature = nullptr) {
         if (!take(TK_LPAREN)) return false;
         uint32_t globals = count;
         unsigned arity = 0;
@@ -1355,23 +1355,31 @@ struct Parser {
                 if (!type(t)) return false;
                 if (!arity && pos == start+1 && ts.d_kind[start] == TK_VOID && kind() == TK_RPAREN) break;
                 if (t.kind == Kind::Void || arity == max_params) return false;
+                if (signature) {
+                    if (!arity) signature->first = t;
+                    else if (arity <= 2) signature->trailing[arity-1] = t;
+                }
                 if (kind() == TK_IDENT && !add(Value, t)) return false;
                 ++arity;
             } while (take(TK_COMMA));
         }
+        if (signature) signature->arity = arity;
         count = globals;
         return take(TK_RPAREN);
     }
 
-    // Callback pointer typedefs and direct pointer declarators are
-    // declaration-only. Never treat their target as an ordinary scalar.
+    // A typedef keeps its signature for checked indirect calls. An
+    // anonymous callback declarator is restricted to prototypes.
     __device__ bool callback_pointer(Scalar result, bool alias) {
         if (result.layout_only() || result.record || result.kind == Kind::NullPtr ||
             !take(TK_LPAREN) || !take(TK_STAR)) return false;
+        Symbol* signature = nullptr;
         if (alias) {
-            if (!add(CallbackType)) return false;
+            if (!add(CallbackType, result)) return false;
+            signature = &symbols[count-1];
+            signature->start = count - 1;
         } else if (kind() == TK_IDENT && !add(Value)) return false;
-        return take(TK_RPAREN) && callback_parameters();
+        return take(TK_RPAREN) && callback_parameters(signature);
     }
 
     // Only definitions with static initialization. Imported C++ thread
@@ -1559,6 +1567,174 @@ struct Parser {
         return true;
     }
 
+    // GNU __null is a pointer-sized zero. Only lower it when the
+    // enclosing cast or return type already requires a pointer.
+    __device__ bool null_pointer() {
+        if (kind() != TK_IDENT || !spelling("__null")) return null_literal();
+        ts.d_kind[pos] = TK_INT;
+        ts.d_flags[pos] = TF_LONG;
+        ts.d_val[pos++] = 0;
+        return true;
+    }
+
+    // A comparison loop works with read-only data, unsigned sizes and
+    // a typed indirect call. Nothing in the loop is elided or synthesized.
+    enum class LoopType : uint8_t { Invalid, Data, Bytes, Size, Integer, Result };
+    __device__ LoopType loop_type(Scalar t) const {
+        if (t.is_const || t.restricted || t.volatile_base) return LoopType::Invalid;
+        if (t.kind == Kind::ULong) return LoopType::Size;
+        if (t.kind == Kind::Int) return LoopType::Integer;
+        if (t.pointers != 1) return LoopType::Invalid;
+        if (t.base == Kind::Void) return t.const_mask ? LoopType::Data : LoopType::Result;
+        if (t.base == Kind::Char && t.const_mask) return LoopType::Bytes;
+        return LoopType::Invalid;
+    }
+
+    __device__ LoopType loop_operand(uint32_t globals, unsigned ready) {
+        Symbol* s = lookup();
+        if (!s || s < symbols+globals || s->role != Value ||
+            !(ready & (1u << (s-symbols-globals)))) return LoopType::Invalid;
+        ++pos;
+        return loop_type(s->type);
+    }
+
+    __device__ bool shift_count() {
+        return integer() && ts.d_len[pos-1] <= 16 && ts.d_val[pos-1] && ts.d_val[pos-1] < 64;
+    }
+
+    // Fully grouped expressions have at most one binary operator per
+    // level. A cast binds to its operand before the enclosing operation.
+    __device__ LoopType address_expression(uint32_t globals, unsigned ready) {
+        using T = LoopType;
+        struct Frame { T lhs, cast; TokKind op; };
+        Frame outer[16], f{};
+        unsigned depth = 0;
+        for (;;) {
+            while (take(TK_LPAREN)) {
+                if (kind() == TK_CONST || kind() == TK_VOID) {
+                    Scalar t;
+                    if (f.cast != T::Invalid || !type(t) || !take(TK_RPAREN)) return T::Invalid;
+                    f.cast = loop_type(t);
+                    if (f.cast != T::Bytes && f.cast != T::Data && f.cast != T::Result)
+                        return T::Invalid;
+                } else {
+                    if (depth == 16) return T::Invalid;
+                    outer[depth++] = f;
+                    f = {};
+                }
+            }
+            T value = loop_operand(globals, ready);
+            if (value != T::Data && value != T::Bytes && value != T::Size) return T::Invalid;
+            for (;;) {
+                if (f.cast != T::Invalid) {
+                    if (value != T::Data && value != T::Bytes) return T::Invalid;
+                    value = f.cast;
+                }
+                if (f.lhs != T::Invalid) {
+                    if (value != T::Size) return T::Invalid;
+                    if (f.op == TK_PLUS && f.lhs == T::Bytes) value = T::Bytes;
+                    else if (f.op != TK_STAR || f.lhs != T::Size) return T::Invalid;
+                } else if (kind() == TK_PLUS || kind() == TK_STAR) {
+                    f = {value, T::Invalid, kind()};
+                    ++pos;
+                    break;
+                } else if (take(TK_SHR)) {
+                    if (value != T::Size || !shift_count()) return T::Invalid;
+                }
+                if (!depth) return value;
+                if (!take(TK_RPAREN)) return T::Invalid;
+                f = outer[--depth];
+            }
+        }
+    }
+
+    __device__ bool comparison_body(Symbol& fn, uint32_t globals) {
+        using T = LoopType;
+        if (fn.arity != 5 || count != globals + 5 || loop_type(fn.type) != T::Result) return false;
+        Symbol* args = symbols + globals;
+        for (unsigned i = 0; i < 4; ++i)
+            if (args[i].role != Value || loop_type(args[i].type) != (i < 2 ? T::Data : T::Size)) return false;
+        if (args[4].role != Callback) return false;
+        const Symbol& cb = symbols[args[4].start];
+        if (cb.role != CallbackType || cb.arity != 2 || loop_type(cb.type) != T::Integer ||
+            loop_type(cb.first) != T::Data || loop_type(cb.trailing[0]) != T::Data) return false;
+
+        // A wrapper may forward all parameters to a previously checked
+        // definition with the same signature and callback type.
+        if (take(TK_RETURN)) {
+            Symbol* target = lookup();
+            if (!target || target == &fn || target->role != Definition || !target->callback_parameter ||
+                target->arity != fn.arity || !take(TK_IDENT) || !take(TK_LPAREN)) return false;
+            if (target->inline_callee[0]) use_name(pos-2, target->inline_callee[0]);
+            for (unsigned i = 0; i < 5; ++i)
+                if ((i && !take(TK_COMMA)) || lookup() != args+i || !take(TK_IDENT)) return false;
+            target->called = true;
+            return take(TK_RPAREN) && take(TK_SEMI) && take(TK_RBRACE);
+        }
+
+        while (kind() != TK_WHILE) {
+            Scalar t;
+            if (count-globals == 16 || !type(t) ||
+                (loop_type(t) != T::Data && loop_type(t) != T::Integer) ||
+                !add(Value, t) || !take(TK_SEMI)) return false;
+        }
+        ++pos;
+        if (!take(TK_LPAREN)) return false;
+        Symbol* length = lookup();
+        if ((length != args+2 && length != args+3) || !take(TK_IDENT) ||
+            !take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+
+        // Four initialized data/size arguments. A conditional write
+        // cannot establish initialization beyond the branch.
+        unsigned ready = 0xf, before_branch = 0;
+        bool compared = false, decremented = false;
+        for (;;) {
+            if (take(TK_IF)) {
+                if (before_branch || !take(TK_LPAREN) || loop_operand(globals, ready) != T::Integer ||
+                    kind() < TK_LT || kind() > TK_NE) return false;
+                ++pos;
+                if (!integer() || ts.d_len[pos-1] > 16 || ts.d_val[pos-1] ||
+                    !take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+                before_branch = ready;
+            } else if (before_branch && take(TK_RBRACE)) {
+                ready = before_branch;
+                before_branch = 0;
+            } else if (take(TK_RETURN)) {
+                if (!before_branch || address_expression(globals, ready) != T::Result ||
+                    !take(TK_SEMI) || kind() != TK_RBRACE) return false;
+            } else if (take(TK_DEC)) {
+                if (decremented || lookup() != length || !take(TK_IDENT) || !take(TK_SEMI)) return false;
+                decremented = true;
+            } else {
+                Symbol* lhs = lookup();
+                if (!lhs || lhs < args || lhs->role != Value || !take(TK_IDENT)) return false;
+                // A nonzero unsigned count may be decremented at most once
+                // before the unconditional shift ending every iteration.
+                if (lhs == length) {
+                    if (before_branch || !compared || !take(TK_SHR_ASSIGN) || !shift_count() ||
+                        !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+                    break;
+                }
+                if (!take(TK_ASSIGN)) return false;
+                T type = loop_type(lhs->type);
+                if (type == T::Integer) {
+                    bool indirect = take(TK_LPAREN);
+                    if ((indirect && !take(TK_STAR)) || lookup() != args+4 || !take(TK_IDENT) ||
+                        (indirect && !take(TK_RPAREN)) || !take(TK_LPAREN) ||
+                        loop_operand(globals, ready) != T::Data || !take(TK_COMMA) ||
+                        loop_operand(globals, ready) != T::Data || !take(TK_RPAREN)) return false;
+                    if (!before_branch) compared = true;
+                } else if (type == T::Data) {
+                    T value = address_expression(globals, ready);
+                    if (value != T::Data && value != T::Bytes) return false;
+                } else return false;
+                if (!take(TK_SEMI)) return false;
+                ready |= 1u << (lhs-args);
+            }
+        }
+        return take(TK_RETURN) && null_pointer() && take(TK_SEMI) && take(TK_RBRACE);
+    }
+
     // Validate a nonthrowing integer conversion wrapper. The only call
     // forwards the input pointer unchanged, supplies a typed null pointer
     // and an int literal. Leave the target (including any asm redirect),
@@ -1590,13 +1766,7 @@ struct Parser {
             !take(TK_COMMA) || !take(TK_LPAREN)) return false;
         Scalar pointer;
         if (!type(pointer) || !pointer.same_as(output) || !take(TK_RPAREN)) return false;
-        // GNU __null is a pointer-sized zero. Only accept it beneath
-        // the verified explicit pointer cast, never as a general value.
-        if (kind() == TK_IDENT && spelling("__null")) {
-            ts.d_kind[pos] = TK_INT;
-            ts.d_val[pos] = 0;
-            ts.d_flags[pos++] = TF_LONG;
-        } else if (!null_literal()) return false;
+        if (!null_pointer()) return false;
         if (!take(TK_COMMA) || !integer() || ts.d_len[pos-1] > 10 || ts.d_val[pos-1] > 0x7fffffffu ||
             (ts.d_flags[pos-1] & (TF_UNSIGNED | TF_LONG | TF_LLONG)) ||
             !take(TK_RPAREN) || !take(TK_SEMI)) return false;
@@ -1774,7 +1944,7 @@ struct Parser {
         const uint32_t name = pos;
         Symbol* prior = lookup_in(scope_id);
         if (prior) {
-            if (terminal || prior->nonempty || prior->callback_parameter ||
+            if (terminal || prior->nonempty || (prior->callback_parameter && (!inlined || prior->cxx)) ||
                 prior->first.kind == Kind::Named || result.kind == Kind::Named ||
                 (prior->role != Function && prior->role != Definition)) return false;
             if (prior->cxx && prior->inline_callee[0] && !prior->alternate) return false;
@@ -1827,12 +1997,21 @@ struct Parser {
                 }
                 uint32_t arg = pos;
                 Scalar t;
-                bool alias = false;
+                Symbol* alias = nullptr;
                 if (!type(t, !fn.cxx, true, &alias) || (!fn.cxx && t.bfloat())) return false;
                 if (alias || kind() == TK_LPAREN) {
-                    if (scope_id || prior || inlined || arity == max_params) return false;
+                    if (scope_id || arity == max_params) return false;
+                    if (inlined || prior) {
+                        if (!inlined || !prior || !fn.callback_parameter || fn.cxx || !alias ||
+                            arity+1 != fn.arity || !same(prev++, arg)) return false;
+                        if (ts.d_kind[prev] == TK_IDENT) ++prev;
+                        if (ts.d_kind[prev] != TK_RPAREN) return false;
+                    }
                     if (alias) {
-                        if (kind() == TK_IDENT && !add(Value)) return false;
+                        if (kind() == TK_IDENT) {
+                            if (!add(Callback)) return false;
+                            symbols[count-1].start = alias->start;
+                        }
                     } else if (!callback_pointer(t, false)) return false;
                     fn.callback_parameter = fn.prototype_only = true;
                     ++arity;
@@ -1892,7 +2071,15 @@ struct Parser {
         if (fn.callback_parameter) {
             // Without a function-type mangler a C++ prototype requires an
             // explicit assembler name. Keep it unavailable to direct calls.
-            if ((fn.cxx && !fn.label) || layout_only || kind() != TK_SEMI) return false;
+            if ((fn.cxx && !fn.label) || layout_only) return false;
+            if (kind() != TK_SEMI) {
+                if (fn.cxx || fn.label || fn.variadic || fn.nothrow || leaf || fn.records ||
+                    fn.array_parameter || fn.role == Definition || !take(TK_LBRACE) ||
+                    (inlined && !c_inline_body(fn, name)) || !comparison_body(fn, globals)) return false;
+                fn.role = Definition;
+                count = globals;
+                return true;
+            }
         } else if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
         if (layout_only) {
             // Do not generate volatile accesses or unsupported floating-point
@@ -2254,7 +2441,10 @@ struct Parser {
                         if (scope_id) return false;
                         if (source->role == VaList) {
                             if (!va_list_alias()) return false;
-                        } else if (!add(source->role, source->type)) return false;
+                        } else {
+                            if (!add(source->role, source->type)) return false;
+                            if (source->role == CallbackType) symbols[count-1].start = source->start;
+                        }
                     } else {
                         Scalar t;
                         uint32_t start = pos;
