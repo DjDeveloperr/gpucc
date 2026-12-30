@@ -18,7 +18,7 @@ enum Role : uint8_t {
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
     OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice,
-    InlineInteger, InlineWorker, InlineRedirect
+    InlineInteger, InlineWorker, InlineRedirect, ConstantTemplate, ConstantAlias, ConstantType
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -286,7 +286,7 @@ struct Parser {
                         member->role != ScopedEnum && member->role != TraitAlias &&
                         member->role != EnumConversion && member->role != ClassAlias &&
                         member->role != OffsetAlias && member->role != IncompleteClass &&
-                        member->role != ArrayAlias)) return nullptr;
+                        member->role != ArrayAlias && !constant_role(member->role))) return nullptr;
         return member;
     }
 
@@ -2495,6 +2495,17 @@ struct Parser {
                 } else if (k == TK_IDENT) {
                     const uint32_t qualified_start = pos;
                     Symbol* s = resolve();
+                    if (s && constant_role(s->role)) {
+                        Kind type;
+                        uint32_t value;
+                        if (qualified_start != start || use != NeedValue || !constant_read(*s, type, value) ||
+                            target.kind != type || kind() != TK_SEMI) return false;
+                        for (uint32_t i = start; i < pos-1; ++i) ts.d_kind[i] = TK_EXTENSION;
+                        ts.d_kind[pos-1] = TK_INT;
+                        ts.d_val[pos-1] = value;
+                        ts.d_flags[pos-1] = type == Kind::UInt ? TF_UNSIGNED : 0;
+                        return take(TK_SEMI);
+                    }
                     if (s && s->nonempty && pos+2 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN &&
                         ts.d_kind[pos+2] != TK_RPAREN) s = &symbols[s->nonempty-1];
                     if (!s || s->role == Namespace || s->role == InlineNamespace ||
@@ -2889,9 +2900,7 @@ struct Parser {
     // Non-type enum parameter selecting between two unary calls. Both
     // names are nondependent, so resolve and check both at definition
     // time, even when no specialization is ever requested.
-    __device__ bool enum_dispatch_template() {
-        uint32_t start = pos++;
-        if (!take(TK_LT)) return false;
+    __device__ bool enum_dispatch_template(uint32_t start) {
         Symbol* tag = lookup_in(0);
         if (!tag || tag->role != EnumType || !take(TK_IDENT)) return false;
         uint32_t parameter = pos;
@@ -3463,13 +3472,155 @@ struct Parser {
         return true;
     }
 
+    // A two-parameter constant class binds a type T and a value of that
+    // type. Keep the static member (label), scalar and self aliases
+    // (alternate and inline_callee[0]) and checked operators on the primary.
+    enum ConstantOp : unsigned { ConvertConstant = 1, CallConstant = 2 };
+
+    __device__ bool constant_role(Role role) const {
+        return role == ConstantTemplate || role == ConstantAlias || role == ConstantType;
+    }
+
+    __device__ bool constant_class(uint32_t type_param, uint32_t value_param, bool is_class) {
+        if (trait_name(type_param) || trait_name(value_param) || !add(ConstantTemplate) ||
+            !take(TK_LBRACE)) return false;
+        Symbol& cls = symbols[count-1];
+        cls.start = count-1;
+        if (is_class && (!identifier("public") || !take(TK_COLON))) return false;
+        while (!take(TK_RBRACE)) {
+            if (identifier("constexpr")) {
+                bool convert = identifier("operator");
+                unsigned op = convert ? ConvertConstant : CallConstant;
+                if (!cls.label || (cls.inline_callee[1] & op) ||
+                    (!named(type_param) && !(cls.alternate && named(cls.alternate))) ||
+                    (!convert && (!identifier("operator") || !empty_args())) ||
+                    !empty_args() || !take(TK_CONST)) return false;
+                identifier("noexcept");
+                if (!take(TK_LBRACE) || !take(TK_RETURN) || !named(cls.label) ||
+                    !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+                cls.inline_callee[1] |= op;
+                continue;
+            }
+            bool member = take(TK_STATIC);
+            if (member) {
+                if (cls.label || !identifier("constexpr") || !named(type_param)) return false;
+            } else if (!identifier("using")) return false;
+            uint32_t name = pos;
+            if (kind() != TK_IDENT || reserved() || trait_name(type_param) || trait_name(value_param) ||
+                trait_name(cls.name) || (cls.label && trait_name(cls.label)) ||
+                (cls.alternate && trait_name(cls.alternate)) ||
+                (cls.inline_callee[0] && trait_name(cls.inline_callee[0])) ||
+                !take(TK_IDENT) || !take(TK_ASSIGN)) return false;
+            if (member) {
+                if (!named(value_param)) return false;
+                cls.label = name;
+            } else if (named(type_param)) {
+                if (cls.alternate) return false;
+                cls.alternate = name;
+            } else {
+                if (cls.inline_callee[0] || !named(cls.name) || !take(TK_LT) ||
+                    !named(type_param) || !take(TK_COMMA) || !named(value_param) || !take(TK_GT))
+                    return false;
+                cls.inline_callee[0] = name;
+            }
+            if (!take(TK_SEMI)) return false;
+        }
+        return cls.label != 0;
+    }
+
+    __device__ Kind constant_kind() {
+        if (identifier("bool")) return Kind::Bool;
+        if (take(TK_INT_KW)) return Kind::Int;
+        if (!take(TK_UNSIGNED)) return Kind::Invalid;
+        take(TK_INT_KW);
+        return Kind::UInt;
+    }
+
+    __device__ bool constant_literal(Kind k, uint32_t& value) {
+        if (k == Kind::Bool) {
+            value = spelling("true");
+            return (value || spelling("false")) && take(TK_IDENT);
+        }
+        if (!word_literal(32) || (k == Kind::Int && ts.d_val[pos-1] > INT32_MAX)) return false;
+        value = uint32_t(ts.d_val[pos-1]);
+        return true;
+    }
+
+    // An alias template fixes T and forwards its own non-type parameter.
+    // A concrete alias also binds the value. Neither needs C storage.
+    __device__ bool constant_id(const Symbol& source, Kind& k, uint32_t& value, uint32_t param = 0) {
+        if (!take(TK_IDENT)) return false;
+        if (source.role == ConstantType) {
+            k = source.type.kind;
+            value = source.label;
+            return !param;
+        }
+        if (!take(TK_LT)) return false;
+        if (source.role == ConstantTemplate) {
+            k = constant_kind();
+            if (k == Kind::Invalid || !take(TK_COMMA)) return false;
+        } else k = source.type.kind;
+        return (param ? named(param) : constant_literal(k, value)) && take(TK_GT);
+    }
+
+    __device__ bool constant_alias(uint32_t start, Kind expected = Kind::Invalid) {
+        uint32_t param = 0;
+        if (expected != Kind::Invalid) {
+            param = pos;
+            if (kind() != TK_IDENT || reserved() || !take(TK_IDENT) || !take(TK_GT)) return false;
+        }
+        if (!identifier("using") || (param && trait_name(param))) return false;
+        uint32_t name = pos;
+        if (!take(TK_IDENT) || !take(TK_ASSIGN) || (param && trait_name(param))) return false;
+        Symbol* source = resolve();
+        Scalar t{};
+        uint32_t value = 0;
+        if (!source || !constant_role(source->role) || !constant_id(*source, t.kind, value, param) ||
+            (param && expected != t.kind) || !take(TK_SEMI)) return false;
+        uint32_t end = pos;
+        pos = name;
+        if (!add(param ? ConstantAlias : ConstantType, t)) return false;
+        symbols[count-1].start = source->start;
+        symbols[count-1].label = value;
+        pos = end;
+        for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+        return true;
+    }
+
+    // Only read the bound value. Address-taking and uses that require an
+    // object representation or an out-of-line member remain unsupported.
+    __device__ bool constant_read(const Symbol& source, Kind& k, uint32_t& value) {
+        if (!constant_id(source, k, value)) return false;
+        const Symbol& cls = symbols[source.start];
+        if (take(TK_COLON))
+            return take(TK_COLON) && ts.d_off[pos-2]+1 == ts.d_off[pos-1] && named(cls.label);
+        if (!take(TK_LBRACE) || !take(TK_RBRACE)) return false;
+        bool call = kind() == TK_LPAREN;
+        return (cls.inline_callee[1] & (call ? CallConstant : ConvertConstant)) &&
+               (!call || empty_args());
+    }
+
     __device__ bool template_declaration(uint32_t owner = 0) {
         uint32_t start = pos++, params[3] = {}, defaults[2] = {};
         unsigned arity = 0;
-        bool closed = false;
+        bool closed = false, dependent = false;
         if (!take(TK_LT)) return false;
+        if (!scope_id) {
+            Symbol* tag = lookup();
+            if (tag && tag->role == EnumType) return enum_dispatch_template(start);
+        }
+        if (!owner) {
+            Kind k = constant_kind();
+            if (k != Kind::Invalid) return constant_alias(start, k);
+        }
         if (!take(TK_GT)) {
             do {
+                if (!owner && arity == 1 && params[0] && named(params[0])) {
+                    if (kind() != TK_IDENT || reserved() || trait_name(params[0])) return false;
+                    params[arity++] = pos++;
+                    dependent = true;
+                    break;
+                }
                 if (arity == 3 || (!spelling("typename") && !spelling("class")) || !take(TK_IDENT))
                     return false;
                 if (kind() == TK_IDENT) {
@@ -3503,7 +3654,10 @@ struct Parser {
         bool forward = is_class || (is_struct && ((prior && prior->role == ClassTemplate) ||
                        (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_SEMI)));
         bool function = !is_struct && !is_class && param && (kind() == TK_LBRACK || kind() == TK_INLINE);
-        if (is_class && !owner && arity == 1 && param && pos+1 < ts.total_tokens &&
+        if (dependent) {
+            if ((!is_struct && !is_class) || !constant_class(param, params[1], is_class)) return false;
+        } else if (!scope_id) return false;
+        else if (is_class && !owner && arity == 1 && param && pos+1 < ts.total_tokens &&
             ts.d_kind[pos+1] == TK_LBRACE) {
             if (!offset_class(param)) return false;
         } else if (forward) {
@@ -6069,8 +6223,16 @@ struct Parser {
                 helper = resolve();
                 if (!helper) return false;
             }
-            if (!take(TK_IDENT)) return false;
-            if (helper && helper->role == EnumConversion) {
+            if (helper && constant_role(helper->role)) {
+                Kind k;
+                uint32_t result, expected;
+                if (!constant_read(*helper, k, result)) return false;
+                if (take(TK_EQ)) {
+                    if (negate || !constant_literal(k, expected)) return false;
+                    value = result == expected;
+                } else value = result != 0;
+            } else if (!take(TK_IDENT)) return false;
+            else if (helper && helper->role == EnumConversion) {
                 uint32_t result, expected, old_wide = wide, old_narrow = narrow;
                 if (negate || !enum_conversion(*helper, pos-1, Kind::Void, false, &result) ||
                     !take(TK_EQ) || !shift_literal(expected)) return false;
@@ -6162,12 +6324,13 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("template")) {
-                if (blocks != namespace_blocks ||
-                    !(scope_id ? template_declaration() : enum_dispatch_template())) return false;
+                if (blocks != namespace_blocks || !template_declaration()) return false;
                 continue;
             }
             if (kind() == TK_IDENT && spelling("using")) {
-                if (blocks != namespace_blocks || !(scope_id ? using_declaration() : global_using())) return false;
+                bool alias = pos+2 < ts.total_tokens && ts.d_kind[pos+2] == TK_ASSIGN;
+                if (blocks != namespace_blocks ||
+                    !(alias ? constant_alias(pos) : scope_id ? using_declaration() : global_using())) return false;
                 continue;
             }
             // GNU __extension__ can qualify an inline function definition.

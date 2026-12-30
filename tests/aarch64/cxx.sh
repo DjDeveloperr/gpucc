@@ -1705,6 +1705,20 @@ SRC
 aarch64-linux-gnu-gcc -static "$tmp/callback-check.c" "$tmp/callback.o" -o "$tmp/callback-test"
 timeout 15 qemu-aarch64-static "$tmp/callback-test"
 
+cat >"$tmp/constant-check.c" <<'SRC'
+_Bool enabled(void), disabled(void);
+unsigned capacity(void);
+int stride(void);
+int main(void) {
+    if (!enabled() || disabled()) return 1;
+    if (capacity() != 0xffffffffu) return 2;
+    return stride() != 37;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$(dirname "$0")/cxx-constant.cc" -o "$tmp/constant.o"
+aarch64-linux-gnu-gcc -static "$tmp/constant-check.c" "$tmp/constant.o" -o "$tmp/constant-test"
+timeout 15 qemu-aarch64-static "$tmp/constant-test"
+
 cat >"$tmp/array.cc" <<'SRC'
 struct Packet { long words[3]; };
 extern "C" int checkpoint(struct Packet records[2], int option)

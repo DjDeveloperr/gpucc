@@ -2600,6 +2600,48 @@ extern "C" unsigned character_size() { return sizeof(packet::Selected<volatile w
 )cpp";
     for (bool narrow : {false, true})
         assert(lower(traits, "message_size word_alignment character_size", gpu_cxx::source_tail, narrow, true));
+    std::ifstream constant_file("tests/aarch64/cxx-constant.cc");
+    assert(constant_file);
+    const std::string constants((std::istreambuf_iterator<char>(constant_file)), {});
+    assert(lower(constants, "enabled disabled capacity stride", 0, false, true));
+    const std::string direct =
+        "template<typename T, T X> class Box { public: static constexpr T data = X; };"
+        "template<int I> using Slot = Box<int, I>; using First = Slot<1>;";
+    assert(lower(direct + "static_assert(First::data == 1);"
+                 "namespace N { using A = First; static_assert(A::data); }"
+                 "extern \"C\" int get() { return N::A::data; }", "get", 0, false, true));
+    for (const auto& edit : std::vector<std::pair<std::string, std::string>>{
+        {"Number N>", "Unknown N>"}, {"Number N>", "Number Number>"},
+        {"Number N>", "Number N, class Extra>"}, {"struct Setting", "struct N"},
+        {"scalar = Number", "scalar = N"}, {"stored = N", "Number = N"},
+        {"stored = N", "stored = Number"}, {"stored = N", "stored = 0"},
+        {"stored = N;", "stored = N; int extra;"}, {"self =", "scalar ="},
+        {"self =", "stored ="}, {"Setting<Number, N>", "Setting<N, Number>"},
+        {"Setting<Number, N>", "Other<Number, N>"}, {"operator scalar", "operator self"},
+        {"operator scalar", "operator int"}, {"return stored", "return missing"},
+        {"operator()()", "operator()(int)"}, {"operator()() const", "operator()()"},
+        {"Flag = Setting<bool, On>", "Flag = Setting<int, On>"},
+        {"bool On", "bool Setting"}, {"Flag<Selected>", "Flag<On>"},
+        {"Flag<Selected>", "Active<Selected>"}, {"Flag<true>", "Flag<2>"},
+        {"Flag<false>", "Flag<unknown>"}, {"Flag<false>", "Flag<false, true>"},
+        {"Switch<true>{}", "Switch<false>{}"}, {"!config::Inactive", "config::Inactive"},
+        {"0xffffffffu>", "0x100000000ull>"}, {"== 123", "== 124"},
+        {"::stored;", "::unknown;"}, {"Limit{}()", "Limit{}(42)"},
+        {"int stride()", "unsigned stride()"}, {"int, 37>", "int, 2147483648u>"}
+    }) {
+        auto changed = constants;
+        auto at = changed.find(edit.first);
+        assert(at != std::string::npos);
+        assert(!lower(changed.replace(at, edit.first.size(), edit.second)));
+    }
+    for (const char* bad : {
+        "static_assert(First{});", "static_assert(First{}());", "static_assert(First: :data);",
+        "static_assert(Box<float, 1>::data);", "static_assert(Slot<0>::data);",
+        "using Second = Slot<1_bad>;", "using First = Slot<2>;", "First item;",
+        "int f() { return First(); }", "int f() { return First::data + 2; }",
+        "int f() { return Slot<2>; }", "const int *address() { return &First::data; }",
+        "template<class T, T V> struct Box { static constexpr T data = V; };"
+    }) assert(!lower(direct + bad));
     const std::string family =
         "namespace N { enum class E : unsigned char {}; enum class F : unsigned char {};"
         "template<typename A> struct Map {};"
