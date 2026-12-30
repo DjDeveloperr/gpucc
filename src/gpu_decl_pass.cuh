@@ -5166,9 +5166,9 @@ static __device__ __noinline__ bool try_emit_export_symbol_dev(
     return true;
 }
 
-// Fast native GPU handler for Linux 6.12 initcall file-scope asm(...)!
+// Linux initcall file-scope assembly.
 // Matches: `.section ".initcall<lvl>.init", "a" ; <lbl>: ; .long <sym> - . ; .previous`
-// Emits exact 4-byte R_X86_64_PC32 entry directly on GPU with ZERO GAS!
+// The internal PC32 relocation becomes PREL32 on AArch64.
 static __device__ __noinline__ bool try_emit_initcall_dev(
     TuEnv& env, const char* d_src, const char* txt, uint32_t len)
 {
@@ -5249,7 +5249,13 @@ static __device__ __noinline__ bool try_emit_initcall_dev(
     if (sec_nm_off == UINT32_MAX) return false;
     for (uint32_t i = 0; i < sec_l; i++) env.synth_names[sec_nm_off + i] = txt[sec_s + i];
     env.synth_names[sec_nm_off + sec_l] = '\0';
-    uint16_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, sec_l, false, true, false, 4);
+    // AArch64 .long adds four bytes without an implicit .balign. Keep
+    // the backing allocation aligned, but expose the assembler label and
+    // byte alignment to the ELF writer.
+    bool arm = env.compile_flags & CF_AARCH64;
+    unsigned align = arm ? 1u : 4u;
+    uint16_t vsec = tu_get_or_add_custom_sec(env, d_src, 0x80000000u | sec_nm_off, sec_l,
+                                             false, true, false, align, arm);
     if (vsec < SEC_FIRST_CUSTOM) return false;
 
     uint32_t doff = tu_alloc_data(env, 4, 4);
@@ -5279,7 +5285,7 @@ static __device__ __noinline__ bool try_emit_initcall_dev(
     if (esid < 0) return false;
 
     uint32_t cd_i = env.num_cdata_items++;
-    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)esid, doff, 4u, 4u, 0u, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
+    env.cdata_items[cd_i] = CustomDataItem{(uint32_t)esid, doff, 4u, align, 0u, (uint16_t)(vsec - SEC_FIRST_CUSTOM), {0,0}};
     return true;
 }
 
@@ -5454,7 +5460,7 @@ __device__ inline void run_tu_decl_pass_dev(
                     uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                     uint16_t fsec = (dattr.sec_len > 0)
                         ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false,
-                            dalign ? dalign : (env.compile_flags & CF_AARCH64) ? function_alignment(env.compile_flags) : 16)
+                              dalign ? dalign : ((env.compile_flags & CF_AARCH64) ? function_alignment(env.compile_flags) : 16))
                         : SEC_TEXT;
                     if (sid < 0) {
                         SymRec sr{};
@@ -10844,7 +10850,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                             uint16_t fsec = (dattr.sec_len > 0)
                                 ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false,
-                                    dalign ? dalign : (env.compile_flags & CF_AARCH64) ? function_alignment(env.compile_flags) : 16)
+                                      dalign ? dalign : ((env.compile_flags & CF_AARCH64) ? function_alignment(env.compile_flags) : 16))
                                 : SEC_TEXT;
                             if (sid < 0) {
                                 SymRec sr{};

@@ -395,13 +395,21 @@ struct Writer {
         // for address significance, including nonzero offsets and addends.
         auto local_section = [&](unsigned i, const Rela& r) -> unsigned {
             unsigned j=r.r_info>>32;
-            if (!shared || (i!=shared && i!=descriptor && !(pointer_tables && i==SEC_DATA)) ||
-                uint32_t(r.r_info)!=257 || !j || j>=first_nonlocal) return 0;
+            if (!j || j>=first_nonlocal) return 0;
             const auto& s=syms[j];
             unsigned k=s.st_shndx;
-            if (!((s.st_info==1 && (k==shared || j==data_window.object)) ||
-                  (s.st_info==2 && k==1)) ||
-                k>=ns || syms[k].st_info!=3 || syms[k].st_shndx!=k) return 0;
+            if (!k || k>=table || k>=ns || syms[k].st_info!=3 || syms[k].st_shndx!=k) return 0;
+            // A local function pointer denotes the entry, after any patch
+            // prefix. Preserve that offset for both C pointers and .long
+            // function - . in module assembly.
+            unsigned type=r.r_info;
+            if (llvm && (env.compile_flags & CF_KERNEL_MODEL) && s.st_info==2 &&
+                in[k].sh_type==1 && in[k].sh_flags==6 && in[i].sh_type==1 &&
+                (in[i].sh_flags&~1ull)==2 && ((type==261 && module_asm(i)) || type==257))
+                return k;
+            if (!shared || (i!=shared && i!=descriptor && !(pointer_tables && i==SEC_DATA)) ||
+                type!=257 || !((s.st_info==1 && (k==shared || j==data_window.object)) ||
+                               (s.st_info==2 && k==1))) return 0;
             return k;
         };
         auto append = [&](unsigned i) {
@@ -455,44 +463,58 @@ struct Writer {
         // Module-level assembly precedes compiler-generated definitions.
         for (unsigned i = 5; i < h.e_shnum; ++i)
             if (module_asm(i)) append(i);
-        // Emit an explicitly placed function before its mergeable pool.
-        if (code_section && !new_sec[code_section]) append(code_section);
-        // LLVM MC emits one link-order section and one relocation per
-        // patch site, before ordinary globals. The internal ELF groups
-        // sites by target section. Split the primary text group, or the
-        // sole custom executable group when ordinary text is empty.
-        unsigned patch=0, sites=0, patch_text=1;
+        // The native ELF groups patch sites by text section. LLVM MC
+        // emits a link-order section and relocation for each site. Split
+        // the primary group and one custom group, preferring the section
+        // that owns the code reference to a mergeable literal pool.
+        unsigned patch=0, sites=0, custom_patch=0, custom_sites=0, custom_text=0;
         if (llvm && (env.compile_flags & CF_A64_PATCH_4_2)) {
-            if (!in[1].sh_size) {
-                for (unsigned i=SEC_FIRST_CUSTOM; i<table; ++i) {
-                    if (!(in[i].sh_flags&4) || !in[i].sh_size) continue;
-                    if (patch_text!=1 || module_asm(i)) { patch_text=1; break; }
-                    patch_text=i;
-                }
-            }
+            unsigned primary=0, custom=0;
             for (unsigned i=5; i<h.e_shnum; ++i) {
-                if (in[i].sh_link!=patch_text || !named(i,"__patchable_function_entries")) continue;
-                unsigned ri=first_rela[i];
-                sites=in[i].sh_size/8;
-                if (patch || !sites || !ri || next_rela[ri] || in[i].sh_size!=8ull*sites ||
-                    in[ri].sh_size!=sizeof(Rela)*sites || sites>max_sec/2 ||
-                    h.e_shnum+4+2*(sites-1)>max_sec ||
-                    ns+2*h.e_shnum+8+2*sites>max_sym) return 0;
-                if (!new_sec[patch_text]) append(patch_text);
-                patch=nsec;
+                if (!named(i,"__patchable_function_entries") || in[i].sh_flags!=0x83) continue;
+                unsigned k=in[i].sh_link;
+                if (k==1) {
+                    if (primary) return 0;
+                    primary=i;
+                } else if (k>=SEC_FIRST_CUSTOM && k<table && k<ns && in[k].sh_flags==6 &&
+                           syms[k].st_info==3 && syms[k].st_shndx==k &&
+                           (!code_section || k==code_section) && !custom) custom=i;
+            }
+            auto group = [&](unsigned i, unsigned& first, unsigned& count) {
+                if (!i) return true;
+                unsigned text=in[i].sh_link, ri=first_rela[i];
+                count=in[i].sh_size/8;
+                if (!count || !ri || next_rela[ri] || in[i].sh_size!=8ull*count ||
+                    in[ri].sh_size!=sizeof(Rela)*count || count>max_sec/2 ||
+                    sites+custom_sites>max_sec/2 ||
+                    h.e_shnum+4+2*(sites+custom_sites-1)>max_sec ||
+                    ns+2*h.e_shnum+8+2*(sites+custom_sites)>max_sym) return false;
+                if (!new_sec[text]) append(text);
+                first=nsec;
                 const auto* rel=(const Rela*)(src+in[ri].sh_offset);
-                for (unsigned k=0; k<sites; ++k) {
-                    if (rel[k].r_offset!=8*k || rel[k].r_info!=((uint64_t(patch_text)<<32)|257) ||
-                        (uint64_t)rel[k].r_addend>=in[patch_text].sh_size) return 0;
+                for (unsigned k=0; k<count; ++k) {
+                    if (rel[k].r_offset!=8*k || rel[k].r_info!=((uint64_t(text)<<32)|257) ||
+                        (uint64_t)rel[k].r_addend>=in[text].sh_size) return false;
                     unsigned data=section(strings+in[i].sh_name,in[i],i);
                     unsigned refs=section(strings+in[ri].sh_name,in[ri],ri);
                     sec[data].sh_size=8;
                     sec[refs].sh_info=data;
                     sec[refs].sh_size=sizeof(Rela);
                 }
-                needed[patch_text]=true;
-            }
+                needed[text]=true;
+                return true;
+            };
+            if (custom) custom_text=in[custom].sh_link;
+            if (code_section && !group(custom,custom_patch,custom_sites)) return 0;
+            if (!group(primary,patch,sites)) return 0;
+            if (!code_section && !group(custom,custom_patch,custom_sites)) return 0;
         }
+        if (code_section && !new_sec[code_section]) append(code_section);
+        auto patch_group = [&](unsigned i) {
+            if (patch && i>=patch && i<patch+2*sites) return patch;
+            if (custom_patch && i>=custom_patch && i<custom_patch+2*custom_sites) return custom_patch;
+            return 0u;
+        };
         // GCC emits optimized data objects in reverse definition
         // order after code. Restrict reordering to separate object sections,
         // leaving pools, custom sections and their relocations intact.
@@ -811,18 +833,23 @@ struct Writer {
         };
         unsigned section_names = names.count;
         symbol(file, {0, 4, 0, 0xfff1, 0, 0});
-        if (patch && patch_text==1) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
+        if (patch) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
         // LLVM emits module assembly and its mapping symbols before
         // function bodies. Section numbering still starts with .text.
         for (unsigned pass = 0; pass < (llvm ? 3u : 1u); ++pass)
-        for (unsigned i = llvm ? 2 : 1; i < comment; ++i) {
+        for (unsigned pos = llvm ? 2 : 1; pos < comment; ++pos) {
+            unsigned i=pos;
+            if (pass==1 && custom_patch && code_section) {
+                if (pos==new_sec[1]) i=new_sec[custom_text];
+                else if (pos==new_sec[custom_text]) i=new_sec[1];
+            }
             unsigned old = old_sec[i];
             if (llvm) {
                 unsigned phase = (sec[i].sh_type == 7 || module_asm(old)) ? 0 :
                                  (sec[i].sh_flags & 4) ? 1 : 2;
                 if (pass != phase) continue;
             }
-            if (sec[i].sh_type == 4 || (patch && i>=patch && i<patch+2*sites)) continue;
+            if (sec[i].sh_type == 4 || patch_group(i)) continue;
             // Relocations within a text section are in instruction order.
             // Consume each once, before the mapping symbol of the patch
             // entry for its function (or at the end of unpatched text).
@@ -848,27 +875,31 @@ struct Writer {
                     cursor=0;
                 }
             };
-            if (patch && old==patch_text) {
-                if (old!=1) symbol(nullptr,{0,3,0,(uint16_t)i,0,0},old);
-                const auto* rel=(const Rela*)(src+in[old_sec[patch+1]].sh_offset);
+            unsigned group=old==1 ? patch : old==custom_text ? custom_patch : 0;
+            if (group) {
+                unsigned count=old==1 ? sites : custom_sites;
+                unsigned base=old==1 ? (code_section ? custom_sites : 0) : (code_section ? 0 : sites);
+                const auto* rel=(const Rela*)(src+in[old_sec[group+1]].sh_offset);
                 unsigned fn=first_local[old];
-                for (unsigned k=0; k<sites; ++k) {
+                if (old!=1 && !new_sym[old])
+                    symbol(nullptr,{0,3,0,(uint16_t)i,0,0},old);
+                for (unsigned k=0; k<count; ++k) {
                     // A local function's label precedes its patch site.
                     if (fn && syms[fn].st_info==2 && syms[fn].st_value==uint64_t(rel[k].r_addend)+8) {
                         Symbol s=syms[fn];
                         s.st_shndx=i;
-                        symbol(str+s.st_name,s,fn);
+                        if (!new_sym[fn]) symbol(str+s.st_name,s,fn);
                         fn=next_sym[fn];
                     }
-                    char* end=patch_label[k]+sizeof(patch_label[k]);
+                    char* end=patch_label[base+k]+sizeof(patch_label[0]);
                     *--end=0;
-                    unsigned value=k;
+                    unsigned value=base+k;
                     do { *--end='0'+value%10; value/=10; } while (value);
                     *--end='p'; *--end='m'; *--end='t'; *--end='L'; *--end='.';
                     symbol(end,{0,0,0,(uint16_t)i,(uint64_t)rel[k].r_addend,0});
                     if (!k) symbol("$x",{0,0,0,(uint16_t)i,0,0});
-                    code_constants(k+1<sites ? (uint64_t)rel[k+1].r_addend : sec[i].sh_size);
-                    symbol("$d",{0,0,0,(uint16_t)(patch+2*k),0,0});
+                    code_constants(k+1<count ? (uint64_t)rel[k+1].r_addend : sec[i].sh_size);
+                    symbol("$d",{0,0,0,(uint16_t)(group+2*k),0,0});
                 }
             }
             unsigned section_sym = old < table && syms[old].st_info == 3 ? old : 0;
@@ -890,7 +921,7 @@ struct Writer {
             }
             if (!llvm || (!delayed_section && section_sym && needed[section_sym] && !new_sym[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
-            bool mapped = patch && old==patch_text;
+            bool mapped = group!=0;
             if (llvm && sec[i].sh_size && ((shared && old==shared) ||
                 (first_local[old] && syms[first_local[old]].st_shndx!=old))) {
                 symbol("$d", {0,0,0,(uint16_t)i,0,0});
@@ -952,7 +983,23 @@ struct Writer {
                     symbol(str+s.st_name,s,j);
                 }
             }
-            if (!patch || old!=patch_text) code_constants(sec[i].sh_size);
+            if (!group) code_constants(sec[i].sh_size);
+            // MC interns a local label on first use in module assembly,
+            // even when its definition belongs to a later text section.
+            if (llvm && module_asm(old)) {
+                for (unsigned id=first_rela[old]; id; id=next_rela[id]) {
+                    const auto* refs=(const Rela*)(src+in[id].sh_offset);
+                    for (unsigned k=0; k<in[id].sh_size/sizeof(Rela); ++k) {
+                        const auto& r=refs[k];
+                        unsigned target=local_section(old,r);
+                        unsigned j=r.r_info>>32;
+                        if (!target || new_sym[j] || syms[j].st_info!=2) continue;
+                        Symbol s=syms[j];
+                        s.st_shndx=new_sec[target];
+                        symbol(str+s.st_name,s,j);
+                    }
+                }
+            }
             // GNU as interns the local object name at its first use,
             // even when the referenced array is defined later.
             if (!llvm && sec[i+1].sh_type==4) {
@@ -1116,7 +1163,7 @@ struct Writer {
             } else {
                 const uint8_t* data = src + in[old_sec[i]].sh_offset;
                 if (old_sec[i]==3) data+=data_window.begin;
-                if (patch && i>=patch && i<patch+2*sites) data+=8*((i-patch)/2);
+                if (unsigned site=patch_group(i)) data+=8*((i-site)/2);
                 // Only unchanged payloads can be copied after all offsets
                 // are final. Leave synthetic sections and relocations above
                 // or below to their dedicated encoders.
@@ -1139,8 +1186,8 @@ struct Writer {
                 if (!reserve(i)) return 0;
                 sec[i].sh_link = tab;
                 auto r = (const Rela*)(src + in[old_sec[i]].sh_offset);
-                bool site=patch && i>=patch && i<patch+2*sites;
-                if (site) r+=(i-patch)/2;
+                unsigned site=patch_group(i);
+                if (site) r+=(i-site)/2;
                 auto out = (Rela*)(dst + sec[i].sh_offset);
                 for (unsigned j = 0; j < sec[i].sh_size / sizeof(Rela); ++j) {
                     const auto& ref = (pooled || (ordered && old_sec[i]==ordered)) ? relocation(old_sec[i],j) : r[j];
@@ -1242,6 +1289,14 @@ struct Writer {
             for (unsigned i=sec[tab].sh_info; i<nsym; ++i) if (!address(i)) return 0;
             // Address significance follows the definitions, independent
             // of the order in which their names were first referenced.
+            if (custom_patch) {
+                // A module-assembly use may have interned a later function
+                // first. The patch groups still follow definition order.
+                unsigned order[2]={code_section ? custom_text : 1u, code_section ? 1u : custom_text};
+                for (unsigned text : order)
+                    for (unsigned j=first_local[text]; j; j=next_sym[j])
+                        if (syms[j].st_info==2 && !address(new_sym[j])) return 0;
+            }
             if (retained && !address(new_sym[first_local[retained]])) return 0;
             if (descriptor || pointer_tables || ordered_tables) {
                 if (pointer_tables && !address(new_sym[data_window.object])) return 0;
