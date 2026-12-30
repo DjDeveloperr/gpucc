@@ -2078,21 +2078,29 @@ __global__ void k_reach_expand_block(
     uint32_t bs = fj.body_start;
     uint32_t be = fj.body_end;
 
-    // Lazy Phase 3B-Func self-claim: every BFS-alive function claims its DeferredFuncDecl (or syncs on-demand tid)!
+    auto claim_signature = [&](const SymRec& s) {
+        if (s.kind!=SYM_FUNC || s.type_id!=UINT32_MAX || !d_def_claimed) return;
+        uint32_t didx=(uint32_t)s.val;
+        if (didx>=max_deferred) return;
+        uint32_t w=didx>>5, bit=1u<<(didx&31u);
+        if (!(__ldg(d_def_claimed+w)&bit) && !(atomicOr(d_def_claimed+w,bit)&bit)) {
+            uint32_t pos=atomicAdd(d_live_def_cnt,1u);
+            if (pos<max_deferred) d_live_def_idx[pos]=didx;
+        }
+    };
     if (threadIdx.x == 0u && fj.sym_id < nsyms) {
         const SymRec& self_s = syms[fj.sym_id];
-        if (self_s.type_id == UINT32_MAX && self_s.kind == SYM_FUNC && d_def_claimed) {
-            uint32_t didx = (uint32_t)self_s.val;
-            if (didx < max_deferred) {
-                uint32_t w = didx >> 5, bit = 1u << (didx & 31u);
-                if ((__ldg(d_def_claimed + w) & bit) == 0u &&
-                    (atomicOr(d_def_claimed + w, bit) & bit) == 0u) {
-                    uint32_t pos = atomicAdd(d_live_def_cnt, 1u);
-                    if (pos < max_deferred) d_live_def_idx[pos] = didx;
-                }
-            }
-        } else if (fj.type_id == 0u && self_s.type_id != UINT32_MAX) {
+        claim_signature(self_s);
+        if (fj.type_id == 0u && self_s.type_id != UINT32_MAX)
             d_flat_raw[jid].type_id = self_s.type_id;
+
+        // A potential stdio fold needs the unmentioned fwrite prototype.
+        // Resolve its type without rooting a definition or marking a use.
+        if (d_def_claimed && !in_pch && a64_stdio::enabled(env.compile_flags) &&
+            a64_stdio::candidate(ts,fj)) {
+            unsigned id=tu_find_sym_ro(env,ts.d_src,sym_hash,decl_fnv1a_cstr("fwrite"),"fwrite",6);
+            if (id<nsyms && !syms[id].is_defined && syms[id].linkage==LINK_EXTERN)
+                claim_signature(syms[id]);
         }
     }
 

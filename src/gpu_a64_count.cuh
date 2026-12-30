@@ -117,6 +117,7 @@ __device__ __noinline__ Value evaluate(const IrOp* ops, unsigned n, unsigned bit
 
 } // namespace a64_count
 
+#include "gpu_a64_stdio.cuh"
 #include "gpu_a64_digit.cuh"
 #include "gpu_a64_subtract.cuh"
 #include "gpu_a64_predicate.cuh"
@@ -137,6 +138,8 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
         bool combine=(env.compile_flags&CF_A64_GNU) && !(env.compile_flags&CF_STRICT_ALIGN);
         for (unsigned k=lane;k<tu.func_count;k+=32) {
             unsigned j=tu.func_start+k;
+            if (meta[j].ir_len>=20 && meta[j].ir_len<=25 && a64_stdio::enabled(env.compile_flags) &&
+                a64_stdio::candidate(ts,jobs[j]) && a64_stdio::fold(env,ts,tu,jobs[j],ir,meta[j])) continue;
             if (meta[j].ir_len>=16 && meta[j].ir_len<=48 && !(jobs[j].func_flags&1u) &&
                 a64_predicate::fold(env,ts,tu,jobs,ir,meta,j) && (env.compile_flags&CF_A64_GNU) &&
                 guard==UINT32_MAX && a64_predicate::publishable(env,ts,tu,jobs[j])) guard=j;

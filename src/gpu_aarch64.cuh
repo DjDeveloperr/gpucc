@@ -1521,6 +1521,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
 // matchers additionally handle a constant argument.
 struct A64SiblingCall {
     const IrOp* call;
+    const IrOp* literal;
     unsigned value;
     a64_forward::Projection moves;
     bool has_integer, null_second, scalar;
@@ -1528,6 +1529,11 @@ struct A64SiblingCall {
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                       const IrOp* ops, unsigned n) {
         if ((env.compile_flags & CF_A64_GNU) && !(env.compile_flags & CF_A64_COFF)) {
+            if (n==3 && ops[0].op==IR_A64_FWRITE) {
+                literal=ops;
+                call=ops+2;
+                return true;
+            }
             call=a64_forward::scalar(env,ft,ops,n,moves);
             if (call) { scalar=true; return true; }
         }
@@ -1616,6 +1622,17 @@ struct A64SiblingCall {
     }
 
     __device__ void emit(A64Emitter& a) const {
+        if (literal) {
+            unsigned stream=literal->r1, page=stream==0 ? 1 : 0;
+            if (stream && stream!=3) a.emit(0xaa0003e3 | stream<<16); // mov x3,xN
+            a.reloc(literal[1],275); // ADR_PREL_PG_HI21
+            a.emit(0x90000000 | page); // adrp xPage,literal
+            if (!stream) a.emit(0xaa0003e3); // mov x3,x0
+            a.imm(2,literal->aux);
+            a.reloc(literal[1],277); // ADD_ABS_LO12_NC
+            a.emit(0x91000000 | page<<5); // add x0,xPage,:lo12:literal
+            a.imm(1,1);
+        }
         for (unsigned j=0; j<moves.count; ++j)
             a.emit(0xaa0003e0 | (moves.first+j)<<16 | j); // mov xj, x(first+j)
         if (null_second) a.emit(0xd2800001); // movz x1,#0
@@ -1814,8 +1831,9 @@ static __global__ void k_arch_d_lower_a64(
     // Retain the ordinary frame if any explicit access might be volatile.
     // Subtraction summaries already checked both bodies for volatile
     // accesses and proved the sole asm was an empty tied operand. The
-    // binary128 parser accepts only a direct nonvolatile parameter.
-    if (sibling || (simple && !quad_abs && ops[0].op!=IR_A64_SUB_COUNT)) {
+    // binary128 parser accepts only a direct nonvolatile parameter. The
+    // stdio fold also checked the declaration before replacing the call.
+    if ((sibling && !tail.literal) || (simple && !quad_abs && ops[0].op!=IR_A64_SUB_COUNT)) {
         if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
         else {
             if (sibling && tail.moves.count && !a64_forward::plain_wrapper(

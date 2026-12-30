@@ -89,7 +89,8 @@ enum IrOpcode : uint8_t {
     IR_A64_MEMBERSHIP, // whole-function unsigned word membership in imm64
     IR_A64_FABS128, // whole-function IEEE binary128 absolute value, q0 -> q0
     IR_A64_ALTERNATIVE, // imm = original instruction, aux = A64JumpSite with replacement
-    IR_A64_CALL_SEQUENCE // aux = x0 adjustment, followed by direct void calls
+    IR_A64_CALL_SEQUENCE, // aux = x0 adjustment, followed by direct void calls
+    IR_A64_FWRITE // r1 = stream register, aux = byte count, then literal address and direct call
 };
 
 struct alignas(16) IrOp {
