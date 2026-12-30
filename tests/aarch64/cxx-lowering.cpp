@@ -804,7 +804,23 @@ int select_next() { return Following; }
 int select_alias() { return Last; }
 int select_negative() { return FollowingAlternate; }
 }
-)cpp", "select_up select_next select_alias select_negative"));
+static_assert(sizeof(enum Direction) == 4);
+static_assert(alignof(Flags) == 4);
+typedef struct {
+    enum Direction facing;
+    Flags mask;
+    Label labels[2];
+    char scratch[2 * sizeof(enum Direction)];
+} View;
+extern "C" int view_size() { return sizeof(View) + alignof(enum Direction) + sizeof(Label); }
+)cpp", "select_up select_next select_alias select_negative view_size"));
+    for (const char* bad : {
+        "struct A { enum Missing value; };", "struct A { enum E v:3; };",
+        "typedef enum { A } Anon; struct B { enum Anon item; };",
+        "typedef enum Named { N } Alias; struct B { enum Alias item; };",
+        "static_assert(sizeof(enum E) == 8);", "static_assert(alignof(enum E) == 1);",
+        "struct B { enum E x[4 / sizeof(enum Missing)]; };"
+    }) assert(!lower(std::string("enum E { Item };") + bad));
     assert(lower("enum Edge { Min = -2147483648, Max = 2147483647, Reset = 1, Next };"
                  "int value() { return Next; }", "_Z5valuev"));
     // A large enum must not consume a Symbol per value. Exercise chain

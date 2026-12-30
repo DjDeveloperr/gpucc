@@ -599,6 +599,16 @@ int select_next() { return Following; }
 int select_alias() { return Last; }
 int select_negative() { return FollowingAlternate; }
 }
+static_assert(sizeof(enum Direction) == 4);
+static_assert(alignof(Flags) == 4);
+typedef struct {
+    enum Direction facing;
+    Flags mask;
+    Label labels[2];
+    char scratch[2 * sizeof(enum Direction)];
+} View;
+extern "C" int view_size() { return sizeof(View) + alignof(enum Direction) + sizeof(Label); }
+
 extern "C" {
 enum Shade { Zero, Red = 4, Blue = 9, Green = 521, Crimson = Red, Dim = -1, White = 18 };
 static inline enum Shade flip(enum Shade s, unsigned high) {
@@ -649,6 +659,7 @@ extern "C" int select_up();
 extern "C" int select_next();
 extern "C" int select_alias();
 extern "C" int select_negative();
+extern "C" int view_size();
 enum Shade { Zero, Red = 4, Blue = 9, Green = 521, Crimson = Red, Dim = -1, White = 18 };
 extern "C" int flip_blue(unsigned);
 extern "C" enum Shade tint(enum Shade);
@@ -666,6 +677,7 @@ int main() {
     if (flip_blue(0) != Red || flip_blue(1) != White) return 6;
     if (tint(Dim) != Green || tint(Green) != Red || tint(White) != White) return 7;
     if (scaled(Red, 0, 15) != 15 || scaled(Green, 1, 15) != 8 || scaled(Blue, 1, 15) != 15) return 8;
+    if (view_size() != 32) return 9;
     if (adjust(0x100000000L) != 0x100000003L) return 4;
     void *p = request(32);
     if (!p || calls != 2) return 3;

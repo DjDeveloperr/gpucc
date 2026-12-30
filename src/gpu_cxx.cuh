@@ -832,7 +832,7 @@ struct Parser {
                     if (!alignment && s && (s->role == Value || s->role == ThreadValue || s->role == Record)) ++pos;
                     else {
                         Scalar measured;
-                        if (!type(measured, false, true) || measured.kind == Kind::Void) return false;
+                        if (!layout_type(measured) || measured.kind == Kind::Void) return false;
                     }
                     if (!take(TK_RPAREN)) return false;
                 } else if (k == TK_IDENT && (spelling("true") || spelling("false"))) {
@@ -1028,10 +1028,11 @@ struct Parser {
         } while (take(TK_COMMA) && kind() != TK_RBRACE);
         if (!take(TK_RBRACE)) return false;
         if (alias) {
-            if (named && named == lookup_in(0)) ++pos;
+            if (named && named == lookup_in(0)) named->label = pos++;
             else {
                 if (!add(EnumType)) return false;
                 symbols[count-1].start = owner;
+                symbols[count-1].label = pos - 1;
             }
         }
         return take(TK_SEMI);
@@ -1046,6 +1047,21 @@ struct Parser {
         t.record = uint16_t(tag - symbols + 1);
         ++pos;
         return true;
+    }
+
+    // Only a typedef introduces a bare enum spelling in the downstream
+    // C grammar. Preserve the explicit enum keyword on all other uses.
+    __device__ bool layout_type(Scalar& t, bool allow_record = false) {
+        if (kind() == TK_ENUM) return enum_type(t);
+        Symbol* alias = enum_heads ? lookup() : nullptr;
+        if (alias && alias->role == EnumType && alias->label) {
+            t = {};
+            t.kind = Kind::Named;
+            t.record = uint16_t(alias - symbols + 1);
+            ++pos;
+            return true;
+        }
+        return type(t, allow_record, true);
     }
 
     __device__ bool enum_value(const Scalar& t) {
@@ -1176,7 +1192,8 @@ struct Parser {
         case Kind::Bool: case Kind::Char: case Kind::SChar: case Kind::UChar: return 1;
         case Kind::Short: case Kind::UShort: case Kind::Char16: case Kind::BFloat16: return 2;
         case Kind::WChar: return short_wchar ? 2 : 4;
-        case Kind::Int: case Kind::UInt: case Kind::Float: case Kind::Float32: case Kind::Char32: return 4;
+        case Kind::Int: case Kind::UInt: case Kind::Float: case Kind::Float32:
+        case Kind::Char32: case Kind::Named: return 4;
         case Kind::Long: case Kind::ULong: case Kind::LongLong: case Kind::ULongLong:
         case Kind::Double: case Kind::Float64: case Kind::Float32x: case Kind::NullPtr: return 8;
         case Kind::LongDouble: case Kind::Float128: case Kind::Float64x: return 16;
@@ -1208,7 +1225,7 @@ struct Parser {
             unsigned value;
             if (take(TK_SIZEOF)) {
                 Scalar t;
-                if (!take(TK_LPAREN) || !type(t, false, true) || !take(TK_RPAREN)) return false;
+                if (!take(TK_LPAREN) || !layout_type(t) || !take(TK_RPAREN)) return false;
                 value = scalar_layout(t);
                 if (!value) return false;
             } else {
@@ -1295,7 +1312,7 @@ struct Parser {
                     bases[depth++] = count;
                     continue;
                 }
-            } else if (!type(field, true, true) || field.kind == Kind::Void ||
+            } else if (!layout_type(field, true) || field.kind == Kind::Void ||
                        (field.layout_only() && field.kind != Kind::LongDouble)) return false;
             const uint32_t field_end = pos;
             if (!add(Value)) return false;
@@ -2104,7 +2121,7 @@ struct Parser {
             ++pos;
             Scalar measured;
             uint32_t old_wide = wide, old_narrow = narrow;
-            if (!take(TK_LPAREN) || !type(measured, false, true) || !take(TK_RPAREN)) return false;
+            if (!take(TK_LPAREN) || !layout_type(measured) || !take(TK_RPAREN)) return false;
             // Evaluated assertions need no downstream token expansion.
             wide = old_wide;
             narrow = old_narrow;
