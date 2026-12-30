@@ -611,7 +611,7 @@ struct Writer {
             if (i==3 && data_window.object) x.sh_size=data_window.size;
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
             if (!llvm && x.sh_size && (x.sh_flags & 4) && (env.compile_flags & CF_A64_OPT3) &&
-                !(env.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)) && x.sh_addralign < 32)
+                !(env.compile_flags & (CF_ALIGN_4 | CF_ALIGN_8 | CF_ALIGN_16)) && x.sh_addralign < 32)
                 x.sh_addralign = 32;
             // LLVM keeps pointer-bearing custom data writable for dynamic
             // relocation. Kernel objects resolve their pointers at link time.

@@ -44,6 +44,22 @@ int main() {
     const std::string src = "tests/aarch64/coff/fixture.c";
     const std::string elf = "--target=aarch64-linux-gnu";
     for (bool client : {false, true}) {
+        auto alignment = [&](Args flags) {
+            Args args = {"gpucc", elf, "-O2", "-c", src};
+            if (client) args.push_back("--client");
+            args.insert(args.end(), flags.begin(), flags.end());
+            CliOpts request;
+            assert(parse(args, request));
+            return function_alignment(request.compile_flags);
+        };
+        assert(alignment({}) == 16);
+        assert(alignment({"--elf-layout=gnu"}) == 16);
+        assert(alignment({"--elf-layout=llvm"}) == 4);
+        for (unsigned a : {4u, 8u, 16u, 32u}) {
+            auto flag = "-falign-functions=" + std::to_string(a);
+            assert(alignment({"--elf-layout=llvm", "-falign-functions=8", flag}) == a);
+            assert(alignment({flag, "--elf-layout=gnu"}) == a);
+        }
         auto severity = [&](Args options, bool deprecated = false) {
             Args args = {"gpucc", elf, "-Werror=unknown-warning-option", "-x", "c++", "-c", src};
             if (client) args.push_back("--client");

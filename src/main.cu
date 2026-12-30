@@ -826,9 +826,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-data-sections") opt.compile_flags &= ~CF_DATA_SECTIONS;
         else if (a == "-fvisibility=hidden") opt.compile_flags |= CF_VIS_HIDDEN;
         else if (a == "-fvisibility=default") opt.compile_flags &= ~CF_VIS_HIDDEN;
-        else if (a == "-falign-functions=8" || a == "-falign-functions=16" || a == "-falign-functions=32") {
-            opt.compile_flags &= ~(CF_ALIGN_8 | CF_ALIGN_16 | CF_ALIGN_32);
-            opt.compile_flags |= a == "-falign-functions=8" ? CF_ALIGN_8 :
+        else if (a == "-falign-functions=4" || a == "-falign-functions=8" ||
+                 a == "-falign-functions=16" || a == "-falign-functions=32") {
+            opt.compile_flags &= ~(CF_ALIGN_4 | CF_ALIGN_8 | CF_ALIGN_16 | CF_ALIGN_32);
+            opt.compile_flags |= a == "-falign-functions=4" ? CF_ALIGN_4 :
+                                 a == "-falign-functions=8" ? CF_ALIGN_8 :
                                  a == "-falign-functions=16" ? CF_ALIGN_16 : CF_ALIGN_32;
         }
         else if (a == "-flto" || a.rfind("-flto=", 0) == 0) lto = true;
@@ -1064,8 +1066,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (opt.warnings.errors & AW_POINTER_ARITH) opt.compile_flags |= CF_ERR_POINTER_ARITH;
         if (dwarf) opt.compile_flags |= CF_A64_DWARF4;
         if (tune_x3 && !optimize_size && (opt.compile_flags & CF_A64_OPT) &&
-            !(opt.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)))
+            !(opt.compile_flags & (CF_ALIGN_4 | CF_ALIGN_8 | CF_ALIGN_16)))
             opt.compile_flags |= CF_ALIGN_32;
+        // Generic AArch64 Clang aligns functions to one instruction.
+        // Pack at the requested boundary before computing ELF offsets.
+        if (opt.layout.kind==1 && !(opt.compile_flags & (CF_ALIGN_4 | CF_ALIGN_8 | CF_ALIGN_16 | CF_ALIGN_32)))
+            opt.compile_flags |= CF_ALIGN_4;
         if (opt.compile_flags & CF_A64_V82) {
             opt.defines.emplace_back("__ARM_FEATURE_ATOMICS=1");
             opt.defines.emplace_back("__ARM_FEATURE_CRC32=1");
@@ -1115,7 +1121,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
-        opt.compile_flags &= ~(CF_A64_V82 | CF_ALIGN_16 | CF_ALIGN_32 | CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
+        opt.compile_flags &= ~(CF_A64_V82 | CF_ALIGN_4 | CF_ALIGN_16 | CF_ALIGN_32 | CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
                                CF_A64_OPT | CF_A64_OPT3 | CF_A64_NO_ICF | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO |
                                CF_NO_BUILTIN_MEMCPY | CF_NO_BUILTIN_MEMSET | CF_NO_BUILTIN_MEMMOVE);
     }

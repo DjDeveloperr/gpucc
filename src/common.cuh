@@ -64,6 +64,7 @@ enum CompileFlags : uint64_t {
     CF_A64_PAC_RET   = 1u << 4,
     CF_A64_PATCH_4_2 = 1u << 5,
     CF_VIS_HIDDEN    = 1u << 6,
+    CF_ALIGN_4       = 1ull << 63,
     CF_ALIGN_8       = 1u << 7,
     CF_FUNC_SECTIONS = 1u << 8,
     CF_DATA_SECTIONS = 1u << 9,
@@ -114,7 +115,7 @@ enum CompileFlags : uint64_t {
 };
 
 __host__ __device__ constexpr unsigned function_alignment(uint64_t flags) {
-    return flags & CF_ALIGN_8 ? 8 : flags & CF_ALIGN_32 ? 32 : 16;
+    return flags & CF_ALIGN_4 ? 4 : flags & CF_ALIGN_8 ? 8 : flags & CF_ALIGN_32 ? 32 : 16;
 }
 
 // ============================================================
