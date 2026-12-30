@@ -88,6 +88,49 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/extended.cc" <<'SRC'
+extern "C" {
+    extern long double strtold(const char *__restrict src, char **__restrict end)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    extern int strfroml(char *, unsigned long, const char *, long double) noexcept;
+}
+typedef long double Extended;
+static_assert(sizeof(Extended) == 16);
+static_assert(alignof(long double) == 16);
+int same_wide(const Extended *a, const long double *b) { return a == b; }
+extern "C" int wide_layout() { return 10 * sizeof(Extended) + alignof(long double); }
+extern "C" {
+    extern _Float128 strtof128(const char *__restrict src, char **__restrict end)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    extern int strfromf64x(char *, unsigned long, const char *, _Float64x) noexcept;
+}
+static_assert(sizeof(_Float32) == 4);
+static_assert(sizeof(_Float64) == 8);
+static_assert(sizeof(_Float128) == 16);
+static_assert(alignof(_Float32x) == 8);
+static_assert(alignof(_Float64x) == 16);
+int same_quad(const _Float128 *a, const _Float128 *b) { return a != b; }
+extern "C" int gnu_layout() { return sizeof(_Float128) + alignof(_Float64x) + sizeof(_Float32); }
+SRC
+cat >"$tmp/extended-main.cc" <<'SRC'
+int same_wide(const long double *, const long double *);
+int same_quad(const _Float128 *, const _Float128 *);
+extern "C" int wide_layout();
+extern "C" int gnu_layout();
+int main() {
+    long double a{}, b{};
+    _Float128 x{}, y{};
+    return wide_layout() != 176 || gnu_layout() != 36 ||
+        !same_wide(&a, &a) || same_wide(&a, &b) || same_quad(&x, &x) || !same_quad(&x, &y);
+}
+SRC
+"${cc[@]}" -std=gnu++17 -c "$tmp/extended.cc" -o "$tmp/extended.o"
+aarch64-linux-gnu-nm "$tmp/extended.o" >"$tmp/extended.nm"
+grep -Eq ' T _Z9same_widePKeS0_$' "$tmp/extended.nm"
+grep -Eq ' T _Z9same_quadPKDF128_S0_$' "$tmp/extended.nm"
+aarch64-linux-gnu-g++ -std=gnu++17 -static "$tmp/extended-main.cc" "$tmp/extended.o" -o "$tmp/extended"
+timeout 15 qemu-aarch64-static "$tmp/extended"
+
 cat >"$tmp/bfloat.cc" <<'SRC'
 namespace numeric {
     typedef __decltype(0.0bf16) Sample;
@@ -582,6 +625,8 @@ reject 'void f(int); __attribute__((__always_inline__)) inline void f() { f(1); 
 reject 'typedef __decltype(0.0bf16) T; int f(T *a, T *b) { return *a == *b; }'
 reject 'void f(__bf16 a) {}'
 reject 'void f(__bf16); void f(short);'
+reject 'extern "C" long double parse(); int f() { return parse(); }'
+reject 'int compare(long double *a, _Float128 *b) { return a == b; }'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'

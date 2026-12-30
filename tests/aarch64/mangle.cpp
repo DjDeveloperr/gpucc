@@ -14,6 +14,11 @@ extern "C" void sort_data(void*, Size, Size, int (*)(const void*, const void*, v
 [[gnu::used]] static void shift(int&, int&) {}
 void overload(decltype(nullptr)) {}
 void overload(__bf16) {}
+void precision(long double, long double, const long double*, const long double*) {}
+#ifndef __clang__
+void abi_floats(_Float32, _Float64, _Float128, _Float32x, _Float64x) {}
+void binary128(const _Float128*, const _Float128*) {}
+#endif
 void bfloat(__bf16, __bf16, const __bf16*, const __bf16*) {}
 void overload(unsigned) {}
 void overload(int) {}
@@ -179,6 +184,13 @@ int main(int argc, char** argv) {
     test({text("__check_local"), text("std")}, {{K::Int}}, local);
     test({text("overload")}, {{K::NullPtr}});
     test({text("overload")}, {{K::BFloat16}});
+    const Type extended{K::LongDouble, {L::Const, L::Pointer}};
+    test({text("precision")}, {{K::LongDouble}, {K::LongDouble}, extended, extended});
+    if (dialect == Dialect::GCC) {
+        test({text("abi_floats")}, {{K::Float32}, {K::Float64}, {K::Float128}, {K::Float32x}, {K::Float64x}});
+        const Type quad{K::Float128, {L::Const, L::Pointer}};
+        test({text("binary128")}, {quad, quad});
+    }
     const Type bfptr{K::BFloat16, {L::Const, L::Pointer}};
     test({text("bfloat")}, {{K::BFloat16}, {K::BFloat16}, bfptr, bfptr});
     test({text("overload")}, {u});

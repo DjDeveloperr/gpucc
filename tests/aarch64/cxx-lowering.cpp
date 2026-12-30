@@ -136,6 +136,54 @@ static_assert(alignof(numeric::Sample) == 2);
 int same(const Value *a, const __bf16 *b) { return a == b; }
 extern "C" int layout() { return 10 * sizeof(Value) + alignof(numeric::Sample); }
 )cpp", "_Z4samePKu6__bf16S0_ layout"));
+    assert(lower(R"cpp(extern "C" {
+    extern long double strtold(const char *__restrict src, char **__restrict end)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    extern int strfroml(char *, unsigned long, const char *, long double) noexcept;
+}
+typedef long double Extended;
+static_assert(sizeof(Extended) == 16);
+static_assert(alignof(long double) == 16);
+int same_wide(const Extended *a, const long double *b) { return a == b; }
+extern "C" int wide_layout() { return 10 * sizeof(Extended) + alignof(long double); }
+extern "C" {
+    extern _Float128 strtof128(const char *__restrict src, char **__restrict end)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    extern int strfromf64x(char *, unsigned long, const char *, _Float64x) noexcept;
+}
+static_assert(sizeof(_Float32) == 4);
+static_assert(sizeof(_Float64) == 8);
+static_assert(sizeof(_Float128) == 16);
+static_assert(alignof(_Float32x) == 8);
+static_assert(alignof(_Float64x) == 16);
+int same_quad(const _Float128 *a, const _Float128 *b) { return a != b; }
+extern "C" int gnu_layout() { return sizeof(_Float128) + alignof(_Float64x) + sizeof(_Float32); }
+)cpp", "strtold strfroml _Z9same_widePKeS0_ wide_layout "
+                 "strtof128 strfromf64x _Z9same_quadPKDF128_S0_ gnu_layout"));
+    assert(lower("typedef long double A; typedef double long A; void convert(A, _Float32x, _Float64x);"
+                 "void convert(long double, _Float32x, _Float64x);"
+                 "void widths(_Float32, _Float64, _Float128, const _Float128 *, const _Float128 *);",
+                 "_Z7converteDF32xDF64x _Z7converteDF32xDF64x _Z6widthsDF32_DF64_DF128_PKDF128_S0_"));
+    assert(lower("typedef long double Extended; typedef struct { Extended value; } Wide;"));
+    for (const char* bad : {
+        "typedef int _Float128;", "long double x;", "extern _Float128 data;",
+        "thread_local _Float64x sample;", "typedef struct { long double value:2; } Bad;",
+        "static_assert(sizeof(long double) == 8);", "static_assert(alignof(_Float128) == 8);",
+        "long double f(); double f();", "long double f(); _Float128 f();",
+        "_Float64x f(); _Float128 f();", "void f(double); void f(_Float32x);",
+        "void f(long double); void f(_Float64x);", "void f(_Float32); void f(float);",
+        "extern \"C\" { void f(_Float128); void f(_Float64x); }",
+        "extern \"C\" { long double f(); _Float128 f(); }",
+        "int load(long double *a, long double *b) { return *a == *b; }",
+        "int test(_Float128 *a, long double *b) { return a == b; }",
+        "int test(_Float64x *a, _Float128 *b) { return a == b; }",
+        "int test(long double a, long double b) { return a == b; }",
+        "int test(long double *a, long double b) { return a == a; }",
+        "extern \"C\" long double get(); int read() { return get(); }",
+        "extern \"C\" void use(_Float32); void test() { use(1); }",
+        "_Float128 get() { return 0; }", "int test() { long double a = 1; return 0; }",
+        "void f(long long double);", "void f(unsigned long double);"
+    }) assert(!lower(bad));
     const std::string bfloat = "typedef __decltype(0.0bf16) Value; ";
     assert(lower(bfloat + "typedef decltype(.25BF16) Value; typedef decltype(1e-3bf16) Value;"
                  "void inspect(__bf16); void inspect(Value);"
