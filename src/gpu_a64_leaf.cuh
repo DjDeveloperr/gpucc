@@ -26,7 +26,12 @@ struct A64Leaf {
     a64_alt_copy::Plan copy;
     a64_global_store::Plan global;
 
-    __device__ void emit(A64Emitter& a, uint32_t* jumps=nullptr) const {
+    __device__ void emit(A64Emitter& a, uint32_t* jumps=nullptr, bool frame=false) const {
+        // The forced-frame caller excludes plans with their own exits.
+        if (frame) {
+            a.emit(0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
+            a.addr(29,31,0);
+        }
         if (copy.load) return copy.emit(a,jumps);
         if (global.count) return global.emit(a);
         if (stores.count) return stores.emit(a);
@@ -39,6 +44,10 @@ struct A64Leaf {
             a.emit(0x91000000); // add x0, x0, :lo12:literal
         }
         for (unsigned i=0; i<count; ++i) a.emit(code[i]);
+        if (frame) {
+            a.emit(0xa8c17bfd); // ldp x29,x30,[sp],#16
+            if (a.sign_return) a.emit(0xd50323bf);
+        }
         a.emit(0xd65f03c0);
     }
     __device__ bool mov(unsigned reg, unsigned value) {

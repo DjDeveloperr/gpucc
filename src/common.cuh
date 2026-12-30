@@ -507,12 +507,17 @@ struct PpChunk {
     uint32_t dir_id;      // VfsDirEntry index for d_dir_cache, or UINT32_MAX if uncacheable
 };
 
+struct RustOptions {
+    bool force_frame_pointers;
+};
+
 struct TokenStreamSoA {
     // Borrowed from the current preprocessing wave, through backend emission.
     const PpChunk* pp_chunks;
     const uint32_t* pp_offsets;
     uint32_t pp_count;
     bool      rust;          // Rust ABI checks also apply to unannotated functions
+    RustOptions rust_options;
     char*     d_src;        // contiguous preprocessed source buffer for all TUs
     uint32_t  src_size;
     uint32_t  src_cap;

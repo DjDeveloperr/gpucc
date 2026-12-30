@@ -19,7 +19,8 @@ for target in aarch64-unknown-linux-gnu aarch64-unknown-none-softfloat; do
     if [[ $target == aarch64-unknown-none-softfloat ]]; then
         [[ ${GPUCC_TEST_RUST_SOFTFLOAT:-0} == 1 ]] || continue
         opts=(-Cpanic=abort -Cforce-unwind-tables=n -Crelocation-model=static -Zfunction-sections=n
-              -Zmerge-functions=disabled --target="$target" -Cforce-unwind-tables=n -Zbranch-protection=pac-ret)
+              -Zmerge-functions=disabled --target="$target" -Cforce-unwind-tables=n -Zbranch-protection=pac-ret
+              -Cforce-frame-pointers=y)
         levels=(-Copt-level=0 -Copt-level=2)
     else
         [[ ${GPUCC_TEST_RUST_ABI:-0} == 1 ]] || continue

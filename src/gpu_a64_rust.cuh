@@ -114,18 +114,37 @@ __device__ inline bool integer_code(const A64Emitter& a) {
     return true;
 }
 
+// The callback is an independently called leaf. It must authenticate its
+// own saved LR before tail-branching to Display, using its incoming SP.
+__device__ inline void emit_formatter(A64Emitter& a, const IrOp& display, bool frame, bool pac) {
+    if (frame) {
+        if (pac) a.emit(0xd503233f); // paciasp
+        a.emit(0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
+        a.emit(0xa9402408); // ldp x8,x9,[x0] (&&str -> &str)
+        a.addr(29,31,0);
+        a.emit(0xaa0103e2); // mov x2,x1 (&mut Formatter)
+        a.emit(0xaa0803e0); // mov x0,x8
+        a.emit(0xaa0903e1); // mov x1,x9
+        a.emit(0xa8c17bfd); // ldp x29,x30,[sp],#16
+        if (pac) a.emit(0xd50323bf); // autiasp
+    } else {
+        a.emit(0xd503245f); // bti c
+        a.emit(0xaa0103e2); // mov x2,x1 (&mut Formatter)
+        a.emit(0xa9400400); // ldp x0,x1,[x0]
+    }
+    a.reloc(display,282);
+    a.emit(0x14000000); // b <str as Display>::fmt
+}
+
 // A single default Display placeholder, Rust 1.100 AArch64, panic=abort.
 // Both the template and the erased argument live through the diverging call.
 // x2 already holds &Location. Only the separate formatter entry changes it.
-__device__ inline void emit(A64Emitter& a, const IrOp* ops) {
-    a.emit(0x14000005); // b past the local formatter
+__device__ inline void emit(A64Emitter& a, const IrOp* ops, bool frame) {
+    unsigned skip=a.pos;
+    a.emit(0);
     unsigned formatter=a.pos;
-    a.emit(0xd503245f); // bti c
-    a.emit(0xaa0103e2); // mov x2,x1  (&mut Formatter)
-    a.emit(0xa9400400); // ldp x0,x1,[x0]  (&&str -> &str)
-    a.reloc(ops[1],282);
-    a.emit(0x14000000); // b <str as Display>::fmt
-
+    emit_formatter(a,ops[1],frame,a.sign_return);
+    if (a.code) a.code[skip]=0x14000000 | (a.pos-skip);
     a.emit(0xa9bc7bfd); // stp x29,x30,[sp,#-64]!
     a.addr(29,31,0);
     a.emit(0xa90107e0); // stp x0,x1,[sp,#16]  (&str)

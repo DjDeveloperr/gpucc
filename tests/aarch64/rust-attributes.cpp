@@ -48,7 +48,7 @@ pub const fn fail(text:&'static str)->!{panic!("{}",text);}
 #[cfg(any())] #[cold] #[no_mangle] pub extern "C" fn removed()->u32{1}
 #[inline(never)] #[cold] #[no_mangle] pub extern "C" fn isolated(x:u32)->u32{x+7}
 #[no_mangle] pub extern "C" fn invoke(y:u32)->u32{isolated(y)}
-#[cold] #[export_name="signal_error"] pub extern "C" fn signal(x:u32)->u32{x}
+#[cold] #[export_name="signal_error"] pub extern "C" fn signal()->u32{7}
 )rs";
     if (strings) src = R"rs(#![no_std]
 #[inline(never)] #[cold] #[no_mangle] #[track_caller]
@@ -69,7 +69,7 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
 }
 
 static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool strings = false,
-                bool dump = false, const char* core = nullptr) {
+                bool dump = false, const char* core = nullptr, bool frame = false) {
     auto src=fixture(flags,tracked_job,strings,core);
     uint64_t id=core ? gpu_rust::core_id(core) : 0;
     assert(!core || id);
@@ -81,6 +81,7 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     std::vector<uint64_t> val(n);
     TokenStreamSoA ts{};
     ts.rust=true;
+    ts.rust_options.force_frame_pointers=frame;
     ts.d_src=src.data(); ts.src_size=ts.cap_tokens=n; ts.src_cap=src.size();
     ts.d_kind=kinds.data(); ts.d_off=off.data(); ts.d_len=len.data();
     ts.d_val=val.data(); ts.d_flags=tf.data(); ts.d_match=match.data();
@@ -179,7 +180,7 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
         assert(syms[2].section==SEC_FIRST_CUSTOM && !syms[2].is_inline_asm);
         assert(symbol(2)=="signal_error");
     }
-    auto& job=jobs[tracked_job < 0 ? 1 : tracked_job];
+    auto& job=jobs[tracked_job == -2 ? 2 : tracked_job < 0 ? 1 : tracked_job];
     if (!core && tracked_job >= 0) {
         const auto& fn=types[job.type_id];
         unsigned explicit_args=tracked_job==2 && !strings ? 0 : 2;
@@ -230,6 +231,33 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     };
     lower();
     assert(!job.error_code && job.code_len);
+    if (frame) {
+        const bool pac=flags & CF_A64_PAC_RET;
+        if (core) {
+            unsigned start=pac+1, end=relocs[0].offset/4;
+            assert(words[pac]==(0x14000000 | (end+1-pac)));
+            if (pac) assert(words[start]==0xd503233f && words[end-1]==0xd50323bf);
+            assert(words[start+pac]==0xa9bf7bfd && words[start+pac+2]==0x910003fd);
+            assert(words[end-1-pac]==0xa8c17bfd && words[end+1]==0xa9bc7bfd);
+        } else {
+            assert(words[pac]==0xa9bf7bfd);
+            assert(words[pac+1]==0x910003fd || (words[pac+1]==0x910003ef && words[pac+2]==0xaa0f03fd));
+            assert(words[job.code_len/4-1]==0xd65f03c0);
+        }
+    }
+    if (tracked_job==-2) {
+        // The scalar constant is selected as a one-instruction leaf.
+        unsigned pac=frame && (flags&CF_A64_PAC_RET);
+        assert(job.code_len==4*(2+3*frame+2*pac) && !job.reloc_count);
+        if (frame) {
+            assert(words[pac+1]==0x910003fd && words[pac+2]==0x528000e0 && words[pac+3]==0xa8c17bfd);
+            if (pac) assert(words[0]==0xd503233f && words[5]==0xd50323bf);
+            env.compile_flags |= CF_A64_UNWIND;
+            lower();
+            assert(job.error_code==-118);
+        }
+        return;
+    }
     if (flags & CF_A64_PAC_RET) {
         bool framed=core || tracked_job==1 ||
             std::find(words,words+job.code_len/4,0xa9bf7bfdu)!=words+job.code_len/4;
@@ -315,8 +343,9 @@ int main(int argc, char** argv) {
     if (argc==2 || argc==3) {
         uint64_t flags=std::stoull(argv[1]);
         assert(flags & CF_AARCH64);
-        if (argc==3) run(flags,true,0,true,true,argv[2]);
-        else for (int job=0; job<3; ++job) run(flags,true,job,true,true);
+        bool frame=strstr(argv[1],":fp")!=nullptr;
+        if (argc==3) run(flags,true,0,true,true,argv[2],frame);
+        else for (int job=0; job<3; ++job) run(flags,true,job,true,true,nullptr,frame);
         return 0;
     }
     for (unsigned word : {0x1e202800u,0x4e208400u,0x3dc00000u,0xfd000000u,0x04a00000u}) {
@@ -326,6 +355,11 @@ int main(int argc, char** argv) {
         assert(!a64_rust::integer_code(a)); // FP, NEON, vector load/store, SVE
     }
     constexpr uint64_t soft=CF_KERNEL_MODEL|CF_NO_SSE|CF_STRICT_ALIGN|CF_ALIGN_4|CF_A64_PAC_RET;
+    for (uint64_t features : {soft,soft & ~CF_A64_PAC_RET}) {
+        run(features|CF_A64_OPT,true,-2);
+        run(features|CF_A64_OPT,true,-2,false,false,nullptr,true);
+        run(features|CF_A64_OPT,true,0,true,false,"Cs1_",true);
+    }
     run(soft|CF_A64_OPT,true);
     run(soft|CF_A64_OPT,true,0,true,false,"Cs1_");
     for (int job=0; job<3; ++job) {

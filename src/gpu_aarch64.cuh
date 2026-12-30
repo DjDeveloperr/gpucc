@@ -1938,14 +1938,24 @@ static __global__ void k_arch_d_lower_a64(
     if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(env,ops,fm.ir_len,off))
         a.error=-108;
     bool panic=job.func_flags & FJ_RUST_PANIC;
+    const bool force_frame=ts.rust && ts.rust_options.force_frame_pointers;
+    if (force_frame && (env.compile_flags & CF_A64_UNWIND)) a.error=-118;
     if (!a.error && panic && !a64_rust::valid(ts,env,job,ops,fm.ir_len)) a.error=-118;
     bool sequence=!a.error && (panic || ops[0].op==IR_A64_CALL_SEQUENCE);
     A64SiblingCall tail{};
-    bool sibling = !a.error && !sequence && (env.compile_flags & CF_A64_OPT3) &&
+    bool sibling = !a.error && !sequence && !force_frame && (env.compile_flags & CF_A64_OPT3) &&
         !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);
     A64Leaf leaf{};
     bool simple = !a.error && !sequence && (quad_abs || (env.compile_flags & (CF_A64_OPT | CF_A64_COFF))) && !sibling &&
         leaf.match(env,ft,ops,fm.ir_len);
+    if (simple && force_frame) {
+        // Only wrap straight-line leaves with one final return. Other
+        // selectors can contain internal exits, so keep their ordinary IR.
+        if (leaf.stores.count || leaf.lookup.table || leaf.indexed_pair ||
+            leaf.copy.load || leaf.global.count) simple=false;
+        for (unsigned i=0; i<leaf.count; ++i)
+            if (leaf.code[i]==0xd65f03c0) simple=false;
+    }
     // A typedef or record preceding a scalar sign operation can hide
     // volatile accesses or a complex type from the shared IR. Inspect
     // earlier declarations only after a match, declining opaque PCHs.
@@ -1981,13 +1991,16 @@ static __global__ void k_arch_d_lower_a64(
     a64_ratio::Plan ratio{};
     // The non-PIC kernel model binds definitions locally. Only this
     // model can substitute a same-TU body for a direct call here.
-    bool guarded = !a.error && !sequence && !simple && !sibling &&
+    bool guarded = !a.error && !sequence && !simple && !sibling && !force_frame &&
         (env.compile_flags & CF_A64_OPT) && (env.compile_flags & CF_KERNEL_MODEL) &&
         !(env.compile_flags & (CF_A64_PIC | CF_A64_UNWIND | CF_A64_DWARF4)) &&
         ratio.match(env,ts,tus[job.tu_id],jobs,count,meta,ir,j);
     // The fixed frame includes the x29/x30 pair, aligned locals and
     // register saves after allocation. Frameless paths bypass this IR.
-    if (sequence && (env.warnings.enabled & AW_FRAME)) {
+    if (simple && force_frame && (env.warnings.enabled & AW_FRAME)) {
+        job.frame_bytes=16;
+        if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
+    } else if (sequence && (env.warnings.enabled & AW_FRAME)) {
         job.frame_bytes=panic ? 64 : (ops[0].r1==4 ? 32 : 16);
         if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
     } else if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
@@ -1999,7 +2012,7 @@ static __global__ void k_arch_d_lower_a64(
         }
     }
     if (job.warnings) atomicMin(bumps+41,j);
-    bool saves_lr = false;
+    bool saves_lr = force_frame && simple;
     if (!a.error && !sibling && !simple && (env.compile_flags & CF_A64_PAC_RET)) {
         for (unsigned i=0; i<fm.ir_len; ++i) {
             const IrOp& op = ops[i];
@@ -2011,10 +2024,10 @@ static __global__ void k_arch_d_lower_a64(
         }
     }
     a.entry(env.compile_flags, saves_lr && !(guarded && ratio.fallback));
-    if (panic && !a.error) a64_rust::emit(a,ops);
+    if (panic && !a.error) a64_rust::emit(a,ops,force_frame);
     else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
     else if (sibling) tail.emit(a);
-    else if (simple) leaf.emit(a);
+    else if (simple) leaf.emit(a,force_frame);
     else if (guarded) ratio.emit(a,saves_lr);
     else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
         if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP ||
@@ -2052,10 +2065,10 @@ static __global__ void k_arch_d_lower_a64(
             }
             uint32_t* next_site = &job.bug_head;
             uint32_t* next_jump = &job.jump_head;
-            if (panic) a64_rust::emit(a,ops);
+            if (panic) a64_rust::emit(a,ops,force_frame);
             else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
             else if (sibling) tail.emit(a);
-            else if (simple) leaf.emit(a,next_jump);
+            else if (simple) leaf.emit(a,next_jump,force_frame);
             else if (guarded) ratio.emit(a,saves_lr);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
                 if (ops[i].op==IR_A64_JUMP_LABEL || ops[i].op==IR_A64_ALTERNATIVE) {

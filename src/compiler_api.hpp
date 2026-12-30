@@ -164,7 +164,7 @@ bool gpu_run_frontend(
     const int8_t* d_tu_pch_id = nullptr,
     std::vector<uint32_t>* dependencies = nullptr, bool preprocess_only = false,
     FrontendLanguage language = FrontendLanguage::C, bool short_wchar = false,
-    const std::vector<uint32_t>& rust_cfg = {}, uint64_t rust_core = 0);
+    const std::vector<uint32_t>& rust_cfg = {}, uint64_t rust_core = 0, RustOptions rust_options = {});
 
 void gpu_run_frontend_pchs(
     const GpuVfs& vfs,

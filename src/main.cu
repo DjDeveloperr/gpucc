@@ -82,6 +82,7 @@ struct CliOpts {
     bool is_c11 = false;
     bool cxx = false;
     bool rust = false;
+    RustOptions rust_options{};
     uint64_t rust_core = 0;
     std::vector<uint32_t> rust_cfg;
     bool show_help = false;
@@ -151,6 +152,7 @@ static void print_usage(FILE* fp) {
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
         "  --target=aarch64-unknown-none-softfloat  Freestanding ARM64 Rust ELF (-c, panic=abort)\n"
         "  -Zbranch-protection=pac-ret  Sign saved return addresses on the Rust soft-float target\n"
+        "  -Cforce-frame-pointers=y     Keep x29 frame records in all soft-float Rust functions\n"
         "  --cfg KEY[=\"VALUE\"]   Rust configuration (also @file of --cfg=... lines)\n"
         "  --rust-core-1-100=Cs..._  AArch64 Rust 1.100 core crate ID for panic formatting\n"
         "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
@@ -605,10 +607,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         // Kbuild places codegen options on both sides of --target. Only
         // accept exact settings implemented by the soft-float object path.
         if (a == "-Zbranch-protection=pac-ret" || a == "-Zmerge-functions=disabled" ||
-            a == "-Cpanic=abort" || a == "-Cforce-unwind-tables=n" ||
+            a == "-Cpanic=abort" || a == "-Cforce-unwind-tables=n" || a == "-Cforce-frame-pointers=y" ||
             a == "-Crelocation-model=static" || a == "-Zfunction-sections=n") {
             rust_codegen = true;
             if (a == "-Zbranch-protection=pac-ret") opt.compile_flags |= CF_A64_PAC_RET;
+            if (a == "-Cforce-frame-pointers=y") opt.rust_options.force_frame_pointers = true;
             if (a == "-Zmerge-functions=disabled") opt.compile_flags |= CF_A64_NO_ICF;
             // Abort, no unwind tables, static relocation and unsplit text
             // are already the only available modes for this target.
@@ -1814,7 +1817,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                                             opt.preprocess_only || opt.data_asm,
                                             opt.rust ? FrontendLanguage::Rust :
                                             opt.cxx ? FrontendLanguage::Cxx : FrontendLanguage::C,
-                                            bool(opt.compile_flags & CF_SHORT_WCHAR), opt.rust_cfg, opt.rust_core);
+                                            bool(opt.compile_flags & CF_SHORT_WCHAR), opt.rust_cfg, opt.rust_core,
+                                            opt.rust_options);
         if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }

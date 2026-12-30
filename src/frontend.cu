@@ -46,11 +46,12 @@ bool gpu_run_frontend(
     CompileProfile& prof,
     const int8_t* d_tu_pch_id,
     std::vector<uint32_t>* dependencies, bool preprocess_only, FrontendLanguage language,
-    bool short_wchar, const std::vector<uint32_t>& rust_cfg, uint64_t rust_core)
+    bool short_wchar, const std::vector<uint32_t>& rust_cfg, uint64_t rust_core, RustOptions rust_options)
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     bool rust = language == FrontendLanguage::Rust;
     ts.rust = rust; // reset on every wave, including daemon reuse
+    ts.rust_options = rust_options;
     if (rust) {
         // Raw VFS mode packs exactly one source plus newline and NUL.
         // Keep the reusable stream independent of the daemon's VFS slab.
