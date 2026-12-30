@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu_elf.cuh"
+#include "gpu_a64_data_window.cuh"
 
 // An opt-in ELF writer for comparing AArch64 objects with
 // LLVM MC and GNU as. Input is the GPU's own ELF and symbol metadata. No
@@ -332,6 +333,10 @@ struct Writer {
             next_rela[j] = first_rela[i];
             first_rela[i] = j;
         }
+        DataWindow data_window{};
+        if (llvm && env.num_cdata_items && (env.compile_flags & CF_KERNEL_MODEL) &&
+            !(env.compile_flags & (CF_A64_PIC | CF_DATA_SECTIONS | CF_A64_DWARF4)) && named(3,".data"))
+            data_window=DataWindow::plan(src,in,h.e_shnum,syms,ns);
         bool anonymous = !first_local[2] && !first_global[2] && named(2,".rodata");
         unsigned owner = llvm && anonymous ? pool.llvm_owner(src,in,h.e_shnum,env,syms,ns) : 0;
         if (owner && (module_asm(owner) || named(owner,".note.GNU-stack"))) owner=0;
@@ -354,6 +359,7 @@ struct Writer {
         };
         auto append = [&](unsigned i) {
             Section x = in[i];
+            if (i==3 && data_window.object) x.sh_size=data_window.size;
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
             if (!llvm && x.sh_size && (x.sh_flags & 4) && (env.compile_flags & CF_A64_OPT3) &&
                 !(env.compile_flags & (CF_ALIGN_8 | CF_ALIGN_16)) && x.sh_addralign < 32)
@@ -658,6 +664,7 @@ struct Writer {
             unsigned k=syms[j].st_shndx;
             if (!k || k>=table || k>=ns || syms[k].st_info!=3 ||
                 syms[k].st_shndx!=k || !new_sec[k]) return 0;
+            if (data_window.object==j) return k;
             if (llvm) return in[k].sh_type==1 && in[k].sh_flags==2 ? k : 0;
             if (!reverse_data || k<SEC_FIRST_CUSTOM || module_asm(k) ||
                 (in[k].sh_type!=1 && in[k].sh_type!=8) || (in[k].sh_flags & ~1ull)!=2 ||
@@ -896,6 +903,11 @@ struct Writer {
             }
             symbol(str + s.st_name, s, j);
         }
+        if (data_window.object) {
+            unsigned j=new_sym[data_window.object];
+            if (!j || sym[j].st_shndx!=new_sec[3]) return 0;
+            sym[j].st_value=0;
+        }
         unsigned pos = sizeof(Header);
         auto reserve = [&](unsigned i) {
             Section& x = sec[i];
@@ -927,6 +939,7 @@ struct Writer {
                     out[j] = attrs[j];
             } else {
                 const uint8_t* data = src + in[old_sec[i]].sh_offset;
+                if (old_sec[i]==3) data+=data_window.begin;
                 if (patch && i>=patch && i<patch+2*sites) data+=8*((i-patch)/2);
                 // Only unchanged payloads can be copied after all offsets
                 // are final. Leave synthetic sections and relocations above
@@ -958,6 +971,7 @@ struct Writer {
                     unsigned old = ref.r_info >> 32;
                     if (old >= ns || !new_sym[old]) return 0;
                     out[j] = ref;
+                    if (in[old_sec[i]].sh_info==3) out[j].r_offset-=data_window.begin;
                     if ((pooled || (repack && old_sec[i]==ordered)) && old==2)
                         out[j].r_addend=pool.offset[pool.begin[old_sec[i]]+j];
                     unsigned local=local_section(in[old_sec[i]].sh_info,ref);
@@ -969,7 +983,7 @@ struct Writer {
                     if (site) out[j].r_offset=0;
                     unsigned page=page_section(ref);
                     if (page && new_sym[page]) {
-                        out[j].r_addend+=syms[old].st_value;
+                        if (old!=data_window.object) out[j].r_addend+=syms[old].st_value;
                         old=page;
                     }
                     // Resolve local ABS64 references to single-object

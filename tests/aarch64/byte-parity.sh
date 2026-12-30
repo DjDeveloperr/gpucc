@@ -14,6 +14,13 @@ struct part { const char *name; unsigned value; };
 const struct part first = {"one",1};
 const struct part second __attribute__((aligned(32))) = {"two",2};
 SRC
+# A custom initializer shares staging storage with a writable object.
+# Its bytes must appear exactly once, without shifting the self pointer.
+cat >"$tmp/staged.c" <<'SRC'
+struct entry { unsigned long value; struct entry *next; };
+struct entry active = { 17, &active };
+static const char tag[] __attribute__((used, section(".tags"), aligned(1))) = "tag";
+SRC
 cat >"$tmp/ro-forward.c" <<'SRC'
 struct row { const char *key; unsigned code; };
 struct group { const char *key; const struct row *rows; };
@@ -242,6 +249,8 @@ for stem, command in [
                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('ro-split', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                   '-fdata-sections', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('staged', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('ro-forward', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                     '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
