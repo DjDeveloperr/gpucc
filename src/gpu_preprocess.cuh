@@ -992,35 +992,56 @@ __device__ __noinline__ void pp_expand_buffer(
     PpOutBuf& out, const int32_t* hideset, int hs_len, int depth,
     const PpSpanSkip* skips = nullptr, int num_skips = 0);
 
-// Verify an already-expanded parameter slice (>=128B) is balanced & safe to skip during rescanning
-__device__ __noinline__ bool pp_is_clean_span(const char* s, uint32_t len) {
-    if (len < 128u) return false;
+enum PpArgMemo : uint8_t {
+    ARG_ABSENT, ARG_COPY, ARG_RESCAN_SKIP, ARG_FORWARDED
+};
+
+// Expansion can introduce top-level commas and counted lines even in a
+// balanced span. Check these during the existing balance pass so the
+// iterative collector can skip the original expansion and memoized copies.
+// As in pp_collect_func_args, quoted commas and newlines do not count.
+template <bool CHECK_FORWARD>
+__device__ __noinline__ PpArgMemo pp_classify_expanded_arg(const char* s, uint32_t len) {
+    if (len < 128u) return ARG_COPY;
+    PpArgMemo result = CHECK_FORWARD ? ARG_FORWARDED : ARG_RESCAN_SKIP;
     uint32_t e = len;
-    while (e > 0 && pp_is_gap(s[e - 1])) e--;
-    if (e == 0 || is_ident_cont_ch((unsigned char)s[e - 1])) return false;
+    while (e > 0 && pp_is_gap(s[e - 1])) {
+        --e;
+        if (CHECK_FORWARD && s[e] == '\n') result = ARG_RESCAN_SKIP;
+    }
+    if (e == 0 || is_ident_cont_ch((unsigned char)s[e - 1])) return ARG_COPY;
     int pd = 0;
     uint32_t i = 0;
     while (i < e) {
+        if constexpr (CHECK_FORWARD) {
+            while (i < e && !PP_ARG_CC[(unsigned char)s[i]]) ++i;
+            if (i == e) break;
+        }
         char c = s[i];
         if (c == '(') { pd++; i++; }
-        else if (c == ')') { if (--pd < 0) return false; i++; }
+        else if (c == ')') { if (--pd < 0) return ARG_COPY; i++; }
         else if (c == '"' || c == '\'') {
             char q = c; i++;
             while (i < e && s[i] != q) {
-                if (s[i] == '\\') { if (i + 1 >= e) return false; i += 2; }
+                if (s[i] == '\\') { if (i + 1 >= e) return ARG_COPY; i += 2; }
                 else i++;
             }
-            if (i >= e) return false;
+            if (i >= e) return ARG_COPY;
             i++;
         } else if (c == '\\') {
-            return false;
+            return ARG_COPY;
         } else if (c == '/' && i + 1 < e && (s[i + 1] == '/' || s[i + 1] == '*')) {
-            return false;
+            return ARG_COPY;
         } else {
+            if (CHECK_FORWARD && (c == '\n' || (c == ',' && pd == 0))) result = ARG_RESCAN_SKIP;
             i++;
         }
     }
-    return (pd == 0);
+    return pd == 0 ? result : ARG_COPY;
+}
+
+__device__ __forceinline__ bool pp_is_clean_span(const char* s, uint32_t len) {
+    return pp_classify_expanded_arg<false>(s, len) >= ARG_RESCAN_SKIP;
 }
 
 __device__ __forceinline__ bool pp_is_special_builtin(const char* s, uint32_t ilen) {
@@ -2769,12 +2790,6 @@ enum PpCallFlags : uint8_t {
     CF_PAREN_WRAP = 1 << 4,
 };
 
-// Only a direct copy of a collected argument retains its delimiter
-// guarantees on reuse. Expansion can introduce top-level commas.
-enum PpArgMemo : uint8_t {
-    ARG_ABSENT, ARG_COPY, ARG_RESCAN_SKIP, ARG_FORWARDED
-};
-
 static constexpr int PP_ITER_MAX_STK = 20;
 
 // Compact <=200B explicit stack frame (20 * 200 = 4,000B -> 16 blocks = 64,000B <= 64KB SMEM, keeping 64KB L1/SM!)
@@ -4263,9 +4278,11 @@ __device__ __forceinline__ void pp_expand_iter(
                 uint32_t s0   = p.u.subst.arg_s0;
                 uint32_t alen = p.out.len - s0;
                 PpArgMemo mst = ARG_COPY;
-                if (alen >= 32u && pp_is_clean_span(p.out.buf + s0, alen)) {
-                    mst = ARG_RESCAN_SKIP;
-                    pp_record_subst_span(p, scr, p.u.subst.post_j, s0, p.out.len, mst);
+                if (alen >= 128u) {
+                    mst = pp_classify_expanded_arg<true>(p.out.buf + s0, alen);
+                    if (mst == ARG_FORWARDED && !p.u.subst.can_forward_args) mst = ARG_RESCAN_SKIP;
+                    if (mst >= ARG_RESCAN_SKIP)
+                        pp_record_subst_span(p, scr, p.u.subst.post_j, s0, p.out.len, mst);
                 }
                 p.u.subst.arg_memo_off[pidx] = s0;
                 p.u.subst.arg_memo_len[pidx] = alen;

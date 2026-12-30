@@ -183,6 +183,48 @@ static void unexpanded_arguments() {
     check(prefix + "\"unterminated)", incomplete);
 }
 
+// Expanded text can be safe to rescan as a unit but still change the
+// argument count or spelling lines. Check both decisions independently.
+static void expanded_arguments() {
+    const std::string prefix(127, '+');
+    auto check = [&](std::string text, PpArgMemo expected) {
+        // Give the classifier exactly len bytes, with no sentinel or padding.
+        unsigned len = text.size();
+        char* bytes = new char[len];
+        memcpy(bytes, text.data(), len);
+        assert(pp_classify_expanded_arg<true>(bytes, len) == expected);
+        assert(pp_is_clean_span(bytes, len) == (expected >= ARG_RESCAN_SKIP));
+        delete[] bytes;
+
+        // Use ordinary collection as the reference for clean expansions.
+        if (expected == ARG_COPY) return;
+        text += ')';
+        VfsMacroDef m{};
+        m.num_params = 2;
+        uint32_t k = 0, lines = 0, off[2], lengths[2];
+        int n = pp_collect_func_args(text.data(), text.size(), k, m, off, lengths, 2, lines);
+        assert(k == text.size());
+        assert((n == 1 && lengths[0] == len && lines == 0) == (expected == ARG_FORWARDED));
+    };
+    check("", ARG_COPY);
+    check(std::string(128, ' '), ARG_COPY);
+    check(prefix, ARG_COPY);
+    check(prefix + ";", ARG_FORWARDED);
+    check(prefix + "x ", ARG_COPY);
+    check(prefix + "(", ARG_COPY);
+    check(prefix + ")(", ARG_COPY);
+    check(prefix + "\"unfinished\\", ARG_COPY);
+    check(prefix + "/*comment*/;", ARG_COPY);
+    check(prefix + "\\\n;", ARG_COPY);
+    check(prefix + "/", ARG_FORWARDED);
+    check(prefix + R"src((a, "x),y", '\''))src", ARG_FORWARDED);
+    check(prefix + "\"a\nb,\"", ARG_FORWARDED);
+    check(prefix + ",(extra)", ARG_RESCAN_SKIP);
+    check(prefix + "(a,\nb)", ARG_RESCAN_SKIP);
+    check(prefix + ";\n " + PP_PAD, ARG_RESCAN_SKIP);
+    check(prefix + ",(", ARG_COPY);
+}
+
 // A space before the delimiter in CONTROL keeps the same trimmed
 // arguments but forces ordinary collection of the copied text.
 static void forwarded_arguments() {
@@ -241,6 +283,9 @@ static void forwarded_arguments() {
     check("SUFFIX(" + arg + ")", "[" + arg + "+1][tail]");
     check("PREFIX(" + arg + ")", "[!" + arg + "][tail]");
     check("REPEAT(" + arg + ")", "[(" + arg + "," + arg + ")][" + arg + "]");
+    // Force a fresh expansion, then reuse it at two different depths.
+    const std::string line_arg = "1+" + arg;
+    check("REPEAT(__LINE__+" + arg + ")", "[(" + line_arg + "," + line_arg + ")][" + line_arg + "]");
     check("LATER(" + arg + ")", "[head][" + arg + "]");
     // Expansion and variadic tails can introduce top-level commas,
     // including on a second use of a memoized expansion.
@@ -394,6 +439,7 @@ static void restore_and_replay() {
 
 int main() {
     unexpanded_arguments();
+    expanded_arguments();
     forwarded_arguments();
     nested_arguments();
     private_lookups();
