@@ -1378,6 +1378,7 @@ struct Writer {
             symbol(nullptr, {0, 3, 0, (uint16_t)attr, 0, 0});
         }
         sec[tab].sh_info = nsym;
+        unsigned object_refs=0;
         // LLVM first sees exported globals in module assembly. For
         // data-only units the assembler encounters an object's label
         // before any references in its initializer. Header declarations
@@ -1426,6 +1427,40 @@ struct Writer {
                         if (!intern(first_global[1])) return 0;
                         for (unsigned i=0; i<count; ++i)
                             if (!intern(rel[i].r_info>>32)) return 0;
+                    }
+                }
+                // For a sole page-address pair, MC encounters the function
+                // label before the public object, regardless of prototypes.
+                if (ri && !next_rela[ri] && in[ri].sh_size==2*sizeof(Rela) &&
+                    (env.compile_flags & CF_KERNEL_MODEL)) {
+                    const auto* pair=(const Rela*)(src+in[ri].sh_offset);
+                    unsigned target=pair[0].r_info>>32;
+                    if (target>=first_nonlocal && target<ns && syms[target].st_info==17 &&
+                        (syms[target].st_shndx==SEC_DATA || syms[target].st_shndx==SEC_BSS) &&
+                        uint32_t(pair[0].r_info)==275 && pair[1].r_info==((uint64_t(target)<<32)|277) &&
+                        pair[1].r_offset==pair[0].r_offset+4 && pair[1].r_addend==pair[0].r_addend) {
+                        if (!intern(first_global[1]) || !intern(target)) return 0;
+                        // A sole writable definition can refer to itself
+                        // and imports. Intern the imports in field order.
+                        unsigned data=first_rela[SEC_DATA];
+                        if (target==first_global[SEC_DATA] && !next_sym[target] && !first_local[SEC_DATA] &&
+                            data && !next_rela[data] && (data_window.object==target ||
+                            (!syms[target].st_value && syms[target].st_size==in[SEC_DATA].sh_size))) {
+                            const auto* refs=(const Rela*)(src+in[data].sh_offset);
+                            unsigned count=in[data].sh_size/sizeof(Rela);
+                            object_refs=data;
+                            for (unsigned j=0; j<count; ++j) {
+                                unsigned id=refs[j].r_info>>32;
+                                if (uint32_t(refs[j].r_info)!=257 || id<first_nonlocal || id>=ns ||
+                                    (id!=target && syms[id].st_shndx) ||
+                                    (j && refs[j-1].r_offset>=refs[j].r_offset)) {
+                                    object_refs=0;
+                                    break;
+                                }
+                            }
+                            if (object_refs) for (unsigned j=0; j<count; ++j)
+                                if (!intern(refs[j].r_info>>32)) return 0;
+                        }
                     }
                 }
                 if (address_argument && !intern(first_global[1])) return 0;
@@ -1660,6 +1695,13 @@ struct Writer {
                 dst[pos++] = value;
                 return true;
             };
+            // A page reference does not take the object's address. Its
+            // initializer does, in field order, even for self references.
+            if (object_refs) {
+                const auto* refs=(const Rela*)(src+in[object_refs].sh_offset);
+                for (unsigned j=0; j<in[object_refs].sh_size/sizeof(Rela); ++j)
+                    if (!address(new_sym[refs[j].r_info>>32])) return 0;
+            }
             // Fixed read-only records were packed in definition order.
             // Use the retained pointer relocation, since extern declarations
             // can put the native global symbols in a different order.

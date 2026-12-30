@@ -1939,6 +1939,8 @@ static __global__ void k_arch_d_lower_a64(
     if ((sibling && !tail.literal) || (simple && !quad_abs && ops[0].op!=IR_A64_SUB_COUNT)) {
         if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
         else {
+            if (simple && leaf.global.count && !a64_global_store::plain(
+                    env,ts,tus[job.tu_id],job,leaf.global)) simple=false;
             if (simple && leaf.copy.load && !a64_alt_copy::plain(env,ts,tus[job.tu_id],job)) simple=false;
             if (simple && leaf.stores.count && !a64_constant_store::plain_slots(
                     env,ts,tus[job.tu_id],job,ft)) simple=false;

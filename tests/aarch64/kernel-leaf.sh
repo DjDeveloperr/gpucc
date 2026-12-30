@@ -33,12 +33,14 @@ static void *anchor __attribute__((used,section(".keep"))) = &transfer;
 SRC
 compare() {
     clang -E -P "$1" >sample.c
-    ./emit copy "$ident" <sample.c >"$1.o"
+    local mode=${2:-copy} opts=()
+    if [[ $mode == store ]]; then opts+=(-fpatchable-function-entry=4,2); fi
+    ./emit "$mode" "$ident" <sample.c >"$1.o"
     clang --target=aarch64-linux-gnu -O2 -fno-strict-overflow -fno-pie -mgeneral-regs-only -fno-omit-frame-pointer \
         -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-optimize-sibling-calls -faddrsig \
         -mbranch-protection=pac-ret -falign-functions=8 -ftrivial-auto-var-init=zero \
         -fstack-protector-strong -mstack-protector-guard=sysreg -mstack-protector-guard-reg=sp_el0 \
-        -mstack-protector-guard-offset=512 -c sample.c -o ref.o
+        -mstack-protector-guard-offset=512 "${opts[@]}" -c sample.c -o ref.o
     cmp "$1.o" ref.o
 }
 compare copy.c
@@ -94,3 +96,57 @@ SRC
 echo 'SECTIONS { .altinstructions : ALIGN(4) { begin = .; *(.altinstructions) end = .; } } INSERT AFTER .rodata;' >link.ld
 aarch64-linux-gnu-gcc -O2 -static check.c copy.c.o wide.c.o -Wl,-T,link.ld -o check
 timeout 10 qemu-aarch64-static ./check
+
+cat >store.c <<'SRC'
+struct block {
+    void *link;
+    struct block *next;
+    unsigned long first,second,gap,third,reserved,last;
+};
+extern struct block slot;
+extern char pool[];
+const long marker;
+struct block slot={.link=pool,.next=&slot};
+void publish(void *a,void *b,void *c,void *d) {
+    slot.first=(unsigned long)a;
+    slot.second=(unsigned long)b;
+    slot.third=(unsigned long)c;
+    slot.last=(unsigned long)d;
+}
+SRC
+compare store.c store
+for change in 's/slot.last/slot.third/' 's/slot.first/slot.gap/' 's/long)c/long)b/' \
+        's/unsigned long first/volatile unsigned long first/' 's/void \*a/void *volatile a/' \
+        's/^struct block {/struct __attribute__((packed)) block {/' \
+        's/slot.third=(unsigned long)c/slot.third=(unsigned long)c+1/'; do
+    sed "$change" sample.c | ./emit store-negative "$ident"
+done
+sed -e '/^    void \*link;$/c\    struct block *next;' -e '/^    struct block \*next;$/c\    void *link;' \
+    -e '/^    unsigned long first/s/.*/    struct { & };/' store.c >nested.c
+compare nested.c store
+# Check the ABI register limits and paired stores away from the base.
+sed '/slot\.third=/d; /slot\.last=/d; s/void \*b,void \*c,void \*d/void *b/' store.c >pair.c
+compare pair.c store
+sed -e 's/void \*d)/void *d,void *e,void *f)/' -e 's/slot.third=/slot.gap=/' \
+    -e 's/slot.last=/slot.third=/' -e '/slot.third=/a\    slot.reserved=(unsigned long)e; slot.last=(unsigned long)f;' \
+    store.c >six.c
+compare six.c store
+sed -n '1,/^};/p' store.c >check-store.c
+cat >>check-store.c <<'SRC'
+#include <assert.h>
+#include <stdint.h>
+char pool[16];
+extern struct block slot;
+extern void publish(void *,void *,void *,void *);
+int main(void) {
+    slot.gap=123; slot.reserved=456;
+    for (unsigned long i=0;i<128;i++) {
+        unsigned long n=i*0x100000003UL;
+        publish((void *)n, (void *)~n, (void *)-n, (void *)(n>>3));
+        assert(slot.first==n && slot.second==~n && slot.third==-n && slot.last==(n>>3));
+        assert(slot.gap==123 && slot.reserved==456 && slot.link==pool && slot.next==&slot);
+    }
+}
+SRC
+aarch64-linux-gnu-gcc -O2 -static check-store.c store.c.o -o check-store
+timeout 10 qemu-aarch64-static ./check-store

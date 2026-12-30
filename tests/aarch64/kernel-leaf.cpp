@@ -8,6 +8,13 @@
 template<class T> T atomicOr(T* p,T v) { return std::atomic_ref(*p).fetch_or(v); }
 template<class T> T atomicMax(T* p,T v) { return *p=std::max(*p,v); }
 #include "elf-block-test.hpp"
+#define __CUDACC__
+#define __syncthreads() elf_test::suspend(elf_test::barrier)
+#define __syncthreads_or(v) elf_test::suspend(elf_test::vote,v)
+#include "gpu_a64_data_order.cuh"
+#undef __syncthreads_or
+#undef __syncthreads
+#undef __CUDACC__
 void __syncthreads();
 #include "gpu_a64_layout.cuh"
 
@@ -16,7 +23,9 @@ static a64_layout::Writer layout;
 
 int main(int argc,char** argv) {
     assert(argc==3);
-    bool negative=std::string(argv[1])=="negative";
+    std::string mode=argv[1];
+    bool store=mode=="store" || mode=="store-negative";
+    bool negative=mode=="negative" || mode=="store-negative";
     TuEnv env{};
     TypeRec types[128]{};
     SymRec syms[32]{};
@@ -25,6 +34,7 @@ int main(int argc,char** argv) {
     env.types=types; env.max_types=128; env.single_threaded=1;
     env.compile_flags=CF_AARCH64|CF_A64_OPT|CF_KERNEL_MODEL|CF_NO_SSE|CF_A64_PAC_RET|
         CF_A64_NO_TAIL|CF_STACK_SYSREG|(512ull<<16)|CF_AUTO_ZERO|CF_ALIGN_8;
+    if (store) env.compile_flags|=CF_A64_PATCH_4_2;
     tu_init_builtin_types(env);
     char synth[1024]{};
     alignas(4) char arena[1024]{};
@@ -72,13 +82,15 @@ int main(int argc,char** argv) {
     FuncJob jobs[2]{};
     tu.tok_count=ts.total_tokens;
     run_tu_decl_pass_dev(ts,tu,env,jobs,2,tu.func_count,&scratch.dscr);
-    assert(!tu.error_code && tu.func_count==2);
-    auto& helper=syms[jobs[0].sym_id];
-    assert(jobs[0].func_flags&1);
-    helper.is_inline_asm=1;
-    helper.body_start=jobs[0].body_start;
-    helper.body_end=jobs[0].body_end;
-    auto& job=jobs[1];
+    assert(!tu.error_code && tu.func_count==(store ? 1 : 2));
+    auto& job=jobs[tu.func_count-1];
+    if (!store) {
+        auto& helper=syms[jobs[0].sym_id];
+        assert(jobs[0].func_flags&1);
+        helper.is_inline_asm=1;
+        helper.body_start=jobs[0].body_start;
+        helper.body_end=jobs[0].body_end;
+    }
     tu.func_count=1;
     IrOp ops[128]{};
     scratch.dscr.init();
@@ -89,10 +101,18 @@ int main(int argc,char** argv) {
     fc.a={ops,0,128}; fc.func_sym_id=job.sym_id; fc.func_type_id=job.type_id;
     fc.compile_function();
     assert(!fc.err_code && !fc.a.overflow && fc.cur.pos==job.body_end+1);
-    helper.is_defined=0;
-    helper.linkage=LINK_LOCAL;
+    if (!store) {
+        auto& helper=syms[jobs[0].sym_id];
+        helper.is_defined=0;
+        helper.linkage=LINK_LOCAL;
+    }
     IrFuncMeta fm{0,fc.a.pos};
     auto select=[&] {
+        if (store) {
+            a64_global_store::Plan plan{};
+            return a64_global_store::select(env,types[job.type_id],ops,fm.ir_len,plan) &&
+                   a64_global_store::plain(env,ts,tu,job,plan);
+        }
         a64_alt_copy::Plan plan{};
         return a64_alt_copy::select(env,types[job.type_id],ops,fm.ir_len,plan) &&
                a64_alt_copy::plain(env,ts,tu,job);
@@ -120,7 +140,7 @@ int main(int argc,char** argv) {
     alignas(16) uint8_t code[1024]{};
     RelocRec rel[16]{};
     k_arch_d_lower_a64(&job,1,&env,ops,&fm,positions,code,bumps,sizeof(code),rel,16,ts,&tu,nullptr);
-    assert(!job.error_code && job.jump_head);
+    assert(!job.error_code && (store ? job.reloc_count==2 : job.jump_head!=0));
     unsigned failed=UINT32_MAX,bytes=0,offset=0,map[32]{};
     k_a64_split_sections(&env,ts.d_src,&failed,&tu,&job,rel,true);
     assert(failed==UINT32_MAX);
@@ -128,6 +148,9 @@ int main(int argc,char** argv) {
     gridDim.x=1;
     elf_test::run([&] { k_elf_layout_tus(&tu,1,&env,&job,1,ts.d_src,&desc,&bytes); });
     assert(bytes && bytes==desc.out_size);
+    RelocRec tmp[16]{};
+    assert(env.num_data_relocs<=16);
+    elf_test::run([&] { a64_data_order::order(&env,1,tmp,16); });
     std::vector<uint8_t> native(bytes),out(2*bytes+a64_layout::extra_bytes);
     elf_test::run([&] {
         k_elf_emit_tus(&tu,1,&env,&job,code,rel,ts.d_src,&desc,&offset,native.data(),map,32,0,{},&failed);
