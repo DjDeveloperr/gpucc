@@ -15,6 +15,8 @@ struct DebugPlan {
     static constexpr unsigned count=3;
     const char* path;
     const char* name;
+    const char* param;
+    unsigned param_len, param_line, code_len;
     unsigned path_len, name_len, decl_line, stmt_line, column;
     unsigned first, symbol_base, text_symbol;
 
@@ -28,22 +30,25 @@ struct DebugPlan {
     // lowering is neither the declaration nor the executable statement.
     __device__ bool match(const DebugInput& in, const TuEnv& e, const TokenStreamSoA& ts,
                           const FuncJob& j, const uint8_t* code) {
-        if (!in.tu || !in.files || !in.paths || !in.data || in.tu->vfs_file_id<0 ||
+        const TypeRec& ft=e.types[j.type_id];
+        const unsigned args=ft.members_count;
+        if (args>1 || ft.base!=TID_I32 || e.types[TID_I32].kind!=TY_I32 ||
+            e.types[TID_I32].is_unsigned) return false;
+        if (!in.tu || in.tu->error_code || !in.files || !in.paths || !in.data || in.tu->vfs_file_id<0 ||
             unsigned(in.tu->vfs_file_id)>=in.num_files || in.tu->tu_id || in.tu->tok_start ||
-            in.tu->tok_count!=11 || ts.total_tokens!=11 || !ts.d_off || !ts.d_len ||
+            in.tu->tok_count!=11+args || ts.total_tokens!=in.tu->tok_count || !ts.d_off || !ts.d_len ||
             in.tu->func_start || in.tu->func_count!=1 || e.num_syms!=1 ||
             e.data_size || e.rodata_size || e.bss_size || e.num_data_relocs ||
-            j.body_start!=5 || j.body_end!=9 || (j.func_flags & (16u|256u)) ||
-            j.reloc_count || j.code_len!=8 || j.frame.frameless!=1 || (j.code_off & 3) ||
+            j.body_start!=5+args || j.body_end!=9+args || (j.func_flags & (16u|256u)) ||
+            j.reloc_count || j.code_len!=(args ? 4 : 8) || j.frame.frameless!=1 || (j.code_off & 3) ||
             j.frame.pac || j.frame.save_base || j.frame.leave_pc ||
             j.debug_file!=unsigned(in.tu->vfs_file_id) || !j.debug_line) return false;
         for (unsigned pc : j.frame.save_pc) if (pc) return false;
         const SymRec& s=e.syms[j.sym_id];
-        const TypeRec& ft=e.types[j.type_id];
-        if (s.linkage!=LINK_GLOBAL ||
-            s.name_off!=ts.d_off[1] || s.name_len!=ts.d_len[1] ||
-            ft.base!=TID_I32 || ft.members_count || e.types[TID_I32].kind!=TY_I32 ||
-            e.types[TID_I32].is_unsigned) return false;
+        if (s.linkage!=LINK_GLOBAL || s.name_off!=ts.d_off[1] || s.name_len!=ts.d_len[1])
+            return false;
+        code_len=j.code_len;
+        if (instruction(code+code_len-4)!=0xd65f03c0) return false; // ret x30
         const VfsFileEntry& f=in.files[in.tu->vfs_file_id];
         if (!f.path_len || f.path_len>4096 || !range(f.path_off,f.path_len,in.paths_size) ||
             !f.data_len || f.data_len>section_limit || !range(f.data_off,f.data_len,in.data_size))
@@ -55,40 +60,70 @@ struct DebugPlan {
         name=ts.d_src+s.name_off;
         name_len=s.name_len;
 
-        // Match all ten expanded tokens to unexpanded spelling in order.
-        // No directives, comments, line splices or macro-generated tokens.
-        const uint8_t kinds[]={TK_INT_KW,TK_IDENT,TK_LPAREN,TK_VOID,TK_RPAREN,TK_LBRACE,
-                               TK_RETURN,TK_INT,TK_SEMI,TK_RBRACE,TK_EOF};
+        // Match each expanded token against the original bytes. Require
+        // whitespace between adjacent words so a merged spelling cannot
+        // supply a plausible declaration or statement location.
         const char* src=in.data+f.data_off;
-        unsigned at=0, line=1, start=0, value=0;
-        for (unsigned t=0; t<sizeof(kinds); ++t) {
-            if (ts.d_kind[t]!=kinds[t] || ts.d_flags[t]) return false;
+        unsigned at=0, line=1, start=0, t=0;
+        auto take=[&](unsigned kind, const char* spelling, bool separated=false) {
+            if (t>=ts.total_tokens || ts.d_kind[t]!=kind || ts.d_flags[t]) return false;
+            unsigned before=at;
             while (at<f.data_len) {
                 char c=src[at];
                 if (c=='\n') { ++line; start=at+1; }
                 else if (c!=' ' && c!='\t') break;
                 ++at;
             }
-            if (kinds[t]==TK_EOF) return at==f.data_len &&
-                instruction(code)==(value ? 0x52800000u | (value<<5) : 0x2a1f03e0u) &&
-                instruction(code+4)==0xd65f03c0;
+            if (separated && at==before) return false;
+            if (kind==TK_EOF) return at==f.data_len && t+1==ts.total_tokens;
             unsigned off=ts.d_off[t], len=ts.d_len[t];
             if (!len || !range(off,len,ts.src_size) || !range(at,len,f.data_len) ||
-                (t && off<ts.d_off[t-1]+ts.d_len[t-1])) return false;
-            if (t==1) decl_line=line;
-            if (t==6) { stmt_line=line; column=at-start+1; }
-            if (t==7 && (len>5 || (len>1 && src[at]=='0'))) return false;
-            for (unsigned k=0; k<len; ++k) {
-                char c=src[at++];
-                if (ts.d_src[off+k]!=c) return false;
-                if (t==7) {
-                    if (c<'0' || c>'9') return false;
-                    value=value*10+unsigned(c-'0');
-                    if (value>65535) return false;
-                }
+                (t && off<ts.d_off[t-1]+ts.d_len[t-1]) ||
+                !dev_streq(ts.d_src+off,len,src+at,len) ||
+                (spelling && !dev_streq_cstr(src+at,len,spelling))) return false;
+            if (kind==TK_RETURN) { stmt_line=line; column=at-start+1; }
+            at+=len;
+            ++t;
+            return true;
+        };
+        if (!take(TK_INT_KW,"int") || !take(TK_IDENT,nullptr,true)) return false;
+        decl_line=line;
+        if (!take(TK_LPAREN,"(")) return false;
+        if (args) {
+            if (!take(TK_INT_KW,"int") || !take(TK_IDENT,nullptr,true)) return false;
+            const FuncParamRec& p=e.params[ft.members_start];
+            if (p.type_id!=TID_I32 || p.name_off!=ts.d_off[t-1] || p.name_len!=ts.d_len[t-1] ||
+                p.name_len>255 || !ts.d_val || p.name_hash!=ts.d_val[t-1]) return false;
+            param=ts.d_src+p.name_off;
+            param_len=p.name_len;
+            param_line=line;
+            if (p.name_hash!=fnv1a_hash(param,param_len)) return false;
+            for (unsigned i=0; i<param_len; ++i) {
+                char c=param[i];
+                if (!(c>='a' && c<='z') && !(c>='A' && c<='Z') &&
+                    !(i && (c=='_' || (c>='0' && c<='9')))) return false;
             }
+        } else if (!take(TK_VOID,"void")) return false;
+        if (!take(TK_RPAREN,")") || !take(TK_LBRACE,"{") || !take(TK_RETURN,"return"))
+            return false;
+        if (args) {
+            // With RET as the only instruction, the incoming W0 still
+            // holds this parameter everywhere in the subprogram.
+            if (!take(TK_IDENT,nullptr,true) || ts.d_val[t-1]!=e.params[ft.members_start].name_hash ||
+                !dev_streq(param,param_len,ts.d_src+ts.d_off[t-1],ts.d_len[t-1])) return false;
+        } else {
+            if (!take(TK_INT,nullptr,true)) return false;
+            unsigned len=ts.d_len[t-1], value=0;
+            const char* digits=src+at-len;
+            if (len>5 || (len>1 && digits[0]=='0')) return false;
+            for (unsigned i=0; i<len; ++i) {
+                if (digits[i]<'0' || digits[i]>'9') return false;
+                value=value*10+unsigned(digits[i]-'0');
+            }
+            if (value>65535 ||
+                instruction(code)!=(value ? 0x52800000u | (value<<5) : 0x2a1f03e0u)) return false;
         }
-        return false;
+        return take(TK_SEMI,";") && take(TK_RBRACE,"}") && take(TK_EOF,nullptr);
     }
 
     // Size and then write the same DWARF32 records. Use inline strings and
@@ -100,9 +135,10 @@ struct DebugPlan {
         Section& line=sec[first+2];
         const uint8_t forms[]={
             1,0x11,1, 0x25,8, 0x13,5, 3,8, 0x10,0x17, 0x11,1, 0x12,6, 0,0, // CU
-            2,0x2e,0, 0x11,1, 0x12,6, 0x40,0x18, 3,8, 0x3a,0x0b, 0x3b,0x0f,
+            2,0x2e,uint8_t(param_len!=0), 0x11,1, 0x12,6, 0x40,0x18, 3,8, 0x3a,0x0b, 0x3b,0x0f,
             0x27,0x19, 0x49,0x13, 0x3f,0x19, 0,0, // prototyped external subprogram
             3,0x24,0, 3,8, 0x3e,0x0b, 0x0b,0x0b, 0,0, // base type
+            4,0x05,0, 2,0x18, 3,8, 0x3a,0x0b, 0x3b,0x0f, 0x49,0x13, 0,0, // parameter
             0
         };
         abbrev.size=sizeof(forms);
@@ -119,11 +155,25 @@ struct DebugPlan {
         d.byte(1); d.string("gpucc",5); d.byte(0x1d); d.byte(0); // C11
         d.string(path,path_len);
         ref(symbol_base+4,8); // stmt_list
-        ref(text_symbol,14); d.word(8);
-        d.byte(2); ref(text_symbol,14); d.word(8);
+        ref(text_symbol,14); d.word(code_len);
+        d.byte(2); ref(text_symbol,14); d.word(code_len);
         d.byte(1); d.byte(0x6f); // DW_OP_reg31, unchanged SP
         d.string(name,name_len); d.byte(1); d.leb(decl_line);
-        d.word(d.pos+4); // DW_FORM_ref4 to the following DIE
+        // Both DW_FORM_ref4 offsets are CU-relative, even after linking.
+        unsigned result_type=d.pos, param_type=0;
+        d.word(0);
+        if (param_len) {
+            d.byte(4);
+            d.byte(1); d.byte(0x50); // DW_OP_reg0
+            d.string(param,param_len); d.byte(1); d.leb(param_line);
+            param_type=d.pos;
+            d.word(0);
+            d.byte(0); // end subprogram children
+        }
+        if (out) {
+            put(d.out+result_type,d.pos);
+            if (param_type) put(d.out+param_type,d.pos);
+        }
         d.byte(3); d.string("int",3); d.byte(5); d.byte(4);
         d.byte(0); d.length(0);
         info.size=d.pos;
@@ -141,7 +191,7 @@ struct DebugPlan {
         if (out) fixup(out+line.rel,l.pos,text_symbol,14);
         l.word(0); l.word(0);
         l.byte(3); l.sleb(stmt_line-1); l.byte(1); // advance_line, copy
-        l.byte(2); l.byte(8); // advance_pc
+        l.byte(2); l.leb(code_len); // advance_pc
         l.byte(0); l.byte(1); l.byte(1); // end_sequence
         l.length(0);
         line.size=l.pos;
