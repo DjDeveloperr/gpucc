@@ -47,7 +47,7 @@ class LtoTest(unittest.TestCase):
             self.skipTest('reference test requires AArch64 GCC 16')
         self.args = [GCC, '-flto=6', '-ffat-lto-objects', '-fvisibility=hidden',
                      '-frandom-seed=0x1234', '-fcommon', '-O3', '-c', 'test.c', '-o', 'test.o']
-        subprocess.run(self.args, cwd=self.root, check=True)
+        subprocess.run(self.args, cwd=self.root, env=dict(os.environ, CCACHE_DISABLE='1'), check=True)
         return (self.root / 'test.o').read_bytes()
 
     def test_plugin_tables(self):

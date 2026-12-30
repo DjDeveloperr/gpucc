@@ -278,14 +278,19 @@ def gcc_lto_diff(first, second):
 
 
 def reference_control(args, cwd, reference, lto_reference=None):
-    """Run the original compiler twice, never writing to the build tree."""
+    """Run the original compiler twice, never writing to the build tree.
+
+    A ccache link in PATH must run the compiler. A stored object, possibly made
+    with another -frandom-seed, says nothing about reproducibility.
+    """
+    env = dict(os.environ, CCACHE_DISABLE='1')
     hashes = []
     diagnostics = {}
     with tempfile.TemporaryDirectory() as tmp:
         inputs = input_args(args)
         for run in range(2):
             output = Path(tmp) / f'control-{run}.o'
-            subprocess.run([*inputs, '-c', '-o', str(output)], cwd=cwd, capture_output=True, check=True)
+            subprocess.run([*inputs, '-c', '-o', str(output)], cwd=cwd, env=env, capture_output=True, check=True)
             data = output.read_bytes()
             hashes.append(digest(data))
             if lto_reference is not None:

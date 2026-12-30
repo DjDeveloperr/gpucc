@@ -770,6 +770,25 @@ class ParityTest(TestCase):
         self.assertEqual(pp.call_args.args[0], parity.preprocess_args(args))
         self.assertEqual((self.root / '5/reference.o').read_bytes(), self.ref)
 
+    def test_reference_control_runs_the_compiler_behind_a_cache(self):
+        # Stands in for a ccache link in PATH that always has a stored object.
+        links = self.root / 'links'
+        links.mkdir()
+        fake = links / 'cached-cc'
+        fake.write_text('#!/bin/sh\n'
+                        'for o do :; done\n'
+                        'if [ -n "$CCACHE_DISABLE" ]; then printf fresh; else printf stored; fi >"$o"\n')
+        fake.chmod(0o755)
+        args = ['cached-cc', '-c', 'test.c', '-o', 'test.o']
+        path = str(links) + os.pathsep + os.environ['PATH']
+        with mock.patch.dict(os.environ, PATH=path):
+            os.environ.pop('CCACHE_DISABLE', None)
+            fresh = parity.reference_control(args, self.root, parity.digest(b'fresh'))
+            stored = parity.reference_control(args, self.root, parity.digest(b'stored'))
+            self.assertNotIn('CCACHE_DISABLE', os.environ)
+        self.assertEqual(fresh['status'], 'same')
+        self.assertEqual(stored['status'], 'different')
+
     def test_reference_control_blocks_acceptance(self):
         manifest = self.root / 'manifest.jsonl'
         row = json.loads(manifest.read_text())
