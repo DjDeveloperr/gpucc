@@ -163,7 +163,8 @@ struct ExprVal {
     bool     is_lval;
     uint8_t  bit_off;
     uint8_t  bit_width;
-    uint8_t  addr_space; // 0=normal, 1=__seg_gs, 2=__seg_fs
+    uint8_t  addr_space : 7; // 0=normal, 1=__seg_gs, 2=__seg_fs
+    uint8_t  int_constant : 1; // proven integer operand, never inferred from a trailing MOV
 };
 
 #ifdef GPUCC_ARCH_D_ONLY
@@ -2721,7 +2722,7 @@ struct FuncCompilerT {
                 if (ak0 == TK_INT) {
                     uint64_t val = cur.tok_val();
                     a.mov_ri64(RAX, val);
-                    av = {int_lit_type(val, cur.tok_flags()), false, 0, 0};
+                    av = {int_lit_type(val, cur.pos), false, 0, 0};
                     cur.pos++; arg_fast = true;
                 } else if (ak0 == TK_CHAR) {
                     a.mov_ri64(RAX, cur.tok_val());
@@ -3641,23 +3642,17 @@ struct FuncCompilerT {
 
         if (k == TK_INT) {
             uint64_t val = cur.tok_val();
-            uint16_t fl  = cur.tok_flags();
+            uint32_t tid = int_lit_type(val, cur.pos);
             cur.pos++;
             a.mov_ri64(RAX, val);
-            uint32_t tid = TID_I32;
-            bool is_u = (fl & TF_UNSIGNED) != 0;
-            bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-            if (is_l) tid = is_u ? TID_U64 : TID_I64;
-            else if (is_u) tid = (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
-            else if (val > 0x7FFFFFFFULL) tid = (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
-            return {tid, false, 0, 0};
+            return {tid, false, 0, 0, 0, 1};
         }
         if (k == TK_CHAR) {
             uint64_t val = cur.tok_val();
             uint32_t tid = (cur.tok_flags() & TF_WIDE) ? wchar_tid(*env) : TID_I32;
             cur.pos++;
             a.mov_ri64(RAX, val);
-            return {tid, false, 0, 0};
+            return {tid, false, 0, 0, 0, 1};
         }
         if (k == TK_FLOAT) {
             uint64_t bits = cur.tok_val();
@@ -3939,7 +3934,7 @@ struct FuncCompilerT {
                 const LocalVar& lv = sc->locals[li];
                 if (lv.kind == 3) { // local enumval
                     a.mov_ri64(RAX, (uint64_t)lv.enum_val);
-                    return {lv.type_id ? lv.type_id : TID_I32, false, 0, 0};
+                    return {lv.type_id ? lv.type_id : TID_I32, false, 0, 0, 0, 1};
                 }
                 if (lv.kind == 4) { // VLA
                     a.mov_rm64(RAX, RBP, lv.rbp_off);
@@ -3969,7 +3964,9 @@ struct FuncCompilerT {
                 const SymRec& sr = env->syms[sid];
                 if (sr.kind == SYM_ENUMVAL) {
                     a.mov_ri64(RAX, (uint64_t)sr.val);
-                    return {TID_I32, false, 0, 0};
+                    unsigned tid=sr.val>=INT32_MIN && sr.val<=INT32_MAX ? TID_I32 :
+                                 uint64_t(sr.val)<=UINT32_MAX ? TID_U32 : TID_I64;
+                    return {tid, false, 0, 0, 0, 1};
                 }
                 if (sr.kind == SYM_FUNC) {
                     // Direct call fast-path if followed immediately by '('!
@@ -4062,17 +4059,11 @@ struct FuncCompilerT {
             // Zero-recursion fast-path for parenthesized integer literal `(28)`!
             if (cur.kind() == TK_INT && cur.kind(1) == TK_RPAREN) {
                 uint64_t val = cur.tok_val();
-                uint16_t fl  = cur.tok_flags();
-                uint32_t tid = TID_I32;
-                bool is_u = (fl & TF_UNSIGNED) != 0;
-                bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-                if (is_l) tid = is_u ? TID_U64 : TID_I64;
-                else if (is_u) tid = (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
-                else if (val > 0x7FFFFFFFULL) tid = (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
+                uint32_t tid = int_lit_type(val, cur.pos);
                 if ((tid == TID_I32 || tid == TID_U32) && val <= 0xFFFFFFFFULL) a.mov_ri32(RAX, (uint32_t)val);
                 else a.mov_ri64(RAX, val);
                 cur.pos += 1 + peeled;
-                return {tid, false, 0, 0};
+                return {tid, false, 0, 0, 0, 1};
             }
             ExprVal v = gen_expr(depth + 1);
             for (uint32_t pi = 0; pi < peeled; pi++) cur.match(TK_RPAREN);
@@ -4135,6 +4126,7 @@ struct FuncCompilerT {
         stmt_terminated = saved_term;
         cur.match(TK_RBRACE);
         cur.match(TK_RPAREN);
+        last.int_constant=0;
         return last;
     }
 
@@ -5069,6 +5061,75 @@ struct FuncCompilerT {
         return v; // __extension__ preserves the operand
     }
 
+    // A variably modified array type has no constant byte count. The
+    // declaration parser evaluates bounds as constants, so intercept a
+    // runtime bound before handing it that type name.
+    __device__ __noinline__ bool runtime_sizeof_type(unsigned open, int depth, LocalTypedefTable& lt,
+                                                   ExprVal& result) {
+        auto matching=[&](unsigned start, uint8_t right) {
+            if (cur.ts->d_match && cur.ts->d_match[start]<cur.end) return cur.ts->d_match[start];
+            unsigned n=1;
+            for (unsigned i=start+1;i<cur.end;++i) {
+                if (cur.kinds[i]==cur.kinds[start]) ++n;
+                if (cur.kinds[i]==right && !--n) return i;
+            }
+            return cur.end;
+        };
+        unsigned close=matching(open,TK_RPAREN);
+        if (close>=cur.end) return false;
+        for (unsigned i=open+1;i<close;++i) {
+            if (cur.kinds[i]==TK_LPAREN || cur.kinds[i]==TK_LBRACE) {
+                i=matching(i,cur.kinds[i]==TK_LPAREN ? TK_RPAREN : TK_RBRACE);
+                if (i>=close) return false;
+                continue;
+            }
+            if (cur.kinds[i]!=TK_LBRACK) continue;
+            unsigned end=matching(i,TK_RBRACK);
+            if (end<=i || end>=close) return false;
+            bool dynamic=false;
+            for (unsigned j=i+1;j<end;++j) {
+                if (cur.kinds[j]!=TK_IDENT) continue;
+                TokCursor name{cur.ts,j,end};
+                int li=find_local(name.tok_val(),name.tok_str(),name.tok_len());
+                if (li>=0) dynamic=sc->locals[li].kind!=2 && sc->locals[li].kind!=3;
+                else {
+                    int id=find_global_sym_cached(name.tok_val(),name.tok_str(),name.tok_len());
+                    dynamic=id>=0 && (env->syms[id].kind==SYM_VAR || env->syms[id].kind==SYM_FUNC);
+                }
+                if (dynamic) break;
+            }
+            if (!dynamic) { i=end; continue; }
+            // Only a single outer dimension with a fixed element type.
+            TokCursor base{cur.ts,open+1,i,cur.dscr};
+            unsigned elem=parse_type_name(base,*env,0,&lt);
+            const TypeRec& t=env->types[elem];
+            if (end+1!=close || base.pos!=i || !t.size || t.is_vla ||
+                t.kind==TY_FUNC || t.kind==TY_VOID || cur.kinds[i-1]==TK_RBRACK) {
+                err_code=-102;
+                return true;
+            }
+            cur.pos=i+1;
+            unsigned ir=a.pos;
+            ExprVal n=gen_assign(depth+1);
+            if (cur.pos!=end || !ty_is_int(env->types[n.type_id])) err_code=-102;
+            int64_t count;
+            if (int_operand(n,ir,count) && count>=0 && uint64_t(count)<=UINT64_MAX/t.size) {
+                // For example, a variable mentioned only inside another sizeof.
+                a.pos=ir;
+                a.mov_ri64(RAX,uint64_t(count)*t.size);
+                result.int_constant=1;
+            } else {
+                if (env->compile_flags & CF_ERR_VLA) err_code=-107;
+                else warnings |= env->warnings.enabled & AW_VLA;
+                emit_cast(n.type_id,TID_U64);
+                if (t.size!=1) a.imul_rri64(RAX,RAX,int32_t(t.size));
+            }
+            cur.pos=close+1;
+            return true;
+        }
+        return false;
+    }
+
     __device__ __noinline__ ExprVal gen_unary(int depth) {
         if (expression_too_deep(depth)) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
@@ -5082,8 +5143,18 @@ struct FuncCompilerT {
         if (cur.pos!=first) {
             uint32_t top=cur.pos;
             if (expression_too_deep(depth+int(top-first))) return {TID_I32,false,0,0};
+            unsigned start=a.pos;
             ExprVal result=gen_unary(depth+1);
-            while (top!=first && err_code!=-117) result=apply_prefix(__ldg(cur.kinds+--top),result);
+            while (top!=first && err_code!=-117) {
+                uint8_t op=__ldg(cur.kinds+--top);
+                int64_t v, folded;
+                unsigned tid;
+                if (int_operand(result,start,v) && fold_prefix(op,result.type_id,v,tid,folded)) {
+                    a.pos=start;
+                    a.mov_ri64(RAX,uint64_t(folded));
+                    result={tid,false,0,0,0,1};
+                } else result=apply_prefix(op,result);
+            }
             return result;
         }
 
@@ -5114,8 +5185,17 @@ struct FuncCompilerT {
                             cur.pos = save;
                             return gen_postfix(depth + 1);
                         }
+                        unsigned start=a.pos;
                         ExprVal v = gen_unary(depth + 1);
                         uint32_t from = ty_decay(*env, v.type_id);
+                        int64_t value;
+                        if (int_operand(v,start,value) && ty_is_int(env->types[tid]) &&
+                            env->types[tid].size<=8 && !env->types[tid].is_atomic) {
+                            value=stored_const(env->types[from],value);
+                            a.pos=start;
+                            a.mov_ri64(RAX,uint64_t(stored_const(env->types[tid],value)));
+                            return {tid,false,0,0,0,1};
+                        }
                         if (env->types[from].kind == TY_PTR && env->types[tid].kind == TY_ENUM)
                             warnings |= env->warnings.enabled & AW_PTR_ENUM;
                         if ((env->warnings.enabled & AW_CAST_FUNCTION) && incompatible_callback(from,tid))
@@ -5146,19 +5226,26 @@ struct FuncCompilerT {
                 }
                 return bytes;
             };
+            auto fixed_size = [&](unsigned tid) {
+                const auto& t=env->types[tid];
+                return t.is_complete && !t.is_vla && t.kind!=TY_FUNC && t.kind!=TY_VOID;
+            };
             cur.pos++;
             uint32_t tid = TID_I32;
             if (cur.kind() == TK_LPAREN) {
                 TokCursor probe{cur.ts, cur.pos + 1, cur.end};
                 LocalTypedefTable lt_s = get_ltabs();
                 if (is_type_start(probe, *env, &lt_s)) {
+                    ExprVal size{TID_U64,false,0,0};
+                    if (!is_al && (env->compile_flags & CF_AARCH64) &&
+                        runtime_sizeof_type(cur.pos,depth,lt_s,size)) return size;
                     uint32_t save = cur.pos;
                     cur.pos++;
                     tid = parse_type_name(cur, *env, 0, &lt_s);
                     if (cur.kind() == TK_RPAREN) {
                         cur.pos++;
                         a.mov_ri64(RAX, size_value(tid));
-                        return {TID_U64, false, 0, 0};
+                        return {TID_U64, false, 0, 0, 0, fixed_size(tid)};
                     }
                     cur.pos = save;
                 }
@@ -5170,8 +5257,24 @@ struct FuncCompilerT {
             a.pos = save_code;
             a.num_relocs = save_rel;
             tid = v.type_id;
+            // Local VLAs use pointer slots for subscripting. sizeof on the
+            // array itself needs the original, unrounded allocation size.
+            if ((env->compile_flags & CF_AARCH64) && v.is_lval && env->types[tid].kind==TY_PTR) {
+                unsigned l=start+1, r=cur.pos;
+                while (l+1<r && cur.kinds[l]==TK_LPAREN && cur.kinds[r-1]==TK_RPAREN) { ++l; --r; }
+                if (l+1==r && cur.kinds[l]==TK_IDENT) {
+                    int li=find_local(cur.vals[l],cur.src+cur.offs[l],cur.lens[l]);
+                    if (li>=0 && sc->locals[li].kind==4) {
+                        if (!is_al) {
+                            a.mov_rm64(RAX,RBP,sc->locals[li].rbp_off+8);
+                            return {TID_U64,false,0,0};
+                        }
+                        tid=env->types[tid].base;
+                    }
+                }
+            }
             a.mov_ri64(RAX, size_value(tid));
-            return {TID_U64, false, 0, 0};
+            return {TID_U64, false, 0, 0, 0, fixed_size(tid) && !v.bit_width};
         }
 
         if (k == TK_AMP) {
@@ -5547,13 +5650,16 @@ struct FuncCompilerT {
         }
     }
 
-    __device__ __forceinline__ uint32_t int_lit_type(uint64_t val, uint16_t fl) const {
-        bool is_u = (fl & TF_UNSIGNED) != 0;
-        bool is_l = (fl & (TF_LONG | TF_LLONG)) != 0;
-        if (is_l) return is_u ? TID_U64 : TID_I64;
-        if (is_u) return (val > 0xFFFFFFFFULL) ? TID_U64 : TID_U32;
-        if (val > 0x7FFFFFFFULL) return (val > 0xFFFFFFFFULL || !(fl & TF_HEX)) ? ((val > 0x7FFFFFFFFFFFFFFFULL) ? TID_U64 : TID_I64) : TID_U32;
-        return TID_I32;
+    __device__ __forceinline__ uint32_t int_lit_type(uint64_t val, uint32_t pos) const {
+        uint16_t fl=__ldg(cur.ts->d_flags+pos);
+        // Octal and binary constants have the same candidate type list
+        // as hexadecimal. An unsuffixed decimal skips unsigned int.
+        if (val>INT64_MAX) return TID_U64;
+        if (fl & (TF_LONG|TF_LLONG)) return (fl & TF_UNSIGNED) ? TID_U64 : TID_I64;
+        if (fl & TF_UNSIGNED) return val>UINT32_MAX ? TID_U64 : TID_U32;
+        if (val<=INT32_MAX) return TID_I32;
+        if (val<=UINT32_MAX && ((fl & TF_HEX) || cur.src[__ldg(cur.offs+pos)]=='0')) return TID_U32;
+        return TID_I64;
     }
 
     // Peek pure integer constant leaf (literal, char, local enum, or parenthesized `((14))`) WITHOUT emitting IR!
@@ -5582,7 +5688,7 @@ struct FuncCompilerT {
             if (ik == TK_INT) {
                 uint64_t val = __ldg(cur.vals + in_s);
                 out_val = (int64_t)val;
-                out_tid = int_lit_type(val, __ldg(cur.ts->d_flags + in_s));
+                out_tid = int_lit_type(val, in_s);
                 out_next = outer_rp + 1u;
                 return true;
             }
@@ -5623,7 +5729,7 @@ struct FuncCompilerT {
             if (cur.kind(1) == TK_LBRACK) return false;
             uint64_t val = cur.tok_val();
             out_val = (int64_t)val;
-            out_tid = int_lit_type(val, cur.tok_flags());
+            out_tid = int_lit_type(val, cur.pos);
             out_next = cur.pos + 1u;
             return true;
         }
@@ -5672,64 +5778,74 @@ struct FuncCompilerT {
         return try_peek_local_scalar_leaf_slow(out_next, out_slot, out_tid);
     }
 
-    // Compile-time pure integer binary constant folder (e.g., `64 - (14)` -> `50`!)
+    // The declaration evaluator also handles required expressions, where
+    // it supplies recovery values for invalid operations. Never use those
+    // values for speculative folds in a function body.
     __device__ __noinline__ bool try_fold_int_const(uint8_t op, uint32_t ltid, int64_t lv, uint32_t rtid, int64_t rv,
                                                     int64_t& out_v, uint32_t& out_tid) const {
-        const TypeRec& lt = env->types[ltid];
-        const TypeRec& rt = env->types[rtid];
-        if (!ty_is_int(lt) || !ty_is_int(rt) || lt.size < 4 || rt.size < 4) return false;
-        if (op == TK_SHL || op == TK_SHR) {
-            uint32_t pt = ty_int_promote(*env, ltid);
-            bool is64 = (env->types[pt].size == 8);
-            bool is_u = (env->types[pt].is_unsigned != 0);
-            if (rv < 0 || rv >= (is64 ? 64 : 32)) return false;
-            if (is64) {
-                out_v = (op == TK_SHL) ? (int64_t)((uint64_t)lv << rv)
-                                       : (is_u ? (int64_t)((uint64_t)lv >> rv) : (lv >> rv));
-            } else {
-                uint32_t lu = (uint32_t)lv;
-                if (op == TK_SHL) { uint32_t r = lu << rv; out_v = is_u ? (int64_t)r : (int64_t)(int32_t)r; }
-                else out_v = is_u ? (int64_t)(lu >> rv) : (int64_t)((int32_t)lv >> rv);
+        const TypeRec& lt=env->types[ltid];
+        const TypeRec& rt=env->types[rtid];
+        if (!ty_is_int(lt) || !ty_is_int(rt) || lt.size>8 || rt.size>8) return false;
+        uint8_t bop=ConstEval::ce_binary_op(op);
+        if (!bop || bop>=18) return false; // short circuit handled by gen_binop
+        bool shift=op==TK_SHL || op==TK_SHR;
+        uint32_t tid=shift ? ty_int_promote(*env,ltid) : ty_usual_arith(*env,ltid,rtid);
+        const TypeRec& t=env->types[tid];
+        int64_t x=stored_const(t,stored_const(lt,lv));
+        int64_t y=stored_const(rt,rv);
+        unsigned width=t.size*8;
+        uint64_t sign=1ull<<(width-1);
+        if (shift) {
+            if (y<0 || y>=width) return false;
+            if (op==TK_SHL && !t.is_unsigned && (x<0 || uint64_t(x)>((sign-1)>>y))) return false;
+        } else {
+            y=stored_const(t,y);
+            if (op==TK_SLASH || op==TK_PERCENT) {
+                if (!(env->compile_flags & CF_AARCH64) || !y ||
+                    (!t.is_unsigned && uint64_t(x)==0ull-sign && y==-1)) return false;
+            } else if (!t.is_unsigned) {
+                // Unsigned arithmetic avoids overflowing the compiler itself,
+                // including when taking the magnitude of the most negative value.
+                uint64_t a=uint64_t(x), b=uint64_t(y);
+                if (op==TK_PLUS && (~(a^b) & (a^(a+b)) & sign)) return false;
+                if (op==TK_MINUS && ((a^b) & (a^(a-b)) & sign)) return false;
+                if (op==TK_STAR) {
+                    uint64_t bound=sign-((x<0)==(y<0));
+                    if (x<0) a=0ull-a;
+                    if (y<0) b=0ull-b;
+                    if (b && a>bound/b) return false;
+                }
             }
-            out_tid = pt;
-            return true;
         }
-        if (op != TK_PLUS && op != TK_MINUS && op != TK_STAR && op != TK_AMP && op != TK_PIPE && op != TK_CARET &&
-            (op < TK_LT || op > TK_NE) && !(op == TK_SLASH && (env->compile_flags & CF_AARCH64))) return false;
-        uint32_t ctid = ty_usual_arith(*env, ltid, rtid);
-        bool is64 = (env->types[ctid].size == 8);
-        bool is_u = (env->types[ctid].is_unsigned != 0);
-        uint64_t a64 = (lt.size < 8) ? (lt.is_unsigned ? (uint64_t)(uint32_t)lv : (uint64_t)(int64_t)(int32_t)lv) : (uint64_t)lv;
-        uint64_t b64 = (rt.size < 8) ? (rt.is_unsigned ? (uint64_t)(uint32_t)rv : (uint64_t)(int64_t)(int32_t)rv) : (uint64_t)rv;
-        if (op >= TK_LT && op <= TK_NE) {
-            bool c = false;
-            if (is64) {
-                if (is_u) c = (op==TK_EQ)?(a64==b64):(op==TK_NE)?(a64!=b64):(op==TK_LT)?(a64<b64):(op==TK_LE)?(a64<=b64):(op==TK_GT)?(a64>b64):(a64>=b64);
-                else { int64_t sa=(int64_t)a64, sb=(int64_t)b64; c = (op==TK_EQ)?(sa==sb):(op==TK_NE)?(sa!=sb):(op==TK_LT)?(sa<sb):(op==TK_LE)?(sa<=sb):(op==TK_GT)?(sa>sb):(sa>=sb); }
-            } else {
-                if (is_u) { uint32_t ua=(uint32_t)a64, ub=(uint32_t)b64; c = (op==TK_EQ)?(ua==ub):(op==TK_NE)?(ua!=ub):(op==TK_LT)?(ua<ub):(op==TK_LE)?(ua<=ub):(op==TK_GT)?(ua>ub):(ua>=ub); }
-                else { int32_t sa=(int32_t)a64, sb=(int32_t)b64; c = (op==TK_EQ)?(sa==sb):(op==TK_NE)?(sa!=sb):(op==TK_LT)?(sa<sb):(op==TK_LE)?(sa<=sb):(op==TK_GT)?(sa>sb):(sa>=sb); }
-            }
-            out_v = c ? 1 : 0; out_tid = TID_I32; return true;
-        }
-        uint64_t res = 0;
-        if (op == TK_SLASH) {
-            // Apply the common unsigned width before testing the divisor
-            // or dividing. A signed int operand may have been sign extended.
-            if (!is_u) return false;
-            if (!is64) { a64 = uint32_t(a64); b64 = uint32_t(b64); }
-            if (!b64) return false;
-            res = a64 / b64;
-        } else if (op == TK_PLUS) res = a64 + b64;
-        else if (op == TK_MINUS) res = a64 - b64;
-        else if (op == TK_STAR) res = a64 * b64;
-        else if (op == TK_AMP) res = a64 & b64;
-        else if (op == TK_PIPE) res = a64 | b64;
-        else res = a64 ^ b64;
-        if (!is64) res = is_u ? (uint64_t)(uint32_t)res : (uint64_t)(int64_t)(int32_t)res;
-        out_v = (int64_t)res;
-        out_tid = ctid;
+        uint8_t ct=(width==64 ? 2 : 0)+t.is_unsigned;
+        ConstEval::ce_apply_binary(bop,x,ct,y,ct);
+        out_v=x;
+        out_tid=op>=TK_LT && op<=TK_NE ? TID_I32 : tid;
         return true;
+    }
+
+    __device__ bool fold_prefix(uint8_t op, uint32_t tid, int64_t value,
+                                uint32_t& result, int64_t& out) const {
+        const TypeRec& t=env->types[tid];
+        if (!ty_is_int(t) || t.size>8) return false;
+        result=op==TK_BANG ? TID_I32 : ty_int_promote(*env,tid);
+        const TypeRec& promoted=env->types[result];
+        int64_t v=stored_const(t,value);
+        if (op==TK_MINUS) {
+            if (!promoted.is_unsigned && v==(promoted.size==8 ? INT64_MIN : INT32_MIN)) return false;
+            v=int64_t(0ull-uint64_t(v));
+        } else if (op==TK_TILDE) v=~v;
+        else if (op==TK_BANG) v=!v;
+        else if (op!=TK_PLUS) return false;
+        out=stored_const(promoted,v);
+        return true;
+    }
+
+    // Require the complete operand to be a single immediate. In particular
+    // a comma expression, call or volatile read cannot be rewound.
+    __device__ bool int_operand(ExprVal v, unsigned start, int64_t& value) const {
+        return (env->compile_flags & CF_AARCH64) && v.int_constant && !v.is_lval &&
+               !err_code && a.try_get_single_imm(start,value);
     }
 
     // Direct immediate-RHS binary op emission (RAX = LHS, rval = imm RHS -> RAX; ZERO PUSH/POP/MOV!)
@@ -6108,21 +6224,9 @@ struct FuncCompilerT {
                 if (uk == TK_TILDE || uk == TK_BANG || uk == TK_MINUS || uk == TK_PLUS) {
                     uint32_t save_up = cur.pos;
                     cur.pos++;
-                    if (try_peek_imm_leaf(next_p, iv_f, tid_f) && ty_is_int(env->types[tid_f])) {
-                        uint32_t pt = ty_int_promote(*env, tid_f);
-                        bool is64 = (env->types[pt].size == 8);
-                        bool is_u = (env->types[pt].is_unsigned != 0);
-                        int64_t rv = iv_f;
-                        uint32_t rt_u = pt;
-                        if (uk == TK_MINUS) {
-                            rv = is64 ? (int64_t)(0ULL - (uint64_t)iv_f)
-                                      : (is_u ? (int64_t)(uint32_t)(0u - (uint32_t)iv_f) : (int64_t)(int32_t)(0u - (uint32_t)iv_f));
-                        } else if (uk == TK_TILDE) {
-                            rv = is64 ? ~iv_f
-                                      : (is_u ? (int64_t)(uint32_t)(~(uint32_t)iv_f) : (int64_t)(int32_t)(~(uint32_t)iv_f));
-                        } else if (uk == TK_BANG) {
-                            rv = (iv_f == 0) ? 1 : 0; rt_u = TID_I32;
-                        }
+                    uint32_t rt_u;
+                    int64_t rv;
+                    if (try_peek_imm_leaf(next_p, iv_f, tid_f) && fold_prefix(uk,tid_f,iv_f,rt_u,rv)) {
                         cur_imm_ir = a.pos;
                         a.mov_ri64(RAX, (uint64_t)rv);
                         cur.pos = next_p;
@@ -6285,9 +6389,10 @@ struct FuncCompilerT {
                     }
                 }
             }
+            cur_imm_ir = a.pos;
             lhs = gen_unary(depth + 1);
-            cur_is_imm = false;
-            has_runtime_lhs = true;
+            cur_is_imm = int_operand(lhs,cur_imm_ir,cur_imm);
+            if (!cur_is_imm) has_runtime_lhs = true;
             break;
         }
 
@@ -6378,8 +6483,9 @@ struct FuncCompilerT {
                     }
                     cur.end = saved_end;
                     cur.pos = outer_rp + 1u;
-                    cur_is_imm = false;
-                    has_runtime_lhs = true;
+                    cur_imm_ir=ir_s;
+                    cur_is_imm=(op==TK_LAND || op==TK_LOR) && int_operand(lhs,ir_s,cur_imm);
+                    if (!cur_is_imm) has_runtime_lhs = true;
                     continue;
                 }
             }
@@ -6528,7 +6634,9 @@ struct FuncCompilerT {
                             cur_imm = fv;
                             continue;
                         }
-                        if (try_emit_binary_op_imm_ni(op, ltid, rval, rtid, ftid)) {
+                        // If a constant pair failed validation, keep the operation
+                        // even for immediate identities such as a zero shift.
+                        if (!cur_is_imm && try_emit_binary_op_imm_ni(op, ltid, rval, rtid, ftid)) {
                             cur.pos = imm_next;
                             lhs = {ftid, false, 0, 0};
                             cur_is_imm = false;
@@ -6560,7 +6668,7 @@ struct FuncCompilerT {
             // General Path: push pending binary op onto iterative stack (or recurse if stack full)
             bool lfloat = ty_is_float(env->types[ltid]);
             if (sp < 15) {
-                if (!lfloat && cur_is_imm && ty_is_int(env->types[ltid]) && env->types[ltid].size >= 4 && !a.overflow) {
+                if (!lfloat && cur_is_imm && ty_is_int(env->types[ltid]) && !a.overflow) {
                     a.pos = cur_imm_ir;
                     stk[sp++] = {0, op, (uint8_t)prec, 2u, ltid, 0, 0, 0, cur_imm};
                 } else {
@@ -6585,6 +6693,11 @@ struct FuncCompilerT {
             has_runtime_lhs = true;
         }
 
+        if (need_bool_norm && int_operand(lhs,lhs_ir_s,cur_imm)) {
+            a.pos=lhs_ir_s;
+            a.mov_ri64(RAX,cur_imm!=0);
+            return {TID_I32,false,0,0,0,1};
+        }
         if (need_bool_norm) {
             uint32_t j_zero = emit_branch_cond(ty_decay(*env, lhs.type_id), true);
             a.mov_ri32(RAX, 1);
@@ -6594,6 +6707,7 @@ struct FuncCompilerT {
             a.patch_branch(j_end, a.pos);
             lhs = {TID_I32, false, 0, 0};
         }
+        lhs.int_constant=cur_is_imm;
         return lhs;
     }
 
@@ -6825,7 +6939,10 @@ struct FuncCompilerT {
         bool     save_ovf  = a.overflow;
 
         ExprVal lhs = gen_binop(1, depth + 1);
-        if (cur.kind() == TK_QUEST) lhs = gen_cond_tail(lhs, save_pos, save_code, save_rel, save_ovf, depth);
+        if (cur.kind() == TK_QUEST) {
+            lhs = gen_cond_tail(lhs, save_pos, save_code, save_rel, save_ovf, depth);
+            lhs.int_constant=0;
+        }
         uint8_t op = cur.kind();
         if (op < TK_ASSIGN || op > TK_OR_ASSIGN) return lhs;
 
@@ -6917,6 +7034,7 @@ struct FuncCompilerT {
         ExprVal v = gen_assign(depth + 1);
         while (cur.match(TK_COMMA)) {
             v = gen_assign(depth + 1);
+            v.int_constant=0;
         }
         return v;
     }
@@ -7789,10 +7907,12 @@ struct FuncCompilerT {
                 cur.match(TK_RBRACK);
                 uint32_t esz = env->types[base_tid].size ? env->types[base_tid].size : 1;
                 if (esz > 1) a.imul_rri64(RAX, RAX, (int32_t)esz);
+                bool save_size=env->compile_flags & CF_AARCH64;
+                int32_t ptr_slot=alloc_stack(save_size ? 16 : 8,8);
+                if (save_size) a.mov_mr64(RBP,ptr_slot+8,RAX);
                 a.add_ri64(RAX, 15);
                 a.and_ri64(RAX, -16);
                 a.sub_rr64(RSP, RAX);
-                int32_t ptr_slot = alloc_stack(8, 8);
                 a.mov_mr64(RBP, ptr_slot, RSP);
                 if (env->compile_flags & CF_AUTO_ZERO) {
                     // The rounded allocation size is still in RAX. Initialize
