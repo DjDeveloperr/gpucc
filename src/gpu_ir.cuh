@@ -91,7 +91,7 @@ enum IrOpcode : uint8_t {
     IR_A64_ALTERNATIVE, // imm = original instruction, aux = A64JumpSite with replacement
     IR_A64_CALL_SEQUENCE, // direct calls. r1=0 adjusts x0 by aux.
                           // r1=1 passes an array address, imm count, x1+aux and r2 byte.
-                          // r1=2 stores a pointer result and returns imm on null.
+                          // r1=2 stores a pointer, imm=0 for void or a negative null status.
     IR_A64_FWRITE // r1 = stream register, aux = byte count, then literal address and direct call
 };
 

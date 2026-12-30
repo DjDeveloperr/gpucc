@@ -171,13 +171,14 @@ __device__ __noinline__ bool array_call(const TuEnv& env, const TokenStreamSoA& 
     return true;
 }
 
-// Forward a nonvolatile global pointer store into its immediate null
-// test. The only call precedes the store, so the tested value remains
-// in x0. Keep the literal, callee and destination visible to liveness.
+// Store the pointer returned in x0 directly, forwarding it into an
+// optional null test. The only call precedes the nonvolatile store.
+// Keep the literal, callee and destination visible to liveness.
 __device__ __noinline__ bool store_result(const TuEnv& env, const TokenStreamSoA& ts,
-                                         const TuDesc& tu, const FuncJob& f, IrOp* p) {
+                                         const TuDesc& tu, const FuncJob& f, IrOp* p, unsigned n) {
+    bool status=n==32;
     if ((env.compile_flags&CF_A64_TINY) || env.pch_src || !ts.d_off || !ts.d_kind ||
-        !frame(p,32,32) || !op(p[3],IR_NOP) ||
+        !frame(p,n,32) || !op(p[3],IR_NOP) ||
         !op(p[4],IR_MOV_SYM_32S,RAX,REL_SYM,p[4].imm) || p[4].imm>=env.num_syms ||
         !op(p[5],IR_PUSH,RAX) || !op(p[6],IR_LEA_RIP_RELOC,RAX,REL_RODATA,p[6].imm) ||
         p[6].imm>=env.rodata_size || !op(p[7],IR_MOV_MR64,RBP,RAX,uint64_t(-16)) ||
@@ -188,12 +189,13 @@ __device__ __noinline__ bool store_result(const TuEnv& env, const TokenStreamSoA
         !op(p[15],IR_MOV_RM64,RSI,RBP,uint64_t(-24)) ||
         !op(p[16],IR_CALL_SYM,0,REL_SYM,p[16].imm) || p[16].imm>=env.num_syms ||
         !op(p[17],IR_MOV_RM64,RSP,RSP) || !op(p[18],IR_POP,RCX) ||
-        !op(p[19],IR_MOV_MR64,RCX,RAX) || !op(p[20],IR_MOV_SYM_32S,RAX,REL_SYM,p[4].imm) ||
+        !op(p[19],IR_MOV_MR64,RCX,RAX)) return false;
+    if (status && (!op(p[20],IR_MOV_SYM_32S,RAX,REL_SYM,p[4].imm) ||
         !op(p[21],IR_MOV_RM64,RAX,RAX) || !op(p[22],IR_TEST_RR64,RAX,RAX) ||
         !op(p[23],IR_SETCC,CC_E,RAX) || !op(p[24],IR_TEST_RR64,RAX,RAX) ||
         !op(p[25],IR_JCC,CC_E,0,28) || !op(p[26],IR_MOV_RI64,RAX,0,p[26].imm) ||
         ~p[26].imm>65535 || !op(p[27],IR_JMP,0,0,30) ||
-        !op(p[28],IR_MOV_RI64,RAX) || !op(p[29],IR_JMP,0,0,30)) return false;
+        !op(p[28],IR_MOV_RI64,RAX) || !op(p[29],IR_JMP,0,0,30))) return false;
     const auto& dest=env.syms[p[4].imm];
     if (dest.kind!=SYM_VAR || !dest.is_defined || dest.linkage!=LINK_GLOBAL ||
         dest.section!=SEC_BSS || dest.is_tls || dest.is_alias || dest.is_weak || dest.read_only ||
@@ -231,8 +233,8 @@ __device__ __noinline__ bool store_result(const TuEnv& env, const TokenStreamSoA
             k[i+2]!=TK_BANG || k[i+3]!=TK_IDENT || k[i+4]!=TK_RPAREN) return false;
         test=true;
     }
-    if (!test) return false;
-    p[0]={IR_A64_CALL_SEQUENCE,2,0,0,0,p[26].imm};
+    if (test!=status) return false;
+    p[0]={IR_A64_CALL_SEQUENCE,2,0,0,0,status ? p[26].imm : 0};
     p[1]=p[6];
     p[2]=p[16];
     p[3]=p[4];
@@ -248,7 +250,8 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
     if (f.error_code || (f.func_flags&(1u|16u|64u|256u|512u|1024u)) || n<13 || n>62 ||
         ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count>2) return false;
     IrOp* p=ir+meta[j].ir_off;
-    if (ft.base==TID_I32 && !ft.members_count && n==32 && store_result(env,ts,tu,f,p)) {
+    if (!ft.members_count && ((ft.base==TID_I32 && n==32) || (ft.base==TID_VOID && n==22)) &&
+        store_result(env,ts,tu,f,p,n)) {
         meta[j].ir_len=4;
         return true;
     }
@@ -302,7 +305,10 @@ __device__ inline void emit(A64Emitter& a, const IrOp* ops, unsigned n) {
         a.reloc(ops[i],283);
         a.emit(0x94000000); // bl
     }
-    if (ops[0].r1==2) {
+    if (ops[0].r1==2 && !ops[0].imm) {
+        a.reloc(ops[3],275); a.emit(0x90000008); // adrp x8, destination
+        a.reloc(ops[3],286); a.emit(0xf9000100); // str x0,[x8,:lo12:destination]
+    } else if (ops[0].r1==2) {
         a.emit(0x12800009 | (unsigned(~ops[0].imm)<<5)); // movn w9,#~error
         a.emit(0xf100001f); // cmp x0,#0
         a.emit(0xaa0003e8); // mov x8,x0

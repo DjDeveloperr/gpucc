@@ -161,7 +161,8 @@ int main(int argc,char** argv) {
     run_tu_decl_pass_dev(ts,tu,env,jobs,3,tu.func_count,&scratch.dscr);
     bool pointer=std::atoi(argv[1])==1;
     bool array=std::atoi(argv[1])==3;
-    bool store=std::atoi(argv[1])==4;
+    bool store_void=std::atoi(argv[1])==5;
+    bool store=std::atoi(argv[1])==4 || store_void;
     assert(tu.func_count==(pointer ? 2 : 1));
     for (unsigned j=0;j<tu.func_count;++j) {
         auto& job=jobs[j];
@@ -196,12 +197,17 @@ int main(int argc,char** argv) {
         dest.is_tls=1; assert(!fold()); dest.is_tls=0;
         auto align=dest.object_align;
         dest.object_align=4; assert(!fold()); dest.object_align=align;
-        auto& load=ops[20].imm;
-        ++load; assert(!fold()); --load;
-        auto& error=ops[26].imm;
-        auto value=error;
-        error=4; assert(!fold());
-        error=uint64_t(-65537); assert(!fold()); error=value;
+        if (!store_void) {
+            auto& load=ops[20].imm;
+            ++load; assert(!fold()); --load;
+            auto& error=ops[26].imm;
+            auto value=error;
+            error=4; assert(!fold());
+            error=uint64_t(-65537); assert(!fold()); error=value;
+        } else {
+            auto& ret=types[jobs[j].type_id].base;
+            ret=TID_I32; assert(!fold()); ret=TID_VOID;
+        }
         auto& token=kinds[jobs[j].body_start+1];
         auto kind=token;
         token=TK_VOLATILE; assert(!fold()); token=kind;
@@ -256,7 +262,9 @@ int main(int argc,char** argv) {
     assert(jobs[j].frame_bytes==16 && (jobs[j].warnings & AW_FRAME));
     if (store) {
         assert(meta[j].ir_len==4 && ops[0].r1==2);
+        assert((ops[0].imm==0)==store_void);
         unsigned types[]={275,277,283,275,286}, offsets[]={24,28,40,60,64};
+        if (store_void) { offsets[3]=44; offsets[4]=48; }
         for (unsigned i=0; i<5; ++i) {
             const auto& r=rel[jobs[j].reloc_off+i];
             assert(r.offset==offsets[i] && !r.addend && (r.type|(r.type_hi<<8))==types[i]);

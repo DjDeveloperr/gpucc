@@ -18,7 +18,7 @@ compare() {
         -mbranch-protection=pac-ret -falign-functions=8 -fpatchable-function-entry=4,2 \
         -fstack-protector-strong -mstack-protector-guard=sysreg -mstack-protector-guard-reg=sp_el0 \
         -mstack-protector-guard-offset=512 -c sample.c -o reference.o
-    if [[ $1 == 4 ]]; then
+    if [[ $1 == 4 || $1 == 5 ]]; then
         aarch64-linux-gnu-objcopy -O binary --only-section=.text reference.o text.bin
         cmp "$1.o" text.bin
     else
@@ -72,6 +72,8 @@ int attach(void) {
 }
 SRC
 compare 4
+sed -i 's/int attach/void attach/; /return/d' sample.c
+compare 5
 cat >check.c <<'SRC'
 struct record { unsigned long data[3]; unsigned char v; };
 static struct record r;
