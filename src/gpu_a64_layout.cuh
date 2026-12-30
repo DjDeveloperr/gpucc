@@ -289,6 +289,95 @@ struct Writer {
         sym[nsym++] = s;
     }
 
+    // Order private callback pointers within block statics by field offset.
+    // Require whole private functions and disjoint ABS64 slots. Designated
+    // initializers may be written in any order.
+    __device__ __noinline__ bool order_callbacks(const uint8_t* src, const Section* in,
+            const Symbol* syms, unsigned first, unsigned ns, unsigned table, const unsigned* blocks,
+            bool& reorder) {
+        pool.count=0;
+        bool direct=true;
+        for (unsigned k=SEC_FIRST_CUSTOM; k<table; ++k) {
+            unsigned ri=first_rela[k];
+            if (!blocks[k] || !ri) continue;
+            if (next_rela[ri] || in[k].sh_size<8 || in[ri].sh_size%sizeof(Rela) ||
+                in[ri].sh_size/sizeof(Rela)>pool.limit-pool.count) return false;
+            const auto* refs=(const Rela*)(src+in[ri].sh_offset);
+            // Store one-based starts. Other relocation lists remain native.
+            pool.begin[ri]=pool.count+1;
+            for (unsigned i=0; i<in[ri].sh_size/sizeof(Rela); ++i) {
+                const auto& r=refs[i];
+                unsigned j=r.r_info>>32;
+                if (uint32_t(r.r_info)!=257 || r.r_addend || r.r_offset>in[k].sh_size-8 ||
+                    j>=first || syms[j].st_info!=2 || syms[j].st_value) return false;
+                unsigned fn=syms[j].st_shndx;
+                if (fn<SEC_FIRST_CUSTOM || fn>=table || in[fn].sh_type!=1 ||
+                    in[fn].sh_flags!=6 || first_local[fn]!=j || next_sym[j] || first_global[fn] ||
+                    !syms[j].st_size || syms[j].st_size!=in[fn].sh_size || new_sec[fn]) return false;
+                // Wrappers with a single direct external call are visited
+                // backwards. Constant-return callbacks keep declaration order.
+                unsigned ci=first_rela[fn];
+                if (!ci || next_rela[ci] || in[ci].sh_size!=sizeof(Rela)) direct=false;
+                else {
+                    const auto& call=*(const Rela*)(src+in[ci].sh_offset);
+                    unsigned target=call.r_info>>32, type=call.r_info;
+                    if ((type!=282 && type!=283) || call.r_addend || target<first ||
+                        target>=ns || syms[target].st_shndx) direct=false;
+                }
+                unsigned n=pool.count++;
+                pool.refs[n]=refs+i;
+                pool.group[n]=k;
+                pool.order[n]=n;
+            }
+        }
+        if (!pool.count) return false;
+        pool.sort(pool.slots,false);
+        for (unsigned i=1; i<pool.count; ++i) {
+            unsigned a=pool.order[i-1], b=pool.order[i];
+            if (pool.group[a]==pool.group[b] && pool.refs[a]->r_offset+8>pool.refs[b]->r_offset)
+                return false;
+        }
+        reorder=direct;
+        return true;
+    }
+
+    // Native GNU unwind records share one 20-byte CIE. Move complete FDEs
+    // with their functions, fixing the backwards CIE pointer and retaining a
+    // permutation for PREL32. Shared text or unfamiliar CFI stays untouched.
+    __device__ __noinline__ bool order_frames(const uint8_t* data, unsigned size, uint8_t* out,
+            const Rela* refs, unsigned count, const Symbol* syms, unsigned ns, unsigned table) {
+        if (!count || count>pool.limit || size<20 || *(const uint32_t*)data!=16) return false;
+        auto* index=names.temp;
+        for (unsigned i=0; i<nsec; ++i) index[i]=UINT32_MAX;
+        unsigned pos=20;
+        for (unsigned j=0; j<count; ++j) {
+            const auto& r=refs[j];
+            unsigned k=r.r_info>>32;
+            if (k<SEC_FIRST_CUSTOM || k>=table || k>=ns || syms[k].st_info!=3 ||
+                syms[k].st_shndx!=k || !new_sec[k] || index[new_sec[k]]!=UINT32_MAX ||
+                uint32_t(r.r_info)!=261 || r.r_addend || r.r_offset!=pos+8 || size-pos<20) return false;
+            const auto* fde=(const uint32_t*)(data+pos);
+            if (fde[0]<16 || (fde[0]&3) || fde[0]>size-pos-4 || fde[1]!=pos+4) return false;
+            index[new_sec[k]]=j;
+            pos+=4+fde[0];
+        }
+        if (pos!=size) return false;
+        memcpy(out,data,20);
+        pos=20;
+        unsigned used=0;
+        for (unsigned i=1; i<nsec; ++i) {
+            unsigned j=index[i];
+            if (j==UINT32_MAX) continue;
+            const auto* fde=data+refs[j].r_offset-8;
+            unsigned len=4+*(const uint32_t*)fde;
+            memcpy(out+pos,fde,len);
+            *(uint32_t*)(out+pos+4)=pos+4;
+            pool.slots[used++]=j;
+            pos+=len;
+        }
+        return true;
+    }
+
     __device__ unsigned emit(const uint8_t* src, uint8_t* dst, unsigned cap, const TuEnv& env, const char* path,
                              unsigned length, const A64LayoutOptions& opts, const uint32_t* sym_map) {
         const Header& h = *(const Header*)src;
@@ -330,9 +419,14 @@ struct Writer {
             names.add(".strtab");
             names.add(".shstrtab");
         }
+        // Borrow merge scratch until the section and symbol orders are fixed.
+        static_assert(2*max_sec<=max_names);
+        unsigned* blocks=names.temp+max_sec;
+        bool have_blocks=false, custom_code=false;
         unsigned align[5] = {0, 4, 1, 1, 1};
         for (unsigned i = 0; i < env.num_syms && i < env.max_syms; ++i) {
             const SymRec& s = env.syms[i];
+            if (s.kind==SYM_FUNC && s.is_defined && s.explicit_section) custom_code=true;
             if (s.kind != SYM_VAR || !s.is_defined) continue;
             // LLVM preserves the identity of every object named by
             // llvm.compiler.used, even without a relocation to it.
@@ -340,6 +434,11 @@ struct Writer {
                 unsigned j = sym_map[i];
                 if (j >= ns) return 0;
                 if (j) significant[j] = true;
+            }
+            if (!llvm && s.function_static && s.section>=SEC_FIRST_CUSTOM && s.section<table &&
+                s.linkage==LINK_STATIC && !s.is_tls && !s.explicit_section && !s.is_alias) {
+                blocks[s.section]=1;
+                have_blocks=true;
             }
             if (s.section < 2 || s.section > 4) continue;
             unsigned a = s.object_align;
@@ -536,6 +635,16 @@ struct Writer {
                                       dev_streq_cstr(name,prefix,".data.rel.local.") ||
                                       dev_streq_cstr(name,prefix,".data.rel.")));
         };
+        // A block static has its own split section even for plain writable
+        // or zero-initialized storage, which has no initializer relocations.
+        auto block_object = [&](unsigned i) {
+            if (!reverse_data || i<SEC_FIRST_CUSTOM || !blocks[i]) return false;
+            unsigned j=first_local[i];
+            return j && !next_sym[j] && !first_global[i] && syms[j].st_info==1 &&
+                   !syms[j].st_value && syms[j].st_size==in[i].sh_size &&
+                   (in[i].sh_type==1 || in[i].sh_type==8) && (in[i].sh_flags&~1ull)==2 &&
+                   !module_asm(i);
+        };
         // A private object referenced solely by a retained initializer is
         // materialized when that initializer is evaluated. Delay only a
         // whole single-object section, never part of a shared pool.
@@ -683,6 +792,30 @@ struct Writer {
             return section;
         };
         unsigned callbacks=callback_table();
+        bool local_callbacks=false, reorder_callbacks=false;
+        if (reverse_data && have_blocks && !custom_code && (env.compile_flags & CF_FUNC_SECTIONS) &&
+            !(env.compile_flags & (CF_A64_PATCH_4_2 | CF_A64_DWARF4)) &&
+            !env.num_top_asms && !env.has_real_asm && env.num_data_relocs) {
+            for (unsigned k=SEC_FIRST_CUSTOM; k<table; ++k)
+                if (blocks[k] && !block_object(k)) blocks[k]=0;
+            local_callbacks=order_callbacks(src,in,syms,first_nonlocal,ns,table,blocks,reorder_callbacks);
+        }
+        if (reorder_callbacks) {
+            // Collect unique targets in forward order, then visit backwards.
+            // Repeated pointers do not move the first occurrence.
+            auto* seen=names.offset;
+            for (unsigned i=0; i<table; ++i) seen[i]=0;
+            for (unsigned i=0; i<pool.count;) {
+                unsigned group=pool.group[pool.order[i]], count=0;
+                do {
+                    unsigned j=pool.refs[pool.order[i]]->r_info>>32;
+                    unsigned k=syms[j].st_shndx;
+                    if (!seen[k]) pool.slots[count++]=k;
+                    seen[k]=1;
+                } while (++i<pool.count && pool.group[pool.order[i]]==group);
+                while (count) append(pool.slots[--count]);
+            }
+        }
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
             if ((i<=4 && deferred[i]) || (i==4 && late_bss)) continue;
@@ -700,7 +833,7 @@ struct Writer {
             if (owner>2 && i==owner && !late_pool) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
-            if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i)) append(i);
+            if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i) && !block_object(i)) append(i);
         }
         if (retained) append(retained);
         if (late_pool) append(2);
@@ -725,7 +858,11 @@ struct Writer {
             }
             unsigned count=0;
             for (unsigned i=h.e_shnum; i-- > 5;) {
-                if (new_sec[i] || !split_object(i)) continue;
+                if (new_sec[i] || (!split_object(i) && !block_object(i))) continue;
+                // Block statics follow file-scope declarations in the
+                // native symbol list. Keep their reverse order across
+                // staging arenas, including BSS with no data offset.
+                if (blocks[i]) definition[i]=UINT32_MAX;
                 unsigned j=count++;
                 while (j && definition[constants[j-1]]<definition[i]) {
                     constants[j]=constants[j-1];
@@ -764,7 +901,7 @@ struct Writer {
                 for (unsigned i=0; i<count; ++i) append(constants[i]);
             }
         }
-        bool pooled = !llvm && anonymous && new_sec[2] &&
+        bool pooled = !llvm && !local_callbacks && anonymous && new_sec[2] &&
                       pool.plan(src,in,h.e_shnum,env,syms,ns,old_sec,nsec);
         if (pooled) {
             auto& x=sec[new_sec[2]];
@@ -782,6 +919,7 @@ struct Writer {
             repack=false;
         }
         auto relocation = [&](unsigned old, unsigned index) -> const Rela& {
+            if (local_callbacks && pool.begin[old]) return *pool.refs[pool.order[pool.begin[old]-1+index]];
             if (pooled || (ordered && old==ordered)) return *pool.refs[pool.order[pool.begin[old]+index]];
             return ((const Rela*)(src+in[old].sh_offset))[index];
         };
@@ -986,6 +1124,16 @@ struct Writer {
             if (!llvm || (!delayed_section && section_sym && needed[section_sym] && !new_sym[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
             bool mapped = group!=0;
+            // GAS creates the code mapping symbol at alignment, before the
+            // .type directive for a private function in its own section.
+            unsigned fn=first_local[old];
+            if (!llvm && (env.compile_flags & CF_FUNC_SECTIONS) && old>=SEC_FIRST_CUSTOM &&
+                sec[i].sh_size && !module_asm(old) &&
+                sec[i].sh_flags==6 && fn && !next_sym[fn] && !first_global[old] &&
+                syms[fn].st_info==2 && !syms[fn].st_value && syms[fn].st_size==sec[i].sh_size) {
+                symbol("$x",{0,0,0,(uint16_t)i,0,0});
+                mapped=true;
+            }
             if (llvm && sec[i].sh_size && ((shared && old==shared) ||
                 (first_local[old] && syms[first_local[old]].st_shndx!=old))) {
                 symbol("$d", {0,0,0,(uint16_t)i,0,0});
@@ -1207,6 +1355,7 @@ struct Writer {
             if (!j || sym[j].st_shndx!=new_sec[3]) return 0;
             sym[j].st_value=0;
         }
+        unsigned frame_rela=0;
         unsigned pos = sizeof(Header);
         auto reserve = [&](unsigned i) {
             Section& x = sec[i];
@@ -1231,6 +1380,15 @@ struct Writer {
             if (i == comment) {
                 for (unsigned j = 1; j < x.sh_size; ++j)
                     out[j] = opts.ident[j - 1];
+            } else if (reorder_callbacks && unwind && old_sec[i]==unwind && first_rela[unwind] &&
+                       !next_rela[first_rela[unwind]]) {
+                unsigned ri=first_rela[unwind];
+                const auto* refs=(const Rela*)(src+in[ri].sh_offset);
+                const auto* data=src+in[unwind].sh_offset;
+                if (!(in[ri].sh_size%sizeof(Rela)) &&
+                    order_frames(data,x.sh_size,out,refs,in[ri].sh_size/sizeof(Rela),syms,ns,table))
+                    frame_rela=ri;
+                else copy_from[i]=data;
             } else if (code_first && old_sec[i]==2) {
                 auto data=src+in[2].sh_offset;
                 unsigned tail=in[2].sh_size-code_first;
@@ -1270,11 +1428,17 @@ struct Writer {
                 unsigned site=patch_group(i);
                 if (site) r+=(i-site)/2;
                 auto out = (Rela*)(dst + sec[i].sh_offset);
+                bool frames=frame_rela && old_sec[i]==frame_rela;
+                unsigned fde=20;
                 for (unsigned j = 0; j < sec[i].sh_size / sizeof(Rela); ++j) {
-                    const auto& ref = (pooled || (ordered && old_sec[i]==ordered)) ? relocation(old_sec[i],j) : r[j];
+                    const auto& ref = site ? r[j] : frames ? r[pool.slots[j]] : relocation(old_sec[i],j);
                     unsigned old = ref.r_info >> 32;
                     if (old >= ns || !new_sym[old]) return 0;
                     out[j] = ref;
+                    if (frames) {
+                        out[j].r_offset=fde+8;
+                        fde+=4+*(const uint32_t*)(src+in[unwind].sh_offset+ref.r_offset-8);
+                    }
                     if (in[old_sec[i]].sh_info==3) out[j].r_offset-=data_window.begin;
                     if (code_first && old==2)
                         out[j].r_addend=ref.r_addend==code_first ? 0 : ref.r_addend+in[2].sh_size-code_first;

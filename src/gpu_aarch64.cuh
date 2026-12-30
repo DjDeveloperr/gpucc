@@ -1250,6 +1250,31 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         // from live and dead functions. Only drop an entirely unused pool.
         if (prune && !literals) env.rodata_size = 0;
     }
+    // ARM64 parses each TU's functions in definition order. Number live
+    // block statics backwards before deriving either ELF or section names.
+    if (gnu_split && (env.compile_flags & CF_A64_OPT)) {
+        unsigned ordinal=0;
+        for (unsigned i=env.num_syms; i-- > 0;) {
+            SymRec& s=env.syms[i];
+            if (!s.function_static || (prune && discardable(s))) continue;
+            unsigned digits=1;
+            for (unsigned n=ordinal; n>=10; n/=10) ++digits;
+            if (!s.name_len || s.name_len>UINT32_MAX-digits-2) { fail(); return; }
+            unsigned len=s.name_len+1+digits;
+            if (len>=env.synth_cap || env.synth_used>=env.synth_cap-len) { fail(); return; }
+            unsigned off=tu_alloc_synth(env,len+1);
+            if (off==UINT32_MAX) { fail(); return; }
+            char* name=env.synth_names+off;
+            memcpy(name,tu_str_ptr(env,src,s.name_off),s.name_len);
+            name[s.name_len]='.';
+            name[len]=0;
+            unsigned n=ordinal++;
+            for (unsigned k=len; k>s.name_len+1; n/=10) name[--k]='0'+n%10;
+            s.name_off=off|0x80000000u;
+            s.name_len=len;
+            s.name_hash=fnv1a_hash(name,len);
+        }
+    }
     // Without -fdata-sections a static LLVM link shares one read-only
     // section across named constants, including pointer initializers.
     // Leave the fixed arena available for the anonymous string pool.

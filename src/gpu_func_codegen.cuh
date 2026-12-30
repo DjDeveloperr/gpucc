@@ -7769,29 +7769,40 @@ struct FuncCompilerT {
                     uint32_t sz = vt.size ? vt.size : 8;
                     if (has_init && vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, *env, decl_tid);
 
-                    // Create unique synthetic name "L$<func_sym>$<seq>" in env->synth_names
-                    uint32_t seq = static_seq++;
-                    char nbuf[64];
-                    int npos = 0;
-                    nbuf[npos++] = '.'; nbuf[npos++] = 'L'; nbuf[npos++] = 's';
-                    uint32_t v1 = func_sym_id, v2 = seq;
-                    char tmp[16]; int k = 0;
-                    do { tmp[k++] = '0' + (v1 % 10); v1 /= 10; } while (v1);
-                    while (k--) nbuf[npos++] = tmp[k];
-                    nbuf[npos++] = '_'; k = 0;
-                    do { tmp[k++] = '0' + (v2 % 10); v2 /= 10; } while (v2);
-                    while (k--) nbuf[npos++] = tmp[k];
-
-                    uint32_t soff = atomicAdd(&env->synth_used, (uint32_t)npos + 1);
-                    if (soff + npos < env->synth_cap) {
-                        for (int c = 0; c < npos; c++) env->synth_names[soff + c] = nbuf[c];
-                        env->synth_names[soff + npos] = '\0';
-                    }
-
                     SymRec sr{};
-                    sr.name_hash = fnv1a_hash(nbuf, (uint32_t)npos);
-                    sr.name_off  = soff | 0x80000000u; // flag: lives in env->synth_names!
-                    sr.name_len  = (uint32_t)npos;
+                    // Block statics are indexed by symbol ID, never entered in
+                    // the global identifier hash. Keep the original spelling
+                    // until the GNU section pass can number the complete TU.
+                    uint32_t seq = static_seq++;
+                    constexpr uint64_t numbered = CF_A64_GNU | CF_A64_OPT | CF_DATA_SECTIONS;
+                    if ((env->compile_flags & numbered) == numbered && !local_tls &&
+                        !dattr.sec_len && !dattr.asm_len && !(env->compile_flags & CF_A64_COFF)) {
+                        sr.function_static = 1;
+                        sr.name_hash = nh;
+                        sr.name_off = tag_cur_off(no);
+                        sr.name_len = nl;
+                    } else {
+                        char nbuf[64];
+                        int npos = 0;
+                        nbuf[npos++] = '.'; nbuf[npos++] = 'L'; nbuf[npos++] = 's';
+                        uint32_t v1 = func_sym_id, v2 = seq;
+                        char tmp[16]; int k = 0;
+                        do { tmp[k++] = '0' + (v1 % 10); v1 /= 10; } while (v1);
+                        while (k--) nbuf[npos++] = tmp[k];
+                        nbuf[npos++] = '_'; k = 0;
+                        do { tmp[k++] = '0' + (v2 % 10); v2 /= 10; } while (v2);
+                        while (k--) nbuf[npos++] = tmp[k];
+
+                        uint32_t soff = atomicAdd(&env->synth_used, (uint32_t)npos + 1);
+                        if (soff + npos < env->synth_cap) {
+                            for (int c = 0; c < npos; c++) env->synth_names[soff + c] = nbuf[c];
+                            env->synth_names[soff + npos] = '\0';
+                        }
+
+                        sr.name_hash = fnv1a_hash(nbuf, (uint32_t)npos);
+                        sr.name_off  = soff | 0x80000000u; // flag: lives in env->synth_names!
+                        sr.name_len  = (uint32_t)npos;
+                    }
                     sr.type_id   = decl_tid;
                     sr.kind      = SYM_VAR;
                     sr.linkage   = LINK_STATIC;

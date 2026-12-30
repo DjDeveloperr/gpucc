@@ -190,6 +190,7 @@ struct SymRec {
     uint8_t  used_object : 1; // explicit used attribute, independent of volatile
     uint8_t  explicit_section : 1; // section(".data") also uses the initializer arena
     uint8_t  variant_array : 1; // Uses a non-first anonymous union record in an array
+    uint8_t  function_static : 1; // GNU split data, numbered after function parsing
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
