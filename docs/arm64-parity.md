@@ -390,6 +390,17 @@ references to individual constant arrays through their section symbols.
 The relocation addends remain intact for these array references.
 Writable PIC tables with local references use `.data.rel.local.*`.
 
+In this mode ordinary function-local statics use the declared identifier
+and a translation-unit suffix assigned in reverse declaration order.
+A direct return of their address can use a frameless ADRP/ADD pair.
+With `-ffunction-sections`, tables of private function pointers use field
+offset order for disjoint ABS64 relocations. For callbacks with one direct
+external call each, the writer visits distinct targets in reverse first-use
+order per table and moves their unwind records with them. More complex
+control flow and multiple statics per function can differ from GCC's
+traversal. Run `tests/aarch64/local-statics.sh` for CPU-only comparisons
+against GNU AArch64 objects.
+
 File-scope array compound literals used as pointers get separate local
 objects. Each object keeps its own initializer and relocations. In the
 optimized GNU layout an anonymous scalar array gets word alignment even

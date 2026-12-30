@@ -153,8 +153,15 @@ struct A64Leaf {
             const IrOp& op=ops[i];
             if (op.flags & 0x30) return false;
             if (op.op==IR_NOP) continue;
-            if (!literal && op.op==IR_LEA_RIP_RELOC && op.r1==RAX && op.r2==REL_RODATA &&
-                !op.aux && op.imm<env.rodata_size) {
+            if (!literal && op.op==IR_LEA_RIP_RELOC && op.r1==RAX && !op.aux) {
+                // A private block static is bound locally even in PIC. Keep
+                // its symbol ID until section splitting and page relocation.
+                if (op.r2==REL_SYM && op.imm<env.num_syms && op.imm<env.max_syms) {
+                    const auto& s=env.syms[op.imm];
+                    if (!s.function_static || s.kind!=SYM_VAR || s.linkage!=LINK_STATIC ||
+                        !s.is_defined || s.is_tls || s.is_alias || s.is_weak || s.explicit_section ||
+                        (s.section!=SEC_DATA && s.section!=SEC_BSS)) return false;
+                } else if (op.r2!=REL_RODATA || op.imm>=env.rodata_size) return false;
                 literal=&op;
                 continue;
             }
