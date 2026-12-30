@@ -10,11 +10,14 @@ struct A64Emitter {
     RelocRec* rel;
     uint32_t pos, nr;
     bool fp_cmp, add_flags, sign_return, optimize, tiny, speed, strict, pic, logical_immediates;
+    bool zero_branches;
+    uint32_t pending_cb;
     A64ExpressionSpills spills;
     A64FrameInfo* unwind;
     const TuEnv* env;
     __device__ void entry(uint64_t flags, bool nonleaf) {
         optimize = flags & CF_A64_OPT;
+        zero_branches = optimize && (flags & CF_A64_GNU) && !(flags & CF_A64_COFF);
         tiny = flags & CF_A64_TINY;
         pic = flags & CF_A64_PIC;
         strict = flags & CF_STRICT_ALIGN;
@@ -181,7 +184,51 @@ struct A64Emitter {
             off -= 8;
         }
     }
-    // B.cond reaches +/-1 MiB. For longer displacements use an inverted
+    // CBZ/CBNZ leave NZCV unchanged. Prove the previous flags dead on
+    // each successor, following short unconditional edges (e.g. to a shared
+    // epilogue). Stop at unmodelled instructions, flag users and cycles.
+    __device__ static bool flags_dead(const IrOp* ops, unsigned n, unsigned i) {
+        for (unsigned steps=0; i<n && steps<32; ++steps) {
+            const IrOp& o=ops[i++];
+            unsigned k=o.op;
+            if (k==IR_JMP) {
+                if (o.imm>=n) return false;
+                i=unsigned(o.imm);
+                continue;
+            }
+            // Calls clobber NZCV under AAPCS64. Only count ALU ops
+            // whose register and immediate lowerings always set flags.
+            if (k==IR_RET || k==IR_CALL_SYM || k==IR_CALL_R64 ||
+                k==IR_CMP_RR32 || k==IR_CMP_RR64 || k==IR_CMP_RI32 || k==IR_CMP_RI64 ||
+                k==IR_TEST_RR32 || k==IR_TEST_RR64 || k==IR_UCOMISS || k==IR_UCOMISD ||
+                k==IR_ADD_RR32 || k==IR_ADD_RR64 || k==IR_ADD_RI32 || k==IR_ADD_RI64 ||
+                k==IR_SUB_RR32 || k==IR_SUB_RR64 || k==IR_SUB_RI32 || k==IR_SUB_RI64)
+                return true;
+            if (k==IR_NOP || k==IR_LEAVE || k==IR_A64_FALLTHROUGH ||
+                (k>=IR_PUSH && k<=IR_LEA) || (k>=IR_NEG64 && k<=IR_SAR_I64)) continue;
+            return false;
+        }
+        return false;
+    }
+
+    __device__ __noinline__ bool zero_branch(const IrOp* ops, unsigned n, unsigned i, unsigned d) {
+        // Compare fusion can leave two NOPs before the branch. Register
+        // allocation marks incoming edges with bit 0, including asm goto.
+        unsigned j=i+1;
+        while (j<n && j<=i+2 && ops[j].op==IR_NOP && !ops[j].flags) ++j;
+        if (j>=n || ops[j].op!=IR_JCC || ops[j].flags || ops[j].imm>=n ||
+            (ops[j].r1!=CC_E && ops[j].r1!=CC_NE)) return false;
+        if (!flags_dead(ops,n,j+1) || !flags_dead(ops,n,unsigned(ops[j].imm))) return false;
+
+        // The branch owns the word in both passes so relaxation still
+        // measures its displacement and expanded size at the JCC index.
+        bool wide=ops[i].op==IR_TEST_RR64 || ops[i].op==IR_CMP_RI64;
+        pending_cb=(wide ? 0xb4000000u : 0x34000000u) | (ops[j].r1==CC_NE ? 1u<<24 : 0) | d;
+        fp_cmp=add_flags=false;
+        return true;
+    }
+
+    // B.cond and CBZ/CBNZ reach +/-1 MiB. For longer displacements use an inverted
     // condition over an unconditional branch. Widening a branch can push
     // another one out of range, so recompute until the layout is stable.
     // The sizing pass already checked every target against the IR length.
@@ -213,6 +260,13 @@ struct A64Emitter {
         unsigned k=o.op, x=o.r1, y=o.r2, d=reg(x), s=reg(y);
         int32_t v=(int32_t)o.imm;
         if (o.flags & 0x30) { error=-102; return; }
+        // Shorter functions bypass register allocation and target marking.
+        if (zero_branches && d!=31 && fm.ir_len>=4 &&
+            (((k==IR_TEST_RR64 || k==IR_TEST_RR32) && x==y) ||
+             ((k==IR_CMP_RI64 || k==IR_CMP_RI32) && !o.imm))) {
+            unsigned i=fm.ir_len-remaining;
+            if (zero_branch(&o - i,fm.ir_len,i,d)) return;
+        }
         if (k>=IR_ADD_RR64 && k<=IR_TEST_RR32) {
             alu((k-IR_ADD_RR64)%7,d,s,k<IR_ADD_RR32);
             return;
@@ -495,11 +549,14 @@ struct A64Emitter {
             if (o.imm>=fm.ir_len) { error=-104; break; }
             int delta = code ? int(offsets[o.imm])-int(pos) : 0;
             if (k==IR_JCC) {
+                unsigned base=pending_cb ? pending_cb : (0x54000000 | cond(x));
+                unsigned invert=pending_cb ? 1u<<24 : 1u;
+                pending_cb=0;
                 if (delta >= -(1<<18) && delta < (1<<18)) {
-                    emit(0x54000000 | (delta & 0x7ffff)<<5 | cond(x));
+                    emit(base | (delta & 0x7ffff)<<5);
                     break;
                 }
-                emit(0x54000040 | (cond(x)^1)); // b.!cond .+8
+                emit((base ^ invert) | 2u<<5); // inverted condition to .+8
                 --delta; // B is one word closer to a forward target
             }
             if (delta < -(1<<25) || delta >= (1<<25)) { error=-104; break; }
