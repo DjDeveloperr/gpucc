@@ -76,7 +76,7 @@ struct CliOpts {
     bool data_asm = false;
     A64LayoutOptions layout;
     A64Warnings warnings{};
-    uint8_t unused_result_severity = 1;
+    uint8_t unused_result_severity = 1, deprecated_severity = 1;
     bool nostdinc = false;
     bool nostdincxx = false;
     bool is_c11 = false;
@@ -325,6 +325,27 @@ struct WarningSelection {
     uint64_t enabled = 0, errors = 0;
 };
 
+// These C++ diagnostics default to warnings even without -Wall. Keep
+// enablement and explicit promotion independent across driver requests.
+struct CxxWarningOption {
+    bool enabled = true, error = false;
+    std::string option;
+
+    bool parse(const std::string& arg, const char* name) {
+        if (arg.rfind("-W", 0) != 0) return false;
+        bool promote = arg.rfind("-Werror=", 0) == 0;
+        bool demote = arg.rfind("-Wno-error=", 0) == 0;
+        bool disable = !demote && arg.rfind("-Wno-", 0) == 0;
+        if (arg.compare(promote ? 8 : demote ? 11 : disable ? 5 : 2, std::string::npos, name)) return false;
+        if (!demote) enabled = !disable;
+        if (promote || demote) error = promote;
+        if (option.rfind("-Werror=", 0) != 0) option = arg;
+        return true;
+    }
+
+    uint8_t severity() const { return enabled ? (error ? 2 : 1) : 0; }
+};
+
 static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
                               WarningSelection& named, WarningSelection& subgroup) {
     if (arg.rfind("-W",0)!=0) return false;
@@ -489,8 +510,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     bool tune_x3 = false, dwarf = false, explicit_dwarf4 = false;
     std::string language = "none";
     bool cxx_std = false, lifetime_dse = false;
-    bool unused_result = true, unused_result_error = false;
-    std::string unused_result_option;
+    CxxWarningOption unused_result, deprecated;
     auto add_input = [&](const std::string& path) {
         opt.inputs.push_back(path);
         if (language == "rust" || has_suffix(path, ".rs")) {
@@ -692,15 +712,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("--warning-suppression-mappings=",0)==0) {
             if (!load_warning_rules(a.substr(a.find('=')+1),opt.warning_rules)) return false;
         }
-        // GCC enables [[nodiscard]] diagnostics independently of -Wall
-        // and -Wunused. A demotion does not re-enable a disabled warning.
-        else if (a == "-Wunused-result" || a == "-Wno-unused-result" ||
-                 a == "-Werror=unused-result" || a == "-Wno-error=unused-result") {
-            if (a != "-Wno-error=unused-result") unused_result = a != "-Wno-unused-result";
-            if (a == "-Werror=unused-result") unused_result_error = true;
-            if (a == "-Wno-error=unused-result") unused_result_error = false;
-            if (unused_result_option != "-Werror=unused-result") unused_result_option = a;
-        }
+        else if (unused_result.parse(a, "unused-result") ||
+                 deprecated.parse(a, "deprecated-declarations")) {}
         // Virtual methods cannot occur in the supported C++ subset.
         else if (a == "-Wno-non-virtual-dtor") {}
         else if (warning) {}
@@ -902,11 +915,15 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
     }
     if (opt.cxx) {
-        opt.unused_result_severity = unused_result ? (unused_result_error ? 2 : 1) : 0;
-    } else if (!unused_result_option.empty()) {
+        opt.unused_result_severity = unused_result.severity();
+        opt.deprecated_severity = deprecated.severity();
+    } else {
         // Keep the existing treatment outside the C++ frontend.
-        unknown_warn = unused_result_option;
-        if (unused_result_option == "-Werror=unused-result") unsupported_arm = unused_result_option;
+        for (const auto* check : {&unused_result, &deprecated}) {
+            if (check->option.empty()) continue;
+            unknown_warn = check->option;
+            if (check->option.rfind("-Werror=", 0) == 0) unsupported_arm = check->option;
+        }
     }
     if (!opt.rust && !rust_cfg.entries.empty()) {
         fprintf(stderr, "gpucc: --cfg requires a Rust input\n");
@@ -1745,6 +1762,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         vfs.assembly_pp = opt.data_asm;
         vfs.diagnostic_color = opt.warnings.color;
         vfs.unused_result_severity = opt.unused_result_severity;
+        vfs.deprecated_severity = opt.deprecated_severity;
         vfs.cxx_optimize = (opt.compile_flags & CF_A64_OPT) != 0;
         vfs.undef_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNDEF)
             ? ((opt.warnings.errors & AW_UNDEF) ? 2 : 1) : 0;

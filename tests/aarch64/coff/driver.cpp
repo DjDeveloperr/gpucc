@@ -44,13 +44,13 @@ int main() {
     const std::string src = "tests/aarch64/coff/fixture.c";
     const std::string elf = "--target=aarch64-linux-gnu";
     for (bool client : {false, true}) {
-        auto severity = [&](Args options) {
+        auto severity = [&](Args options, bool deprecated = false) {
             Args args = {"gpucc", elf, "-Werror=unknown-warning-option", "-x", "c++", "-c", src};
             if (client) args.push_back("--client");
             args.insert(args.end(), options.begin(), options.end());
             CliOpts request;
             assert(parse(args, request));
-            return request.unused_result_severity;
+            return deprecated ? request.deprecated_severity : request.unused_result_severity;
         };
         assert(severity({"-Werror=unused-result"}) == 2);
         assert(severity({"-Wno-unused-result"}) == 0);
@@ -59,8 +59,18 @@ int main() {
         assert(severity({"-Wno-unused-result", "-Wno-error=unused-result"}) == 0);
         assert(severity({"-Werror=unused-result", "-Wno-unused-result", "-Wunused-result"}) == 2);
         assert(severity({"-Wno-unused", "-Wno-all"}) == 1);
+        assert(severity({}, true) == 1);
+        assert(severity({"-Werror=deprecated-declarations", "-Wno-error"}, true) == 2);
+        assert(severity({"-Werror=deprecated-declarations", "-Wno-error=deprecated-declarations"}, true) == 1);
+        assert(severity({"-Wno-deprecated-declarations", "-Wno-error=deprecated-declarations"}, true) == 0);
+        assert(severity({"-Werror=deprecated-declarations", "-Wno-deprecated-declarations",
+                         "-Wdeprecated-declarations"}, true) == 2);
+        assert(severity({"-Wno-unused-result", "-Werror=deprecated-declarations"}) == 0);
+        assert(severity({"-Werror=unused-result", "-Wno-deprecated-declarations"}, true) == 0);
+        assert(severity({}, true) == 1);
     }
     reject({"gpucc", elf, "-Werror=unused-result", "-c", src});
+    reject({"gpucc", elf, "-Werror=deprecated-declarations", "-c", src});
     const auto c = predefs({"gpucc", elf, "-nostdinc", "-c", src});
     const auto cpp = predefs({"gpucc", elf, "-nostdinc", "-x", "c++", "-c", src});
     assert(c.find("#define _Float128 long double\n") != std::string::npos);

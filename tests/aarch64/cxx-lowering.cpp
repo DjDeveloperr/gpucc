@@ -19,7 +19,8 @@ static bool lower(const std::string& source, const std::string& expected = "",
                   unsigned tail = gpu_cxx::source_tail, bool short_wchar = false,
                   bool no_spare_tokens = false, const std::string& expected_visibility = "",
                   unsigned expected_shifts = 0, uint8_t severity = 1,
-                  const std::string& diagnostics = "", bool optimize = false) {
+                  const std::string& diagnostics = "", bool optimize = false,
+                  uint8_t deprecated_severity = 1) {
     const unsigned n = source.size() + 1;
     std::vector<char> bytes(n + tail);
     memcpy(bytes.data(), source.c_str(), n);
@@ -50,18 +51,19 @@ static bool lower(const std::string& source, const std::string& expected = "",
     else parser.symbol_limit = gpu_cxx::shared_symbols;
     parser.short_wchar = short_wchar;
     parser.optimize = optimize;
-    parser.warn_unused_result = severity != 0;
+    parser.unused_result_severity = severity;
+    parser.deprecated_severity = deprecated_severity;
     bool ok = parser.lower();
     assert(!memcmp(ts.d_src, source.c_str(), n));
     if (!ok) { assert(diagnostics.empty()); return false; }
-    assert(ts.src_cap + parser.unused_results * sizeof(gpu_cxx::UnusedResult) == bytes.size());
-    if (parser.unused_results || !diagnostics.empty()) {
-        std::vector<gpu_cxx::UnusedResult> records(parser.unused_results);
+    assert(ts.src_cap + parser.diagnostic_count * sizeof(gpu_cxx::Diagnostic) == bytes.size());
+    if (parser.diagnostic_count || !diagnostics.empty()) {
+        std::vector<gpu_cxx::Diagnostic> records(parser.diagnostic_count);
         assert(!records.empty());
         memcpy(records.data(), bytes.data()+ts.src_cap, records.size()*sizeof(records[0]));
         FILE* stream = tmpfile();
         assert(stream);
-        ok = gpu_cxx::report_unused(stream, records.data(), parser.unused_results, severity, false);
+        ok = gpu_cxx::report_diagnostics(stream, records.data(), parser.diagnostic_count, false);
         rewind(stream);
         char text[1024];
         size_t size = fread(text, 1, sizeof(text), stream);
@@ -1573,7 +1575,62 @@ extern "C" int explicit_drop(unsigned char x) {
     assert(!lower(unused, "drop", gpu_cxx::source_tail, false, false, "", 0, 2,
                   diagnostic("error", "error=unused-result")));
     assert(lower(unused, "drop", gpu_cxx::source_tail, false, false, "", 0, 0));
-    assert(!lower(unused, "", 9 + sizeof(gpu_cxx::UnusedResult)));
+    assert(!lower(unused, "", 9 + sizeof(gpu_cxx::Diagnostic)));
+    const std::string deprecated = R"cpp(extern "C" int legacy(int) __attribute__((__deprecated__));
+extern "C" int legacy(int);
+namespace api { using ::legacy; }
+extern "C" int early(int x) { return legacy(x); }
+extern "C" int forward(int x) { return api::legacy(legacy(x)); }
+extern "C" void discard(int x) { legacy(x); }
+int stale(int) __attribute__((deprecated));
+int stale(int x) { return x + 1; }
+extern "C" int invoke(int x) { return stale(x); }
+)cpp";
+    const std::string deprecated_names =
+        "legacy legacy early legacy forward legacy legacy discard legacy _Z5stalei _Z5stalei invoke _Z5stalei";
+    auto deprecated_at = [](const char* name, unsigned line, bool error = false) {
+        return std::string("gpucc: AArch64: ") + (error ? "error" : "warning") + ": '" + name +
+               "' is deprecated at preprocessed line " + std::to_string(line) +
+               " [-W" + (error ? "error=" : "") + "deprecated-declarations]\n";
+    };
+    auto deprecated_calls = [&](bool error) {
+        std::string expected;
+        for (unsigned line : {4, 5, 5, 6}) expected += deprecated_at("legacy", line, error);
+        return expected + deprecated_at("stale", 9, error);
+    };
+    assert(lower(deprecated, deprecated_names, gpu_cxx::source_tail, false, false, "", 0, 1,
+                 deprecated_calls(false)));
+    assert(!lower(deprecated, deprecated_names, gpu_cxx::source_tail, false, false, "", 0, 1,
+                  deprecated_calls(true), false, 2));
+    assert(lower(deprecated, deprecated_names, gpu_cxx::source_tail, false, false, "", 0, 1, "", false, 0));
+    assert(lower("extern \"C\" int old(int); int before(int x) { return old(x); }\n"
+                 "extern \"C\" int old(int) __attribute__((deprecated));\n"
+                 "int after(int x) { return old(x); }", "old _Z6beforei old old _Z5afteri old",
+                 gpu_cxx::source_tail, false, false, "", 0, 1, deprecated_at("old", 3)));
+    const std::string mixed = unused + "extern \"C\" int old(int) __attribute__((deprecated));\n"
+                                      "extern \"C\" int next(int x) { return old(x); }";
+    assert(!lower(mixed, "drop old next old", gpu_cxx::source_tail, false, false, "", 0, 2,
+                  diagnostic("error", "error=unused-result") + deprecated_at("old", 19)));
+    assert(!lower(mixed, "drop old next old", gpu_cxx::source_tail, false, false, "", 0, 0,
+                  deprecated_at("old", 19, true), false, 2));
+    assert(lower("extern \"C\" int score(int) __attribute__((deprecated));\n"
+                 "namespace N { using ::score; inline long score(long v) { return __builtin_labs(v); } }\n"
+                 "long wide(long x) { return N::score(x); }\n"
+                 "int narrow(int x) { return N::score(x); }",
+                 "score _ZN1NL5scoreEl _Z4widel _ZN1NL5scoreEl _Z6narrowi score",
+                 gpu_cxx::source_tail, false, false, "", 0, 1, deprecated_at("score", 4)));
+    assert(lower("extern \"C\" int old(int) __attribute__((deprecated));", "old",
+                 gpu_cxx::source_tail, false, false, "", 0, 1, "", false, 2));
+    assert(!lower("extern \"C\" int old(int) __attribute__((deprecated)); int run(int i) {return old(i);}",
+                  "", sizeof(gpu_cxx::Diagnostic)-1));
+    for (const char* bad : {
+        "int f() __attribute__((deprecated(\"reason\")));",
+        "int f() __attribute__((__deprecated__(1)));",
+        "int f() __attribute__((deprecated,other));",
+        "int f() __attribute__((deprecated);",
+        "int f() __attribute__((__deprecate__));",
+        "char *f(char*) asm(\"a\") __attribute__((deprecated)); const char *f(const char*) asm(\"a\");"
+    }) assert(!lower(bad));
     for (const char* bad : {
         "numbers::unpack((numbers::Octet)x);",
         "numbers::unpack<double>((numbers::Octet)x);",

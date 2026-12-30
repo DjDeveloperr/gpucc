@@ -438,6 +438,7 @@ struct GpuVfs {
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     bool           cxx; // retain visibility pragmas for C++ lowering, including -E
     uint8_t        unused_result_severity; // per-request C++ [[nodiscard]] setting
+    uint8_t        deprecated_severity; // C++ -Wdeprecated-declarations
     bool           cxx_optimize; // GNU inline constant queries at direct calls
     char*          d_paths;         // all file paths
     uint32_t       paths_size;
@@ -480,7 +481,7 @@ struct TuDesc {
     int32_t  error_code;    // 0 if ok
     union {
         uint32_t error_line;
-        uint32_t unused_result_count; // successful C++ lowering only
+        uint32_t cxx_diagnostic_count; // successful C++ lowering only
     };
     char     error_msg[128];
 };

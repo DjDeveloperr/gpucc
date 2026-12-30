@@ -101,7 +101,7 @@ struct Symbol {
     bool cxx : 1, nothrow : 1, internal : 1;
     bool records : 1, prototype_only : 1, variadic : 1, callback_parameter : 1;
     bool called : 1, takes_pointer : 1, requires_second : 1, array_parameter : 1;
-    bool null_forwarded : 1, inner_restrict : 1, must_use : 1, no_return : 1;
+    bool null_forwarded : 1, inner_restrict : 1, must_use : 1, no_return : 1, deprecated : 1;
 };
 constexpr unsigned shared_symbols = 640, max_symbols = 1000;
 // Small inputs keep all records in shared memory. For larger inputs
@@ -145,22 +145,30 @@ constexpr unsigned source_tail = offset_text_bytes + abs_punctuation_bytes + enu
                                  3 * sizeof("__attribute__((visibility(\"protected\")))");
 
 // Records grow backwards from the end of the per-unit ABI scratch.
-struct UnusedResult {
-    uint32_t offset, line;
-    char name[64];
+enum class Warning : uint8_t { UnusedResult, Deprecated };
+struct Diagnostic {
+    uint32_t line;
+    Warning warning;
+    bool error;
+    char name[a64_mangle::detail::MaxId + 1];
 };
 
-inline bool report_unused(FILE* stream, const UnusedResult* records, uint32_t count,
-                          uint8_t severity, bool color) {
-    if (!severity || !count) return true;
-    bool error = severity == 2;
+inline bool report_diagnostics(FILE* stream, const Diagnostic* records, uint32_t count, bool color) {
+    bool success = true;
     while (count) {
-        const UnusedResult& r = records[--count];
-        fprintf(stream, "gpucc: AArch64: %s: ignoring return value of '%s' declared with "
-                "attribute 'nodiscard' at preprocessed line %u [-W%sunused-result]\n",
-                a64_severity(error, color), r.name, r.line, error ? "error=" : "");
+        const Diagnostic& r = records[--count];
+        if (r.error) success = false;
+        const char* level = a64_severity(r.error, color);
+        const char* prefix = r.error ? "error=" : "";
+        if (r.warning == Warning::Deprecated)
+            fprintf(stream, "gpucc: AArch64: %s: '%s' is deprecated at preprocessed line %u "
+                    "[-W%sdeprecated-declarations]\n", level, r.name, r.line, prefix);
+        else
+            fprintf(stream, "gpucc: AArch64: %s: ignoring return value of '%s' declared with "
+                    "attribute 'nodiscard' at preprocessed line %u [-W%sunused-result]\n",
+                    level, r.name, r.line, prefix);
     }
-    return !error;
+    return success;
 }
 
 struct Parser {
@@ -170,8 +178,9 @@ struct Parser {
     uint32_t symbol_limit = max_symbols;
     uint32_t pos = 0, count = 0;
     uint32_t next_name = ts.src_size;
-    bool short_wchar = false, warn_unused_result = true, optimize = false;
-    uint32_t unused_results = 0;
+    bool short_wchar = false, optimize = false;
+    uint8_t unused_result_severity = 1, deprecated_severity = 1;
+    uint32_t diagnostic_count = 0, diagnostic_offset = 0, diagnostic_line = 1;
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
     uint32_t attributes = 0, integer_abs = 0, enum_updates = 0, state_calls = 0;
@@ -1069,7 +1078,7 @@ struct Parser {
             fn = &symbols[fn->start-1];
         }
         if (!best || best->type.kind != target.kind) return false;
-        best->called = true;
+        if (!mark_called(*best, callee)) return false;
         if (best->inline_callee[0]) use_name(callee, best->inline_callee[0]);
         else if (best->cxx) use_name(callee, best->name);
         return true;
@@ -1206,16 +1215,18 @@ struct Parser {
     }
 
     // Keep the location and spelling before the call is rewritten. Scan
-    // each prefix just once even when several calls discard a result.
-    __device__ bool record_unused(uint32_t name) {
-        if (!warn_unused_result) return true;
-        UnusedResult record{};
+    // each prefix just once across both kinds of diagnostic.
+    __device__ bool diagnose(uint32_t name, Warning warning) {
+        uint8_t severity = warning == Warning::Deprecated ? deprecated_severity : unused_result_severity;
+        if (!severity) return true;
+        Diagnostic record{};
         if (next_name > ts.src_cap || ts.src_cap - next_name < sizeof(record)) return false;
-        record.line = 1;
-        if (unused_results) memcpy(&record, ts.d_src + ts.src_cap, sizeof(record));
         uint32_t off = ts.d_off[name];
-        if (off < record.offset || off >= ts.src_size) return false;
-        while (record.offset < off) if (ts.d_src[record.offset++] == '\n') ++record.line;
+        if (off < diagnostic_offset || off >= ts.src_size) return false;
+        while (diagnostic_offset < off) if (ts.d_src[diagnostic_offset++] == '\n') ++diagnostic_line;
+        record.line = diagnostic_line;
+        record.warning = warning;
+        record.error = severity == 2;
         uint32_t n = ts.d_len[name];
         if (n > ts.src_size - off) return false;
         if (n >= sizeof(record.name)) n = sizeof(record.name)-1;
@@ -1223,8 +1234,15 @@ struct Parser {
         record.name[n] = 0;
         ts.src_cap -= sizeof(record);
         memcpy(ts.d_src + ts.src_cap, &record, sizeof(record));
-        ++unused_results;
+        ++diagnostic_count;
         return true;
+    }
+
+    // Only the resolved function matters. Imports share its attributes,
+    // and an overload with the same spelling may still be current.
+    __device__ bool mark_called(Symbol& fn, uint32_t name) {
+        fn.called = true;
+        return !fn.deprecated || diagnose(name, Warning::Deprecated);
     }
 
     // Instantiate a checked T(Enum) conversion. Keep the template argument
@@ -1248,7 +1266,7 @@ struct Parser {
             if ((arg.kind == Kind::Char || arg.kind == Kind::SChar) && *constant > 127) return false;
             return arg.kind != Kind::Short || *constant <= 32767;
         }
-        if (discard && fn.must_use && !record_unused(callee)) return false;
+        if (discard && fn.must_use && !diagnose(callee, Warning::UnusedResult)) return false;
         ts.d_kind[callee] = TK_EXTENSION;
         ts.d_kind[open] = TK_LPAREN;
         ts.d_kind[close] = TK_RPAREN;
@@ -1486,7 +1504,7 @@ struct Parser {
                         if (!take(TK_LPAREN)) return false;
                         if (s->role == UnaryOverload)
                             return qualified_start == start && use == NeedValue && unary_call(s, callee, target);
-                        s->called = true;
+                        if (!mark_called(*s, callee)) return false;
                         if (!s->cxx && s->inline_callee[1] && s->arity == 1)
                             return qualified_start == start && guarded_call(*s, callee, target, use);
                         if (!s->cxx && s->inline_callee[1] && s->arity == 3)
@@ -2856,7 +2874,12 @@ struct Parser {
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             if (spelling("__pure__") || spelling("__const__") || spelling("__cold__")) ++pos;
-            else if (spelling("__format__")) {
+            else if (spelling("__deprecated__") || spelling("deprecated")) {
+                // Message arguments are outside this grammar. The enclosing
+                // parser requires both closing parentheses immediately.
+                fn.deprecated = true;
+                ++pos;
+            } else if (spelling("__format__")) {
                 ++pos;
                 if (!take(TK_LPAREN) || !(spelling("__printf__") || spelling("__scanf__"))) return false;
                 ++pos;
@@ -3093,10 +3116,10 @@ struct Parser {
             Symbol* target = lookup();
             if (!target || target == &fn || target->role != Definition || !target->callback_parameter ||
                 target->arity != fn.arity || !take(TK_IDENT) || !take(TK_LPAREN)) return false;
+            if (!mark_called(*target, pos-2)) return false;
             if (target->inline_callee[0]) use_name(pos-2, target->inline_callee[0]);
             for (unsigned i = 0; i < 5; ++i)
                 if ((i && !take(TK_COMMA)) || lookup() != args+i || !take(TK_IDENT)) return false;
-            target->called = true;
             return take(TK_RPAREN) && take(TK_SEMI) && take(TK_RBRACE);
         }
 
@@ -3183,6 +3206,7 @@ struct Parser {
         Scalar result;
         if (!take(TK_QUEST) || !take(TK_LPAREN) || !type(result) || !result.same_as(fn.type) ||
             !take(TK_RPAREN) || lookup() != arg || !take(TK_IDENT) || !take(TK_COLON)) return false;
+        uint32_t call = pos;
         Symbol* external = lookup();
         if (!external || external->role != Function || external->internal || external->cxx ||
             !external->label || external->arity != 1 || external->variadic || external->prototype_only ||
@@ -3192,7 +3216,7 @@ struct Parser {
                        ts.d_src + fn.off, fn.len) || !take(TK_IDENT) || !take(TK_LPAREN) ||
             lookup() != arg || !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_RPAREN) ||
             !take(TK_SEMI)) return false;
-        external->called = true;
+        if (!mark_called(*external, call)) return false;
         uint32_t bounds = (uint32_t(ts.d_val[low]) << 8) | uint32_t(ts.d_val[high]);
         if (!external->nothrow) bounds |= guard_may_throw;
         fn.inline_callee[1] = 1 + bounds;
@@ -3215,6 +3239,7 @@ struct Parser {
         if (!take(TK_LPAREN) || lookup() != args+2 || !take(TK_IDENT) || !take(TK_NE) ||
             !spelling("__null") || !null_pointer() || !take(TK_QUEST)) return false;
         for (unsigned arm = 0; arm < 2; ++arm) {
+            uint32_t call = pos;
             Symbol* callee = lookup();
             unsigned bit = arm ? 4 : 1;
             if (!callee || callee->role != Function || callee->cxx || callee->internal ||
@@ -3237,7 +3262,7 @@ struct Parser {
             if (arm ? (!spelling("__null") || !null_pointer()) :
                       (lookup() != args+2 || !take(TK_IDENT))) return false;
             if (!take(TK_RPAREN) || (!arm && !take(TK_COLON))) return false;
-            callee->called = true;
+            if (!mark_called(*callee, call)) return false;
             callee->tag_id |= bit << 4;
         }
         if (!take(TK_RPAREN) || pos != body+state_tokens || !take(TK_SEMI)) return false;
@@ -3271,7 +3296,8 @@ struct Parser {
         Scalar output = target->trailing[0];
         // __restrict on the parameter itself does not change its type.
         input.restricted = output.restricted = false;
-        if (!input.same_as(fn.first) || output.base != Kind::Char || output.pointers != 2) return false;
+        if (!input.same_as(fn.first) || output.base != Kind::Char || output.pointers != 2 ||
+            !mark_called(*target, pos)) return false;
         ++pos;
         if (!take(TK_LPAREN) || lookup() != symbols+globals || !take(TK_IDENT) ||
             !take(TK_COMMA) || !take(TK_LPAREN)) return false;
@@ -3282,7 +3308,7 @@ struct Parser {
                       ts.d_val[pos-1] > 0x7fffffffu ||
                       (ts.d_flags[pos-1] & (TF_UNSIGNED | TF_LONG | TF_LLONG)))) return false;
         if (!take(TK_RPAREN) || !take(TK_SEMI)) return false;
-        target->called = target->null_forwarded = true;
+        target->null_forwarded = true;
         return true;
     }
 
@@ -3322,7 +3348,7 @@ struct Parser {
                 target->type.base != result.base || (fn.nothrow && !target->nothrow)) return false;
             for (unsigned i = 1; i < fn.arity; ++i)
                 if (!target->trailing[i-1].same_as(fn.trailing[i-1])) return false;
-            target->called = true;
+            if (!mark_called(*target, callee)) return false;
         } else {
             if (!search_builtin(fn)) return false;
             target = &fn;
@@ -3526,8 +3552,8 @@ struct Parser {
         if (!take(TK_IDENT) || !take(TK_LPAREN) || lookup() != symbols+globals ||
             !take(TK_IDENT) || !take(TK_COMMA) || lookup() != symbols+globals+1 ||
             !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        if (!mark_called(*target, callee)) return false;
         if (target->cxx) use_name(callee, target->name);
-        target->called = true;
         pop_symbols(globals);
         return true;
     }
@@ -3736,6 +3762,9 @@ struct Parser {
         fn.arity = arity;
         bool different = fn.cxx && !result.same_as(fn.type);
         if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings, integral)) return false;
+        // A shared asm-label overload pair has only one Symbol. Never
+        // transfer a deprecation between its two different declarations.
+        if (fn.deprecated && (different || fn.alternate)) return false;
         if (fn.no_return && kind() != TK_SEMI) return false;
         if (fn.cxx && fn.array_parameter && (different || fn.alternate || inlined)) return false;
         if (result.by_value() && kind() == TK_LBRACE) {

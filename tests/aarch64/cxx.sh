@@ -1520,6 +1520,34 @@ grep -Eq '[[:space:]]blr[[:space:]]+x[0-9]+' "$tmp/compare.dis"
 aarch64-linux-gnu-gcc -O2 -static "$tmp/compare.o" "$tmp/compare-main.c" -o "$tmp/compare"
 timeout 15 qemu-aarch64-static "$tmp/compare"
 
+cat >"$tmp/deprecated.cc" <<'SRC'
+extern "C" int legacy(int) __attribute__((__deprecated__));
+extern "C" int legacy(int);
+namespace api { using ::legacy; }
+extern "C" int early(int x) { return legacy(x); }
+extern "C" int forward(int x) { return api::legacy(legacy(x)); }
+extern "C" void discard(int x) { legacy(x); }
+int stale(int) __attribute__((deprecated));
+int stale(int x) { return x + 1; }
+extern "C" int invoke(int x) { return stale(x); }
+SRC
+deprecated=("${cc[@]}" -std=gnu++17 -O2 -c "$tmp/deprecated.cc")
+"${deprecated[@]}" -o "$tmp/deprecated.o" 2>"$tmp/deprecated.log"
+test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 5
+if "${deprecated[@]}" -Werror=deprecated-declarations -o "$tmp/obsolete.o" 2>"$tmp/deprecated.log"; then
+    exit 1
+fi
+test ! -e "$tmp/obsolete.o"
+test "$(grep -Fc '[-Werror=deprecated-declarations]' "$tmp/deprecated.log")" = 5
+"${deprecated[@]}" -Werror=deprecated-declarations -Wno-deprecated-declarations \
+    -o "$tmp/quiet.o" 2>"$tmp/deprecated.log"
+if grep -q 'deprecated-declarations' "$tmp/deprecated.log"; then exit 1; fi
+cmp "$tmp/deprecated.o" "$tmp/quiet.o"
+"${deprecated[@]}" -Werror=deprecated-declarations -Wno-error=deprecated-declarations \
+    -o "$tmp/warn.o" 2>"$tmp/deprecated.log"
+test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 5
+cmp "$tmp/deprecated.o" "$tmp/warn.o"
+
 cat >"$tmp/array.cc" <<'SRC'
 extern "C" int schedule(int, const char *, char *const argv[], char *const envp[], int)
     noexcept(true) __attribute__((__nonnull__(2,3)));

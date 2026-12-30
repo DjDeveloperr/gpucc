@@ -11,18 +11,20 @@ static __global__ void k_expression_limits(const uint8_t* kinds, uint32_t n, uin
     if (i<n && excessive_expression_run(kinds,i,n)) atomicExch(failed,1u);
 }
 
-static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wchar, bool warn_unused,
+static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wchar,
+                                   uint8_t unused_result_severity, uint8_t deprecated_severity,
                                    bool optimize, gpu_cxx::Symbol* large) {
     __shared__ gpu_cxx::SymbolScratch scratch;
     gpu_cxx::Parser parser{ts, large ? large : scratch.local};
     if (large) parser.index = &scratch.index;
     else parser.symbol_limit = gpu_cxx::shared_symbols;
     parser.short_wchar = short_wchar;
-    parser.warn_unused_result = warn_unused;
+    parser.unused_result_severity = unused_result_severity;
+    parser.deprecated_severity = deprecated_severity;
     parser.optimize = optimize;
     if (parser.lower()) {
         tu->tok_count = ts.total_tokens;
-        tu->unused_result_count = parser.unused_results;
+        tu->cxx_diagnostic_count = parser.diagnostic_count;
         return;
     }
     tu->error_code = -1;
@@ -98,8 +100,8 @@ bool gpu_run_frontend(
         // for larger units across resident requests.
         auto* large = ts.total_tokens > gpu_cxx::shared_symbols ?
                       cxx_symbols.ensure<gpu_cxx::Symbol>(gpu_cxx::max_symbols) : nullptr;
-        k_cxx_lower<<<1,1>>>(ts, d_tus, short_wchar, vfs.unused_result_severity != 0,
-                             vfs.cxx_optimize, large);
+        k_cxx_lower<<<1,1>>>(ts, d_tus, short_wchar, vfs.unused_result_severity,
+                             vfs.deprecated_severity, vfs.cxx_optimize, large);
         TuDesc result;
         CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
         if (result.error_code) {
@@ -107,13 +109,13 @@ bool gpu_run_frontend(
                     result.error_msg[0] ? result.error_msg : "end of input");
             return false;
         }
-        if (result.unused_result_count) {
-            size_t bytes = size_t(result.unused_result_count) * sizeof(gpu_cxx::UnusedResult);
+        if (result.cxx_diagnostic_count) {
+            size_t bytes = size_t(result.cxx_diagnostic_count) * sizeof(gpu_cxx::Diagnostic);
             if (ts.src_size > ts.src_cap || bytes > ts.src_cap - ts.src_size) return false;
-            std::vector<gpu_cxx::UnusedResult> records(result.unused_result_count);
+            std::vector<gpu_cxx::Diagnostic> records(result.cxx_diagnostic_count);
             CUDA_CHECK(cudaMemcpy(records.data(), ts.d_src + ts.src_cap - bytes, bytes, cudaMemcpyDeviceToHost));
-            if (!gpu_cxx::report_unused(stderr, records.data(), result.unused_result_count,
-                                        vfs.unused_result_severity, vfs.diagnostic_color)) return false;
+            if (!gpu_cxx::report_diagnostics(stderr, records.data(), result.cxx_diagnostic_count,
+                                             vfs.diagnostic_color)) return false;
         }
         ts.total_tokens = result.tok_count;
     }
