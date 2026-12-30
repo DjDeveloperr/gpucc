@@ -13,7 +13,7 @@ using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
-    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion, ClassTemplate, ClassAlias
+    EnumType, UnaryOverload, PairOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion, ClassTemplate, ClassAlias
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -209,7 +209,8 @@ struct Parser {
         // Parameters and automatic locals are never namespace members.
         if (!member || (member->role != Alias && member->role != Opaque && member->role != Record &&
                         member->role != Function && member->role != Definition &&
-                        member->role != UnaryOverload && member->role != ConstantQuery &&
+                        member->role != UnaryOverload && member->role != PairOverload &&
+                        member->role != ConstantQuery &&
                         member->role != ScopedEnum && member->role != TraitAlias &&
                         member->role != EnumConversion && member->role != ClassAlias)) return nullptr;
         return member;
@@ -288,7 +289,7 @@ struct Parser {
         sym.scope_id = scope_id;
         if (overload) {
             uint16_t previous = uint16_t(overload - symbols + 1);
-            if (role == UnaryOverload) sym.start = previous;
+            if (role == UnaryOverload || role == PairOverload) sym.start = previous;
             else sym.nonempty = previous;
         }
         sym.type = type;
@@ -2118,8 +2119,10 @@ struct Parser {
 
     // C-compatible header records, including the unnamed max_align_t and
     // nested unions in libc typedefs. Leave the fields and layout to the
-    // declaration pass. Do not admit constructors or by-value record ABI.
+    // declaration pass. Track a narrow integer-pair ABI for forwarding.
     __device__ bool record(bool alias) {
+        bool pair = alias && ts.d_kind[pos-1] == TK_STRUCT;
+        Scalar component{};
         unsigned owner = 0;
         if (kind() == TK_IDENT) {
             if (!tag()) return false;
@@ -2147,11 +2150,13 @@ struct Parser {
             Scalar field{};
             if (take(TK_RBRACE)) {
                 if (count == bases[depth-1]) return false;
+                pair = pair && depth == 1 && count == bases[0]+2;
                 count = bases[--depth];
                 if (!depth) {
                     if (owner) complete_tags |= 1ull << (owner - 1);
                     if (!alias) return true;
                     if (!add(Record)) return false;
+                    if (pair) symbols[count-1].first = component;
                     symbols[count-1].tag_id = owner;
                     return true;
                 }
@@ -2175,6 +2180,12 @@ struct Parser {
                        (field.layout_only() && field.kind != Kind::LongDouble)) return false;
             const uint32_t field_end = pos;
             if (!add(Value)) return false;
+            if (pair) {
+                if (count == bases[0]+1) component = field;
+                pair = depth == 1 && kind() == TK_SEMI && !field.is_const && !field.volatile_base &&
+                       (field.kind == Kind::Int || field.kind == Kind::Long || field.kind == Kind::LongLong) &&
+                       field.same_as(component);
+            }
             if (take(TK_ATTRIBUTE)) {
                 // GCC's max_align_t repeats each field type in its natural
                 // alignment attribute. Require the exact type and preserve
@@ -2902,6 +2913,75 @@ struct Parser {
         return take(TK_RBRACE);
     }
 
+    // Accept only a pair of identical integer fields returned by value.
+    // Record identity survives typedefs and namespace using-declarations.
+    __device__ bool pair_type(const Scalar& t, const Scalar& component) const {
+        if (!t.by_value() || t.is_const || t.record > count) return false;
+        const Symbol& record = symbols[t.record-1];
+        return record.role == Record && record.first.kind != Kind::Invalid &&
+               component.same_as(record.first);
+    }
+
+    __device__ bool pair_target(const Symbol& fn) const {
+        return fn.role == Function && !fn.cxx && !fn.internal && !fn.label && !fn.no_return &&
+               !fn.variadic && !fn.array_parameter && !fn.callback_parameter && fn.arity == 2 &&
+               fn.first.same_as(fn.trailing[0]) && pair_type(fn.type, fn.first);
+    }
+
+    // The complete return statement must pass the two original parameters
+    // in order. Do not use return type to choose an overload.
+    __device__ bool pair_body(Symbol& fn, uint32_t globals) {
+        if (count != globals+2 || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        Symbol* target = resolve();
+        if (!target || target == &fn) return false;
+        if (!fn.cxx) {
+            if (target->role != PairOverload) return false;
+            if (!fn.first.same_as(target->first)) {
+                if (!target->start) return false;
+                target = imported(symbols + target->start-1);
+                if (!target || !pair_target(*target)) return false;
+            }
+        } else if (!pair_target(*target)) return false;
+        if (!target->first.same_as(fn.first) || !target->type.same_as(fn.type) ||
+            (fn.nothrow && !target->nothrow)) return false;
+        const uint32_t callee = pos;
+        if (!take(TK_IDENT) || !take(TK_LPAREN) || lookup() != symbols+globals ||
+            !take(TK_IDENT) || !take(TK_COMMA) || lookup() != symbols+globals+1 ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        if (target->cxx) use_name(callee, target->name);
+        target->called = true;
+        count = globals;
+        return true;
+    }
+
+    // Retain the inline body under its own private ABI name. The optional
+    // imported C overload must have a different exact parameter type.
+    __device__ bool pair_inline() {
+        ts.d_kind[pos++] = TK_STATIC;
+        Scalar result;
+        if (!type(result, true) || !result.by_value()) return false;
+        Symbol* prior = lookup_in(scope_id);
+        if (prior && prior->role != FunctionImport) return false;
+        if (!add(PairOverload, result, prior) || !take(TK_LPAREN)) return false;
+        Symbol& fn = symbols[count-1];
+        fn.cxx = fn.internal = fn.nothrow = true;
+        fn.arity = 2;
+        uint32_t globals = count;
+        a64_mangle::Type sig[2]{};
+        for (unsigned i=0; i<2; ++i) {
+            Scalar& param = i ? fn.trailing[0] : fn.first;
+            if ((i && !take(TK_COMMA)) || !type(param) || !pair_type(result, param) ||
+                !param.signature(sig[i]) || !add(Value, param)) return false;
+        }
+        if (prior) {
+            Symbol* other = imported(prior);
+            if (!other || !pair_target(*other) || other->first.same_as(fn.first)) return false;
+        }
+        if (!take(TK_RPAREN) || !spelling("noexcept") || !take(TK_IDENT)) return false;
+        ts.d_kind[pos-1] = TK_EXTENSION;
+        return mangle(fn, fn.name, fn.name, sig) && pair_body(fn, globals);
+    }
+
     enum Linkage { Inherit, C, Cxx };
     __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal,
                                 bool terminal = false) {
@@ -3068,6 +3148,12 @@ struct Parser {
         bool different = fn.cxx && !result.same_as(fn.type);
         if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings, integral)) return false;
         if (fn.no_return && kind() != TK_SEMI) return false;
+        if (result.by_value() && kind() == TK_LBRACE) {
+            if (prior || scope_id || inlined || terminal || !pair_target(fn) ||
+                !pair_body(fn, globals)) return false;
+            fn.role = Definition;
+            return true;
+        }
         if (terminal && (!fn.nothrow || fn.label || kind() != TK_SEMI)) return false;
         if (layout_only && ((!fn.cxx && result.bfloat()) || fn.label || inlined)) return false;
         if (fn.callback_parameter) {
@@ -3540,8 +3626,10 @@ struct Parser {
                 if (extended_inline) ++pos;
                 ++pos;
                 bool space = !extended_inline && spelling("namespace");
+                Symbol* result = lookup();
+                bool pair = !extended_inline && result && result->role == Record;
                 --pos;
-                if (!(space ? inline_namespace() : unary_inline())) return false;
+                if (!(space ? inline_namespace() : pair ? pair_inline() : unary_inline())) return false;
                 continue;
             }
             if (!blocks && (kind() == TK_ATTRIBUTE || (kind() == TK_IDENT && spelling("constexpr")))) {

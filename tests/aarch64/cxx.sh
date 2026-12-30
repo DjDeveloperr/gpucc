@@ -1260,6 +1260,46 @@ grep -Eq ' U dispatch$' "$tmp/imports.nm"
 aarch64-linux-gnu-gcc -O2 -static "$tmp/imports.o" "$tmp/imports-main.c" -o "$tmp/imports"
 timeout 15 qemu-aarch64-static "$tmp/imports"
 
+cat >"$tmp/pair.cc" <<'SRC'
+extern "C" {
+    typedef struct { int left; int right; } Small;
+    typedef struct { long left; long right; } Large;
+    Small split(int, int) noexcept(true);
+    Large expand(long, long) noexcept(true) __attribute__((__const__));
+}
+namespace math {
+    using ::Large;
+    using ::split;
+    using ::expand;
+    inline Large split(long x, long y) noexcept { return expand(x, y); }
+}
+extern "C" Small compact(int x, int y) { return math::split(x, y); }
+extern "C" Large full(long x, long y) { return math::split(x, y); }
+SRC
+cat >"$tmp/pair-main.c" <<'SRC'
+typedef struct { int left, right; } Small;
+typedef struct { long left, right; } Large;
+Small split(int x, int y) { return (Small){x - y, y + 5}; }
+Large expand(long x, long y) { return (Large){x + 7, y - x}; }
+extern Small compact(int, int);
+extern Large full(long, long);
+int main(void) {
+    for (int i = -128; i <= 128; ++i) {
+        Small s = compact(i, i * 3);
+        long x = i * 0x100000003L, y = 3 - x;
+        Large l = full(x, y);
+        if (s.left != -2*i || s.right != 3*i + 5) return 1;
+        if (l.left != x + 7 || l.right != y - x) return 2;
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/pair.cc" -o "$tmp/pair.o"
+aarch64-linux-gnu-nm "$tmp/pair.o" >"$tmp/pair.nm"
+for name in split expand; do grep -Eq " U $name$" "$tmp/pair.nm"; done
+aarch64-linux-gnu-gcc -O2 -static "$tmp/pair.o" "$tmp/pair-main.c" -o "$tmp/pair"
+timeout 15 qemu-aarch64-static "$tmp/pair"
+
 cat >"$tmp/unary.cc" <<'SRC'
 extern "C" int score(int x) noexcept(true) __attribute__((__const__));
 extern "C++" {

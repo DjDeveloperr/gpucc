@@ -943,6 +943,52 @@ extern "C" unsigned width() { return sizeof(api::Position); }
         "namespace C { int use(int); } namespace B { using ::A::use; using ::C::use; }",
         "typedef int Callback(int); namespace B { using ::Callback; }"
     }) assert(!lower(import_types + bad));
+    const std::string pair_source = R"cpp(extern "C" {
+    typedef struct { int left; int right; } Small;
+    typedef struct { long left; long right; } Large;
+    Small split(int, int) noexcept(true);
+    Large expand(long, long) noexcept(true) __attribute__((__const__));
+}
+namespace math {
+    using ::Large;
+    using ::split;
+    using ::expand;
+    inline Large split(long x, long y) noexcept { return expand(x, y); }
+}
+extern "C" Small compact(int x, int y) { return math::split(x, y); }
+extern "C" Large full(long x, long y) { return math::split(x, y); }
+)cpp";
+    assert(lower(pair_source, "split expand _ZN4mathL5splitEll expand compact split full _ZN4mathL5splitEll"));
+    assert(!lower(pair_source, "", 0));
+    auto reject_pair = [&](const std::string& from, const std::string& to) {
+        std::string source = pair_source;
+        size_t offset = source.find(from);
+        assert(offset != std::string::npos);
+        source.replace(offset, from.size(), to);
+        assert(!lower(source));
+    };
+    reject_pair("long right;", "long long right;");
+    reject_pair("long right;", "long right[1];");
+    reject_pair("long right;", "long right; long third;");
+    reject_pair("struct { long", "union { long");
+    reject_pair("Large expand", "Small expand");
+    reject_pair("Large expand", "typedef struct { long left; long right; } Other; Other expand");
+    reject_pair("expand(long, long)", "expand(long, long long)");
+    reject_pair("expand(long, long)", "expand(long, long, ...)");
+    reject_pair("expand(long, long) noexcept(true)", "expand(long, long)");
+    reject_pair("Large split(long x, long y)", "Small split(int x, int y)");
+    reject_pair("long y) noexcept", "long long y) noexcept");
+    reject_pair("noexcept {", "noexcept(false) {");
+    reject_pair("expand(x, y)", "split(x, y)");
+    reject_pair("expand(x, y)", "unknown(x, y)");
+    reject_pair("expand(x, y)", "expand(y, x)");
+    reject_pair("expand(x, y)", "expand(x, x)");
+    reject_pair("expand(x, y)", "expand(x, y+1)");
+    reject_pair("expand(x, y);", "expand(x, y); return expand(x, y);");
+    reject_pair("full(long x, long y)", "full(int x, int y)");
+    reject_pair("full(long x, long y)", "full(long x, int y)");
+    reject_pair("full(long x, long y)", "full(long x, long y, long z)");
+    reject_pair("Large full", "Small full");
     const std::string unary = R"cpp(extern "C" int score(int x) noexcept(true) __attribute__((__const__));
 extern "C++" {
 namespace math __attribute__((__visibility__("default"))) {
