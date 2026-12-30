@@ -1070,6 +1070,20 @@ extern "C" const void *search(const void *s, int c, unsigned long n) { return sc
     assert(!lower("int wide(" + args + ",int);"));
     assert(!lower("int " + std::string(256, 'a') + "();"));
 
+    // The one-based namespace and overload indices must retain bit 9.
+    std::string crowded;
+    for (unsigned i = 0; i < 520; ++i)
+        crowded += "typedef int Type" + std::to_string(i) + ";";
+    assert(lower(crowded + R"cpp(namespace high {
+        typedef Type519 ID;
+        void sink(ID);
+        __attribute__((__always_inline__)) inline void sink() {}
+    }
+    extern "C" void call(high::ID id) { high::sink(id); high::sink(); }
+    )cpp", "_ZN4high4sinkEi _ZN4highL4sinkEv call _ZN4high4sinkEi _ZN4highL4sinkEv"));
+    assert(lower("void depth(int ********);", "_Z5depthPPPPPPPPi"));
+    assert(!lower("void depth(int *********);"));
+
     // Fill the symbol table with maximum-length signatures, then redeclare
     // the first. A new source name must fail even if its ABI name is short.
     std::string full, names;

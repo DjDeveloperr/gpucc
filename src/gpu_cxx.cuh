@@ -16,11 +16,12 @@ enum Role : uint8_t {
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
+    Kind base;
+    uint8_t const_mask;
+    uint8_t pointers : 4; // zero to eight levels
     bool is_const : 1;
     bool volatile_base : 1; // only scalar qualification, never a volatile pointer object
-    Kind base;
-    uint8_t pointers, const_mask;
-    bool restricted;
+    bool restricted : 1;
     uint16_t record; // one-based index of a complete typedef or named enum
 
     __device__ bool by_value() const { return record && !pointers && kind != Kind::Named; }
@@ -67,18 +68,20 @@ struct Symbol {
     // slots for forwarding targets, indexed by pointee const.
     uint32_t inline_callee[2];
     Scalar type, first, trailing[2];
-    uint16_t scope_id; // one-based index of the namespace, zero for global
-    uint16_t nonempty; // one-based index of the overload taking arguments
-    uint8_t arity, tag_id, visibility;
+    uint32_t scope_id : 10; // one-based index of the namespace, zero for global
+    uint32_t nonempty : 10; // one-based index of the overload taking arguments
+    uint32_t arity : 7, visibility : 2;
+    uint8_t tag_id;
     Role role;
-    bool cxx, nothrow, internal;
-    bool records, prototype_only, variadic, callback_parameter;
+    bool cxx : 1, nothrow : 1, internal : 1;
+    bool records : 1, prototype_only : 1, variadic : 1, callback_parameter : 1;
     bool called : 1, takes_pointer : 1, requires_second : 1, array_parameter : 1;
     bool null_forwarded : 1, inner_restrict : 1, must_use : 1, no_return : 1;
 };
-constexpr unsigned max_symbols = 512;
-static_assert(sizeof(Symbol) * max_symbols <= 48 * 1024, "C++ symbol table exceeds static shared memory");
+constexpr unsigned max_symbols = 640;
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
+static_assert(max_symbols < 1024 && max_params < 128, "C++ symbol index or arity exceeds packed field");
+static_assert(sizeof(Symbol) * max_symbols <= 40 * 1024, "C++ symbol table exceeds shared memory budget");
 // _Z[N<scope>][L] + decimal length + identifier + [E] + parameter encodings + NUL.
 // A parameter has at most MaxLayers qualifiers and a builtin (up to
 // u6__bf16) or an Sxx_ substitution.
