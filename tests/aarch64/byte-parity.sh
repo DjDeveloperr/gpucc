@@ -12,6 +12,18 @@ int unavailable(void *a, void *b, const void *c, void *d, int *n) { return -95; 
 int lower_limit(void) { return -65536; }
 _Bool enabled(void *unused) { return 1; }
 SRC
+cat >"$tmp/sign-clear.c" <<'SRC'
+float magnitude32(float x) {
+    union { float value; unsigned bits; } slot = {x};
+    slot.bits &= -1U / 2;
+    return slot.value;
+}
+double magnitude64(double x) {
+    union { double value; unsigned long long bits; } slot = {x};
+    slot.bits &= -1ULL / 2;
+    return slot.value;
+}
+SRC
 cat >"$tmp/prototypes.c" <<'SRC'
 int third(void);
 int second(void);
@@ -385,6 +397,8 @@ for stem, command in [
     ('leaf-constants', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                         '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                         '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('sign-clear', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
+                    '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('prototypes', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                         '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                         '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
