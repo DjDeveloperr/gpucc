@@ -705,17 +705,21 @@ __device__ __forceinline__ uint64_t dfa_pack(
     return (s0) | (s1<<4) | (s2<<8) | (s3<<12) | (s4<<16) | (s5<<20) | (s6<<24) | (s7<<28) | (s8<<32);
 }
 
-__device__ __forceinline__ uint64_t dfa_char_trans(unsigned char c) {
+__device__ __forceinline__ uint64_t dfa_char_trans(unsigned char c, bool c_mode = true) {
     switch (c) {
         case '/':  return dfa_pack(S_SLASH, S_LCOM, S_BCOM, S_STR, S_STR, S_CHR, S_CHR, S_LCOM, S_CODE);
         case '*':  return dfa_pack(S_CODE,  S_LCOM, S_BSTAR, S_STR, S_STR, S_CHR, S_CHR, S_BCOM, S_BSTAR);
         case '"':  return dfa_pack(S_STR,   S_LCOM, S_BCOM, S_CODE, S_STR, S_CHR, S_CHR, S_STR,  S_BCOM);
-        case '\'': return dfa_pack(S_CHR,   S_LCOM, S_BCOM, S_STR,  S_STR, S_CODE, S_CHR, S_CHR, S_BCOM);
+        // In the supported Rust grammar, an apostrophe starts a lifetime.
+        // Use the ordinary byte transition in both scans for that mode.
+        case '\'':
+            if (!c_mode) break;
+            return dfa_pack(S_CHR, S_LCOM, S_BCOM, S_STR, S_STR, S_CODE, S_CHR, S_CHR, S_BCOM);
         case '\\': return dfa_pack(S_CODE,  S_LCOM, S_BCOM, S_STR_E, S_STR, S_CHR_E, S_CHR, S_CODE, S_BCOM);
         case '\n': return dfa_pack(S_CODE,  S_CODE, S_BCOM, S_CODE, S_STR, S_CODE, S_CHR, S_CODE, S_BCOM);
         case '\0': return dfa_pack(S_CODE,  S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE, S_CODE);
-        default:   return dfa_pack(S_CODE,  S_LCOM, S_BCOM, S_STR,  S_STR, S_CHR,  S_CHR, S_CODE, S_BCOM);
     }
+    return dfa_pack(S_CODE,  S_LCOM, S_BCOM, S_STR,  S_STR, S_CHR,  S_CHR, S_CODE, S_BCOM);
 }
 
 struct DfaComposeOp {

@@ -32,12 +32,6 @@ __device__ __forceinline__ bool lex_dfa_special(unsigned char c) {
     return c == '\\' || (c < 64 && ((mask >> (c & 31)) & 1u));
 }
 
-// Rust mode treats an apostrophe as lifetime punctuation. The chunk scan
-// and the search for a safe boundary must agree with both tokenizer passes.
-__device__ __forceinline__ uint64_t lex_transition(unsigned char c, bool c_mode) {
-    return dfa_char_trans(!c_mode && c == '\'' ? 'a' : c);
-}
-
 __device__ __forceinline__ uint64_t lex_chunk_transition(const uint32_t* words, uint32_t len, bool c_mode = true) {
     static_assert(LEX_CHUNK == 32, "one event bit per byte");
     DfaComposeOp op;
@@ -45,7 +39,7 @@ __device__ __forceinline__ uint64_t lex_chunk_transition(const uint32_t* words, 
     const unsigned char* bytes = (const unsigned char*)words;
     if (len < LEX_CHUNK) {
         // Only the last chunk can be short. Never read its padding.
-        for (uint32_t i = 0; i < len; ++i) acc = op(acc, lex_transition(bytes[i], c_mode));
+        for (uint32_t i = 0; i < len; ++i) acc = op(acc, dfa_char_trans(bytes[i], c_mode));
         return acc;
     }
 
@@ -62,7 +56,7 @@ __device__ __forceinline__ uint64_t lex_chunk_transition(const uint32_t* words, 
     uint32_t events = 1u | special | (special << 1);
     while (events) {
         unsigned i = __ffs(events) - 1;
-        acc = op(acc, lex_transition(bytes[i], c_mode));
+        acc = op(acc, dfa_char_trans(bytes[i], c_mode));
         events &= events - 1;
     }
     return acc;
@@ -436,7 +430,7 @@ __device__ __forceinline__ uint32_t find_chunk_safe_start(
     if (pos == 0) return 0;
     while (pos < n) {
         unsigned char c = (unsigned char)__ldg(&src[pos]);
-        uint8_t next_st = dfa_apply(lex_transition(c, c_mode), st);
+        uint8_t next_st = dfa_apply(dfa_char_trans(c, c_mode), st);
         if (st == S_CODE && (lex_is_space(c) || c == '\0')) return pos;
         if (st == S_SLASH && (lex_is_space(c) || c == '\0')) return pos;
         if (st == S_LCOM && c == '\n') return pos;
