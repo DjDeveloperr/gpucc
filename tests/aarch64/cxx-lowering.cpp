@@ -1915,6 +1915,44 @@ extern "C" int after() { return first() + second(); }
         "struct Broken { int (*method)(int); }; int bad() { return method(1); }"
     }) assert(!lower(bad));
 
+    std::ifstream class_file("tests/aarch64/cxx-class-layout.cc");
+    assert(class_file);
+    const std::string class_fixture((std::istreambuf_iterator<char>(class_file)), {});
+    assert(lower(class_fixture, "update reporter_size reporter_align limits_size limits_align",
+                 gpu_cxx::source_tail, false, true));
+    const std::string class_header = "class Box { int code; void *data; void (*run)(void *); public: ";
+    const std::string complete = class_header + "Box(int x) : code(x) {} ~Box() { if (code) run(data); } };";
+    assert(lower(complete + "static_assert(sizeof(Box *) == 8); extern \"C\" int code() { return 1; }",
+                 "code", gpu_cxx::offset_text_bytes, false, true));
+    assert(!lower(complete, "", gpu_cxx::offset_text_bytes-1));
+    for (const char* member : {
+        "Box(int a) : code(a), code(1) {}", "Box(int a) : other(a) {}",
+        "Box(int a) : a(0) {}", "Box(int a) : data(a) {}", "Box(int a) : run(data) {}",
+        "Box(void (*f)(int)) : run(f) {}", "Box(int a, int a) {}", "Box() {} Box() {}",
+        "~Box(int x) {}", "~Other() {}", "~Box() {} ~Box() {}", "~Box() { run(code); }",
+        "void set(int x) { data = x; }", "void set(int x) const { code = x; }",
+        "void fail() { run(); }", "void fail() { run(data, data); }", "void fail() { code(); }",
+        "void fail() { missing(data); }", "void fail() { if (missing) run(data); }",
+        "void fail() { code = 0_suffix; }", "void fail() { if (code) run(data) }",
+        "void fail() { if (code) run(data); else run(0); }", "void fail() { throw 1; }",
+        "void run() {}", "void reset() {} void reset() {}", "virtual void reset() {}",
+        "void first(int n) {} void second() { code = n; }"
+    }) assert(!lower(class_header + member + " };"));
+    const std::string api = "extern \"C\" int assign(int, int *);";
+    for (const char* body : {"{ assign(code); }", "{ assign(data, &code); }", "{ assign(1, code); }",
+                             "const { assign(1, &code); }", "{ assign(1, &data); }"})
+        assert(!lower(api + class_header + "void test() " + body + " };"));
+    for (const char* use : {
+        "Box item;", "Box produce();", "extern \"C\" void consume(Box);", "struct Record { Box member; };",
+        "void f() { Box x(1); }", "int f() { return Box(0); }", "int f() { return code; }",
+        "struct Box;", "typedef int Box;", "class Box { int value; public: };"
+    }) assert(!lower(complete + use));
+    for (const char* bad : {
+        "struct Box; class Box { int x; public: };", "class Box { int a; int a; public: };",
+        "class Box { int x; public: }", "class Box : Other { int x; public: };",
+        "class Box { public: Box() {} };", "class Box { int code; public: void reset() {"
+    }) assert(!lower(bad));
+
     std::ifstream cursor_file("tests/aarch64/cxx-cursor.cc");
     assert(cursor_file);
     const std::string cursor((std::istreambuf_iterator<char>(cursor_file)), {});

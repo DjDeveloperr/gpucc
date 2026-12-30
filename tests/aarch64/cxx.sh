@@ -1892,6 +1892,18 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/layout-check.c" "$tmp/layout.o" -o "$tmp/layout-test"
 timeout 15 qemu-aarch64-static "$tmp/layout-test"
 
+cat >"$tmp/class-layout-check.c" <<'SRC'
+unsigned long reporter_size(void), reporter_align(void), limits_size(void), limits_align(void);
+int main(void) {
+    if (reporter_size() != 24 || reporter_align() != 8) return 1;
+    if (limits_size() != 12 || limits_align() != 4) return 2;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$(dirname "$0")/cxx-class-layout.cc" -o "$tmp/class-layout.o"
+test -z "$(aarch64-linux-gnu-nm -u "$tmp/class-layout.o")"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/class-layout-check.c" "$tmp/class-layout.o" -o "$tmp/class-layout-test"
+timeout 15 qemu-aarch64-static "$tmp/class-layout-test"
+
 cat >"$tmp/cursor-check.c" <<'SRC'
 unsigned long width(void), alignment(void);
 long origin(void), advance(long,long), retreat(long,long), add(long,long), sub(long,long), gap(long,long);

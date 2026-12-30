@@ -16,7 +16,7 @@ enum Role : uint8_t {
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
-    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass
+    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -445,8 +445,9 @@ struct Parser {
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
-            if ((use == TypeUse::Layout || use == TypeUse::Query) && sym &&
-                sym->role == ArrayAlias && !prefix && !vol) {
+            if (sym && !prefix && !vol &&
+                ((use == TypeUse::Layout && sym->role == ArrayAlias) ||
+                 (use == TypeUse::Query && (sym->role == ArrayAlias || sym->role == LayoutClass)))) {
                 out = sym->type;
                 use_name(pos++, sym->name);
                 if (use == TypeUse::Query && take(TK_STAR)) out.pointers = 1;
@@ -691,6 +692,14 @@ struct Parser {
     }
 
     static constexpr unsigned offset_record_marker = 16, offset_field_marker = 32;
+    __device__ bool record_text() {
+        if (!offset_text) {
+            if (next_name > ts.src_cap || ts.src_cap-next_name < offset_text_bytes) return false;
+            offset_text = next_name;
+            for (unsigned i = 0; i < offset_text_bytes; ++i) ts.d_src[next_name++] = "struct{}.=0"[i];
+        }
+        return true;
+    }
     __device__ void offset_punctuation(uint32_t dst, TokKind k) {
         ts.d_kind[dst] = k;
         ts.d_off[dst] = offset_text + (k == TK_STRUCT ? 0 : k == TK_LBRACE ? 6 :
@@ -2011,7 +2020,8 @@ struct Parser {
             return true;
         }
         Symbol* existing = lookup_in(0);
-        if ((existing && existing->role == ScopedEnum) || tag_count == 64) return false;
+        if ((existing && (existing->role == ScopedEnum || existing->role == LayoutClass)) ||
+            tag_count == 64) return false;
         tag_names[tag_count++] = pos++;
         last_tag = tag_count;
         return true;
@@ -2523,6 +2533,142 @@ struct Parser {
         return true;
     }
 
+    // A nonvirtual class with unused inline methods needs its data layout
+    // but no emitted functions. Check every definition in class scope. No
+    // object or member access is permitted for this type outside the class.
+    __device__ bool class_binding(Role role, Scalar type = {}) {
+        // A later member can hide a global used by an earlier method.
+        // Reject shadowing instead of resolving those calls prematurely.
+        Enumerator item;
+        return kind() == TK_IDENT && !lookup_in(0) && !enumerator(pos, item) && add(role, type);
+    }
+
+    // Fields and named parameters share the same small set of types.
+    __device__ bool class_variable() {
+        Scalar t{};
+        if (take(TK_INT_KW)) t.kind = Kind::Int;
+        else if (take(TK_VOID)) {
+            t.kind = Kind::Void;
+            if (take(TK_LPAREN))
+                return take(TK_STAR) && class_binding(Callback, t) && take(TK_RPAREN) &&
+                       take(TK_LPAREN) && take(TK_VOID) && take(TK_STAR) && take(TK_RPAREN);
+            if (!take(TK_STAR) || !t.pointer_to()) return false;
+        } else return false;
+        return class_binding(Value, t);
+    }
+
+    __device__ bool class_argument(Scalar expected, bool read_only) {
+        // A void result represents the void (*)(void *) callback declarator.
+        bool callback = expected.kind == Kind::Void;
+        if (kind() == TK_INT)
+            return integer() && ts.d_len[pos-1] <= 16 &&
+                   ts.d_val[pos-1] <= (expected.kind == Kind::Int ? 0x7fffffffu : 0u);
+        bool address = take(TK_AMP);
+        Symbol* arg = lookup_in(scope_id);
+        if (!arg) {
+            Enumerator item;
+            return !address && expected.kind == Kind::Int && kind() == TK_IDENT &&
+                   enumerator(pos, item) && take(TK_IDENT);
+        }
+        if (arg->role != (callback ? Callback : Value)) return false;
+        Scalar actual = arg->type;
+        if (address && (callback || read_only || !actual.pointer_to())) return false;
+        return actual.same_as(expected) && take(TK_IDENT);
+    }
+
+    __device__ bool class_statement(bool read_only) {
+        if (take(TK_IF)) {
+            Scalar condition{};
+            condition.kind = Kind::Int;
+            if (!take(TK_LPAREN) || !class_argument(condition, read_only) || !take(TK_RPAREN)) return false;
+        }
+        Symbol* target = lookup();
+        if (!target || !take(TK_IDENT)) return false;
+        if (target->scope_id == scope_id) {
+            if (take(TK_ASSIGN))
+                return !read_only && (target->role == Value || target->role == Callback) &&
+                       class_argument(target->type, false) && take(TK_SEMI);
+            Scalar context{};
+            context.kind = Kind::Void;
+            return target->role == Callback && context.pointer_to() && take(TK_LPAREN) &&
+                   class_argument(context, read_only) && take(TK_RPAREN) && take(TK_SEMI);
+        }
+        if (target->role != Function || target->cxx || target->internal || target->prototype_only ||
+            target->variadic || target->callback_parameter || target->array_parameter || target->arity > 3 ||
+            target->must_use || target->deprecated || target->no_return ||
+            (target->type.kind != Kind::Int && target->type.kind != Kind::Void) || !take(TK_LPAREN)) return false;
+        for (unsigned i = 0; i < target->arity; ++i) {
+            Scalar arg = i ? target->trailing[i-1] : target->first;
+            if ((arg.kind != Kind::Int && !(arg.pointers == 1 && (arg.base == Kind::Int || arg.base == Kind::Void))) ||
+                (i && !take(TK_COMMA)) || !class_argument(arg, read_only)) return false;
+        }
+        return take(TK_RPAREN) && take(TK_SEMI);
+    }
+
+    __device__ bool class_method(Symbol& cls, unsigned fields_end) {
+        bool destructor = take(TK_TILDE);
+        bool ctor = !destructor && trait_name(cls.name);
+        if (ctor || destructor) {
+            unsigned bit = ctor ? 1 : 2;
+            if ((cls.start & bit) || !named(cls.name)) return false;
+            cls.start |= bit;
+        } else if (!take(TK_VOID) || !class_binding(Definition)) return false;
+        unsigned params = count;
+        if (!take(TK_LPAREN)) return false;
+        if (!destructor && kind() != TK_RPAREN) {
+            do {
+                if (count-params == max_params || !class_variable()) return false;
+            } while (take(TK_COMMA));
+        }
+        if (!take(TK_RPAREN)) return false;
+        bool read_only = !ctor && !destructor && take(TK_CONST);
+        if (ctor && take(TK_COLON)) {
+            do {
+                Symbol* field = lookup_in(scope_id);
+                if (!field || field >= symbols+fields_end || field->called || !take(TK_IDENT) ||
+                    !take(TK_LPAREN) || !class_argument(field->type, false) || !take(TK_RPAREN)) return false;
+                field->called = true; // One initializer per field in the single constructor.
+            } while (take(TK_COMMA));
+        }
+        if (!take(TK_LBRACE)) return false;
+        while (!take(TK_RBRACE))
+            if (!class_statement(read_only)) return false;
+        pop_symbols(params);
+        return true;
+    }
+
+    __device__ bool layout_class() {
+        uint32_t start = pos++;
+        if (kind() != TK_IDENT) return false;
+        for (unsigned i = 0; i < tag_count; ++i)
+            if (same(pos, tag_names[i])) return false;
+        if (!add(LayoutClass) || !take(TK_LBRACE)) return false;
+        Symbol& cls = symbols[count-1];
+        cls.type.record = scope_id = uint16_t(count);
+        while (kind() == TK_INT_KW || kind() == TK_VOID)
+            if (!class_variable() || !take(TK_SEMI)) return false;
+        unsigned fields_end = count;
+        uint32_t end = pos;
+        if (fields_end == scope_id || !identifier("public") || !take(TK_COLON)) return false;
+        while (!take(TK_RBRACE))
+            if (!class_method(cls, fields_end)) return false;
+        if (!take(TK_SEMI) || !record_text()) return false;
+        pop_symbols(scope_id);
+        scope_id = 0;
+        // 'class Name { fields public: methods };' becomes a record
+        // typedef. Keep all original field declarators for the layout pass.
+        offset_token(end, TK_RBRACE, pos-2);
+        offset_token(end+1, TK_IDENT, cls.name);
+        cls.name = end+1;
+        ts.d_kind[start] = TK_TYPEDEF;
+        offset_punctuation(start+1, TK_STRUCT);
+        for (uint32_t i = end+2; i < pos; ++i) {
+            ts.d_kind[i] = TK_SEMI;
+            ts.d_flags[i] = 0;
+        }
+        return true;
+    }
+
     // An injected class name supports pointer layout before its definition.
     // Keep the declaring namespace distinct from an inline namespace whose
     // members are also found by lookup in the enclosing scope.
@@ -2688,11 +2834,7 @@ struct Parser {
             return true;
         }
         alias.label = count;
-        if (!offset_text) {
-            if (next_name > ts.src_cap || ts.src_cap-next_name < offset_text_bytes) return false;
-            offset_text = next_name;
-            for (unsigned i = 0; i < offset_text_bytes; ++i) ts.d_src[next_name++] = "struct{}.=0"[i];
-        }
+        if (!record_text()) return false;
         ts.d_flags[pos-1] = offset_record_marker << 8;
         ts.d_val[pos-1] = owner;
         ++offset_records;
@@ -4887,6 +5029,10 @@ struct Parser {
                 if (!scope_id || blocks != namespace_blocks || !attributed_enum_function(0)) return false;
                 // Direct uses instantiate the checked operation in place.
                 for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+                continue;
+            }
+            if (!scope_id && kind() == TK_IDENT && spelling("class")) {
+                if (!layout_class()) return false;
                 continue;
             }
             if (scope_id && (kind() == TK_STRUCT || (kind() == TK_IDENT && spelling("class")))) {
