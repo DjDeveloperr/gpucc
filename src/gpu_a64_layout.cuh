@@ -626,6 +626,60 @@ struct Writer {
                 }
             }
         }
+        // A writable callback may be defined between retained pointers in
+        // one custom section. The ELF symbol partitions lose that order,
+        // but the original initializer offsets survive section packing.
+        // Recognize a single complete pointer table spanning the callback.
+        unsigned resume=0;
+        auto callback_table = [&]() -> unsigned {
+            unsigned g=data_window.object, ri=first_rela[SEC_DATA];
+            if (!g || !sym_map || data_window.size!=8 || syms[g].st_info!=17 || !ri || next_rela[ri] ||
+                in[ri].sh_size!=sizeof(Rela) || shared || custom_patch || !in[1].sh_size ||
+                env.num_cdata_items>env.max_cdata_items) return 0;
+            const auto& ref=*(const Rela*)(src+in[ri].sh_offset);
+            if (ref.r_offset!=data_window.begin || ref.r_addend || local_section(SEC_DATA,ref)!=1)
+                return 0;
+            unsigned section=0, next=0, offset=0, end=0, returning=0;
+            for (unsigned i=0; i<env.num_cdata_items; ++i) {
+                const auto& item=env.cdata_items[i];
+                unsigned k=SEC_FIRST_CUSTOM+item.sec_idx;
+                if (k>=table || item.sec_idx>=env.num_custom_secs || item.sec_idx>=env.max_custom_secs)
+                    return 0;
+                if (module_asm(k)) continue;
+                if (!section) {
+                    if (first_global[k] || in[k].sh_type!=1 || in[k].sh_flags!=3 ||
+                        item.data_off>=data_window.begin || new_sec[k]) return 0;
+                    section=k;
+                    next=first_local[k];
+                }
+                unsigned id=item.sym_id;
+                if (section!=k || !next || item.size!=8 || item.sec_off!=offset ||
+                    item.data_off<end || uint64_t(item.data_off)+8>in[SEC_DATA].sh_size ||
+                    id>=env.num_syms || id>=env.max_syms || !env.syms[id].used_object ||
+                    sym_map[id]!=next || syms[next].st_info!=1 ||
+                    syms[next].st_value!=offset || syms[next].st_size!=8) return 0;
+                end=item.data_off+8;
+                if (end>data_window.begin) {
+                    if (item.data_off<data_window.begin+8) return 0;
+                    if (!returning) returning=next;
+                }
+                offset+=8;
+                next=next_sym[next];
+            }
+            ri=first_rela[section];
+            if (!returning || next || in[section].sh_size!=offset || !ri || next_rela[ri] ||
+                in[ri].sh_size!=sizeof(Rela)*(offset/8)) return 0;
+            const auto* ptr=(const Rela*)(src+in[ri].sh_offset);
+            for (unsigned i=0; i<offset/8; ++i) {
+                unsigned target=ptr[i].r_info>>32;
+                if (ptr[i].r_offset!=8*i || ptr[i].r_addend || uint32_t(ptr[i].r_info)!=257 ||
+                    target>=ns || (target!=g && (syms[target].st_shndx!=1 || syms[target].st_info!=18)))
+                    return 0;
+            }
+            resume=returning;
+            return section;
+        };
+        unsigned callbacks=callback_table();
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
             if ((i<=4 && deferred[i]) || (i==4 && late_bss)) continue;
@@ -638,6 +692,7 @@ struct Writer {
                     append(next);
                 }
             }
+            if (i==SEC_DATA && callbacks) append(callbacks);
             if (i==retained || (owner>2 && i==2)) continue;
             if (owner>2 && i==owner && !late_pool) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
@@ -799,6 +854,7 @@ struct Writer {
                     pending=0;
                 } else if (!first_local[k] && first_global[k]==j && !syms[j].st_value) pending=k;
             }
+            if (callbacks) after[resume]=SEC_DATA;
             // Assembly and C globals are emitted in separate passes even
             // when their declarations are interleaved in the source.
             unsigned last[2]={};
@@ -1267,6 +1323,21 @@ struct Writer {
                 dst[pos++] = value;
                 return true;
             };
+            if (callbacks) {
+                // LLVM records function addresses in definition order,
+                // then the three runs of globals in initializer order.
+                unsigned l=first_local[1], g=first_global[1];
+                while (l || g) {
+                    unsigned& j=(!g || (l && syms[l].st_value<syms[g].st_value)) ? l : g;
+                    if (!address(new_sym[j])) return 0;
+                    j=next_sym[j];
+                }
+                for (unsigned j=first_local[callbacks]; j; j=next_sym[j])
+                    if (!address(new_sym[j])) return 0;
+                if (!address(new_sym[data_window.object])) return 0;
+                for (unsigned j=resume; j; j=next_sym[j])
+                    if (!address(new_sym[j])) return 0;
+            }
             if (!have_deferred && !in[1].sh_size && first_global[4] && !first_local[4] &&
                 (env.compile_flags & CF_KERNEL_MODEL)) {
                 unsigned live=0;

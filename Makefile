@@ -81,6 +81,7 @@ test-aarch64: all
 	./tests/aarch64/constant-rows.sh
 	./tests/aarch64/compound-array.sh
 	./tests/aarch64/call-sequence.sh
+	./tests/aarch64/retained-callback.sh
 	./tests/aarch64/initcall.sh
 	./tests/aarch64/pp-checkpoint.sh
 	./tests/aarch64/sysreg-asm.sh
