@@ -12,6 +12,7 @@ template<class T> T __ldg(const T* p) { return *p; }
 template<class T> T atomicAdd(T* p, T n) { T old = *p; *p += n; return old; }
 void atomicOr(unsigned* p, unsigned n) { *p |= n; }
 void atomicMin(unsigned* p, unsigned n) { *p = std::min(*p, n); }
+int __ffs(int x) { return __builtin_ffs(x); }
 unsigned __popcll(uint64_t x) { return __builtin_popcountll(x); }
 unsigned __vcmpeq4(unsigned, unsigned);
 unsigned __funnelshift_r(unsigned lo, unsigned hi, unsigned shift) {
@@ -182,18 +183,19 @@ static void unexpanded_arguments() {
     check(prefix + "\"unterminated)", incomplete);
 }
 
-// Compare a forwarded first argument with an ordinary collection. A
-// space after '(' in CONTROL keeps the same trimmed arguments but puts
-// the rescan span beyond the collector's starting position.
+// A space before the delimiter in CONTROL keeps the same trimmed
+// arguments but forces ordinary collection of the copied text.
 static void forwarded_arguments() {
     char text[2048]{};
     VfsMacroDef defs[16]{};
     VfsMacroParam params[32]{};
     VfsNrSeg segs[64]{};
     uint32_t global[PP_GBLOOM_WORDS]{}, nd=0, np=0, nt=0, ns=0;
-    for (auto d : {"PAIR(a,b) [a][b]", "FORWARD(x) PAIR(x,tail)", "CONTROL(x) PAIR( x,tail)",
+    for (auto d : {"PAIR(a,b) [a][b]", "FORWARD(x) PAIR(x,tail)", "CONTROL(x) PAIR(x ,tail)",
                    "MORE(x) FORWARD(x)", "SPLIT(x) x,(extra)", "VAR(...) PAIR(__VA_ARGS__,tail)",
                    "SUFFIX(x) PAIR(x+1,tail)", "PREFIX(x) PAIR(!x,tail)",
+                   "REPEAT(x) PAIR((x,x), x)", "LATER(x) PAIR(head, x)",
+                   "THREE(a,b,c) [a][b][c]", "AFTER(x) THREE(head, x)", "REUSE(x) THREE((x),x)",
                    "BOTH(x,y) PAIR(x,tail) PAIR(y,tail)", "REST(...) [__VA_ARGS__]", "LAST(x) REST(x)"})
         vfs_parse_define_shared(d, strlen(d), defs, &nd, 16, params, &np, 32, text, &nt, 2048, global);
     for (unsigned i=0; i<nd; ++i) {
@@ -238,10 +240,14 @@ static void forwarded_arguments() {
     check("BOTH(" + arg + ",!" + arg + ")", "[" + arg + "][tail] [!" + arg + "][tail]");
     check("SUFFIX(" + arg + ")", "[" + arg + "+1][tail]");
     check("PREFIX(" + arg + ")", "[!" + arg + "][tail]");
-    // Neither a variadic tail nor newly expanded text proves that the
-    // first argument ends at the end of the rescan span.
+    check("REPEAT(" + arg + ")", "[(" + arg + "," + arg + ")][" + arg + "]");
+    check("LATER(" + arg + ")", "[head][" + arg + "]");
+    // Expansion and variadic tails can introduce top-level commas,
+    // including on a second use of a memoized expansion.
     check("VAR(" + arg + ",(extra))", "[" + arg + "][(extra)]");
     check("FORWARD(SPLIT(" + arg + "))", "[" + arg + "][(extra)]");
+    check("AFTER(SPLIT(" + arg + "))", "[head][" + arg + "][(extra)]");
+    check("REUSE(SPLIT(" + arg + "))", "[(" + arg + ",(extra))][" + arg + "][(extra)]");
 }
 
 static void macro_history() {

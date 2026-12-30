@@ -1616,16 +1616,38 @@ __device__ __noinline__ int pp_collect_func_args(
     const char* in, uint32_t in_len, uint32_t& k,
     const VfsMacroDef& m,
     uint32_t* arg_off, uint32_t* arg_len, int max_args,
-    uint32_t& out_lines, uint32_t prefix_len = 0, int pdepth = 1)
+    uint32_t& out_lines, uint32_t prefix_len = 0, int pdepth = 1,
+    const PpSpanSkip* skips = nullptr, uint32_t forwarded = 0)
 {
     int nargs = 0;
     uint32_t cur_as = k, arg_lines = 0;
-    // Resume after the single-argument probe or a whole forwarded
-    // argument. Neither prefix contributes lines or top-level commas.
+    // Resume after the single-argument probe. Bound the plain-byte loop
+    // by the next verified copy, including copies inside parentheses.
     k += prefix_len;
+    auto next_span = [&]() {
+        if (forwarded) {
+            PpSpanSkip span = skips[__ffs(forwarded) - 1];
+            if (span.s < in_len) return span;
+        }
+        return PpSpanSkip{in_len, in_len};
+    };
+    PpSpanSkip span = next_span();
     while (k < in_len && pdepth > 0) {
-        while (k < in_len && PP_ARG_CC[(unsigned char)__ldg(in + k)] == 0) k++;
-        if (k >= in_len) break;
+        while (k < span.s && PP_ARG_CC[(unsigned char)__ldg(in + k)] == 0) k++;
+        if (k >= span.s) {
+            if (k >= in_len) break;
+            // A literal, comment or probe may have crossed the start.
+            // Only jump from an exact match in ordinary scanner state.
+            // The copy is balanced with no top-level commas or counted
+            // lines. An immediate delimiter prevents a trailing slash
+            // or backslash from joining new text. Process it normally.
+            if (k == span.s && span.e > k && span.e < in_len &&
+                (in[span.e] == ',' || in[span.e] == ')'))
+                k = span.e;
+            forwarded &= forwarded - 1u;
+            span = next_span();
+            continue;
+        }
         char ac = __ldg(in + k);
         if (ac == '\n') { arg_lines++; k++; continue; }
         if (ac == '\\' && k + 1 < in_len && in[k + 1] == '\n') { arg_lines++; k += 2; continue; }
@@ -2747,6 +2769,12 @@ enum PpCallFlags : uint8_t {
     CF_PAREN_WRAP = 1 << 4,
 };
 
+// Only a direct copy of a collected argument retains its delimiter
+// guarantees on reuse. Expansion can introduce top-level commas.
+enum PpArgMemo : uint8_t {
+    ARG_ABSENT, ARG_COPY, ARG_RESCAN_SKIP, ARG_FORWARDED
+};
+
 static constexpr int PP_ITER_MAX_STK = 20;
 
 // Compact <=200B explicit stack frame (20 * 200 = 4,000B -> 16 blocks = 64,000B <= 64KB SMEM, keeping 64KB L1/SM!)
@@ -2806,7 +2834,7 @@ struct PpIterFrame {
             int16_t  nargs;
             uint8_t  cur_pidx;
             uint8_t  n_skips;
-            uint8_t  arg_memo_st[6];
+            PpArgMemo arg_memo_st[6];
             bool     can_forward_args;
         } subst;
 
@@ -2960,7 +2988,7 @@ __device__ __noinline__ bool pp_iter_start_macro_body_ni(
     sf.u.subst.pre_exp_mask = pre_exp_mask;
     sf.u.subst.p_fchar_mask = pp_build_param_fchar_mask_ni(m, sh);
     sf.u.subst.skips        = nullptr;
-    for (int k = 0; k < 6; k++) sf.u.subst.arg_memo_st[k] = 0;
+    for (int k = 0; k < 6; k++) sf.u.subst.arg_memo_st[k] = ARG_ABSENT;
     return true;
 }
 
@@ -3165,18 +3193,23 @@ __device__ __forceinline__ bool pp_clean_unexpanded_arg(const char* a, uint32_t 
     return len >= 128u && !is_ident_cont_ch((unsigned char)a[len - 1]);
 }
 
-// An ordinary rescan span may contain new delimiters from expansion.
-// Only trust spans copied verbatim from a single collected argument.
-// Trimming outer trivia preserves literal and parenthesis balance. Require
-// an immediate delimiter so a final slash or backslash cannot combine
-// with the following text. The collector still handles the delimiter.
-__device__ __forceinline__ uint32_t pp_forwarded_arg_end(const PpIterFrame& f, uint32_t k) {
-    unsigned idx = f.u.scan.sk_idx;
-    if (idx >= f.u.scan.num_skips || !(f.forwarded_args & (1u << idx))) return k;
-    PpSpanSkip span = f.u.scan.skips[idx];
-    if (span.s != k || span.e <= k || span.e >= f.in_len) return k;
-    char c = f.in[span.e];
-    return (c == ',' || c == ')') ? span.e : k;
+// Record the same rescan and collection guarantees on each memoized copy.
+__device__ __forceinline__ void pp_record_subst_span(
+    PpIterFrame& f, PpScratch& scr, uint32_t j, uint32_t start, uint32_t end, PpArgMemo memo)
+{
+    auto& sub = f.u.subst;
+    if (sub.n_skips >= 16) return;
+    while (j < f.in_len && (f.in[j] == ' ' || f.in[j] == '\t')) j++;
+    if (j < f.in_len && f.in[j] == '(') return;
+    if (!sub.skips) {
+        uint32_t cap = 0;
+        sub.skips = (PpSpanSkip*)scr.alloc(16u * sizeof(PpSpanSkip), cap);
+        if (cap < 16u * sizeof(PpSpanSkip)) sub.skips = nullptr;
+    }
+    if (sub.skips) {
+        if (memo == ARG_FORWARDED) f.forwarded_args |= 1u << sub.n_skips;
+        sub.skips[sub.n_skips++] = {start, end};
+    }
 }
 
 // Outlined cold helper: dispatch function-like macro call from ITF_SCAN!
@@ -3254,8 +3287,6 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
             else if (ac == '"' || ac == '\'' || ac == '/' || ac == '\\' || ac == '\n' || (ac == ',' && pd == 1)) break;
             fk++;
         }
-    } else if (k == next_sk_s) {
-        fk = pp_forwarded_arg_end(f, k);
     }
     bool fast_1p_done = (pd == 0);
     if (fast_1p_done) {
@@ -3273,7 +3304,9 @@ __device__ __noinline__ bool pp_iter_dispatch_func_ni(
         if (max_args > (int)(PP_MAX_PARAMS + 1)) max_args = (int)(PP_MAX_PARAMS + 1);
         arg_off = arg_arr;
         arg_len = arg_arr + max_args;
-        nargs = pp_collect_func_args(in, in_len, k, m, arg_off, arg_len, max_args, arg_lines, fk - k, pd);
+        uint32_t forwarded = f.u.scan.num_skips ? f.forwarded_args & (~0u << f.u.scan.sk_idx) : 0u;
+        nargs = pp_collect_func_args(in, in_len, k, m, arg_off, arg_len, max_args,
+                                     arg_lines, fk - k, pd, f.u.scan.skips, forwarded);
     }
     uint32_t raw_a_l = (k > raw_a_s) ? (k - 1u - raw_a_s) : 0u;
     uint32_t pk_chk = k;
@@ -4085,18 +4118,9 @@ __device__ __forceinline__ void pp_expand_iter(
                             } else if (pidx < 6 && f.u.subst.arg_memo_st[pidx]) {
                                 uint32_t ms = out.len;
                                 pp_out_puts_fast(out, out.buf + f.u.subst.arg_memo_off[pidx], f.u.subst.arg_memo_len[pidx]);
-                                if (f.u.subst.arg_memo_st[pidx] == 2 && !out.overflow && out.len <= out.cap && f.u.subst.n_skips < 16) {
-                                    uint32_t q = j;
-                                    while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
-                                    if (q >= blen || body[q] != '(') {
-                                        if (!f.u.subst.skips) {
-                                            uint32_t scap = 0;
-                                            f.u.subst.skips = (PpSpanSkip*)scr.alloc(16u * sizeof(PpSpanSkip), scap);
-                                            if (scap < 16u * sizeof(PpSpanSkip)) f.u.subst.skips = nullptr;
-                                        }
-                                        if (f.u.subst.skips) f.u.subst.skips[f.u.subst.n_skips++] = {ms, out.len};
-                                    }
-                                }
+                                PpArgMemo memo = f.u.subst.arg_memo_st[pidx];
+                                if (memo >= ARG_RESCAN_SKIP && !out.overflow && out.len <= out.cap)
+                                    pp_record_subst_span(f, scr, j, ms, out.len, memo);
                             } else {
                                 const char* a = f.u.subst.arg_buf + f.u.subst.arg_off[pidx];
                                 uint32_t al = f.u.subst.arg_len[pidx];
@@ -4107,23 +4131,10 @@ __device__ __forceinline__ void pp_expand_iter(
                                     if (al > 0) pp_out_puts_fast(out, a, al);
                                     if (pidx < 6 && !out.overflow && out.len <= out.cap) {
                                         uint32_t alen = out.len - s0;
-                                        uint8_t mst = 1;
+                                        PpArgMemo mst = ARG_COPY;
                                         if (was_pre ? alen >= 32u : pp_clean_unexpanded_arg(a, al)) {
-                                            mst = 2;
-                                            uint32_t q = j;
-                                            while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
-                                            if ((q >= blen || body[q] != '(') && f.u.subst.n_skips < 16) {
-                                                if (!f.u.subst.skips) {
-                                                    uint32_t scap = 0;
-                                                    f.u.subst.skips = (PpSpanSkip*)scr.alloc(16u * sizeof(PpSpanSkip), scap);
-                                                    if (scap < 16u * sizeof(PpSpanSkip)) f.u.subst.skips = nullptr;
-                                                }
-                                                if (f.u.subst.skips) {
-                                                    if (f.u.subst.can_forward_args)
-                                                        f.forwarded_args |= 1u << f.u.subst.n_skips;
-                                                    f.u.subst.skips[f.u.subst.n_skips++] = {s0, out.len};
-                                                }
-                                            }
+                                            mst = f.u.subst.can_forward_args ? ARG_FORWARDED : ARG_RESCAN_SKIP;
+                                            pp_record_subst_span(f, scr, j, s0, out.len, mst);
                                         }
                                         f.u.subst.arg_memo_off[pidx] = s0;
                                         f.u.subst.arg_memo_len[pidx] = alen;
@@ -4251,19 +4262,10 @@ __device__ __forceinline__ void pp_expand_iter(
             if (pidx < 6 && !p.out.overflow && p.out.len <= p.out.cap) {
                 uint32_t s0   = p.u.subst.arg_s0;
                 uint32_t alen = p.out.len - s0;
-                uint8_t  mst  = 1;
+                PpArgMemo mst = ARG_COPY;
                 if (alen >= 32u && pp_is_clean_span(p.out.buf + s0, alen)) {
-                    mst = 2;
-                    uint32_t q = p.u.subst.post_j;
-                    while (q < p.in_len && (p.in[q] == ' ' || p.in[q] == '\t')) q++;
-                    if ((q >= p.in_len || p.in[q] != '(') && p.u.subst.n_skips < 16) {
-                        if (!p.u.subst.skips) {
-                            uint32_t scap = 0;
-                            p.u.subst.skips = (PpSpanSkip*)scr.alloc(16u * sizeof(PpSpanSkip), scap);
-                            if (scap < 16u * sizeof(PpSpanSkip)) p.u.subst.skips = nullptr;
-                        }
-                        if (p.u.subst.skips) p.u.subst.skips[p.u.subst.n_skips++] = {s0, p.out.len};
-                    }
+                    mst = ARG_RESCAN_SKIP;
+                    pp_record_subst_span(p, scr, p.u.subst.post_j, s0, p.out.len, mst);
                 }
                 p.u.subst.arg_memo_off[pidx] = s0;
                 p.u.subst.arg_memo_len[pidx] = alen;
