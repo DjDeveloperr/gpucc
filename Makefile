@@ -30,6 +30,7 @@ build/gpucc: $(OBJS)
 
 test: all
 	./tests/lexer-dfa.sh
+	./tests/host-pin.sh
 	./tests/daemon-cwd.sh
 	./tests/preprocess-stringify.sh
 	./tests/expression-depth.sh
