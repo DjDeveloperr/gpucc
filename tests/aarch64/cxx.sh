@@ -89,6 +89,9 @@ aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/cal
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
 cat >"$tmp/extended.cc" <<'SRC'
+#ifdef _Float128
+#error _Float128 must retain its own C++ type identity
+#endif
 extern "C" {
     extern long double strtold(const char *__restrict src, char **__restrict end)
         noexcept(true) __attribute__((__nonnull__(1)));

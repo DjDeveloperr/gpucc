@@ -1794,8 +1794,10 @@ struct HostVfsBuilder {
                   "#define __Float64x2_t struct __gpucc_float64x2\n"
                   "#define __SVFloat32_t struct __gpucc_svfloat32\n"
                   "#define __SVFloat64_t struct __gpucc_svfloat64\n"
-                  "#define __SVBool_t struct __gpucc_svbool\n"
-                  "#define _Float128 long double\n";
+                  "#define __SVBool_t struct __gpucc_svbool\n";
+            // C++ distinguishes _Float128 (DF128_) from long double (e)
+            // in overload checks and ABI names despite their common layout.
+            if (!cxx) pd += "#define _Float128 long double\n";
         } else {
             pd +=
             "#define __x86_64__ 1\n"

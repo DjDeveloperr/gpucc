@@ -42,6 +42,13 @@ static void reject(const Args& args) {
 
 int main() {
     const std::string src = "tests/aarch64/coff/fixture.c";
+    const std::string elf = "--target=aarch64-linux-gnu";
+    const auto c = predefs({"gpucc", elf, "-nostdinc", "-c", src});
+    const auto cpp = predefs({"gpucc", elf, "-nostdinc", "-x", "c++", "-c", src});
+    assert(c.find("#define _Float128 long double\n") != std::string::npos);
+    assert(cpp.find("#define _Float128 ") == std::string::npos);
+    assert(cpp.find("#define static_assert ") == std::string::npos);
+
     const std::string win = "--target=aarch64-windows";
     const auto defaults = predefs({"gpucc", win, "-O2", "-c", src});
     assert(defaults.find("#define _M_ARM64 1\n") != std::string::npos);
