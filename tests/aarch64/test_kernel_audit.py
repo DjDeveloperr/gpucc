@@ -282,6 +282,19 @@ class KernelAuditTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'after preparation'):
             kernel.audit(self.opt)
 
+    def test_absolute_parent_source_path(self):
+        folder = self.ref / 'b'
+        src = folder / 'item.S'
+        arg = folder / 'nested/../item.S'
+        self.assertFalse(kernel.source_matches(src, arg))
+        (folder / 'nested').mkdir()
+        self.assertTrue(kernel.source_matches(src, arg))
+        self.assertFalse(kernel.source_matches(self.tree / 'b/item.S', arg))
+        (folder / 'nested').rmdir()
+        (self.tree / 'b/subdir').mkdir()
+        (folder / 'nested').symlink_to(self.tree / 'b/subdir')
+        self.assertFalse(kernel.source_matches(src, arg))
+
     def test_wrong_target_and_wrong_architecture(self):
         self.run_files('run', self.names)
         self.select('run/objects/0.o a/item.o', 'run/objects/1.o other.o')

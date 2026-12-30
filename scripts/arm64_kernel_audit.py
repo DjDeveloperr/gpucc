@@ -146,6 +146,19 @@ def recipe(ref, tree, name):
     return cmd, source, digest(text)
 
 
+def source_matches(filename, arg):
+    if filename == arg:
+        return True
+    if not arg.is_absolute():
+        return filename.parts[-len(arg.parts):] == arg.parts
+    # Kbuild can spell an absolute input as subdir/../file.S. Verify
+    # both the lexical path and the live file so a symlink followed by
+    # ".." cannot silently redirect the command to a different source.
+    return (filename.is_absolute() and '..' in arg.parts
+            and Path(os.path.normpath(arg)) == filename
+            and arg.is_file() and filename.is_file() and arg.samefile(filename))
+
+
 def check_row(ref, tree, name, row, cmd, source, original, live, symbols):
     args = command(dict(command=cmd))
     require(source and source.endswith(('.c', '.S')) and '-c' in args and args.count('-o') == 1
@@ -157,8 +170,7 @@ def check_row(ref, tree, name, row, cmd, source, original, live, symbols):
     filename = Path(row['file'])
     inputs = [Path(arg) for arg in args if arg.endswith(('.c', '.S'))]
     require(len(inputs) == 1 and Path(source).name == filename.name
-            and (filename == inputs[0] or (not inputs[0].is_absolute()
-                 and filename.parts[-len(inputs[0].parts):] == inputs[0].parts)),
+            and source_matches(filename, inputs[0]),
             f'wrong source file for {name}')
     require(digest((ref / source).read_bytes()) == digest((tree / source).read_bytes())
             == row['captured_source_sha256'] == row['source_sha256'], f'stale source for {name}')
