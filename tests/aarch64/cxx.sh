@@ -738,6 +738,43 @@ grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
 timeout 15 qemu-aarch64-static "$tmp/modes"
 
+cat >"$tmp/traits.cc" <<'SRC'
+extern "C++" {
+namespace packet {
+    enum class Code : unsigned short {};
+    template<typename T> struct Lookup {};
+    template<> struct Lookup<bool> { using item = Code; };
+    template<> struct Lookup<int> { using item = Code; };
+    template<> struct Lookup<unsigned long> { using item = Code; };
+    template<> struct Lookup<wchar_t> { using item = Code; };
+    template<> struct Lookup<char16_t> { using item = Code; };
+    template<class T> struct Lookup<const T> : Lookup<T> {};
+    template<class T> struct Lookup<volatile T> : Lookup<T> {};
+    template<class T> struct Lookup<const volatile T> : Lookup<T> {};
+    template<typename U> using Selected = typename Lookup<U>::item;
+    static_assert(sizeof(Selected<bool>) == 2);
+}
+}
+typedef unsigned long Index;
+typedef struct {
+    packet::Selected<const int> tag;
+    packet::Selected<volatile Index> value;
+    char payload[3 * sizeof(packet::Selected<const volatile char16_t>)];
+} Message;
+extern "C" unsigned message_size() { return sizeof(Message); }
+extern "C" unsigned word_alignment() { return alignof(packet::Selected<unsigned long>); }
+extern "C" unsigned character_size() { return sizeof(packet::Selected<volatile wchar_t>); }
+SRC
+cat >"$tmp/traits-main.c" <<'SRC'
+extern unsigned message_size(void), word_alignment(void), character_size(void);
+int main(void) {
+    return message_size() != 10 || word_alignment() != 2 || character_size() != 2;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/traits.cc" -o "$tmp/traits.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/traits.o" "$tmp/traits-main.c" -o "$tmp/traits"
+timeout 15 qemu-aarch64-static "$tmp/traits"
+
 cat >"$tmp/scoped.cc" <<'SRC'
 extern "C++" {
 namespace packet {

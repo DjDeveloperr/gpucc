@@ -13,7 +13,7 @@ using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
-    EnumType, UnaryOverload, ScopedEnum
+    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -186,7 +186,7 @@ struct Parser {
         if (!member || (member->role != Alias && member->role != Opaque && member->role != Record &&
                         member->role != Function && member->role != Definition &&
                         member->role != UnaryOverload && member->role != ConstantQuery &&
-                        member->role != ScopedEnum)) return nullptr;
+                        member->role != ScopedEnum && member->role != TraitAlias)) return nullptr;
         return member;
     }
 
@@ -290,8 +290,9 @@ struct Parser {
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
+    enum class TypeUse : uint8_t { Ordinary, Layout, TraitKey };
     __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false,
-                         Symbol** callback_alias = nullptr, bool scoped_layout = false) {
+                         Symbol** callback_alias = nullptr, TypeUse use = TypeUse::Ordinary) {
         bool prefix = take(TK_CONST);
         bool vol = take(TK_VOLATILE);
         if (vol && !prefix) prefix = take(TK_CONST);
@@ -339,7 +340,7 @@ struct Parser {
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
-            if (scoped_layout && sym && sym->role == ScopedEnum && !prefix && !vol) {
+            if (use == TypeUse::Layout && sym && sym->role == ScopedEnum && !prefix && !vol) {
                 out = sym->type;
                 use_name(pos++, sym->name);
                 return true;
@@ -393,7 +394,9 @@ struct Parser {
         }
         if (prefix && suffix) return false;
         if (vol) {
-            if (out.pointers || out.kind < Kind::Bool || out.kind > Kind::ULongLong) return false;
+            bool character_key = use == TypeUse::TraitKey && out.kind >= Kind::WChar && out.kind <= Kind::Char32;
+            if (!character_key && (out.pointers || out.kind < Kind::Bool || out.kind > Kind::ULongLong))
+                return false;
             out.volatile_base = true;
         }
         if (!allow_layout_only && out.layout_only()) return false;
@@ -926,8 +929,8 @@ struct Parser {
                     if (!s || s->role == Namespace || s->role == InlineNamespace ||
                         s->role == Alias || s->role == Opaque || s->role == Record ||
                         s->role == VaList || s->role == CallbackType || s->role == EnumType ||
-                        s->role == ScopedEnum || s->type.by_value() ||
-                        s->type.kind == Kind::NullPtr || s->prototype_only) return false;
+                        s->role == ScopedEnum || s->role == TypeTrait || s->role == TraitAlias ||
+                        s->type.by_value() || s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == ConstantQuery) {
                         if ((!runtime && !s->start) || !evaluate_query(false, s)) return false;
@@ -1179,10 +1182,133 @@ struct Parser {
         return true;
     }
 
+    // One-parameter type traits mapping selected integral types to the
+    // same nested scoped-enum alias. A single entry holds the specialization
+    // set (start), member name token (label) and cv forwarding rules
+    // (alternate). The alias template refers to its primary by index.
+    __device__ bool trait_name(uint32_t token) const {
+        return kind() == TK_IDENT && dev_streq(ts.d_src + ts.d_off[token], ts.d_len[token],
+                                               ts.d_src + ts.d_off[pos], ts.d_len[pos]);
+    }
+
+    __device__ unsigned trait_argument(const Scalar& t) const {
+        static_assert(unsigned(Kind::Char32) < 32, "trait argument mask overflow");
+        if ((t.kind >= Kind::Bool && t.kind <= Kind::ULongLong) ||
+            (t.kind >= Kind::WChar && t.kind <= Kind::Char32)) return 1u << unsigned(t.kind);
+        return 0;
+    }
+
+    __device__ bool trait_specialization(Symbol& trait) {
+        Scalar arg;
+        if (!type(arg) || arg.is_const || !take(TK_GT) || !take(TK_LBRACE) ||
+            !spelling("using") || !take(TK_IDENT)) return false;
+        unsigned bit = trait_argument(arg);
+        if (!bit || (trait.start & bit) || kind() != TK_IDENT || reserved() ||
+            lookup_in(scope_id) == &trait || (trait.label && !trait_name(trait.label))) return false;
+        uint32_t member = pos++;
+        if (!take(TK_ASSIGN) || trait_name(member)) return false;
+        Symbol* result = resolve();
+        if (!result || result->role != ScopedEnum || !take(TK_IDENT) ||
+            !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        if (trait.label && !trait.type.same_as(result->type)) return false;
+        trait.label = member;
+        trait.type = result->type;
+        trait.start |= bit;
+        return true;
+    }
+
+    // Match only public inheritance from this same trait applied to the
+    // unqualified parameter. An empty derived body cannot hide the member.
+    __device__ bool trait_forwarder(Symbol& trait, uint32_t param) {
+        unsigned cv = take(TK_CONST) ? 1 : 0;
+        if (take(TK_VOLATILE)) {
+            cv |= 2;
+            if (cv == 2 && take(TK_CONST)) cv |= 1;
+        }
+        if (!cv || (trait.alternate & (1u << cv)) || !trait_name(param) ||
+            !take(TK_IDENT) || !take(TK_GT) || !take(TK_COLON) ||
+            lookup_in(scope_id) != &trait || !take(TK_IDENT) || !take(TK_LT) ||
+            !trait_name(param) || !take(TK_IDENT) || !take(TK_GT) ||
+            !take(TK_LBRACE) || !take(TK_RBRACE)) return false;
+        trait.alternate |= 1u << cv;
+        return true;
+    }
+
+    __device__ bool trait_declaration() {
+        uint32_t start = pos++, param = 0;
+        if (!take(TK_LT)) return false;
+        if (!take(TK_GT)) {
+            if ((!spelling("typename") && !spelling("class")) || !take(TK_IDENT) ||
+                kind() != TK_IDENT || reserved()) return false;
+            param = pos++;
+            if (!take(TK_GT)) return false;
+        }
+        uint32_t old_wide = wide, old_narrow = narrow;
+        if (take(TK_STRUCT)) {
+            if (param && trait_name(param)) return false;
+            Symbol* trait = lookup_in(scope_id);
+            if (!trait) {
+                if (!param || !add(TypeTrait) || !take(TK_LBRACE) || !take(TK_RBRACE)) return false;
+            } else {
+                if (trait->role != TypeTrait || trait->called || !take(TK_IDENT) || !take(TK_LT))
+                    return false;
+                if (param ? !trait_forwarder(*trait, param) : !trait_specialization(*trait)) return false;
+            }
+        } else {
+            if (!param || !spelling("using") || !take(TK_IDENT) || trait_name(param) ||
+                !add(TraitAlias) || !take(TK_ASSIGN) || !spelling("typename") ||
+                !take(TK_IDENT) || trait_name(param)) return false;
+            Symbol* trait = lookup_in(scope_id);
+            if (!trait || trait->role != TypeTrait || !trait->label || !take(TK_IDENT) ||
+                !take(TK_LT) || !trait_name(param) || !take(TK_IDENT) || !take(TK_GT) ||
+                !take(TK_COLON) || !take(TK_COLON) || ts.d_off[pos-2]+1 != ts.d_off[pos-1] ||
+                !trait_name(trait->label) || !take(TK_IDENT)) return false;
+            symbols[count-1].start = uint32_t(trait - symbols);
+        }
+        if (!take(TK_SEMI)) return false;
+        // These declarations produce no executable body or storage.
+        // Character types here require no backend token expansion.
+        wide = old_wide;
+        narrow = old_narrow;
+        for (uint32_t i = start; i < pos; ++i) {
+            ts.d_kind[i] = TK_SEMI;
+            ts.d_flags[i] = 0;
+        }
+        return true;
+    }
+
+    __device__ bool trait_layout(Scalar& out) {
+        Symbol* alias = resolve();
+        if (!alias || alias->role != TraitAlias) return false;
+        Symbol& trait = symbols[alias->start];
+        uint32_t start = pos++, old_wide = wide, old_narrow = narrow;
+        Scalar arg;
+        if (!take(TK_LT) || !type(arg, false, true, nullptr, TypeUse::TraitKey) || !take(TK_GT) ||
+            !(trait.start & trait_argument(arg))) return false;
+        unsigned cv = unsigned(arg.is_const) | (unsigned(arg.volatile_base) << 1);
+        // For const volatile T the single-qualifier partials alone are
+        // ambiguous. Require the matching combined forwarding rule.
+        if (cv && !(trait.alternate & (1u << cv))) return false;
+        trait.called = true;
+        out = trait.type;
+        wide = old_wide;
+        narrow = old_narrow;
+        for (uint32_t i = start; i < pos; ++i) {
+            ts.d_kind[i] = TK_EXTENSION;
+            ts.d_flags[i] = 0;
+        }
+        ts.d_kind[pos-1] = TK_IDENT;
+        use_name(pos-1, symbols[out.record-1].name);
+        return true;
+    }
+
     // Only a typedef introduces a bare enum spelling in the downstream
     // C grammar. Preserve the explicit enum keyword on all other uses.
     __device__ bool layout_type(Scalar& t, bool allow_record = false) {
         if (kind() == TK_ENUM) return enum_type(t);
+        if (kind() == TK_IDENT && pos+1 < ts.total_tokens && (ts.d_kind[pos+1] == TK_LT ||
+            (ts.d_kind[pos+1] == TK_COLON && pos+4 < ts.total_tokens && ts.d_kind[pos+4] == TK_LT)))
+            return trait_layout(t);
         Symbol* alias = enum_heads ? lookup() : nullptr;
         if (alias && alias->role == EnumType && alias->label) {
             t = {};
@@ -1191,7 +1317,7 @@ struct Parser {
             ++pos;
             return true;
         }
-        return type(t, allow_record, true, nullptr, true);
+        return type(t, allow_record, true, nullptr, TypeUse::Layout);
     }
 
     __device__ bool enum_value(const Scalar& t) {
@@ -2581,6 +2707,10 @@ struct Parser {
             }
             if (kind() == TK_IDENT && spelling("static_assert")) {
                 if (!static_assertion()) return false;
+                continue;
+            }
+            if (kind() == TK_IDENT && spelling("template")) {
+                if (!scope_id || blocks != namespace_blocks || !trait_declaration()) return false;
                 continue;
             }
             if (kind() == TK_IDENT && spelling("using")) {

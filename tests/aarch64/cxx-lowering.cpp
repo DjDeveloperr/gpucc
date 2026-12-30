@@ -91,7 +91,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
         }
         if (text == "__null") assert(kinds[i] == TK_INT && values[i] == 0 && flags[i] == TF_LONG);
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
-        if (kinds[i] != TK_SEMI && (text == "char16_t" || text == "wchar_t" || text == "char32_t")) {
+        if (kinds[i] != TK_SEMI && kinds[i] != TK_EXTENSION && (text == "char16_t" || text == "wchar_t" || text == "char32_t")) {
             assert(kinds[i] == TK_UNSIGNED);
             bool half = text == "char16_t" || (text == "wchar_t" && short_wchar);
             if (half) {
@@ -978,6 +978,85 @@ namespace lookup { using ::find; }
         "char *f(char *) asm(\"x\"); namespace A { using ::f; } const char *f(const char *) asm(\"x\");"
         "extern \"C\" const char *g(const char *s) { return A::f(s); }"
     }) assert(!lower(bad));
+    const std::string traits = R"cpp(extern "C++" {
+namespace packet {
+    enum class Code : unsigned short {};
+    template<typename T> struct Lookup {};
+    template<> struct Lookup<bool> { using item = Code; };
+    template<> struct Lookup<int> { using item = Code; };
+    template<> struct Lookup<unsigned long> { using item = Code; };
+    template<> struct Lookup<wchar_t> { using item = Code; };
+    template<> struct Lookup<char16_t> { using item = Code; };
+    template<class T> struct Lookup<const T> : Lookup<T> {};
+    template<class T> struct Lookup<volatile T> : Lookup<T> {};
+    template<class T> struct Lookup<const volatile T> : Lookup<T> {};
+    template<typename U> using Selected = typename Lookup<U>::item;
+    static_assert(sizeof(Selected<bool>) == 2);
+}
+}
+typedef unsigned long Index;
+typedef struct {
+    packet::Selected<const int> tag;
+    packet::Selected<volatile Index> value;
+    char payload[3 * sizeof(packet::Selected<const volatile char16_t>)];
+} Message;
+extern "C" unsigned message_size() { return sizeof(Message); }
+extern "C" unsigned word_alignment() { return alignof(packet::Selected<unsigned long>); }
+extern "C" unsigned character_size() { return sizeof(packet::Selected<volatile wchar_t>); }
+)cpp";
+    for (bool narrow : {false, true})
+        assert(lower(traits, "message_size word_alignment character_size", gpu_cxx::source_tail, narrow, true));
+    const std::string family =
+        "namespace N { enum class E : unsigned char {}; enum class F : unsigned char {};"
+        "template<typename A> struct Map {};"
+        "template<> struct Map<int> { using result = E; };";
+    const std::string select = "template<typename X> using Key = typename Map<X>::result;";
+    const std::string partials =
+        "template<typename T> struct Map<const T> : Map<T> {};"
+        "template<typename T> struct Map<volatile T> : Map<T> {};";
+    assert(lower(family + partials + select + "static_assert(alignof(Key<const int>) == 1); }"
+                 "static_assert(sizeof(N::Key<int volatile>) == 1);"));
+    for (const char* bad : {
+        "template<class U> struct Map {};",
+        "template<> struct Map<signed int> { using result = E; };",
+        "typedef int Number; template<> struct Map<Number> { using result = E; };",
+        "template<> struct Map<long> { using result = F; };",
+        "template<> struct Map<long> { using other = E; };",
+        "template<> struct Map<long> { using result = Missing; };",
+        "template<> struct Map<long> { using result = E; int extra; };",
+        "template<> struct Map<float> { using result = E; };",
+        "template<> struct Map<int *> { using result = E; };",
+        "template<class T> struct Map<const T> : Map<int> {};",
+        "template<class T> struct Map<const T> : Map<const T> {};",
+        "template<class T> struct Map<const Z> : Map<T> {};",
+        "template<class T> struct Map<const T> : Map<T> { using result = F; };",
+        "template<class T> struct Map<const T> : Other<T> {};",
+        "template<class T> using Key = typename Map<T>::absent;",
+        "template<class T> using Key = typename Map<int>::result;",
+        "template<class T> using Key = typename Map<T>: :result;",
+        "template<class Map> using Key = typename Map<Map>::result;",
+        "template<class T> using Key = typename Map<T>::result; int f() { return Key(); }"
+    }) assert(!lower(family + bad + "}"));
+    for (const char* bad : {
+        "static_assert(sizeof(Key<unsigned int>) == 1);",
+        "static_assert(sizeof(Key<int *>) == 1);",
+        "static_assert(sizeof(Key<const int>) == 1);",
+        "static_assert(sizeof(Key<int>) == 4);",
+        "static_assert(sizeof(Key<int, int>) == 1);",
+        "static_assert(sizeof(Key<int>) == 1); template<> struct Map<long> { using result = E; };",
+        "int f(Key<int> k) { return k; }", "int f() { return Key<int>(1); }"
+    }) assert(!lower(family + select + bad + "}"));
+    assert(lower(family + select + "} namespace M { enum class E : long {};"
+                 "template<class T> struct Map {}; template<> struct Map<long> { using result = E; };" +
+                 select + "} static_assert(sizeof(N::Key<int>) == 1); static_assert(sizeof(M::Key<long>) == 8);"));
+    assert(!lower(traits + "static_assert(sizeof(packet::Selected<unsigned long long>) == 2);"));
+    assert(!lower(traits + "static_assert(sizeof(packet::Selected<unsigned short>) == 2);"));
+    assert(!lower(traits + "static_assert(sizeof(packet::Selected<char32_t>) == 2);"));
+    assert(!lower(family + partials + select + "static_assert(sizeof(Key<const volatile int>) == 1); }"));
+    assert(!lower(family + partials + partials + "}"));
+    assert(!lower("namespace N { template<typename T> struct X { int data; }; }"));
+    assert(!lower("namespace N { template<typename T> struct X { void f() {} }; }"));
+    assert(!lower("namespace N { template<typename T> struct T {}; }"));
     assert(lower(R"cpp(extern "C++" {
 namespace packet {
     enum class Byte : unsigned char;
