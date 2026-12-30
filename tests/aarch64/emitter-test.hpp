@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#define GPUCC_TEST_DECLARATIONS_ONLY 1
 #include "ir-test.hpp"
 Threads threadIdx, blockIdx, blockDim, gridDim;
 ulonglong2 make_ulonglong2(uint64_t x, uint64_t y) { return {x, y}; }
@@ -29,5 +30,7 @@ unsigned __ballot_sync(unsigned, bool);
 #define __ffsll __builtin_ffsll
 template <class T> T atomicMin(T* p, T v) { return *p = std::min(*p, v); }
 #define GPUCC_ARCH_D_ONLY 1
+// Same order as arch_d.cu, so an IR name that cannot be found there fails here.
 #include "gpu_func_codegen.cuh"
+#include "gpu_ir.cuh"
 #include "gpu_aarch64.cuh"

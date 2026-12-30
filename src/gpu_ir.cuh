@@ -209,6 +209,7 @@ struct X64IrRec {
         emit_ir(IR_A64_COPY_PARAM, R10, R11, size);
     }
     __device__ void a64_fabs128() { emit_ir(IR_A64_FABS128); }
+    __device__ void a64_rust_panic_str() { emit_ir(IR_A64_RUST_PANIC_STR); }
     __device__ void a64_fp(uint8_t op, bool single, bool wide = false) {
         emit_ir(IR_A64_FP, op, single, wide);
     }

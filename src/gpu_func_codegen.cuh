@@ -10842,7 +10842,7 @@ struct FuncCompilerT {
             }
             // Keep both calls visible to the symbol reachability pass.
             uint64_t targets=cur.tok_val(1);
-            a.emit_ir(IR_A64_RUST_PANIC_STR);
+            a.a64_rust_panic_str();
             a.call_sym(uint32_t(targets));
             a.call_sym(uint32_t(targets>>32));
             cur.pos=cur.end;

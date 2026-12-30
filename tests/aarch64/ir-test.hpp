@@ -17,4 +17,6 @@ template<class T> T __shfl_up_sync(unsigned, T, int);
 template<class T> T __shfl_down_sync(unsigned, T, int);
 template<class T> T __shfl_xor_sync(unsigned, T, int);
 extern struct Threads { unsigned x; } threadIdx;
+#ifndef GPUCC_TEST_DECLARATIONS_ONLY
 #include "gpu_ir.cuh"
+#endif
