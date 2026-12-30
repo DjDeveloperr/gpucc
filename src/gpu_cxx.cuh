@@ -1019,10 +1019,13 @@ struct Parser {
         return take(TK_RPAREN) && take(TK_SEMI);
     }
 
+    // C function tag_id reserves bits 0,2 for pointer requirements
+    // and 4,6 for null forwarding. Keep access modes across declarations.
+    static constexpr unsigned tagged_contract = 8, memory_access = 32, no_access = 128;
+
     // Keep complete trivial records as aggregates for the C ABI pass. A
     // direct call must pass an actual object of the same record type at
     // each by-value position. A pointer or a same-sized record is not enough.
-    static constexpr unsigned tagged_contract = 8; // C function tag_id bit
     __device__ bool record_call(const Symbol& fn, Use use, Scalar target) {
         if (fn.arity > 3 || fn.variadic || fn.array_parameter) return false;
         bool tagged = !fn.cxx && (fn.tag_id & tagged_contract);
@@ -3697,7 +3700,7 @@ struct Parser {
     // contracts. They do not change the call ABI. Keep the attributes in
     // the token stream and reject unknown names, arguments and definitions.
     __device__ bool prototype_suffix(Symbol& fn, bool prior, bool needs_label, bool entry, bool inlined,
-                                     uint64_t strings, uint64_t integral) {
+                                     uint64_t strings, uint64_t integral, uint64_t pointers) {
         const uint32_t start = pos;
         bool nothrow = kind() == TK_IDENT && spelling("noexcept");
         if (prior && nothrow != fn.nothrow) return false;
@@ -3815,19 +3818,33 @@ struct Parser {
                         return false;
                 }
             } else {
-                bool access = spelling("__access__");
+                bool plain = spelling("access");
+                bool access = plain || spelling("__access__");
                 if (!access && !spelling("__nonnull__")) return false;
                 ++pos;
                 if (!take(TK_LPAREN)) return false;
+                bool none = access && (spelling("none") || spelling("__none__"));
                 if (access) {
-                    if (!spelling("__write_only__") && !spelling("__read_only__") &&
-                        !spelling("__read_write__")) return false;
-                    ++pos;
-                    if (!take(TK_COMMA)) return false;
+                    if (none) {
+                        if (fn.cxx || (fn.tag_id & memory_access)) return false;
+                        fn.tag_id |= no_access;
+                    } else {
+                        if (plain || (fn.tag_id & no_access) || (!spelling("__write_only__") &&
+                            !spelling("__read_only__") && !spelling("__read_write__"))) return false;
+                        if (!fn.cxx) fn.tag_id |= memory_access;
+                    }
+                    if (!take(TK_IDENT) || !take(TK_COMMA)) return false;
                 }
                 unsigned n = 0;
                 do {
                     if (!integer() || !ts.d_val[pos-1] || ts.d_val[pos-1] > fn.arity) return false;
+                    // Unsized access(none) names an object pointer but
+                    // implies neither a dereference nor a non-null contract.
+                    if (none) {
+                        if (n || ts.d_len[pos-1] > 16 || !(pointers & (1ull << (ts.d_val[pos-1]-1)))) return false;
+                        ++n;
+                        continue;
+                    }
                     // Preserve non-null and buffer access requirements across
                     // subsequent declarations, including asm redirects.
                     if (!fn.cxx && (fn.arity == 3 || fn.arity == 4) && (!access || !n) &&
@@ -4575,7 +4592,7 @@ struct Parser {
         a64_mangle::Type params[max_params];
         Scalar first{};
         bool array_parameter = false, variadic = false;
-        uint64_t strings = 0, integral = 0;
+        uint64_t strings = 0, integral = 0, pointers = 0;
         unsigned arity = 0;
         if (result.by_value()) fn.prototype_only = true;
         if (kind() != TK_RPAREN) {
@@ -4625,6 +4642,10 @@ struct Parser {
                 bool array = starts_array_parameter();
                 if (array && ((!fn.cxx && prior) || t.restricted || t.kind == Kind::NullPtr ||
                               !t.pointer_to())) return false;
+                // An untagged opaque typedef denotes a function type.
+                // Only pointers to objects qualify for access attributes.
+                if (t.pointers && !(t.pointers == 1 && t.record && symbols[t.record-1].role == Opaque &&
+                                    !symbols[t.record-1].tag_id)) pointers |= 1ull << arity;
                 if (t.pointers == 1 && t.base == Kind::Char) strings |= 1ull << arity;
                 if (!arity) {
                     fn.takes_pointer = t.pointers != 0;
@@ -4669,7 +4690,8 @@ struct Parser {
         if (!inlined) fn.start = start;
         fn.arity = arity;
         bool different = fn.cxx && !result.same_as(fn.type);
-        if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings, integral)) return false;
+        if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings, integral, pointers))
+            return false;
         // A shared asm-label overload pair has only one Symbol. Never
         // transfer a deprecation between its two different declarations.
         if (fn.deprecated && (different || fn.alternate)) return false;

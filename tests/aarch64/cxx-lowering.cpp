@@ -545,6 +545,26 @@ extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
     }) assert(!lower(std::string("extern \"C\" { ") + target + convert + valid));
     assert(!lower(parse + convert + valid + "extern \"C\" long parse(const char *,char **,int) noexcept "
                  "__attribute__((__nonnull__(2)));"));
+    assert(lower("extern \"C\" { long parse(const char *,char **,int) noexcept "
+                 "__attribute__((__access__(__none__,2)));" + convert + valid,
+                 "parse value _Z_gnu_inline_value parse"));
+    assert(lower("extern \"C\" { int token(int, const void*) __attribute__((access(none,2)));"
+                 "int token(int, const void*) __attribute__((__access__(__none__,2)));"
+                 "int use() { return token(1,0); } }", "token token use token"));
+    assert(lower("extern \"C\" int inspect(int, int, int, char []) "
+                 "__attribute__((__access__(__none__,4)));", "inspect"));
+    for (const char* bad : {
+        "1", "0", "3", "2,1", "2,2", "2x", "18446744073709551618ULL", "", "-1"
+    }) assert(!lower(std::string("extern \"C\" int key(int, const void*) "
+                                 "__attribute__((__access__(__none__,") + bad + ")));"));
+    for (const char* bad : {
+        "int f(void (*fn)(int)) __attribute__((access(none,1)));",
+        "typedef int Fn(int); int f(Fn *) __attribute__((access(none,1)));",
+        "typedef void (*Handler)(int); int f(Handler) __attribute__((access(none,1)));",
+        "int f(int*) __attribute__((access(none,1))) __attribute__((__access__(__read_only__,1)));",
+        "int f(int*) __attribute__((__access__(__write_only__,1))); int f(int*) __attribute__((access(none,1)));",
+        "int f(int*) __attribute__((access(none,1))); int f(int*) __attribute__((__access__(__read_only__,1)));"
+    }) assert(!lower(std::string("extern \"C\" { ") + bad + " }"));
     assert(!lower("int f(int __null) { return __null; }"));
     const std::string terminal = R"cpp(namespace fatal {
 #pragma GCC visibility push(default)

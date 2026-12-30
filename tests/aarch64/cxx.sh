@@ -1622,7 +1622,8 @@ extern "C" {
     extern long parse(const char *__restrict src, char **__restrict end, int radix)
         noexcept(true) __attribute__((__nonnull__(1)));
     extern long parse(const char *__restrict src, char **__restrict end, int radix)
-        noexcept(true) __asm__("" "parse_backend") __attribute__((__nonnull__(1)));
+        noexcept(true) __asm__("" "parse_backend") __attribute__((__nonnull__(1)))
+        __attribute__((__access__(__none__,2)));
     extern int small(const char *) noexcept(true);
     extern long wide(const char *) noexcept(true);
     extern __inline __attribute__((__gnu_inline__)) int
@@ -2095,6 +2096,7 @@ reject 'enum E { A = 1 << 30, B = A << 1 };'
 reject 'int f(char *const v[]); int f(char **);'
 reject 'extern "C" int f(char *const v[][]);'
 reject 'extern "C" int f(int) __attribute__((returns_twice)); int g() { return f(1); }'
+reject 'extern "C" int f(int, const void*) __attribute__((__access__(__none__,1)));'
 reject 'struct Tag { int value; }; extern "C" int f(struct Tag items[0]);'
 reject 'int f(int); int g() { return f(); }'
 reject 'int f(int); int g() { return f(1, 2); }'
