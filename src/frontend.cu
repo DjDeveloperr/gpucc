@@ -12,9 +12,11 @@ static __global__ void k_expression_limits(const uint8_t* kinds, uint32_t n, uin
 }
 
 static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wchar, bool warn_unused,
-                                   bool optimize) {
-    __shared__ gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
-    gpu_cxx::Parser parser{ts, symbols};
+                                   bool optimize, gpu_cxx::Symbol* large) {
+    __shared__ gpu_cxx::SymbolScratch scratch;
+    gpu_cxx::Parser parser{ts, large ? large : scratch.local};
+    if (large) parser.index = &scratch.index;
+    else parser.symbol_limit = gpu_cxx::shared_symbols;
     parser.short_wchar = short_wchar;
     parser.warn_unused_result = warn_unused;
     parser.optimize = optimize;
@@ -33,7 +35,7 @@ static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wch
     } else tu->error_msg[0] = 0;
 }
 
-static LexDevBuf rust_cfg_buffer;
+static LexDevBuf rust_cfg_buffer, cxx_symbols;
 
 bool gpu_run_frontend(
     const GpuVfs& vfs,
@@ -91,7 +93,13 @@ bool gpu_run_frontend(
         ts.total_tokens = result.tok_count;
     } else if (language == FrontendLanguage::Cxx) {
         if (num_tus != 1) return false;
-        k_cxx_lower<<<1,1>>>(ts, d_tus, short_wchar, vfs.unused_result_severity != 0, vfs.cxx_optimize);
+        // Each declaration consumes at least one source token. Keep
+        // small units entirely in shared memory and reuse one allocation
+        // for larger units across resident requests.
+        auto* large = ts.total_tokens > gpu_cxx::shared_symbols ?
+                      cxx_symbols.ensure<gpu_cxx::Symbol>(gpu_cxx::max_symbols) : nullptr;
+        k_cxx_lower<<<1,1>>>(ts, d_tus, short_wchar, vfs.unused_result_severity != 0,
+                             vfs.cxx_optimize, large);
         TuDesc result;
         CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
         if (result.error_code) {
@@ -170,5 +178,6 @@ void gpu_frontend_release_cache() {
     pp_release_cache();
     lex_release_cache();
     rust_cfg_buffer.release();
+    cxx_symbols.release();
     idx_release_cache();
 }

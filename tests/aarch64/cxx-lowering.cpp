@@ -41,7 +41,11 @@ static bool lower(const std::string& source, const std::string& expected = "",
                                    ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags);
     gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
     ts.cap_tokens = no_spare_tokens ? ts.total_tokens : n;
-    gpu_cxx::Parser parser{ts, symbols};
+    gpu_cxx::SymbolScratch scratch;
+    bool large = ts.total_tokens > gpu_cxx::shared_symbols;
+    gpu_cxx::Parser parser{ts, large ? symbols : scratch.local};
+    if (large) parser.index = &scratch.index;
+    else parser.symbol_limit = gpu_cxx::shared_symbols;
     parser.short_wchar = short_wchar;
     parser.optimize = optimize;
     parser.warn_unused_result = severity != 0;
@@ -1033,6 +1037,19 @@ extern "C" int via_import(final_api::Number x) { return final_api::transform(x);
         "namespace C { int use(int); } namespace B { using ::A::use; using ::C::use; }",
         "typedef int Callback(int); namespace B { using ::Callback; }"
     }) assert(!lower(import_types + bad));
+    assert(lower(import_types + "using A::Item; using ::A::Handle; using A::use; using ::A::use;"
+                 "extern \"C\" int run(Item x) { return use(x); }", "use run use"));
+    assert(lower("typedef int Code; namespace A { using ::Code; } using A::Code; Code code();",
+                 "_Z4codev"));
+    for (const char* bad : {
+        "using Missing::use;", "using A::missing;", "using A::Other;",
+        "using A::Item", "using ::Item;", "using : :A::Item;", "using A: :Item;",
+        "using A::Item::extra;", "using A::use as call;",
+        "namespace B { typedef int X; } using B::X;",
+        "typedef int Code; namespace B { typedef long Code; } using B::Code;",
+        "namespace B { int use(int); } using B::use;",
+        "int f(int); namespace B { inline long f(long x) { return __builtin_labs(x); } } using B::f;"
+    }) assert(!lower(import_types + bad));
     const std::string pair_source = R"cpp(extern "C" {
     typedef struct { int left; int right; } Small;
     typedef struct { long left; long right; } Large;
@@ -1064,6 +1081,15 @@ extern "C" Wide original(long long x, long long y) { return extra::split(x, y); 
     assert(lower(pair_source, "split expand _ZN4mathL5splitEll expand _ZN5extraL5splitExx "
                  "compact split full _ZN4mathL5splitEll combined _ZN5extraL5splitExx "
                  "original _ZN5extraL5splitExx"));
+    assert(lower(pair_source + R"cpp(
+        using math::split;
+        using ::math::split;
+        extern "C" Small first(int x, int y) { return split(x, y); }
+        extern "C" Large second(long x, long y) { return split(x, y); }
+        extern "C" Wide third(long long x, long long y) { return split(x, y); }
+    )cpp", "split expand _ZN4mathL5splitEll expand _ZN5extraL5splitExx "
+            "compact split full _ZN4mathL5splitEll combined _ZN5extraL5splitExx "
+            "original _ZN5extraL5splitExx first split second _ZN4mathL5splitEll third _ZN5extraL5splitExx"));
     assert(!lower(pair_source, "", 0));
     auto reject_pair = [&](const std::string& from, const std::string& to) {
         std::string source = pair_source;
@@ -1136,6 +1162,19 @@ extern "C" double twice(double x) { return math::score(x); }
                  "_ZN4mathL5scoreEf __builtin_fabsf small score word score wide _ZN4mathL5scoreEl "
                  "wider _ZN4mathL5scoreEx single _ZN4mathL5scoreEf twice _ZN4mathL5scoreEd"));
     assert(!lower(unary, "", gpu_cxx::source_tail, false, true));
+    const std::string snapshot = R"cpp(
+        extern "C" int score(int);
+        namespace math { using ::score; inline long score(long x) { return __builtin_labs(x); } }
+        using math::score;
+        namespace math { inline double score(double x) { return __builtin_fabs(x); } }
+    )cpp";
+    assert(lower(snapshot + R"cpp(
+        extern "C" int word(short x) { return score(x); }
+        extern "C" long wide(long x) { return score(x); }
+        extern "C" double real(double x) { return math::score(x); }
+    )cpp", "score _ZN4mathL5scoreEl _ZN4mathL5scoreEd __builtin_fabs "
+            "word score wide _ZN4mathL5scoreEl real _ZN4mathL5scoreEd"));
+    assert(!lower(snapshot + "double later(double x) { return score(x); }"));
     assert(lower("namespace N { inline float f(float x) { return __builtin_fabsf(x); }"
                  "inline double f(double x) { return __builtin_fabs(x); }"
                  "float g(float x) { return f(x); } }",
@@ -2260,15 +2299,25 @@ extern "C" const void *search(const void *s, int c, unsigned long n) { return sc
 
     // The one-based namespace and overload indices must retain bit 9.
     std::string crowded;
-    for (unsigned i = 0; i < 520; ++i)
+    for (unsigned i = 0; i < 900; ++i)
         crowded += "typedef int Type" + std::to_string(i) + ";";
     assert(lower(crowded + R"cpp(namespace high {
-        typedef Type519 ID;
+        typedef Type899 ID;
         void sink(ID);
         __attribute__((__always_inline__)) inline void sink() {}
     }
     extern "C" void call(high::ID id) { high::sink(id); high::sink(); }
     )cpp", "_ZN4high4sinkEi _ZN4highL4sinkEv call _ZN4high4sinkEi _ZN4highL4sinkEv"));
+    // A temporary name colliding with an earlier typedef must not hide
+    // that typedef after the first function ends and the slot is reused.
+    std::string temporary;
+    for (unsigned i = 0;; ++i) {
+        temporary = "arg" + std::to_string(i);
+        if ((fnv1a_hash(temporary.data(), temporary.size()) ^ fnv1a_hash("Type0", 5)) %
+            gpu_cxx::SymbolIndex::buckets == 0) break;
+    }
+    assert(lower(crowded + "int one(int " + temporary + ") { return " + temporary + "; }"
+                 "Type0 two(Type899 x) { return x; }", "_Z3onei _Z3twoi"));
     assert(lower("void depth(int ********);", "_Z5depthPPPPPPPPi"));
     assert(!lower("void depth(int *********);"));
 

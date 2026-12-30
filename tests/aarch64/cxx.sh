@@ -1330,7 +1330,9 @@ grep -Eq ' U dispatch$' "$tmp/imports.nm"
 aarch64-linux-gnu-gcc -O2 -static "$tmp/imports.o" "$tmp/imports-main.c" -o "$tmp/imports"
 timeout 15 qemu-aarch64-static "$tmp/imports"
 
-cat >"$tmp/pair.cc" <<'SRC'
+# Exercise namespace and overload indices above the shared table limit.
+printf 'typedef int Prefix%u;\n' {0..679} >"$tmp/pair.cc"
+cat >>"$tmp/pair.cc" <<'SRC'
 extern "C" {
     typedef struct { int left; int right; } Small;
     typedef struct { long left; long right; } Large;
@@ -1358,6 +1360,8 @@ extern "C" Small compact(int x, int y) { return math::split(x, y); }
 extern "C" Large full(long x, long y) { return math::split(x, y); }
 extern "C" Wide combined(long long x, long long y) { return math::split(x, y); }
 extern "C" Wide original(long long x, long long y) { return extra::split(x, y); }
+using math::split;
+extern "C" Wide unqualified(long long x, long long y) { return split(x, y); }
 SRC
 cat >"$tmp/pair-main.c" <<'SRC'
 typedef struct { int left, right; } Small;
@@ -1369,6 +1373,7 @@ extern Large full(long, long);
 typedef struct { long long whole, fraction; } Wide;
 extern Wide combined(long long, long long);
 extern Wide original(long long, long long);
+extern Wide unqualified(long long, long long);
 int main(void) {
     for (int i = -128; i <= 128; ++i) {
         Small s = compact(i, i * 3);
@@ -1380,6 +1385,8 @@ int main(void) {
         Wide a = combined(x, divisor), b = original(x, divisor);
         if (a.whole != x/divisor || a.fraction != x%divisor ||
             b.whole != a.whole || b.fraction != a.fraction) return 3;
+        Wide c = unqualified(x, divisor);
+        if (c.whole != a.whole || c.fraction != a.fraction) return 4;
     }
     return 0;
 }
@@ -1407,6 +1414,8 @@ extern "C" long wide(long x) { return math::score(x); }
 extern "C" long long wider(long long x) { return math::score(x); }
 extern "C" float single(float x) { return math::score(x); }
 extern "C" double twice(double x) { return math::score(x); }
+using ::math::score;
+extern "C" long unqualified(long x) { return score(x); }
 SRC
 cat >"$tmp/unary-main.c" <<'SRC'
 int score(int x) { return x + 13; }
@@ -1416,11 +1425,12 @@ extern long wide(long);
 extern long long wider(long long);
 extern float single(float);
 extern double twice(double);
+extern long unqualified(long);
 int main(void) {
     for (int i = -256; i <= 256; ++i) {
         long x = (long)i * 0x100000007L;
         long m = x < 0 ? -x : x;
-        if (small(i) != i + 13 || word(i) != i + 13 || wide(x) != m || wider(x) != m)
+        if (small(i) != i + 13 || word(i) != i + 13 || wide(x) != m || wider(x) != m || unqualified(x) != m)
             return 1;
         if (single(i * 0.25f) != __builtin_fabsf(i * 0.25f) ||
             twice(x * 0.5) != __builtin_fabs(x * 0.5)) return 2;

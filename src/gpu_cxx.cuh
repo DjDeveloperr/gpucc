@@ -89,10 +89,21 @@ struct Symbol {
     bool called : 1, takes_pointer : 1, requires_second : 1, array_parameter : 1;
     bool null_forwarded : 1, inner_restrict : 1, must_use : 1, no_return : 1;
 };
-constexpr unsigned max_symbols = 640;
+constexpr unsigned shared_symbols = 640, max_symbols = 1000;
+// Small inputs keep all records in shared memory. For larger inputs
+// cache only the lookup chains there. Each entry points to the previous
+// declaration in its bucket, so popping a scope also undoes shadowing.
+struct SymbolIndex {
+    static constexpr unsigned buckets = 1024;
+    uint16_t head[buckets], previous[max_symbols], bucket[max_symbols];
+};
+union SymbolScratch {
+    Symbol local[shared_symbols];
+    SymbolIndex index;
+};
 constexpr unsigned max_params = a64_mangle::detail::MaxParams;
 static_assert(max_symbols < 1024 && max_params < 128, "C++ symbol index or arity exceeds packed field");
-static_assert(sizeof(Symbol) * max_symbols <= 40 * 1024, "C++ symbol table exceeds shared memory budget");
+static_assert(sizeof(SymbolScratch) <= 40 * 1024, "C++ symbol table exceeds shared memory budget");
 // _Z[N<scope>][L] + decimal length + identifier + [E] + parameter encodings + NUL.
 // A parameter has at most MaxLayers qualifiers and a builtin (up to
 // u6__bf16) or an Sxx_ substitution.
@@ -140,6 +151,8 @@ inline bool report_unused(FILE* stream, const UnusedResult* records, uint32_t co
 struct Parser {
     TokenStreamSoA& ts;
     Symbol* symbols;
+    SymbolIndex* index = nullptr;
+    uint32_t symbol_limit = max_symbols;
     uint32_t pos = 0, count = 0;
     uint32_t next_name = ts.src_size;
     bool short_wchar = false, warn_unused_result = true, optimize = false;
@@ -174,9 +187,23 @@ struct Parser {
                 dev_streq(ts.d_src + ts.d_off[a], ts.d_len[a],
                           ts.d_src + ts.d_off[b], ts.d_len[b]));
     }
+    __device__ unsigned bucket(uint16_t scope) const {
+        return (ts.d_val[pos] ^ (scope * 0x9e37u)) & (SymbolIndex::buckets-1);
+    }
+
+    __device__ void pop_symbols(unsigned keep) {
+        if (index) {
+            while (count > keep) {
+                --count;
+                index->head[index->bucket[count]] = index->previous[count];
+            }
+        } else count = keep;
+    }
+
     __device__ Symbol* lookup_in(uint16_t scope) {
         if (kind() == TK_IDENT) {
-            for (uint32_t i = count; i; --i) {
+            for (uint32_t i = index ? index->head[bucket(scope)] : count; i;
+                 i = index ? index->previous[i-1] : i-1) {
                 Symbol& s = symbols[i-1];
                 if (s.scope_id == scope && s.len == ts.d_len[pos] &&
                     dev_streq(ts.d_src + s.off, s.len, ts.d_src + ts.d_off[pos], ts.d_len[pos]))
@@ -282,7 +309,7 @@ struct Parser {
     }
 
     __device__ bool add(Role role, Scalar type = {}, Symbol* overload = nullptr) {
-        if (kind() != TK_IDENT || count == max_symbols || lookup_in(scope_id) != overload || reserved())
+        if (kind() != TK_IDENT || count >= symbol_limit || lookup_in(scope_id) != overload || reserved())
             return false;
         Enumerator existing;
         if (!scope_id && enumerator(pos, existing)) return false;
@@ -293,10 +320,16 @@ struct Parser {
         sym.len = ts.d_len[pos];
         sym.role = role;
         sym.scope_id = scope_id;
+        if (index) {
+            unsigned b = bucket(scope_id);
+            index->bucket[count-1] = b;
+            index->previous[count-1] = index->head[b];
+            index->head[b] = count;
+        }
         if (overload) {
             uint16_t previous = uint16_t(overload - symbols + 1);
             if (role == UnaryOverload || role == PairOverload || role == PairImport) sym.start = previous;
-            else sym.nonempty = previous;
+            else if (role != FunctionImport) sym.nonempty = previous;
         }
         sym.type = type;
         if (scope_id && (role == Alias || role == Opaque || role == Record) && !alias_name(sym))
@@ -2051,7 +2084,7 @@ struct Parser {
         }
         if (!labels || !fallback || !take(TK_RBRACE) || !take(TK_RBRACE)) return false;
         fn.role = Definition;
-        count = globals;
+        pop_symbols(globals);
         return true;
     }
 
@@ -2163,7 +2196,7 @@ struct Parser {
             if (take(TK_RBRACE)) {
                 if (count == bases[depth-1]) return false;
                 pair = pair && depth == 1 && count == bases[0]+2;
-                count = bases[--depth];
+                pop_symbols(bases[--depth]);
                 if (!depth) {
                     if (owner) complete_tags |= 1ull << (owner - 1);
                     if (!alias) return true;
@@ -2251,7 +2284,7 @@ struct Parser {
             } while (take(TK_COMMA));
         }
         if (signature) signature->arity = arity;
-        count = globals;
+        pop_symbols(globals);
         return take(TK_RPAREN);
     }
 
@@ -3011,7 +3044,7 @@ struct Parser {
         }
         if (!take(TK_RETURN) || lookup() != local || !take(TK_IDENT) ||
             !take(TK_SEMI) || !take(TK_RBRACE)) return false;
-        count = globals;
+        pop_symbols(globals);
         return true;
     }
 
@@ -3037,7 +3070,7 @@ struct Parser {
             !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
         if (target->cxx) use_name(callee, target->name);
         target->called = true;
-        count = globals;
+        pop_symbols(globals);
         return true;
     }
 
@@ -3255,7 +3288,7 @@ struct Parser {
                     fn.array_parameter || fn.role == Definition || !take(TK_LBRACE) ||
                     (inlined && !c_inline_body(fn, name)) || !comparison_body(fn, globals)) return false;
                 fn.role = Definition;
-                count = globals;
+                pop_symbols(globals);
                 return true;
             }
         } else if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
@@ -3352,7 +3385,7 @@ struct Parser {
             }
             if ((!returns_void && !returned) || (inlined && fn.called) || !take(TK_RBRACE)) return false;
         }
-        count = globals;
+        pop_symbols(globals);
         return true;
     }
 
@@ -3382,6 +3415,52 @@ struct Parser {
         reverse_header(name+1, pos);
         reverse_header(name, pos);
         --pos;
+        return true;
+    }
+
+    // A C compatibility header can re-export a namespace member that
+    // came from global scope. Reuse an identical declaration. If overloads
+    // were added in the namespace, retain the exact chain visible here.
+    __device__ bool global_using() {
+        uint32_t start = pos++;
+        if (take(TK_COLON) && (!take(TK_COLON) || ts.d_off[pos-2]+1 != ts.d_off[pos-1]))
+            return false;
+        Symbol* space = lookup_in(0);
+        if (!space || space->role != Namespace || !take(TK_IDENT) || !take(TK_COLON) ||
+            !take(TK_COLON) || ts.d_off[pos-2]+1 != ts.d_off[pos-1]) return false;
+        Symbol* source = lookup_in(uint16_t(space - symbols + 1));
+        Symbol* prior = lookup_in(0);
+        if (!source || !prior || spelling("main")) return false;
+        if (source->role == FunctionImport) {
+            if (imported(source) != prior) return false;
+            ++pos;
+        } else if (source->role == Alias || source->role == Record || source->role == Opaque) {
+            if (source->role != prior->role || !source->type.same_as(prior->type) ||
+                (source->role == Opaque && !source->type.record) ||
+                (source->type.pointers && source->type.base == Kind::Invalid && !source->type.record))
+                return false;
+            ++pos;
+        } else if (source->role == UnaryOverload || source->role == PairOverload ||
+                   source->role == PairImport) {
+            if (prior->role == FunctionImport) {
+                if (imported(prior) != source) return false;
+                ++pos;
+            } else {
+                Symbol* root = source;
+                while (root->role == UnaryOverload || root->role == PairOverload ||
+                       root->role == PairImport) {
+                    if (!root->start) return false;
+                    root = symbols + (root->start-1);
+                }
+                if (root->role != FunctionImport || imported(root) != prior ||
+                    !add(FunctionImport, {}, prior)) return false;
+                Symbol& binding = symbols[count-1];
+                binding.start = uint32_t(source - symbols);
+                binding.alternate = source->alternate;
+            }
+        } else return false;
+        if (!take(TK_SEMI)) return false;
+        for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
         return true;
     }
 
@@ -3501,7 +3580,7 @@ struct Parser {
             !take(TK_RETURN)) return false;
         if (t.kind == Kind::Int128) {
             if (!int128_abs(&symbols[count-1])) return false;
-            --count;
+            pop_symbols(count-1);
             return true;
         }
         if (lookup()) return false;
@@ -3513,7 +3592,7 @@ struct Parser {
                               t.kind == Kind::Double ? "__builtin_fabs" : "__builtin_fabsl";
         if (!spelling(builtin) || !take(TK_IDENT) || !take(TK_LPAREN) ||
             lookup() != &symbols[count-1] || !take(TK_IDENT) || !take(TK_RPAREN)) return false;
-        --count;
+        pop_symbols(count-1);
         if (t.kind == Kind::LongDouble) {
             // Forward exact matches to the verified builtin. Keep the private
             // definition and its ABI name, as for the other overloads.
@@ -3686,6 +3765,8 @@ struct Parser {
     __device__ bool lower() {
         // The top two bits of backend name offsets identify PCH/synthetic strings.
         if (ts.src_size > 0x40000000u - source_tail) return false;
+        if (index)
+            for (unsigned i=0; i<SymbolIndex::buckets; ++i) index->head[i] = 0;
         Linkage scopes[32];
         unsigned blocks = 0, visibility_depth = 0, namespace_blocks = 0;
         uint8_t visibility_stack[32], outer_visibility = 0;
@@ -3730,7 +3811,7 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("using")) {
-                if (!scope_id || blocks != namespace_blocks || !using_declaration()) return false;
+                if (blocks != namespace_blocks || !(scope_id ? using_declaration() : global_using())) return false;
                 continue;
             }
             // GNU __extension__ can qualify an inline function definition.
