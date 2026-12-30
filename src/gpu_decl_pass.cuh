@@ -5453,7 +5453,8 @@ __device__ inline void run_tu_decl_pass_dev(
                     bool is_gnu_ext_inl = ((dflags & SF_EXTERN) != 0) && ((dflags & SF_INLINE) != 0);
                     uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                     uint16_t fsec = (dattr.sec_len > 0)
-                        ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false, dalign ? dalign : 16)
+                        ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false,
+                            dalign ? dalign : (env.compile_flags & CF_AARCH64) ? function_alignment(env.compile_flags) : 16)
                         : SEC_TEXT;
                     if (sid < 0) {
                         SymRec sr{};
@@ -10842,7 +10843,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             bool is_gnu_ext_inl = ((dflags & SF_EXTERN) != 0) && ((dflags & SF_INLINE) != 0);
                             uint8_t link = ((dflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
                             uint16_t fsec = (dattr.sec_len > 0)
-                                ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false, dalign ? dalign : 16)
+                                ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, true, false, false,
+                                    dalign ? dalign : (env.compile_flags & CF_AARCH64) ? function_alignment(env.compile_flags) : 16)
                                 : SEC_TEXT;
                             if (sid < 0) {
                                 SymRec sr{};

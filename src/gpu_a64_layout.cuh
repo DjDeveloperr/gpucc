@@ -459,29 +459,38 @@ struct Writer {
         if (code_section && !new_sec[code_section]) append(code_section);
         // LLVM MC emits one link-order section and one relocation per
         // patch site, before ordinary globals. The internal ELF groups
-        // sites by target section. Split the primary text group here.
-        unsigned patch=0, sites=0;
+        // sites by target section. Split the primary text group, or the
+        // sole custom executable group when ordinary text is empty.
+        unsigned patch=0, sites=0, patch_text=1;
         if (llvm && (env.compile_flags & CF_A64_PATCH_4_2)) {
+            if (!in[1].sh_size) {
+                for (unsigned i=SEC_FIRST_CUSTOM; i<table; ++i) {
+                    if (!(in[i].sh_flags&4) || !in[i].sh_size) continue;
+                    if (patch_text!=1 || module_asm(i)) { patch_text=1; break; }
+                    patch_text=i;
+                }
+            }
             for (unsigned i=5; i<h.e_shnum; ++i) {
-                if (in[i].sh_link!=1 || !named(i,"__patchable_function_entries")) continue;
+                if (in[i].sh_link!=patch_text || !named(i,"__patchable_function_entries")) continue;
                 unsigned ri=first_rela[i];
                 sites=in[i].sh_size/8;
                 if (patch || !sites || !ri || next_rela[ri] || in[i].sh_size!=8ull*sites ||
                     in[ri].sh_size!=sizeof(Rela)*sites || sites>max_sec/2 ||
                     h.e_shnum+4+2*(sites-1)>max_sec ||
                     ns+2*h.e_shnum+8+2*sites>max_sym) return 0;
+                if (!new_sec[patch_text]) append(patch_text);
                 patch=nsec;
                 const auto* rel=(const Rela*)(src+in[ri].sh_offset);
                 for (unsigned k=0; k<sites; ++k) {
-                    if (rel[k].r_offset!=8*k || rel[k].r_info!=((1ull<<32)|257) ||
-                        (uint64_t)rel[k].r_addend>=in[1].sh_size) return 0;
+                    if (rel[k].r_offset!=8*k || rel[k].r_info!=((uint64_t(patch_text)<<32)|257) ||
+                        (uint64_t)rel[k].r_addend>=in[patch_text].sh_size) return 0;
                     unsigned data=section(strings+in[i].sh_name,in[i],i);
                     unsigned refs=section(strings+in[ri].sh_name,in[ri],ri);
                     sec[data].sh_size=8;
                     sec[refs].sh_info=data;
                     sec[refs].sh_size=sizeof(Rela);
                 }
-                needed[1]=true;
+                needed[patch_text]=true;
             }
         }
         // GCC emits optimized data objects in reverse definition
@@ -802,7 +811,7 @@ struct Writer {
         };
         unsigned section_names = names.count;
         symbol(file, {0, 4, 0, 0xfff1, 0, 0});
-        if (patch) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
+        if (patch && patch_text==1) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
         // LLVM emits module assembly and its mapping symbols before
         // function bodies. Section numbering still starts with .text.
         for (unsigned pass = 0; pass < (llvm ? 3u : 1u); ++pass)
@@ -839,7 +848,8 @@ struct Writer {
                     cursor=0;
                 }
             };
-            if (patch && old==1) {
+            if (patch && old==patch_text) {
+                if (old!=1) symbol(nullptr,{0,3,0,(uint16_t)i,0,0},old);
                 const auto* rel=(const Rela*)(src+in[old_sec[patch+1]].sh_offset);
                 unsigned fn=first_local[old];
                 for (unsigned k=0; k<sites; ++k) {
@@ -880,7 +890,7 @@ struct Writer {
             }
             if (!llvm || (!delayed_section && section_sym && needed[section_sym] && !new_sym[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
-            bool mapped = patch && old==1;
+            bool mapped = patch && old==patch_text;
             if (llvm && sec[i].sh_size && ((shared && old==shared) ||
                 (first_local[old] && syms[first_local[old]].st_shndx!=old))) {
                 symbol("$d", {0,0,0,(uint16_t)i,0,0});
@@ -942,7 +952,7 @@ struct Writer {
                     symbol(str+s.st_name,s,j);
                 }
             }
-            if (!patch || old!=1) code_constants(sec[i].sh_size);
+            if (!patch || old!=patch_text) code_constants(sec[i].sh_size);
             // GNU as interns the local object name at its first use,
             // even when the referenced array is defined later.
             if (!llvm && sec[i+1].sh_type==4) {

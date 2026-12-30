@@ -172,6 +172,18 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
             __syncwarp();
         }
     }
+    // Only non-inline callers change. Inline helpers remain read-only
+    // for every lane until all call sequence candidates are finished.
+    constexpr uint64_t calls=CF_KERNEL_MODEL|CF_A64_NO_TAIL|CF_STACK_SYSREG;
+    if ((env.compile_flags&calls)==calls &&
+        !(env.compile_flags&(CF_A64_COFF|CF_A64_PIC|CF_A64_UNWIND|CF_A64_DWARF4|CF_A64_GNU))) {
+        for (unsigned k=lane;k<tu.func_count;k+=32) {
+            unsigned j=tu.func_start+k;
+            if (meta[j].ir_len>=13 && meta[j].ir_len<=62)
+                a64_call_sequence::fold(env,ts,tu,jobs,ir,meta,j);
+        }
+        __syncwarp();
+    }
     bool subtract_helper=false;
     for (unsigned pass=0; pass<3; ++pass) {
         unsigned available=count;

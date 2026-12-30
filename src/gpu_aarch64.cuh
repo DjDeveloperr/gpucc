@@ -1412,6 +1412,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
 }
 
 #include "gpu_a64_forward.cuh"
+#include "gpu_a64_call_sequence.cuh"
 
 // A leaf wrapper can reuse its caller's LR when its only effect is a
 // direct call with the same result type. Prove that the original pointer
@@ -1680,11 +1681,12 @@ static __global__ void k_arch_d_lower_a64(
     }
     if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(env,ops,fm.ir_len,off))
         a.error=-108;
+    bool sequence=!a.error && ops[0].op==IR_A64_CALL_SEQUENCE;
     A64SiblingCall tail{};
-    bool sibling = !a.error && (env.compile_flags & CF_A64_OPT3) &&
+    bool sibling = !a.error && !sequence && (env.compile_flags & CF_A64_OPT3) &&
         !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);
     A64Leaf leaf{};
-    bool simple = !a.error && (quad_abs || (env.compile_flags & (CF_A64_OPT | CF_A64_COFF))) && !sibling &&
+    bool simple = !a.error && !sequence && (quad_abs || (env.compile_flags & (CF_A64_OPT | CF_A64_COFF))) && !sibling &&
         leaf.match(env,ft,ops,fm.ir_len);
     // The shared IR does not track volatile qualifiers on stack spills.
     // Retain the ordinary frame if any explicit access might be volatile.
@@ -1704,13 +1706,16 @@ static __global__ void k_arch_d_lower_a64(
     a64_ratio::Plan ratio{};
     // The non-PIC kernel model binds definitions locally. Only this
     // model can substitute a same-TU body for a direct call here.
-    bool guarded = !a.error && !simple && !sibling &&
+    bool guarded = !a.error && !sequence && !simple && !sibling &&
         (env.compile_flags & CF_A64_OPT) && (env.compile_flags & CF_KERNEL_MODEL) &&
         !(env.compile_flags & (CF_A64_PIC | CF_A64_UNWIND | CF_A64_DWARF4)) &&
         ratio.match(env,ts,tus[job.tu_id],jobs,count,meta,ir,j);
     // The fixed frame includes the x29/x30 pair, aligned locals and
     // register saves after allocation. Frameless paths bypass this IR.
-    if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
+    if (sequence && (env.warnings.enabled & AW_FRAME)) {
+        job.frame_bytes=16;
+        if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
+    } else if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
         for (unsigned i=0; i<fm.ir_len; ++i) {
             if (ops[i].op!=IR_PROLOGUE_SUB_RSP) continue;
             job.frame_bytes=guarded ? 32u : 16u+unsigned(ops[i].imm);
@@ -1729,7 +1734,8 @@ static __global__ void k_arch_d_lower_a64(
         }
     }
     a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
-    if (sibling) tail.emit(a);
+    if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
+    else if (sibling) tail.emit(a);
     else if (simple) leaf.emit(a);
     else if (guarded) ratio.emit(a,nonleaf);
     else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
@@ -1765,7 +1771,8 @@ static __global__ void k_arch_d_lower_a64(
             }
             uint32_t* next_site = &job.bug_head;
             uint32_t* next_jump = &job.jump_head;
-            if (sibling) tail.emit(a);
+            if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
+            else if (sibling) tail.emit(a);
             else if (simple) leaf.emit(a);
             else if (guarded) ratio.emit(a,nonleaf);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {

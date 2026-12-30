@@ -88,7 +88,8 @@ enum IrOpcode : uint8_t {
     IR_A64_SUB_COUNT, // r1 divisor width, aux counter increment, imm initial count
     IR_A64_MEMBERSHIP, // whole-function unsigned word membership in imm64
     IR_A64_FABS128, // whole-function IEEE binary128 absolute value, q0 -> q0
-    IR_A64_ALTERNATIVE // imm = original instruction, aux = A64JumpSite with replacement
+    IR_A64_ALTERNATIVE, // imm = original instruction, aux = A64JumpSite with replacement
+    IR_A64_CALL_SEQUENCE // aux = x0 adjustment, followed by direct void calls
 };
 
 struct alignas(16) IrOp {
@@ -489,6 +490,7 @@ __device__ inline void opt_regalloc_warp(
     uint32_t n = fm.ir_len;
     if (n < 4) return;
     IrOp* ops = d_ir_arena + fm.ir_off;
+    if (ops[0].op == IR_A64_CALL_SEQUENCE) return;
 
     uint64_t t_s0 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
     // Clear SMEM tables cooperatively (4 stores/lane for ht, 2 stores/lane for loop_bits)
