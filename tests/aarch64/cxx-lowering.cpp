@@ -435,6 +435,42 @@ extern "C" { int number = 3; }
                  "_ZN7example5outerEv _ZN7example6nestedEv _ZN7example8exportedEDs _ZN7example6normalEv",
                  gpu_cxx::source_tail, false, false,
                  "\"default\"\"hidden\"\"default\"\"default\"\"protected\"\"protected\""));
+    assert(lower(R"cpp(extern "C++" {
+namespace bytes __attribute__((__visibility__("default"))) {
+    int offset(int n) { return n + 1; }
+    extern "C++" { int scale(int n) { return offset(n) * 2; } }
+}
+}
+namespace bytes { int back(int n) { return offset(n) - 2; } }
+namespace bytes __attribute__((__visibility__("protected"))) {
+    int edge(int n) { return n; }
+}
+extern "C" int test(int n) { return bytes::scale(n) + bytes::back(n) + bytes::edge(n); }
+)cpp",
+                 "_ZN5bytes6offsetEi _ZN5bytes5scaleEi _ZN5bytes6offsetEi _ZN5bytes4backEi "
+                 "_ZN5bytes6offsetEi _ZN5bytes4edgeEi test _ZN5bytes5scaleEi _ZN5bytes4backEi _ZN5bytes4edgeEi",
+                 gpu_cxx::source_tail, false, false, "\"default\"\"default\"\"protected\""));
+    assert(lower(R"cpp(#pragma GCC visibility push(hidden)
+extern "C++" { namespace A __attribute__((visibility("default"))) {
+#pragma GCC visibility push(protected)
+int nested();
+#pragma GCC visibility pop
+int exposed();
+} }
+int after();
+#pragma GCC visibility pop
+)cpp", "_ZN1A6nestedEv _ZN1A7exposedEv _Z5afterv",
+                 gpu_cxx::source_tail, false, false, "\"protected\"\"default\"\"hidden\""));
+    for (const char* bad : {
+        "namespace A __attribute__((visibility(unknown))) {}",
+        "namespace A __attribute__((visibility(\"private\"))) {}",
+        "namespace A __attribute__((visibility(\"hidden\"),unused)) {}",
+        "extern \"C\" { namespace A {} }", "extern \"C++\" { namespace A {}",
+        "extern \"C++\" { namespace A { extern \"C++\" { int f(); } }",
+        "namespace A __attribute__((visibility(\"hidden\"))) {\n#pragma GCC visibility push(default)\n}",
+        "#pragma GCC visibility push(default)\nnamespace A __attribute__((visibility(\"hidden\"))) {\n"
+        "#pragma GCC visibility pop\n}"
+    }) assert(!lower(bad));
     const std::string push = "#pragma GCC visibility push(default)\n";
     const std::string pop = "#pragma GCC visibility pop\n";
     assert(!lower(push + "int f();\n" + pop, "", gpu_cxx::source_tail, false, true));

@@ -263,6 +263,17 @@ namespace names {
     int declared() { return 3; }
     int normal() { return 4; }
 }
+extern "C++" {
+namespace bytes __attribute__((__visibility__("default"))) {
+    int offset(int n) { return n + 1; }
+    extern "C++" { int scale(int n) { return offset(n) * 2; } }
+}
+}
+namespace bytes { int back(int n) { return offset(n) - 2; } }
+namespace bytes __attribute__((__visibility__("protected"))) {
+    int edge(int n) { return n; }
+}
+extern "C" int test(int n) { return bytes::scale(n) + bytes::back(n) + bytes::edge(n); }
 #pragma GCC visibility push(protected)
 extern "C" int api() { return names::outer(); }
 #pragma GCC visibility pop
@@ -280,7 +291,7 @@ for mode in default hidden; do
         aarch64-linux-gnu-readelf -Ws "$tmp/$obj.o" |
             awk '$4=="FUNC" && $5=="GLOBAL" { print $8, $6 }' | sort >"$tmp/$obj.symbols"
     done
-    test "$(wc -l < "$tmp/reference.symbols")" = 5
+    test "$(wc -l < "$tmp/reference.symbols")" = 10
     cmp "$tmp/visibility.symbols" "$tmp/reference.symbols"
 done
 

@@ -384,6 +384,20 @@ struct Parser {
         return true;
     }
 
+    // A GNU namespace visibility attribute applies to this definition
+    // only. A later reopening starts with the enclosing visibility again.
+    __device__ bool namespace_visibility() {
+        if (!take(TK_LPAREN) || !take(TK_LPAREN) ||
+            !(spelling("__visibility__") || spelling("visibility")) ||
+            !take(TK_IDENT) || !take(TK_LPAREN) || kind() != TK_STR) return false;
+        if (spelling("\"default\"")) visibility = 1;
+        else if (spelling("\"hidden\"")) visibility = 2;
+        else if (spelling("\"protected\"")) visibility = 3;
+        else return false;
+        ++pos;
+        return take(TK_RPAREN) && take(TK_RPAREN) && take(TK_RPAREN);
+    }
+
     // The existing declaration pass handles GNU visibility attributes for
     // both definitions and undefined references. Mark the first type token
     // until we can insert the attribute in the same backward pass as wchar_t.
@@ -1854,21 +1868,30 @@ struct Parser {
         // The top two bits of backend name offsets identify PCH/synthetic strings.
         if (ts.src_size > 0x40000000u - source_tail) return false;
         Linkage scopes[32];
-        unsigned blocks = 0, visibility_depth = 0;
-        uint8_t visibility_stack[32];
+        unsigned blocks = 0, visibility_depth = 0, namespace_blocks = 0;
+        uint8_t visibility_stack[32], outer_visibility = 0;
+        unsigned outer_depth = 0;
+        bool attributed_namespace = false;
         while (kind() != TK_EOF) {
             if (take(TK_SEMI)) continue;
             if (kind() == TK_HASH) {
-                if (!pragma_visibility(visibility_stack, visibility_depth)) return false;
+                if (!pragma_visibility(visibility_stack, visibility_depth) ||
+                    (attributed_namespace && visibility_depth < outer_depth)) return false;
                 continue;
             }
-            if (kind() == TK_RBRACE && blocks) {
+            if (kind() == TK_RBRACE && blocks > namespace_blocks) {
                 --blocks;
                 ts.d_kind[pos++] = TK_SEMI;
                 continue;
             }
             if (scope_id && take(TK_RBRACE)) {
+                if (attributed_namespace) {
+                    if (visibility_depth != outer_depth) return false;
+                    visibility = outer_visibility;
+                    attributed_namespace = false;
+                }
                 scope_id = 0;
+                namespace_blocks = 0;
                 ts.d_kind[pos-1] = TK_SEMI;
                 continue;
             }
@@ -1877,11 +1900,11 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("using")) {
-                if (!scope_id || blocks || !using_alias()) return false;
+                if (!scope_id || blocks != namespace_blocks || !using_alias()) return false;
                 continue;
             }
             if (kind() == TK_INLINE && scope_id) {
-                if (blocks || !inline_namespace()) return false;
+                if (blocks != namespace_blocks || !inline_namespace()) return false;
                 continue;
             }
             if (!blocks && (kind() == TK_ATTRIBUTE || (kind() == TK_IDENT && spelling("constexpr")))) {
@@ -1889,7 +1912,7 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("namespace")) {
-                if (scope_id || blocks) return false;
+                if (scope_id || (blocks && scopes[blocks-1] != Cxx)) return false;
                 uint32_t start = pos++;
                 Symbol* space = lookup_in(0);
                 if (space) {
@@ -1899,7 +1922,14 @@ struct Parser {
                     if (!add(Namespace)) return false;
                     space = symbols + count - 1;
                 }
+                if (take(TK_ATTRIBUTE)) {
+                    outer_depth = visibility_depth;
+                    outer_visibility = visibility;
+                    if (!namespace_visibility()) return false;
+                    attributed_namespace = true;
+                }
                 if (!take(TK_LBRACE)) return false;
+                namespace_blocks = blocks;
                 scope_id = uint16_t(space - symbols + 1);
                 for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
                 continue;
