@@ -3297,24 +3297,28 @@ struct Parser {
 
     __device__ bool using_declaration() {
         uint32_t start = pos++;
-        if (!take(TK_COLON) || !take(TK_COLON) || ts.d_off[start+1]+1 != ts.d_off[start+2])
-            return false;
-        Symbol* source = lookup_in(0);
-        if (!source) return false;
+        bool absolute = take(TK_COLON);
+        if (absolute && (!take(TK_COLON) || ts.d_off[start+1]+1 != ts.d_off[start+2])) return false;
+        // A relative qualifier must resolve in the current scope first.
+        // Only an explicit leading :: can bypass a shadowing declaration.
+        Symbol* source = absolute ? lookup_in(0) : lookup();
+        if (!source || (!absolute && source->role != Namespace)) return false;
+        bool same_scope = false;
         if (source->role == Namespace) {
-            // A qualified using-declaration must find the member in that
-            // namespace. Never fall back to the global spelling.
             uint16_t scope = uint16_t(source - symbols + 1);
             ++pos;
-            if (scope == scope_id || !take(TK_COLON) || !take(TK_COLON) ||
-                ts.d_off[pos-2]+1 != ts.d_off[pos-1]) return false;
+            if (!take(TK_COLON) || !take(TK_COLON) || ts.d_off[pos-2]+1 != ts.d_off[pos-1])
+                return false;
+            // Resolve the original declaration, including its overload
+            // snapshot, even when reopening the declaring namespace.
             source = imported(lookup_in(scope));
             if (!source) return false;
+            same_scope = scope == scope_id;
         }
         if (source->role == Function || source->role == Definition) {
             if (source->nonempty || spelling("main")) return false;
             if (Symbol* prior = lookup_in(scope_id)) {
-                if (prior->role != FunctionImport || imported(prior) != source) return false;
+                if ((!same_scope && prior->role != FunctionImport) || imported(prior) != source) return false;
                 ++pos;
             } else {
                 if (!add(FunctionImport)) return false;
@@ -3332,6 +3336,12 @@ struct Parser {
         // including its layout, attributes and any forward-declared tag.
         bool tagged = source->role == Opaque && source->type.record && symbols[source->type.record-1].tag_id;
         if (source->role != Alias && source->role != Record && !tagged) return false;
+        if (same_scope) {
+            // A repeated import of the same typedef adds no C declaration.
+            if (!take(TK_IDENT) || !take(TK_SEMI)) return false;
+            for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+            return true;
+        }
         const uint32_t name = pos;
         if (Symbol* prior = lookup_in(scope_id)) {
             if (prior->role != source->role || !prior->type.same_as(source->type)) return false;

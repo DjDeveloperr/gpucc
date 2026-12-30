@@ -123,7 +123,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
             assert(i+4 < ts.total_tokens && kinds[i] == TK_TYPEDEF && kinds[i+1] == TK_EXTENSION);
             unsigned j = i+2;
             while (j < ts.total_tokens && kinds[j] == TK_EXTENSION) ++j;
-            assert((j == i+2 || j == i+5) && j+2 < ts.total_tokens);
+            assert((j == i+2 || j == i+3 || j == i+5) && j+2 < ts.total_tokens);
             assert(kinds[j] == TK_IDENT && kinds[j+1] == TK_IDENT && kinds[j+2] == TK_SEMI);
             assert((j == i+2 ? offsets[j] < n : offsets[j] >= n) && offsets[j+1] >= n);
             assert(offsets[j] != offsets[j+1]);
@@ -923,6 +923,41 @@ extern "C" unsigned width() { return sizeof(api::Position); }
                  "namespace B { using ::A::Code; using ::A::test; }"
                  "extern \"C\" int relay(B::Code x) { return B::test(x); }",
                  "_ZN1A4testEi relay _ZN1A4testEi"));
+    const std::string relative = R"cpp(extern "C" int transform(int);
+namespace base {
+    typedef int Number;
+    using ::transform;
+    Number step(Number x) { return transform(x) + 1; }
+}
+namespace base { using base::step; using base::transform; using base::Number; }
+namespace layer { using base::Number; using base::transform; using base::step; }
+namespace layer { using layer::Number; using layer::transform; using layer::step; }
+namespace final_api { using layer::transform; using layer::Number; }
+extern "C" int via_layer(layer::Number x) { return layer::step(x); }
+extern "C" int via_import(final_api::Number x) { return final_api::transform(x); }
+)cpp";
+    assert(lower(relative, "transform _ZN4base4stepEi transform via_layer _ZN4base4stepEi via_import transform"));
+    assert(lower("namespace A { typedef int T; } namespace B { typedef int A; using ::A::T; }"
+                 "static_assert(sizeof(B::T) == 4);"));
+    assert(lower("typedef struct { long n; } Record; namespace Source { using ::Record; }"
+                 "namespace Copy { using Source::Record; using Copy::Record; }"
+                 "extern \"C\" unsigned width() { return sizeof(Copy::Record); }", "width"));
+    for (const char* bad : {
+        "namespace other { using missing::transform; }",
+        "namespace other { using other::transform; }",
+        "namespace other { using base: :step; }",
+        "namespace other { using base::step::extra; }",
+        "namespace other { using base::absent; }",
+        "namespace other { typedef int base; using base::transform; }",
+        "namespace other { using transform; }",
+        "namespace other { typedef float Number; using base::Number; }",
+        "namespace other { int step(int); using base::step; }",
+        "namespace layer { using layer::transform }",
+        "namespace layer { using layer::transform; int transform(int); }",
+        "namespace other { using layer::transform; int f(){ return transform(); } }"
+    }) assert(!lower(relative + bad));
+    assert(!lower("char *find(char *, int) asm(\"search\"); namespace A { using ::find; }"
+                  "const char *find(const char *, int) asm(\"search\"); namespace A { using A::find; }"));
     const std::string import_types =
         "struct Tag; typedef struct Tag Handle; typedef struct { int n; } Item;"
         "typedef struct { int n; } Other; extern \"C\" int use(Item);"

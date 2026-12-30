@@ -1082,6 +1082,36 @@ if "${cc[@]}" -std=gnu++17 -O2 -c "$tmp/throwing.cc" -o "$tmp/throwing.o" 2>"$tm
 test ! -e "$tmp/throwing.o"
 grep -q 'unsupported C++' "$tmp/throwing.err"
 
+cat >"$tmp/relative.cc" <<'SRC'
+extern "C" int transform(int);
+namespace base {
+    typedef int Number;
+    using ::transform;
+    Number step(Number x) { return transform(x) + 1; }
+}
+namespace base { using base::step; using base::transform; using base::Number; }
+namespace layer { using base::Number; using base::transform; using base::step; }
+namespace layer { using layer::Number; using layer::transform; using layer::step; }
+namespace final_api { using layer::transform; using layer::Number; }
+extern "C" int via_layer(layer::Number x) { return layer::step(x); }
+extern "C" int via_import(final_api::Number x) { return final_api::transform(x); }
+SRC
+cat >"$tmp/relative-main.c" <<'SRC'
+extern int via_layer(int), via_import(int);
+int transform(int x) { return 3*x; }
+int main(void) {
+    for (int i = -127; i <= 127; ++i)
+        if (via_layer(i) != 3*i+1 || via_import(i) != 3*i) return 1;
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/relative.cc" -o "$tmp/relative.o"
+aarch64-linux-gnu-nm "$tmp/relative.o" >"$tmp/relative.nm"
+grep -Eq ' T _ZN4base4stepEi$' "$tmp/relative.nm"
+grep -Eq ' U transform$' "$tmp/relative.nm"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/relative.o" "$tmp/relative-main.c" -o "$tmp/relative"
+timeout 15 qemu-aarch64-static "$tmp/relative"
+
 cat >"$tmp/forwards.cc" <<'SRC'
 namespace storage {
     template<typename> class Pool;
@@ -1582,6 +1612,8 @@ reject() {
 }
 reject 'char *f(char *) asm("a"); const char *f(const char *) asm("b");'
 reject 'extern "C" { int f(); static int f() { return 1; } }'
+reject 'int f(); namespace A { using A::f; }'
+reject 'namespace A { int f(); } namespace B { typedef int A; using A::f; }'
 reject 'namespace A { template<typename> class Pool; template<class, class> class Pool; }'
 reject 'namespace A { template<> class Missing<void>; }'
 reject 'namespace A { template<class T, class U = Missing<T>> class X; }'
