@@ -219,6 +219,23 @@ class BatchTest(TestCase):
         self.assertEqual(len(self.commands), 1)
         self.assertFalse(list(self.opt.objects.iterdir()))
 
+    def test_late_rejection_survives_warnings_and_context(self):
+        def fail(i, result, outputs):
+            result.returncode = 1
+            result.stderr = (b'warning: ignored attribute\n' * 90 +
+                             b'gpucc: fatal error: unsupported expression\n' +
+                             b'context\n' * 100 + b'in outer call\n')
+        for row in self.check(1, fail):
+            self.assertEqual(row['status'], 'batch-rejected')
+            self.assertLessEqual(len(row['error']), 1024)
+            self.assertIn('gpucc: fatal error: unsupported expression', row['error'])
+            self.assertTrue(row['error'].endswith('in outer call\n'))
+
+    def test_short_rejections_are_unchanged(self):
+        log = 'warning\nerror: invalid input\n'
+        self.assertEqual(parity.rejection_details(log), log)
+        self.assertEqual(parity.rejection_details('a' * 1500 + 'end'), 'a' * 1021 + 'end')
+
     def test_cuda_failure_stops_even_on_zero_exit(self):
         def fail(i, result, outputs):
             result.stdout = b'[CUDA ERROR] unspecified launch failure (719)'

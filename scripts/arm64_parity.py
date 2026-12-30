@@ -27,6 +27,19 @@ def plain_diagnostics(data):
     return re.sub(r'\x1b\[[0-9;]*m', '', data.decode(errors='replace'))
 
 
+def rejection_details(log):
+    """Keep actionable diagnostics even after a long run of warnings."""
+    if len(log) <= 1024:
+        return log
+    match = re.search(r'\b(?:fatal(?: error)?|error|unsupported)\b', log, re.I)
+    if not match:
+        return log[-1024:]
+    start = max(log.rfind('\n', 0, match.start()) + 1, match.start() - 128)
+    if len(log) - start <= 1024:
+        return log[-1024:]
+    return log[start:start + 768] + '\n...\n' + log[-251:]
+
+
 def is_arm_object(data):
     # ELF64, little-endian, current version, ET_REL, EM_AARCH64.
     return len(data) >= 64 and data[:7] == b'\x7fELF\x02\x01\x01' and data[16:20] == b'\x01\x00\xb7\x00'
@@ -852,7 +865,7 @@ def compare_group(group, root, work, repeat, objects, wave_size=None):
             # A batch rejection is not proof that any particular member failed.
             status = 'unstable' if i else 'batch-rejected' if batched else 'rejected'
             for unit in units:
-                yield dict(unit.row, status=status, exit=result.returncode, error=log[:1024])
+                yield dict(unit.row, status=status, exit=result.returncode, error=rejection_details(log))
             return
         for unit, assembly in zip(units, assemblies):
             if error := unit.changed(assembly):
