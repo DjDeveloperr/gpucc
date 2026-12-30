@@ -2006,6 +2006,14 @@ struct Parser : Cursor {
             }
             if (!align || align>(a.sections.count ? 65536u : 4096u) || (align&(align-1))) return false;
             if (align>a.alignment) a.alignment=align;
+            // Align a partial data word with zeroes before emitting whole
+            // words of section-specific padding. Storage is zero-initialized.
+            if (a.sections.partial) {
+                unsigned tail=(a.sections.partial+align-1)&~(align-1);
+                if (tail<4) { a.sections.partial=tail; return true; }
+                a.sections.partial=0;
+                ++a.count;
+            }
             unsigned flags=a.stream==Plan::Nested ? a.nested_flags :
                            a.stream==Plan::Resumed ? 6 : a.section_flags;
             if (a.sections.count) flags=a.sections.items[a.stream].flags;

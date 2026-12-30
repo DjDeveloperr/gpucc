@@ -656,6 +656,20 @@ ret
 .fill 16380,1,7
 .long 42
 SRC
+cat >partial-align.S <<'SRC'
+.section ".mixed","ax"
+.set OFFSET, 0x1234
+.byte 1
+.balign 2
+.short OFFSET
+.byte 2,3,4
+.balign 16
+ret
+.section ".table","a"
+.byte 0xff
+.align 3
+.quad OFFSET + 8
+SRC
 cat >resume-text.S <<'SRC'
 .section ".only","ax"
     nop
@@ -963,7 +977,7 @@ repeat_ops 1
 .Lskip: ret
 SRC
 cat >vector-constants.S <<'SRC'
-.text
+.equ VECTOR_BYTES, 16
 .section ".rodata", "a"
 .align 4
 .Lfirst: .octa 0x0123456789abcdef9876543210fedcba
@@ -975,6 +989,7 @@ ldr q4,[x0,:lo12:.Lfirst]
 .previous
 ldr s2,[x0,:lo12:.Lsecond]
 str d1,[x0,:lo12:.Lsecond]
+add x0,x0,#VECTOR_BYTES
 ret
 SRC
 cat >extensions.S <<'SRC'
@@ -1289,7 +1304,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S varargs.S symbol-chain.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S varargs.S symbol-chain.S partial-align.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o

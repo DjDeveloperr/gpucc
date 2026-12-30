@@ -153,9 +153,11 @@ __device__ bool Parser::section_data(Token op) {
         Cursor c=*this;
         bool paren=c.take('(');
         Token name=c.token();
-        if (name.n && !name.numeric() && !name.is(".")) {
-            auto* left=a.symbol(name,true);
-            if (!left || parts.nvalue==128) return false;
+        // Already defined absolute constants can be evaluated immediately.
+        // Keep forward references for the second pass through the section.
+        auto* left=name.n && !name.numeric() && !name.is(".") ? a.symbol(name,true) : nullptr;
+        if (left && !left->constant) {
+            if (parts.nvalue==128) return false;
             bool subtract=c.take('-');
             unsigned right=UINT32_MAX, divisor=1;
             if (subtract) {

@@ -246,7 +246,10 @@ __global__ void parse(const char* src, unsigned n, Image* image) {
     bool header=!pre.a.count && !pre.a.nfix && !pre.a.nexport && !pre.a.crc &&
                 !pre.a.section_flags && !pre.a.mops && !pre.a.memtag && !pre.a.crypto && !pre.a.sha2 &&
                 pre.a.alignment==4;
-    for (unsigned i=0; i<pre.a.nsym; ++i) if (!pre.a.symbols[i].constant) header=false;
+    // The data-only path has no absolute ELF symbols. A named .equ
+    // must reach the text layout even when it precedes the first section.
+    for (unsigned i=0; i<pre.a.nsym; ++i)
+        if (!pre.a.symbols[i].constant || pre.a.symbols[i].named_label) header=false;
     if (header && (data.word(".section") || data.word(".globl") || data.word(".global"))) {
         data.p=cursor.p;
         plan.valid=data.parse();
