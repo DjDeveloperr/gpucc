@@ -1652,6 +1652,28 @@ grep -Eq ' T _Z5widthDn$' "$tmp/null.nm"
 aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/null-check.cpp" "$tmp/null.o" -o "$tmp/null-test"
 timeout 15 qemu-aarch64-static "$tmp/null-test"
 
+cat >"$tmp/cursor-check.c" <<'SRC'
+unsigned long width(void), alignment(void);
+long origin(void), advance(long,long), retreat(long,long), add(long,long), sub(long,long), gap(long,long);
+int initial(long), retain(long,int);
+_Bool equal(long,long), different(long,long);
+int main(void) {
+    if (width() != 24 || alignment() != 8 || origin()) return 1;
+    for (long x = -32; x <= 32; ++x) {
+        for (long y = -32; y <= 32; ++y) {
+            if (initial(x) || retain(x,y) != y) return 2;
+            if (advance(x,y) != x+y || retreat(x,y) != x-y) return 3;
+            if (add(x,y) != x+y || sub(x,y) != x-y || gap(x,y) != x-y) return 4;
+            if (equal(x,y) != (x == y) || different(x,y) != (x != y)) return 5;
+        }
+    }
+}
+SRC
+cursor="$(dirname "$0")/cxx-cursor.cc"
+"${cc[@]}" -std=c++17 -O2 -c "$cursor" -o "$tmp/cursor.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/cursor-check.c" "$tmp/cursor.o" -o "$tmp/cursor-test"
+timeout 15 qemu-aarch64-static "$tmp/cursor-test"
+
 : >"$tmp/empty.cc"
 "${cc[@]}" -c "$tmp/empty.cc" -o "$tmp/empty.o"
 aarch64-linux-gnu-readelf -h "$tmp/empty.o" | grep -q AArch64
@@ -1691,6 +1713,8 @@ reject 'namespace A { template<> class Missing<void>; }'
 reject 'namespace A { template<class T, class U = Missing<T>> class X; }'
 reject 'namespace A { template<class T> class X; typedef X<int> Y; static_assert(sizeof(Y)==8); }'
 reject 'namespace A { template<class T, class T> class Pair; }'
+reject "$(sed 's/copy += step/copy -= step/' "$cursor")"
+reject "$(sed 's/Delta(left) != Delta(right)/Delta(left) != Delta(left)/' "$cursor")"
 reject 'int f() asm("bad-label");'
 reject $'#pragma GCC visibility push(default)\nint missing_pop();'
 reject $'#pragma GCC visibility pop\nint missing_push();'

@@ -14,7 +14,8 @@ enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
-    EnumConversion, ClassTemplate, ClassAlias
+    EnumConversion, ClassTemplate, ClassAlias,
+    OffsetClass, OffsetAlias, OffsetLocal
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -125,7 +126,8 @@ struct Enumerator {
 constexpr unsigned enum_buckets = 512, max_enumerators = 4096;
 constexpr unsigned enum_heads_bytes = enum_buckets * sizeof(uint32_t);
 constexpr unsigned abs_punctuation_bytes = sizeof("<0?-:") - 1;
-constexpr unsigned source_tail = abs_punctuation_bytes + enum_heads_bytes + max_enumerators * sizeof(Enumerator) +
+constexpr unsigned offset_text_bytes = sizeof("struct{}.=0") - 1;
+constexpr unsigned source_tail = offset_text_bytes + abs_punctuation_bytes + enum_heads_bytes + max_enumerators * sizeof(Enumerator) +
                                  (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
                                  3 * sizeof("__attribute__((visibility(\"protected\")))");
 
@@ -160,6 +162,7 @@ struct Parser {
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
     uint32_t attributes = 0, integer_abs = 0, enum_updates = 0, state_calls = 0;
+    uint32_t offset_text = 0, offset_records = 0, offset_fields = 0;
     uint32_t visibility_off[4] = {};
     // Retain explicit tag spellings for the C declaration pass. A tag may
     // appear in several forward declarations but have only one definition.
@@ -245,7 +248,8 @@ struct Parser {
                         member->role != UnaryOverload && member->role != PairOverload &&
                         member->role != PairImport && member->role != ConstantQuery &&
                         member->role != ScopedEnum && member->role != TraitAlias &&
-                        member->role != EnumConversion && member->role != ClassAlias)) return nullptr;
+                        member->role != EnumConversion && member->role != ClassAlias &&
+                        member->role != OffsetAlias)) return nullptr;
         return member;
     }
 
@@ -407,6 +411,12 @@ struct Parser {
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
+            if (use == TypeUse::Query && sym && sym->role == OffsetAlias && !prefix && !vol) {
+                out.record = sym->label;
+                use_name(pos++, sym->name);
+                out.pointers = take(TK_STAR) ? 1 : 0;
+                return true;
+            }
             if (use == TypeUse::Query && sym && sym->role == ClassAlias && !prefix && !vol) {
                 // Only the pointer layout is observable. Never expose the
                 // representation as a field, a load or a function argument.
@@ -633,11 +643,45 @@ struct Parser {
         }
     }
 
+    static constexpr unsigned offset_record_marker = 16, offset_field_marker = 32;
+    __device__ void offset_punctuation(uint32_t dst, TokKind k) {
+        ts.d_kind[dst] = k;
+        ts.d_off[dst] = offset_text + (k == TK_STRUCT ? 0 : k == TK_LBRACE ? 6 :
+                                     k == TK_RBRACE ? 7 : k == TK_DOT ? 8 : 9);
+        ts.d_len[dst] = k == TK_STRUCT ? 6 : 1;
+        ts.d_flags[dst] = 0;
+        ts.d_val[dst] = 0;
+    }
+    __device__ void offset_token(uint32_t dst, TokKind k, uint32_t src) {
+        ts.d_kind[dst] = k;
+        ts.d_off[dst] = ts.d_off[src];
+        ts.d_len[dst] = ts.d_len[src];
+        ts.d_flags[dst] = 0;
+        ts.d_val[dst] = k == TK_IDENT ? fnv1a_hash(ts.d_src + ts.d_off[dst], ts.d_len[dst]) : 0;
+    }
+    __device__ void emit_offset_record(uint32_t dst, uint32_t src, const Symbol& cls) {
+        // typedef Class<State> Alias; becomes a private struct typedef.
+        // Emit backwards so the seven original tokens may overlap.
+        offset_token(dst+11, TK_SEMI, src+6);
+        offset_token(dst+10, TK_IDENT, src+5);
+        offset_punctuation(dst+9, TK_RBRACE);
+        offset_token(dst+8, TK_SEMI, src+6);
+        offset_token(dst+7, TK_IDENT, cls.inline_callee[1]);
+        offset_token(dst+6, TokKind(ts.d_kind[src+3]), src+3);
+        offset_token(dst+5, TK_SEMI, dst+11);
+        offset_token(dst+4, TK_IDENT, cls.inline_callee[0]);
+        offset_token(dst+3, TK_IDENT, symbols[cls.trailing[0].record-1].name);
+        offset_punctuation(dst+2, TK_LBRACE);
+        offset_punctuation(dst+1, TK_STRUCT);
+        offset_token(dst, TK_TYPEDEF, src);
+    }
+
     // AAPCS64 wchar_t and char32_t are unsigned int. The short-wchar ABI
     // and char16_t need two C specifiers. Expand backwards before indexing
     // so the lexer spans stay valid and all token arrays move together.
     __device__ bool expand_types() {
-        if (!wide && !attributes && !integer_abs && !enum_updates && !state_calls) return true;
+        if (!wide && !attributes && !integer_abs && !enum_updates && !state_calls &&
+            !offset_records && !offset_fields) return true;
         if (ts.total_tokens > ts.cap_tokens || narrow > ts.cap_tokens - ts.total_tokens ||
             attributes > (ts.cap_tokens - ts.total_tokens - narrow) / 9) return false;
         uint32_t dst = ts.total_tokens + narrow + attributes * 9;
@@ -645,6 +689,10 @@ struct Parser {
         dst += enum_updates * 5;
         if (state_calls > (ts.cap_tokens - dst) / state_extra) return false;
         dst += state_calls * state_extra;
+        if (offset_records > (ts.cap_tokens - dst) / 5) return false;
+        dst += offset_records * 5;
+        if (offset_fields > (ts.cap_tokens - dst) / 2) return false;
+        dst += offset_fields * 2;
         uint32_t punctuation = next_name;
         if (integer_abs) {
             if (integer_abs > (ts.cap_tokens - dst) / 4 ||
@@ -655,6 +703,29 @@ struct Parser {
         for (uint32_t src = ts.total_tokens; src;) {
             --src;
             unsigned vis = ts.d_flags[src] >> 8;
+            if (vis == offset_record_marker) {
+                if (!offset_records || src < 6 || dst < 12 || ts.d_kind[src] != TK_SEMI ||
+                    !ts.d_val[src] || ts.d_val[src] > count) return false;
+                const Symbol& cls = symbols[ts.d_val[src]-1];
+                if (cls.role != OffsetClass) return false;
+                --offset_records;
+                dst -= 12;
+                src -= 6;
+                emit_offset_record(dst, src, cls);
+                ts.total_tokens += 5;
+                continue;
+            }
+            if (vis == offset_field_marker) {
+                if (!offset_fields || dst < 3 || ts.d_kind[src] != TK_IDENT || ts.d_val[src] >= src)
+                    return false;
+                --offset_fields;
+                dst -= 3;
+                offset_token(dst+2, TK_IDENT, uint32_t(ts.d_val[src]));
+                offset_punctuation(dst+1, TK_DOT);
+                offset_token(dst, TK_IDENT, src);
+                ts.total_tokens += 2;
+                continue;
+            }
             if (vis == state_marker) {
                 if (!state_calls || src < state_tokens+7 || dst < state_tokens ||
                     ts.d_kind[src] != TK_RPAREN || ts.d_val[src] > src-7-state_tokens) return false;
@@ -721,7 +792,8 @@ struct Parser {
             }
         }
         pos = ts.total_tokens - 1;
-        return !dst && !wide && !narrow && !attributes && !integer_abs && !enum_updates && !state_calls;
+        return !dst && !wide && !narrow && !attributes && !integer_abs && !enum_updates &&
+               !state_calls && !offset_records && !offset_fields;
     }
 
     __device__ void use_name(uint32_t token, uint32_t canonical) {
@@ -1370,6 +1442,7 @@ struct Parser {
                         s->role == VaList || s->role == CallbackType || s->role == EnumType ||
                         s->role == ScopedEnum || s->role == TypeTrait || s->role == TraitAlias ||
                         s->role == ClassTemplate || s->role == ClassAlias ||
+                        s->role == OffsetClass || s->role == OffsetAlias || s->role == OffsetLocal ||
                         s->type.by_value() || s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == EnumConversion)
@@ -1779,6 +1852,176 @@ struct Parser {
         return true;
     }
 
+    // A value class with a signed offset and a dependent state field.
+    // Store the offset type token, both field names, the accessor name and
+    // a set of independently checked operations. No name has special meaning.
+    enum OffsetOp : unsigned {
+        InvalidOffset=0,
+        DefaultCtor=1, OffsetCtor=2, CopyCtor=4, CopyAssign=8, Destructor=16,
+        ConvertOffset=32, SetState=64, GetState=128, Increment=256, Decrement=512,
+        PlusOffset=1024, MinusOffset=2048, Difference=4096, Equal=8192, Unequal=16384
+    };
+
+    __device__ bool identifier(const char* word) {
+        return spelling(word) && take(TK_IDENT);
+    }
+    __device__ bool named(uint32_t token) {
+        return trait_name(token) && take(TK_IDENT);
+    }
+    __device__ bool empty_args() {
+        return take(TK_LPAREN) && take(TK_RPAREN);
+    }
+    __device__ bool default_method() {
+        return take(TK_ASSIGN) && take(TK_DEFAULT) && take(TK_SEMI);
+    }
+    __device__ bool offset_name(const Symbol& cls, uint32_t param) {
+        if (kind() != TK_IDENT || reserved() || trait_name(cls.name) || trait_name(param) ||
+            trait_name(cls.start) || (cls.inline_callee[0] && trait_name(cls.inline_callee[0])) ||
+            (cls.inline_callee[1] && trait_name(cls.inline_callee[1]))) return false;
+        ++pos;
+        return true;
+    }
+    __device__ bool copy_arg(const Symbol& cls) {
+        return take(TK_LPAREN) && take(TK_CONST) && named(cls.name) &&
+               take(TK_AMP) && take(TK_RPAREN);
+    }
+    __device__ bool offset_parameter(const Symbol& cls, uint32_t param, uint32_t& arg) {
+        if (!take(TK_LPAREN) || !named(cls.start)) return false;
+        arg = pos;
+        return offset_name(cls, param) && take(TK_RPAREN);
+    }
+
+    __device__ unsigned offset_member(Symbol& cls, uint32_t param) {
+        const uint32_t off = cls.inline_callee[0], state = cls.inline_callee[1];
+        if (take(TK_TILDE))
+            return named(cls.name) && empty_args() && default_method() ? Destructor : InvalidOffset;
+        if (identifier("operator")) {
+            return named(cls.start) && empty_args() && take(TK_CONST) && take(TK_LBRACE) &&
+                   take(TK_RETURN) && named(off) && take(TK_SEMI) && take(TK_RBRACE) ? ConvertOffset : InvalidOffset;
+        }
+        if (kind() == TK_VOID || trait_name(param)) {
+            bool setter = take(TK_VOID);
+            if (!setter && !named(param)) return 0;
+            uint32_t member = pos;
+            if ((cls.label && !trait_name(cls.label)) || !offset_name(cls, param)) return 0;
+            cls.label = member;
+            if (!setter)
+                return empty_args() && take(TK_CONST) && take(TK_LBRACE) && take(TK_RETURN) &&
+                       named(state) && take(TK_SEMI) && take(TK_RBRACE) ? GetState : InvalidOffset;
+            if (!take(TK_LPAREN) || !named(param)) return 0;
+            uint32_t arg = pos;
+            return offset_name(cls, param) && take(TK_RPAREN) && take(TK_LBRACE) &&
+                   named(state) && take(TK_ASSIGN) && named(arg) && take(TK_SEMI) &&
+                   take(TK_RBRACE) ? SetState : InvalidOffset;
+        }
+        if (named(cls.start)) {
+            if (!identifier("operator") || !take(TK_MINUS) || !take(TK_LPAREN) ||
+                !take(TK_CONST) || !named(cls.name) || !take(TK_AMP)) return 0;
+            uint32_t arg = pos;
+            return offset_name(cls, param) && take(TK_RPAREN) && take(TK_CONST) &&
+                   take(TK_LBRACE) && take(TK_RETURN) && named(off) && take(TK_MINUS) &&
+                   named(arg) && take(TK_DOT) && named(off) && take(TK_SEMI) &&
+                   take(TK_RBRACE) ? Difference : InvalidOffset;
+        }
+        if (!named(cls.name)) return 0;
+        if (kind() == TK_LPAREN) {
+            if (pos+1 >= ts.total_tokens) return 0;
+            if (ts.d_kind[pos+1] == TK_CONST)
+                return copy_arg(cls) && default_method() ? CopyCtor : InvalidOffset;
+            uint32_t arg = 0;
+            if (ts.d_kind[pos+1] == TK_RPAREN) {
+                if (!empty_args()) return 0;
+            } else if (!offset_parameter(cls, param, arg)) return 0;
+            if (!take(TK_COLON) || !named(off) || !take(TK_LPAREN) ||
+                !(arg ? named(arg) : (spelling("0") && take(TK_INT))) ||
+                !take(TK_RPAREN) || !take(TK_COMMA) || !named(state) || !empty_args() ||
+                !take(TK_LBRACE) || !take(TK_RBRACE)) return 0;
+            return arg ? OffsetCtor : DefaultCtor;
+        }
+        bool update = take(TK_AMP);
+        if (!identifier("operator")) return 0;
+        if (update && take(TK_ASSIGN))
+            return copy_arg(cls) && default_method() ? CopyAssign : InvalidOffset;
+        bool plus = take(update ? TK_ADD_ASSIGN : TK_PLUS);
+        if (!plus && !take(update ? TK_SUB_ASSIGN : TK_MINUS)) return 0;
+        uint32_t arg;
+        if (!offset_parameter(cls, param, arg) || (!update && !take(TK_CONST)) || !take(TK_LBRACE))
+            return 0;
+        TokKind operation = plus ? TK_ADD_ASSIGN : TK_SUB_ASSIGN;
+        if (update) {
+            if (!named(off) || !take(operation) || !named(arg) || !take(TK_SEMI) ||
+                !take(TK_RETURN) || !take(TK_STAR) || !identifier("this") ||
+                !take(TK_SEMI) || !take(TK_RBRACE)) return 0;
+            return plus ? Increment : Decrement;
+        }
+        // Copy first, then apply the matching verified update to the copy.
+        if (!named(cls.name)) return 0;
+        uint32_t local = pos;
+        if (trait_name(arg) || !offset_name(cls, param) || !take(TK_LPAREN) || !take(TK_STAR) ||
+            !identifier("this") || !take(TK_RPAREN) || !take(TK_SEMI) || !named(local) ||
+            !take(operation) || !named(arg) || !take(TK_SEMI) || !take(TK_RETURN) ||
+            !named(local) || !take(TK_SEMI) || !take(TK_RBRACE)) return 0;
+        return plus ? PlusOffset : MinusOffset;
+    }
+
+    __device__ bool offset_class(uint32_t param) {
+        if (trait_name(param) || !add(OffsetClass) || !take(TK_LBRACE)) return false;
+        Symbol& cls = symbols[count-1];
+        if (identifier("private") && !take(TK_COLON)) return false;
+        Symbol* offset = lookup();
+        if (!offset || offset->role != Alias || trait_name(param) || offset->type.is_const ||
+            offset->type.volatile_base || (offset->type.kind != Kind::Int &&
+            offset->type.kind != Kind::Long && offset->type.kind != Kind::LongLong)) return false;
+        cls.first = offset->type;
+        cls.start = pos++;
+        cls.trailing[0].record = uint16_t(offset - symbols + 1);
+        for (unsigned i = 0; i < 2; ++i) {
+            if (i && !named(param)) return false;
+            uint32_t field = pos;
+            if (!offset_name(cls, param) || !take(TK_SEMI)) return false;
+            cls.inline_callee[i] = field;
+        }
+        if (!identifier("public") || !take(TK_COLON)) return false;
+        while (!take(TK_RBRACE)) {
+            unsigned bit = offset_member(cls, param);
+            if (!bit || (cls.alternate & bit)) return false;
+            cls.alternate |= bit;
+        }
+        return (cls.alternate & (DefaultCtor | OffsetCtor)) &&
+               (!(cls.alternate & PlusOffset) || (cls.alternate & Increment)) &&
+               (!(cls.alternate & MinusOffset) || (cls.alternate & Decrement));
+    }
+
+    __device__ bool offset_comparison(uint32_t param) {
+        if (!take(TK_INLINE) || (!take(TK_BOOL) && !identifier("bool")) ||
+            !identifier("operator")) return false;
+        TokKind op = kind();
+        if ((op != TK_EQ && op != TK_NE) || !take(op) || !take(TK_LPAREN)) return false;
+        Symbol* cls = nullptr;
+        uint32_t args[2];
+        for (unsigned i = 0; i < 2; ++i) {
+            if ((i && !take(TK_COMMA)) || !take(TK_CONST) || trait_name(param)) return false;
+            Symbol* found = lookup_in(scope_id);
+            if (!found || found->role != OffsetClass || (i && found != cls) ||
+                !take(TK_IDENT) || !take(TK_LT) || !named(param) ||
+                !take(TK_GT) || !take(TK_AMP)) return false;
+            cls = found;
+            args[i] = pos;
+            if ((i && trait_name(args[0])) || !offset_name(*cls, param)) return false;
+        }
+        unsigned bit = op == TK_EQ ? Equal : Unequal;
+        if (!(cls->alternate & ConvertOffset) || (cls->alternate & bit) ||
+            !take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        for (unsigned i = 0; i < 2; ++i) {
+            if ((i && !take(op)) || trait_name(param) ||
+                lookup() != &symbols[cls->trailing[0].record-1] || !named(cls->start) ||
+                !take(TK_LPAREN) || !named(args[i]) || !take(TK_RPAREN)) return false;
+        }
+        if (!take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        cls->alternate |= bit;
+        return true;
+    }
+
     // Forward declarations introduce an incomplete class template. Keep
     // its arity and explicit specialization set distinct from a defined
     // trait. Neither a type layout nor a callable symbol exists yet.
@@ -1851,12 +2094,15 @@ struct Parser {
         Symbol* prior = is_struct ? lookup_in(scope_id) : nullptr;
         bool forward = is_class || (is_struct && ((prior && prior->role == ClassTemplate) ||
                        (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_SEMI)));
-        bool function = !is_struct && !is_class && param && kind() == TK_LBRACK;
-        if (forward) {
+        bool function = !is_struct && !is_class && param && (kind() == TK_LBRACK || kind() == TK_INLINE);
+        if (is_class && !owner && arity == 1 && param && pos+1 < ts.total_tokens &&
+            ts.d_kind[pos+1] == TK_LBRACE) {
+            if (!offset_class(param)) return false;
+        } else if (forward) {
             if (!class_forward(arity, params, defaults, owner)) return false;
         } else if (owner || arity > 1 || (arity && !param)) return false;
         else if (function) {
-            if (!attributed_enum_function(param)) return false;
+            if (kind() == TK_INLINE ? !offset_comparison(param) : !attributed_enum_function(param)) return false;
         } else if (is_struct) {
             if (param && trait_name(param)) return false;
             Symbol* trait = lookup_in(scope_id);
@@ -1890,6 +2136,51 @@ struct Parser {
         return true;
     }
 
+    // Materialize each distinct specialization once. The C backend
+    // computes the two-field record layout for the actual state type.
+    __device__ bool offset_alias(Symbol& cls) {
+        uint32_t start = pos-1, owner = uint32_t(&cls - symbols + 1);
+        if (!take(TK_IDENT) || !take(TK_LT)) return false;
+        uint32_t key = pos;
+        Scalar state;
+        if (!type(state, true) || pos != key+1 || state.is_const ||
+            (ts.d_flags[key] & TF_WIDE) || !take(TK_GT)) return false;
+        if (state.record) {
+            if (state.pointers || symbols[state.record-1].role != Record) return false;
+        } else if (!trait_argument(state)) return false;
+        Symbol* prior = lookup_in(scope_id);
+        if (prior) {
+            if (prior->role != OffsetAlias || prior->start != owner || !prior->first.same_as(state) ||
+                !take(TK_IDENT) || !take(TK_SEMI)) return false;
+            for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+            return true;
+        }
+        if (!add(OffsetAlias) || !take(TK_SEMI)) return false;
+        Symbol& alias = symbols[count-1];
+        if (!alias_name(alias)) return false;
+        alias.start = owner;
+        alias.first = state;
+        for (unsigned i = 0; i+1 < count; ++i) {
+            const Symbol& original = symbols[i];
+            if (original.role != OffsetAlias || original.start != owner || !original.first.same_as(state))
+                continue;
+            alias.label = original.label;
+            use_name(start+1, original.name);
+            for (unsigned j = 2; j < 5; ++j) ts.d_kind[start+j] = TK_EXTENSION;
+            return true;
+        }
+        alias.label = count;
+        if (!offset_text) {
+            if (next_name > ts.src_cap || ts.src_cap-next_name < offset_text_bytes) return false;
+            offset_text = next_name;
+            for (unsigned i = 0; i < offset_text_bytes; ++i) ts.d_src[next_name++] = "struct{}.=0"[i];
+        }
+        ts.d_flags[pos-1] = offset_record_marker << 8;
+        ts.d_val[pos-1] = owner;
+        ++offset_records;
+        return true;
+    }
+
     // Bind one explicit argument, requiring defaults for every other
     // parameter. The primary and canonical argument identify the incomplete
     // type since a default can never change after its declaration.
@@ -1917,6 +2208,115 @@ struct Parser {
             ts.d_flags[i] = 0;
         }
         return true;
+    }
+
+    __device__ bool offset_input(Scalar expected) {
+        Symbol* value = lookup();
+        return value && value->role == Value && value->type.same_as(expected) &&
+               ts.d_kind[value->name+1] != TK_LBRACK && take(TK_IDENT);
+    }
+    __device__ bool offset_access(const Symbol& cls) {
+        if (!take(TK_IDENT)) return false;
+        ts.d_flags[pos-1] = offset_field_marker << 8;
+        ts.d_val[pos-1] = cls.inline_callee[0];
+        ++offset_fields;
+        return true;
+    }
+
+    // A qualified local declaration has room for an aggregate initializer
+    // in its existing token slots. The omitted trailing member is value-
+    // initialized, as required by both checked constructors.
+    __device__ bool offset_construct(const Symbol& cls, uint32_t specialization) {
+        uint32_t begin = pos;
+        Symbol* alias = resolve();
+        if (!alias || alias->role != OffsetAlias || alias->label != specialization ||
+            pos != begin+3 || !take(TK_IDENT) || !add(OffsetLocal)) return false;
+        Symbol& obj = symbols[count-1];
+        bool zero = take(TK_LBRACE);
+        if (zero) {
+            if (!(cls.alternate & DefaultCtor) || !take(TK_RBRACE)) return false;
+        } else if (!(cls.alternate & OffsetCtor) || !take(TK_LPAREN) ||
+                   !offset_input(cls.first) || !take(TK_RPAREN)) return false;
+        if (!take(TK_SEMI)) return false;
+        uint32_t dest = begin + (zero ? 1 : 2);
+        offset_token(dest, TK_IDENT, alias->name);
+        offset_token(dest+1, TK_IDENT, obj.name);
+        obj.name = dest+1;
+        obj.start = specialization;
+        offset_punctuation(dest+2, TK_ASSIGN);
+        offset_punctuation(dest+3, TK_LBRACE);
+        if (zero) {
+            ts.d_kind[dest+4] = TK_INT;
+            ts.d_flags[dest+4] = 0;
+            ts.d_val[dest+4] = 0;
+            ts.d_off[dest+4] = offset_text+10;
+            ts.d_len[dest+4] = 1;
+        }
+        offset_punctuation(dest+5, TK_RBRACE);
+        return true;
+    }
+
+    __device__ bool offset_body(const Symbol& alias, Scalar result) {
+        const Symbol& cls = symbols[alias.start-1];
+        unsigned ops = cls.alternate;
+        while (kind() != TK_RETURN) {
+            Symbol* obj = lookup();
+            if (!obj) return false;
+            if (obj->role == Namespace) {
+                if (!offset_construct(cls, alias.label)) return false;
+                continue;
+            }
+            if (obj->role != OffsetLocal || obj->start != alias.label) return false;
+            if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_DOT) {
+                pos += 2;
+                if (!(ops & SetState) || alias.first.record || !named(cls.label) ||
+                    !take(TK_LPAREN) || !offset_input(alias.first) || !take(TK_RPAREN) || !take(TK_SEMI))
+                    return false;
+                use_name(pos-5, cls.inline_callee[1]);
+                offset_punctuation(pos-4, TK_ASSIGN);
+                ts.d_kind[pos-2] = TK_EXTENSION;
+            } else {
+                if (!offset_access(cls)) return false;
+                bool add = take(TK_ADD_ASSIGN);
+                if ((!add && !take(TK_SUB_ASSIGN)) || !(ops & (add ? Increment : Decrement)) ||
+                    !offset_input(cls.first) || !take(TK_SEMI)) return false;
+            }
+        }
+        if (!take(TK_RETURN)) return false;
+        Symbol* obj = resolve();
+        if (obj && obj->role == Alias) {
+            if (!(ops & ConvertOffset) || !obj->type.same_as(cls.first) ||
+                !result.same_as(cls.first) || !take(TK_IDENT) || !take(TK_LPAREN)) return false;
+            ts.d_kind[pos-2] = TK_EXTENSION;
+            obj = lookup();
+            if (!obj || obj->role != OffsetLocal || obj->start != alias.label || !offset_access(cls))
+                return false;
+            if (kind() != TK_RPAREN) {
+                bool plus = take(TK_PLUS);
+                if ((!plus && !take(TK_MINUS)) || !(ops & (plus ? PlusOffset : MinusOffset)) ||
+                    !offset_input(cls.first)) return false;
+            }
+            return take(TK_RPAREN) && take(TK_SEMI);
+        }
+        if (!obj || obj->role != OffsetLocal || obj->start != alias.label) return false;
+        if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_DOT) {
+            pos += 2;
+            if (!(ops & GetState) || alias.first.record || !result.same_as(alias.first) ||
+                !named(cls.label) || !empty_args() || !take(TK_SEMI)) return false;
+            use_name(pos-4, cls.inline_callee[1]);
+            ts.d_kind[pos-3] = ts.d_kind[pos-2] = TK_EXTENSION;
+            return true;
+        }
+        if (!offset_access(cls)) return false;
+        TokKind op = kind();
+        if (op == TK_MINUS) {
+            if (!(ops & Difference) || !result.same_as(cls.first)) return false;
+        } else if ((op != TK_EQ && op != TK_NE) || result.kind != Kind::Bool ||
+                   !(ops & (op == TK_EQ ? Equal : Unequal))) return false;
+        ++pos;
+        obj = lookup();
+        return obj && obj->role == OffsetLocal && obj->start == alias.label &&
+               offset_access(cls) && take(TK_SEMI);
     }
 
     __device__ bool select_trait(Symbol& trait, const Scalar& arg) {
@@ -3370,6 +3770,11 @@ struct Parser {
                     local_type = lookup_in(uint16_t(s - symbols + 1));
                     pos -= 3;
                 }
+                if (local_type && local_type->role == OffsetAlias) {
+                    if (no_calls || !offset_body(*local_type, result)) return false;
+                    returned = true;
+                    break;
+                }
                 if (local_type && local_type->role == ScopedEnum) {
                     if (no_calls || result.kind != Kind::UInt || !enum_local()) return false;
                     returned = true;
@@ -3892,6 +4297,10 @@ struct Parser {
                     if (!va_list_alias()) return false;
                 } else {
                     Symbol* source = lookup();
+                    if (source && source->role == OffsetClass) {
+                        if (!offset_alias(*source)) return false;
+                        continue;
+                    }
                     if (source && source->role == ClassTemplate) {
                         if (!class_alias(*source)) return false;
                         continue;

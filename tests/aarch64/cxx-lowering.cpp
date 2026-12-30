@@ -4,6 +4,8 @@ struct RelocRec;
 #include "gpu_types.cuh"
 #include <cassert>
 #include <cmath>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -84,7 +86,9 @@ static bool lower(const std::string& source, const std::string& expected = "",
                    "__attribute__((visibility(" + value + ")))");
             visibility += value;
         }
-        if (kinds[i] == TK_INT && offsets[i] >= n) {
+        if (kinds[i] == TK_INT && offsets[i] >= n && i && kinds[i-1] == TK_LBRACE) {
+            assert(text == "0" && values[i] == 0 && kinds[i+1] == TK_RBRACE);
+        } else if (kinds[i] == TK_INT && offsets[i] >= n) {
             const uint8_t expected[] = { TK_IDENT, TK_LT, TK_INT, TK_QUEST, TK_MINUS, TK_IDENT, TK_COLON, TK_IDENT };
             assert(i >= 2 && i+5 < ts.total_tokens && !memcmp(kinds.data()+i-2, expected, sizeof(expected)));
             assert(text == "0" && values[i] == 0);
@@ -1567,6 +1571,65 @@ extern "C" int explicit_drop(unsigned char x) {
         edit_conversion("return K(v)", "return K(v); return K(v)"),
         edit_conversion("noexcept", "noexcept(false)")
     }) assert(!lower(bad));
+    std::ifstream cursor_file("tests/aarch64/cxx-cursor.cc");
+    assert(cursor_file);
+    const std::string cursor((std::istreambuf_iterator<char>(cursor_file)), {});
+    const std::string cursor_names = "width alignment origin initial retain advance retreat add sub gap equal different";
+    assert(lower(cursor, cursor_names));
+    assert(!lower(cursor, "", gpu_cxx::source_tail, false, true));
+    assert(!lower(cursor, "", 18 + gpu_cxx::offset_text_bytes - 1));
+    assert(lower(cursor + "namespace cursors { typedef Cursor<int> Same; }", cursor_names));
+    assert(lower(cursor + "static_assert(sizeof(cursors::Position*) == 8);", cursor_names));
+    auto edit_cursor = [&](const std::string& from, const std::string& to) {
+        size_t i = cursor.find(from);
+        assert(i != std::string::npos);
+        return std::string(cursor).replace(i, from.size(), to);
+    };
+    assert(lower(edit_cursor("Delta at;", "private: Delta at;"), cursor_names));
+    auto global_delta = "typedef long Delta;" + edit_cursor("typedef long Delta;", "");
+    global_delta.resize(global_delta.find("extern"));
+    assert(lower(global_delta));
+    assert(!lower(std::string(global_delta).insert(global_delta.find("template<class K>"), "typedef int Delta;")));
+    for (const auto& bad : {
+        edit_cursor("typedef long", "typedef unsigned"),
+        edit_cursor("Delta at;", "Delta at; double extra;"),
+        edit_cursor("S mark;", "S at;"),
+        edit_cursor("at(origin)", "at(0)"),
+        edit_cursor("at(0)", "at(1)"),
+        edit_cursor("mark() {}", "mark() { at = 1; }"),
+        edit_cursor("~Cursor() = default;", "~Cursor() {}"),
+        edit_cursor("= default;", "= delete;"),
+        edit_cursor("S stamp()", "S read()"),
+        edit_cursor("return mark;", "return at;"),
+        edit_cursor("mark = value", "mark = mark"),
+        edit_cursor("return at;", "return mark;"),
+        edit_cursor("at - other.at", "other.at - at"),
+        edit_cursor("copy += step", "copy -= step"),
+        edit_cursor("copy -= step", "copy -= copy"),
+        edit_cursor("at -= amount", "at += amount"),
+        edit_cursor("at += amount", "at += other"),
+        edit_cursor("return *this;", "return amount;"),
+        edit_cursor("Cursor& operator+=(Delta amount) { at += amount; return *this; }", ""),
+        edit_cursor("Delta(left) == Delta(right)", "Delta(left) != Delta(right)"),
+        edit_cursor("Delta(left) != Delta(right)", "Delta(left) != Delta(left)"),
+        edit_cursor("const Cursor<K>& right", "const Cursor<K>& left"),
+        edit_cursor("Cursor<int> Same", "Cursor<float> Same"),
+        edit_cursor("Cursor<unsigned> Foreign", "Cursor<unsigned> Same"),
+        edit_cursor("p.stamp(n)", "p.stamp(x)"),
+        edit_cursor("p.stamp(n)", "p.unknown(n)"),
+        edit_cursor("p.stamp()", "p.mark"),
+        edit_cursor("p + y", "p + 1"),
+        edit_cursor("p += y", "p *= y"),
+        edit_cursor("Same q(y)", "Foreign q(y)"),
+        edit_cursor("Same q(y)", "Same y(y)"),
+        edit_cursor("return p == q", "return p == x"),
+        edit_cursor("return p != q", "return p != q; p += x"),
+        cursor + "long bad(long x) { cursors::Position p(x); return p.at; }",
+        cursor + "long bad(long x) { cursors::Position p(x); return p; }",
+        cursor + "int bad(long x) { cursors::Saved p(x); return p.stamp(); }",
+        cursor + "int bad(cursors::Position p) { return 0; }"
+    }) assert(!lower(bad));
+
     const std::string forwards = R"cpp(namespace storage {
     template<typename> class Pool;
     template<> class Pool<void>;
