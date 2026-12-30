@@ -9,6 +9,15 @@ cp tests/aarch64/{count,export-count}.c "$tmp/"
 cp "$tmp/export-count.c" "$tmp/patched.c"
 # Two local tables share .rodata. The second needs a nonzero addend,
 # and two different reductions refer to it across patch sites.
+cat >"$tmp/parameters.c" <<'SRC'
+static const char meta[] __attribute__((used,section(".tags"),aligned(1))) = "module";
+static _Bool active;
+static const char label[] = "active";
+extern const unsigned mode;
+struct option { const char *name; const unsigned *mode; _Bool *value; };
+static const struct option entry __attribute__((used,section(".options"))) = {label,&mode,&active};
+static const char alias[] __attribute__((used,section(".tags"),aligned(1))) = "alias";
+SRC
 cat >"$tmp/zero-leaf.c" <<'SRC'
 int available(void *opaque) { return 0; }
 _Bool valid(const unsigned *p, const void *q) { return 0; }
@@ -168,6 +177,8 @@ with (root/'dense.c').open('w') as f:
         print('};', file=f)
 db = []
 for stem, command in [
+    ('parameters', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                     '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('zero-leaf', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                    '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                    '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),

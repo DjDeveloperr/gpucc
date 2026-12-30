@@ -396,8 +396,56 @@ struct Writer {
                                       dev_streq_cstr(name,prefix,".data.rel.local.") ||
                                       dev_streq_cstr(name,prefix,".data.rel.")));
         };
+        // A private object referenced solely by a retained initializer is
+        // materialized when that initializer is evaluated. Delay only a
+        // whole single-object section, never part of a shared pool.
+        unsigned deferred[5]={};
+        unsigned first_use[5]={};
+        bool have_deferred=false;
+        if (llvm && !anonymous && (env.compile_flags & CF_KERNEL_MODEL)) {
+            for (unsigned k=2; k<=4; ++k) {
+                unsigned j=first_local[k];
+                if (!j || first_global[k] || next_sym[j] || first_rela[k] || needed[j] ||
+                    significant[j] || syms[j].st_info!=1 || syms[j].st_value ||
+                    !in[k].sh_size || syms[j].st_size!=in[k].sh_size || k>=ns ||
+                    syms[k].st_info!=3 || syms[k].st_shndx!=k || needed[k] ||
+                    (in[k].sh_flags & ~3ull)) continue;
+                unsigned source=0;
+                bool valid=true;
+                for (unsigned ri=1; ri<h.e_shnum && valid; ++ri) {
+                    if (in[ri].sh_type!=4) continue;
+                    unsigned i=in[ri].sh_info;
+                    const auto* rel=(const Rela*)(src+in[ri].sh_offset);
+                    for (unsigned r=0; r<in[ri].sh_size/sizeof(Rela); ++r) {
+                        unsigned target=rel[r].r_info>>32;
+                        if (target!=j && target!=k) continue;
+                        if (target!=j || (uint32_t)rel[r].r_info!=257 ||
+                            i<SEC_FIRST_CUSTOM || i>=h.e_shnum || new_sec[i] || in[i].sh_type!=1 ||
+                            (in[i].sh_flags & 4) || !first_local[i] || first_global[i] ||
+                            next_sym[first_local[i]] || !significant[first_local[i]] ||
+                            (source && source!=i)) { valid=false; break; }
+                        if (!source) first_use[k]=r;
+                        source=i;
+                    }
+                }
+                if (valid && source) {
+                    deferred[k]=source;
+                    have_deferred=true;
+                }
+            }
+        }
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
+            if (i<=4 && deferred[i]) continue;
+            if (have_deferred && i>=SEC_FIRST_CUSTOM) {
+                for (;;) {
+                    unsigned next=0;
+                    for (unsigned k=2; k<=4; ++k)
+                        if (deferred[k]==i && !new_sec[k] && (!next || first_use[k]<first_use[next])) next=k;
+                    if (!next) break;
+                    append(next);
+                }
+            }
             if (owner>2 && i==2) continue;
             if (owner>2 && i==owner) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
@@ -609,7 +657,8 @@ struct Writer {
             if (env.compile_flags & CF_A64_DWARF4)
                 for (unsigned j=table; j<table+2; ++j)
                     if (syms[j].st_shndx == old) section_sym = j;
-            if (!llvm || (section_sym && needed[section_sym] && !new_sym[section_sym]))
+            bool delayed_section=old>=2 && old<=4 && deferred[old];
+            if (!llvm || (!delayed_section && section_sym && needed[section_sym] && !new_sym[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
             bool mapped = patch && old==1;
             if (llvm && first_local[old] && syms[first_local[old]].st_shndx!=old && sec[i].sh_size) {
@@ -625,6 +674,8 @@ struct Writer {
                     s.st_size = 0;
                 }
                 symbol(str + s.st_name, s, j);
+                if (delayed_section && j==first_local[old])
+                    symbol(nullptr, {0,3,0,(uint16_t)i,0,0}, section_sym);
                 if (llvm && !mapped && sec[i].sh_size && !s.st_value) {
                     symbol(sec[i].sh_flags & 4 ? "$x" : "$d", {0, 0, 0, (uint16_t)i, 0, 0});
                     mapped = true;
@@ -824,7 +875,10 @@ struct Writer {
                     // data sections through the section symbol. The
                     // predicate proves zero offset, preserving the addend.
                     unsigned target = syms[old].st_shndx;
-                    if (!llvm && (uint32_t)ref.r_info==257 && syms[old].st_info==1 &&
+                    if (target>=2 && target<=4 && deferred[target] && old==first_local[target] &&
+                        (uint32_t)ref.r_info==257 && new_sym[target])
+                        old=target;
+                    else if (!llvm && (uint32_t)ref.r_info==257 && syms[old].st_info==1 &&
                         !syms[old].st_value && target<table && target<ns && split_object(target) &&
                         syms[target].st_info==3 && syms[target].st_shndx==target && new_sym[target])
                         old = target;
@@ -842,17 +896,37 @@ struct Writer {
                 if (!new_sym[i] || new_sym[i]>=nsym) return 0;
                 needed[new_sym[i]]=true;
             }
-            for (int pass=0; pass<2; ++pass)
-                for (unsigned i=1; i<nsym; ++i) {
-                    if (!needed[i] || (i < sec[tab].sh_info) != pass) continue;
-                    if (pos+2>cap) return 0;
-                    unsigned value=i;
-                    if (value >= 128) {
-                        dst[pos++] = (value & 127) | 128;
-                        value >>= 7;
-                    }
-                    dst[pos++] = value;
+            auto address = [&](unsigned value) {
+                if (!value || value>=nsym || !needed[value]) return true;
+                if (pos+2>cap) return false;
+                needed[value]=false;
+                if (value >= 128) {
+                    dst[pos++] = (value & 127) | 128;
+                    value >>= 7;
                 }
+                dst[pos++] = value;
+                return true;
+            };
+            if (have_deferred) {
+                // External declarations may be interleaved with the private
+                // definitions at first use, before the initializer's label.
+                for (unsigned i=sec[tab].sh_info; i<nsym; ++i)
+                    if (sym[i].st_shndx && !address(i)) return 0;
+                for (unsigned i=1; i<sec[tab].sh_info; ++i) {
+                    for (unsigned k=2; k<=4; ++k) {
+                        if (!deferred[k] || new_sym[first_local[k]]!=i) continue;
+                        unsigned ri=first_rela[deferred[k]];
+                        const auto* rel=(const Rela*)(src+in[ri].sh_offset);
+                        for (unsigned r=0; r<in[ri].sh_size/sizeof(Rela); ++r) {
+                            unsigned j=rel[r].r_info>>32;
+                            if (j>=ns || !address(new_sym[j])) return 0;
+                        }
+                    }
+                    if (!address(i)) return 0;
+                }
+            }
+            for (unsigned i=sec[tab].sh_info; i<nsym; ++i) if (!address(i)) return 0;
+            for (unsigned i=1; i<sec[tab].sh_info; ++i) if (!address(i)) return 0;
             sec[sig].sh_size = pos - sec[sig].sh_offset;
         }
         if (!write_names(shstr, 0, llvm ? names.count : section_names)) return 0;
