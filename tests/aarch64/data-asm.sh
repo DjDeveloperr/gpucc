@@ -90,8 +90,35 @@ page_end:
 .previous
 optional_flags
 SRC
+# Exercise both sides of the parallel table scan, including transitions
+# to scalar statements and relocations that straddle source ranges.
+cat >tables.S <<'SRC'
+.section .rodata,"a"
+.globl offsets
+.balign 4
+offsets:
+.long 0xff123456
+.incbin "resources/payload one.bin", 1, 3
+.balign 4
+.short 65535
+.short 0
+SRC
+printf '.long start_point - . + (%s)\n' {0..628} >>tables.S
+printf '.short %s\n' {63..0} >>tables.S
+cat >>tables.S <<'SRC'
+.long second_point - .
+.size offsets, . - offsets
+.globl tail
+tail:
+.incbin "resources/payload one.bin", 4, 1
+.size tail, . - tail
+.section .init.fixups,"a"
+.balign 4
+.long start_point - . + 4
+.long second_point - . + 12
+SRC
 flags=(--target=aarch64-linux-gnu -Iresources -fintegrated-as)
-for unit in packed split page blob many; do
+for unit in packed split page blob tables many; do
     clang "${flags[@]}" -c "$unit.S" -o reference.o
     for i in 1 2 3; do
         "$cc" "${flags[@]}" --elf-layout=llvm -MMD -MP -MF deps.d -c "$unit.S" -o "$i.o"
@@ -111,12 +138,20 @@ cmp updated.o reference.o
 grep -E '\.balign[[:space:]]+32' blob.i
 for stmt in '.incbin "missing"' '.incbin "payload.bin",1' '.balign 3' '.balign 0' \
             '.global missing' '.align 17' '.quad x - y' $'again:\nagain:' $'a:\n.section .init.x,"a"\nb:\n.quad b-a' '.byte 040' '.byte 256' '.zero 9999999999' \
+            '.short 65536' '.long 0x100000000' '.long ext - . + (3' '.long ext - . + 2147483648' \
+            '.incbin "payload.bin",4,1' '.incbin "payload.bin",5,0' '.incbin "payload.bin",1,4' \
+            '.incbin "payload.bin",0,2,1' '.size x, . - x' $'x:\n.size x, . - y' \
             '.byte 12 junk' '.text' 'ret'; do
     printf '.section .rodata,"a"\n.byte 1\n%s\n' "$stmt" >bad.S
     if "$cc" "${flags[@]}" -c bad.S -o bad.o 2>error.log; then exit 1; fi
-    grep -E 'invalid data assembly|missing or oversized' error.log
+    grep -E 'invalid data assembly|invalid \.incbin range|missing or oversized' error.log
     test ! -e bad.o
 done
+# A malformed row within a long series must stop the entire translation.
+sed 's/ + (411)$/ + (411) garbage/' tables.S >bad.S
+if "$cc" "${flags[@]}" -c bad.S -o bad.o 2>error.log; then exit 1; fi
+grep 'invalid data assembly' error.log
+test ! -e bad.o
 # A nonempty macro cannot be silently discarded after the data.
 sed '/.macro optional_flags/a\    nop' page.S >bad.S
 if "$cc" "${flags[@]}" -c bad.S -o bad.o 2>error.log; then exit 1; fi
