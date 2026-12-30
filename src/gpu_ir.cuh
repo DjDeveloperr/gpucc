@@ -96,7 +96,8 @@ enum IrOpcode : uint8_t {
                           // r1=4 tests x0 shifted by r2, then optionally tests x0 unshifted.
     IR_A64_FWRITE, // r1 = stream register, aux = byte count, then literal address and direct call
     IR_A64_RUST_PANIC_STR, // terminal body followed by Display and panic_fmt call records
-    IR_A64_REVERSE_COMPARE // r1 = log2 element size, r2 = ordering condition
+    IR_A64_REVERSE_COMPARE, // r1 = log2 element size, r2 = ordering condition
+    IR_A64_INDEXED_PAIR // r1 = second load scale, aux = bound, followed by the table address
 };
 
 struct alignas(16) IrOp {

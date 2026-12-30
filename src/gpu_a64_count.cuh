@@ -123,6 +123,7 @@ __device__ __noinline__ Value evaluate(const IrOp* ops, unsigned n, unsigned bit
 #include "gpu_a64_reverse_compare.cuh"
 #include "gpu_a64_predicate.cuh"
 #include "gpu_a64_byte_transfer.cuh"
+#include "gpu_a64_indexed_pair.cuh"
 
 namespace a64_count {
 // A warp owns one translation unit. Each round reads only summaries
@@ -139,6 +140,8 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
         bool combine=(env.compile_flags&CF_A64_GNU) && !(env.compile_flags&CF_STRICT_ALIGN);
         for (unsigned k=lane;k<tu.func_count;k+=32) {
             unsigned j=tu.func_start+k;
+            if (combine && (meta[j].ir_len==64 || meta[j].ir_len==65) &&
+                a64_indexed_pair::fold(env,ts,tu,jobs[j],ir+meta[j].ir_off,meta[j])) continue;
             if (meta[j].ir_len>=20 && meta[j].ir_len<=25 && a64_stdio::enabled(env.compile_flags) &&
                 a64_stdio::candidate(ts,jobs[j]) && a64_stdio::fold(env,ts,tu,jobs[j],ir,meta[j])) continue;
             if (meta[j].ir_len>=16 && meta[j].ir_len<=48 && !(jobs[j].func_flags&1u) &&

@@ -5,6 +5,7 @@
 #include "gpu_a64_reverse_compare.cuh"
 #include "gpu_a64_predicate.cuh"
 #include "gpu_a64_lookup.cuh"
+#include "gpu_a64_indexed_pair.cuh"
 #include "gpu_a64_fields.cuh"
 #include "gpu_a64_zero_return.cuh"
 #include "gpu_a64_sign.cuh"
@@ -20,6 +21,7 @@ struct A64Leaf {
     unsigned count;
     a64_lookup::Plan lookup;
     const IrOp* literal;
+    const IrOp* indexed_pair;
     a64_constant_store::Plan stores;
     a64_alt_copy::Plan copy;
     a64_global_store::Plan global;
@@ -29,6 +31,7 @@ struct A64Leaf {
         if (global.count) return global.emit(a);
         if (stores.count) return stores.emit(a);
         if (lookup.table) return lookup.emit(a);
+        if (indexed_pair) return a64_indexed_pair::emit(a,indexed_pair);
         if (literal) {
             a.reloc(*literal,275);
             a.emit(0x90000000); // adrp x0, literal
@@ -209,6 +212,10 @@ struct A64Leaf {
             code[count++]=0x9eae0009; // fmov x9,v0.d[1]
             code[count++]=0x9240f929; // and x9,x9,#0x7fffffffffffffff
             code[count++]=0x9eaf0120; // fmov v0.d[1],x9
+            return true;
+        }
+        if (n==2 && ops[0].op==IR_A64_INDEXED_PAIR) {
+            indexed_pair=ops;
             return true;
         }
         if (n==1 && ops[0].op==IR_A64_MEMBERSHIP) {
