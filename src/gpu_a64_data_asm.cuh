@@ -148,7 +148,7 @@ struct Parser {
         op.arg+=rows.count*rows.width;
         ++plan.tables;
         p=src+rows.end;
-        plan.line+=rows.count;
+        plan.line+=rows.lines;
         return true;
     }
     __device__ bool statement() {

@@ -103,7 +103,10 @@ offsets:
 .short 65535
 .short 0
 SRC
-printf '.long start_point - . + (%s)\n' {0..628} >>tables.S
+# Blank and whitespace-only lines are also produced at expansion chunk
+# boundaries. Falling back to a separate scalar operation after each would
+# exhaust the operation limit, even though these rows form one table.
+printf '.long start_point - . + (%s)\n\n \t\n' {0..2047} >>tables.S
 printf '.short %s\n' {63..0} >>tables.S
 cat >>tables.S <<'SRC'
 .long second_point - .

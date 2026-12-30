@@ -29,12 +29,12 @@ struct Rows {
     // The shortest complete row is ".long 0\n". A final unterminated
     // line, if any, is handled by the ordinary statement parser.
     static constexpr unsigned span=256, limit=span/8;
-    unsigned begin,end,count,width,values[limit];
+    unsigned begin,end,count,lines,width,values[limit];
     a64_text_asm::Token target;
     unsigned operation, offset, relocation, symbol;
 
     __device__ void scan(const char* src, unsigned size, unsigned id) {
-        count=operation=0;
+        count=lines=operation=0;
         unsigned start=id*span;
         unsigned boundary=start+span<size ? start+span : size;
         while (start<boundary && start && src[start-1]!='\n') ++start;
@@ -44,6 +44,14 @@ struct Rows {
             while (stop<size && stop-start<span && src[stop]!='\n') ++stop;
             if (stop==size || src[stop]!='\n') break;
             a64_text_asm::Cursor c{src+start,src+stop};
+            // Expanded preprocessing chunks can leave blank lines between
+            // rows. Keep the table contiguous without emitting any bytes
+            // for whitespace, and count every consumed line for diagnostics.
+            if (c.done()) {
+                ++lines;
+                end=start=stop+1;
+                continue;
+            }
             Row row;
             if (!row.read(c) || !c.done()) break;
             if (!count) {
@@ -52,6 +60,7 @@ struct Rows {
             } else if (width!=row.width ||
                        !dev_streq(target.s,target.n,row.target.s,row.target.n)) break;
             values[count++]=row.value;
+            ++lines;
             end=start=stop+1;
         }
     }
