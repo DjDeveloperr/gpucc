@@ -19,7 +19,7 @@ __device__ inline unsigned select(const TuEnv& env, const TypeRec& ft,
     constexpr unsigned args[]={RDI,RSI,RDX,RCX,R8,R9,16,17};
     unsigned arg=0;
     bool loaded=false;
-    unsigned value=0;
+    uint64_t value=0;
     unsigned spill_base=0;
     for (unsigned i=3; i<n; ++i) {
         const IrOp& op=ops[i];
@@ -38,21 +38,42 @@ __device__ inline unsigned select(const TuEnv& env, const TypeRec& ft,
             continue;
         }
         if (!loaded) {
-            if ((op.op!=IR_MOV_RI64 && op.op!=IR_MOV_RI32) || op.r1!=RAX ||
-                op.imm>0xffff || (op.imm && result.size!=4)) return 0;
-            value=unsigned(op.imm);
+            if ((op.op!=IR_MOV_RI64 && op.op!=IR_MOV_RI32) || op.r1!=RAX) return 0;
+            value=op.op==IR_MOV_RI32 ? uint32_t(op.imm) : op.imm;
             loaded=true;
             continue;
         }
-        if (!value && op.op==IR_TEST_RR64 && op.r1==RAX && op.r2==RAX && i+1<n &&
-            ops[i+1].op==IR_SETCC && ops[i+1].r1==CC_NE && ops[i+1].r2==RAX) {
+        // Unary minus on an int can be a separate negation followed by
+        // sign extension. Only the low word reaches a 32-bit caller.
+        if (result.size==4 && op.r1==RAX) {
+            if (op.op==IR_NEG32 || op.op==IR_NEG64) {
+                value=op.op==IR_NEG32 ? 0u-uint32_t(value) : 0ull-value;
+                continue;
+            }
+            if (op.op==IR_MOVSXD_RR && op.r2==RAX) {
+                value=uint64_t(int64_t(int32_t(value)));
+                continue;
+            }
+        }
+        if ((!value || result.kind==TY_BOOL) && op.op==IR_TEST_RR64 &&
+            op.r1==RAX && op.r2==RAX && i+1<n && ops[i+1].op==IR_SETCC &&
+            ops[i+1].r1==CC_NE && ops[i+1].r2==RAX) {
+            value=value!=0;
             ++i;
             continue;
         }
-        if (!value && op.op==IR_MOVZX_RR8 && op.r1==RAX && op.r2==RAX) continue;
+        if (value<=1 && op.op==IR_MOVZX_RR8 && op.r1==RAX && op.r2==RAX) continue;
         if (op.op==IR_JMP && op.imm>i && op.imm<n) { i=op.imm-1; continue; }
         if (op.op!=IR_LEAVE || i+1>=n || ops[i+1].op!=IR_RET) return 0;
-        if (value) return 0x52800000u | (value<<5); // mov w0,#imm16
+        if (result.size==4) value=uint32_t(value);
+        if (value) {
+            if (result.size!=4 && !(result.kind==TY_BOOL && value==1)) return 0;
+            if (value<=0xffff) return 0x52800000u | (unsigned(value)<<5); // movz w0
+            // LLVM prefers a shifted MOVZ when both encodings fit.
+            if (!(value&0xffffu)) return 0x52a00000u | (unsigned(value>>16)<<5);
+            if (value>=0xffff0000u) return 0x12800000u | (~unsigned(value)<<5); // movn w0
+            return 0;
+        }
         return result.size==8 ? 0xaa1f03e0u : 0x2a1f03e0u; // mov x0,xzr or mov w0,wzr
     }
     return 0;

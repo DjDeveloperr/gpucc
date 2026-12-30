@@ -68,8 +68,48 @@ int main() {
     ops[5].imm=65535;
     assert(word()==0x529fffe0);
     ops[5].imm=65536;
+    assert(word()==0x52a00020);
+    ops[5].imm=65537;
+    assert(!word());
+    ops[5].imm=-95;
+    assert(word()==0x12800bc0);
+    ops[5].imm=0xffff0000;
+    assert(word()==0x52bfffe0);
+    ops[5].imm=0xfffeffff;
+    assert(!word());
+    ops[6]={IR_NEG32,RAX};
+    ops[7]={IR_MOVSXD_RR,RAX,RAX};
+    for (unsigned i=1;i<65536;++i) {
+        ops[5].imm=i;
+        assert(word()==(0x12800000u | ((i-1)<<5)));
+    }
+    ops[5].imm=65536;
+    assert(word()==0x52bfffe0);
+    ops[5].imm=65537;
+    assert(!word());
+    ops[5].imm=95;
+    ops[6].r1=RCX;
+    assert(!word());
+    ops[6].r1=RAX;
+    ops[7].r2=RCX;
+    assert(!word());
+    ops[7].r2=RAX;
+    f.base=TID_I64;
+    assert(!word());
+    ops[5].imm=1;
+    ops[6]={IR_TEST_RR64,RAX,RAX};
+    ops[7]={IR_SETCC,CC_NE,RAX};
+    f.base=TID_BOOL;
+    assert(word()==0x52800020);
+    ops[5].imm=1ull<<32;
+    assert(word()==0x52800020);
+    ops[5].op=IR_MOV_RI32;
+    assert(word()==0x2a1f03e0);
+    ops[5].imm=2;
+    ops[6]=ops[7]={IR_NOP};
     assert(!word());
     ops[5].imm=7;
+    f.base=TID_I32;
     ops[3].imm=-4;
     assert(!word());
 }
