@@ -7,7 +7,7 @@ uint64_t decl_fnv1a_cstr(const char*);
 #include "gpu_a64_byte_transfer.cuh"
 using namespace a64_byte_transfer;
 
-static void check(bool store) {
+static void check(bool store, unsigned indexed) {
     constexpr uint64_t x=uint64_t(-8), y=uint64_t(-16);
     std::vector<IrOp> ops{{IR_PUSH,RBP},{IR_MOV_RR64,RBP,RSP},
         {IR_PROLOGUE_SUB_RSP,RSP,0,0,0,16},{IR_MOV_MR64,RBP,RDI,0,0,x}};
@@ -15,7 +15,10 @@ static void check(bool store) {
     for (unsigned b=0;b<4;++b) {
         if (!store && b) ops.push_back({IR_PUSH,RAX});
         ops.push_back({IR_MOV_RM64,RAX,RBP,0,0,x});
-        if (b) ops.push_back({IR_ADD_RI64,RAX,0,0,0,b});
+        if (indexed & (1u<<b))
+            ops.insert(ops.end(),{{IR_PUSH,RAX},{IR_MOV_RI64,RAX,0,0,0,b},
+                                  {IR_POP,RCX},{IR_ADD_RR64,RAX,RCX}});
+        else if (b) ops.push_back({IR_ADD_RI64,RAX,0,0,0,b});
         if (store) {
             ops.insert(ops.end(),{{IR_PUSH,RAX},{IR_MOV_RM32,RAX,RBP,0,0,y}});
             if (b) ops.insert(ops.end(),{{IR_MOV_RR32,RAX,RAX},{IR_SHR_I64,RAX,uint8_t(b*8)}});
@@ -75,7 +78,13 @@ static void check(bool store) {
         IrOp saved=op;
         op.flags=16; assert(!match());
         op={IR_CALL_R64,RAX}; assert(!match());
-        if (saved.op==IR_ADD_RI64) { op=saved; ++op.imm; assert(!match()); }
+        if (saved.op==IR_ADD_RI64 || saved.op==IR_MOV_RI64) {
+            op=saved; ++op.imm; assert(!match());
+        }
+        if (saved.op==IR_ADD_RR64) {
+            op=saved; op.r2=RDX; assert(!match());
+            op=saved; op.op=IR_ADD_RR32; assert(!match());
+        }
         if (saved.op==IR_SHL_I64 || saved.op==IR_SHR_I64) { op=saved; ++op.r2; assert(!match()); }
         op=saved;
     }
@@ -111,4 +120,9 @@ static void check(bool store) {
     call[index].aux=4; rewrite(false);
 }
 
-int main() { check(false); check(true); }
+int main() {
+    for (unsigned mask=0;mask<16;++mask) {
+        check(false,mask);
+        check(true,mask);
+    }
+}

@@ -22,8 +22,15 @@ struct Reader : a64_subtract::Reader {
         if (!spill(ptr,RDI) || (kind==Store && !spill(value,RSI,true))) return false;
         for (unsigned byte=0;byte<4;++byte) {
             if (kind==Load && byte && !take(IR_PUSH,RAX)) return false;
-            if (!take(IR_MOV_RM64,RAX,RBP,ptr) ||
-                (byte && !take(IR_ADD_RI64,RAX,0,byte))) return false;
+            if (!take(IR_MOV_RM64,RAX,RBP,ptr)) return false;
+            // A cast around p[i] goes through gen_postfix. Before the
+            // immediate-ALU peephole it still spills p and evaluates i
+            // separately, including the zero subscript. Require the
+            // entire balanced sequence and the exact unsigned byte index.
+            if (i+1<n && ops[i+1].op==IR_MOV_RI64 && take(IR_PUSH,RAX)) {
+                if (!take(IR_MOV_RI64,RAX,0,byte) || !take(IR_POP,RCX) ||
+                    !take(IR_ADD_RR64,RAX,RCX)) return false;
+            } else if (byte && !take(IR_ADD_RI64,RAX,0,byte)) return false;
             if (kind==Load) {
                 if (!take(IR_MOVZX_RM8,RAX,RAX)) return false;
                 take(IR_MOV_RR32,RAX,RAX);
