@@ -133,7 +133,8 @@ constexpr unsigned paired_bytes = 4 * (scope_bytes + 3 + 3 + a64_mangle::detail:
 // enumerator. Store that index in the same per-unit device scratch space
 // as ABI names, outside the per-thread stack and shared Symbol table.
 struct Enumerator {
-    uint32_t name, owner, previous;
+    uint32_t name, previous;
+    uint32_t owner : 31, unsigned_value : 1;
     int32_t value;
 };
 constexpr unsigned enum_buckets = 512, max_enumerators = 4096;
@@ -1681,6 +1682,81 @@ struct Parser {
         return true;
     }
 
+    // Validate the value used for duplicate switch labels without
+    // replacing the original expression. Work in 64 bits and check each
+    // intermediate before feeding it to another operation. Within an
+    // unfinished enum, an earlier unsigned initializer can still affect
+    // promotions. Accept only nonnegative arithmetic in that case.
+    __device__ bool enum_initializer(uint32_t owner, int64_t& value, bool& uns) {
+        struct Frame {
+            int32_t sum, term;
+            TokKind op;
+            bool subtract, negate;
+        };
+        Frame outer[8], f{};
+        bool signed_only = false;
+        uns = false;
+        unsigned depth = 0;
+        for (unsigned i = 0; i < 32; ++i) {
+            bool negate;
+            for (;;) {
+                negate = take(TK_MINUS);
+                if (negate) signed_only = true;
+                else take(TK_PLUS);
+                if (!take(TK_LPAREN)) break;
+                if (depth == 8) return false;
+                f.negate = negate;
+                outer[depth++] = f;
+                f = {};
+            }
+            if (kind() == TK_IDENT) {
+                Enumerator item;
+                if (!enumerator(pos, item)) return false;
+                uns |= item.owner == owner && item.unsigned_value;
+                value = item.value;
+                ++pos;
+            } else {
+                if (!integer() || ts.d_len[pos-1] > 16 || ts.d_val[pos-1] > 0x80000000ull) return false;
+                value = int64_t(ts.d_val[pos-1]);
+                uns |= (ts.d_flags[pos-1] & TF_UNSIGNED) != 0;
+                // Unsuffixed octal and hex 0x80000000 are unsigned.
+                if (value == 0x80000000ll && ts.d_src[ts.d_off[pos-1]] == '0') return false;
+            }
+            for (;;) {
+                if (negate) value = -value;
+                if (value < INT32_MIN || value > INT32_MAX) return false;
+                signed_only |= value < 0;
+                if (f.op == TK_STAR) value *= f.term;
+                else if (f.op == TK_SLASH || f.op == TK_PERCENT) {
+                    if (!value || (f.term == INT32_MIN && value == -1)) return false;
+                    value = f.op == TK_SLASH ? f.term / value : f.term % value;
+                }
+                if (value < INT32_MIN || value > INT32_MAX) return false;
+                signed_only |= value < 0;
+                f.op = kind();
+                if (f.op == TK_STAR || f.op == TK_SLASH || f.op == TK_PERCENT) {
+                    f.term = int32_t(value);
+                    ++pos;
+                    break;
+                }
+                value = f.subtract ? f.sum - value : f.sum + value;
+                if (value < INT32_MIN || value > INT32_MAX) return false;
+                signed_only |= value < 0;
+                if (uns && signed_only) return false;
+                if (take(TK_PLUS) || take(TK_MINUS)) {
+                    f.subtract = f.op == TK_MINUS;
+                    f.sum = int32_t(value);
+                    break;
+                }
+                if (!depth) return kind() == TK_COMMA || kind() == TK_RBRACE;
+                if (!take(TK_RPAREN)) return false;
+                f = outer[--depth];
+                negate = f.negate;
+            }
+        }
+        return false;
+    }
+
     // Unscoped enums with 32-bit values. Keep the original declaration
     // and all initializer references intact for the C declaration pass.
     __device__ bool enumeration(bool alias) {
@@ -1701,31 +1777,18 @@ struct Parser {
             next_name += enum_heads_bytes;
         }
         int64_t value = 0;
+        bool uns = false;
         do {
             Enumerator entry;
             if (kind() != TK_IDENT || lookup_in(0) || reserved() || enumerator(pos, entry) ||
                 enum_count == max_enumerators || next_name >= ts.src_cap ||
                 ts.src_cap - next_name < sizeof(entry)) return false;
             const uint32_t name = pos++;
-            if (take(TK_ASSIGN)) {
-                if (kind() == TK_IDENT) {
-                    if (!enumerator(pos, entry)) return false;
-                    value = entry.value;
-                    ++pos;
-                } else {
-                    bool negative = take(TK_MINUS);
-                    if (!integer() || ts.d_len[pos-1] > 16 || ts.d_val[pos-1] > 0x80000000ull ||
-                        (negative && (ts.d_flags[pos-1] & TF_UNSIGNED))) return false;
-                    value = int64_t(ts.d_val[pos-1]);
-                    // Unsuffixed hex and octal 0x80000000 are unsigned,
-                    // so unary minus does not produce INT_MIN.
-                    if (value == 0x80000000ll && ts.d_src[ts.d_off[pos-1]] == '0') return false;
-                    if (negative) value = -value;
-                }
-            }
+            if (take(TK_ASSIGN) && !enum_initializer(owner, value, uns)) return false;
             if (value > 0x7fffffff) return false;
             entry.name = name;
             entry.owner = owner;
+            entry.unsigned_value = uns;
             entry.value = int32_t(value++);
             char* bucket = ts.d_src + enum_bucket(name);
             memcpy(&entry.previous, bucket, sizeof(entry.previous));

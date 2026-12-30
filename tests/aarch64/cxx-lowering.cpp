@@ -2061,6 +2061,33 @@ extern "C" int view_size() { return sizeof(View) + alignof(enum Direction) + siz
     }) assert(!lower(std::string("enum E { Item };") + bad));
     assert(lower("enum Edge { Min = -2147483648, Max = 2147483647, Reset = 1, Next };"
                  "int value() { return Next; }", "_Z5valuev"));
+    // The declaration pass still sees the expression. Independently
+    // check the frontend's value by colliding it with a switch label.
+    auto check_enum = [&](const std::string& expr, int expected) {
+        auto source = [&](int check) {
+            return "enum { Start = 7 }; extern \"C\" { enum E { First = Start, Value = " + expr +
+                ", Check = " + std::to_string(check) + " }; int choose(enum E e) { switch(e) { "
+                "case Value: return 1; case Check: return 2; default: return 0; } } }";
+        };
+        assert(lower(source(expected == 0 ? 1 : 0), "choose"));
+        assert(!lower(source(expected)));
+    };
+    check_enum("1 + 2", 3);
+    check_enum("First + 50", 57);
+    check_enum("First + 5 * 6 - 3", 34);
+    check_enum("20 - 12 / 3 * 2 + 8 % 3", 14);
+    check_enum("-13 / (First - 2)", -2);
+    check_enum("-13 % (First - 2)", -3);
+    check_enum("3 - -(2 * (First + 1))", 19);
+    check_enum("+(0x10u + 07) / 2", 11);
+    check_enum("2147483647 - 7 + Start", INT32_MAX);
+    check_enum("-2147483647 - 1", INT32_MIN);
+    check_enum("((((((((First))))))))", 7);
+    std::string sum = "1";
+    for (int i = 1; i < 32; ++i) sum += "+1";
+    check_enum(sum, 32);
+    assert(!lower("enum { X = " + sum + "+1 };"));
+    assert(lower("enum { A = 1U, B, C = B + 50 }; enum { D = C - 60 };"));
     // A large enum must not consume a Symbol per value. Exercise chain
     // collisions, aliases and exact scratch-space exhaustion.
     std::string many = "enum Many {";
@@ -2079,7 +2106,16 @@ extern "C" int view_size() { return sizeof(View) + alignof(enum Direction) + siz
     for (const char* bad : {
         "enum E {};", "enum class E { X };", "enum E : unsigned { X };",
         "enum E { A, A };", "enum E { A = B, B };", "enum E { A = A };",
-        "enum E { A = 1,, B };", "enum E { A = 1 B };", "enum E { A = 1 + 2 };",
+        "enum E { A = 1,, B };", "enum E { A = 1 B };", "enum E { A = 1 + };",
+        "enum E { A = (1 + 2 };", "enum E { A = 1 + 2) };", "enum E { A = () };",
+        "enum E { A = (((((((((1))))))))) };", "enum E { A = (2,3) };", "enum E { A = (3)4 };",
+        "enum E { A = 1 + missing };", "enum E { A = 1 + A };", "enum E { A = (B + 1), B };",
+        "enum E { A = 1 / 0 };", "enum E { A = 2 % (1 - 1) };", "enum E { A = 1 + 2u_suffix };",
+        "enum E { A = 2147483647 + 1 - 1 };", "enum E { A = 65536 * 65536 };",
+        "enum E { A = -2147483648 - 1 };", "enum E { A = -2147483648, B = -A };",
+        "enum E { A = -2147483648, B = A / -1 };", "enum E { A = -2147483648, B = A % -1 };",
+        "enum E { A = 0U - 1 };", "enum E { A = 1U, B, C = B - 3 };", "enum E { A = 1U, B = -A };",
+        "enum E { A = 1U, B = A, C = B + 2, D = C - 4 };", "enum E { A = 3 / -2u };",
         "enum E { A = 2147483647, B };", "enum E { A = -2147483649 };",
         "enum E { A = -1U };", "enum E { A = -0x80000000 };",
         "enum E { A = 18446744073709551617ULL };", "enum E { while };",

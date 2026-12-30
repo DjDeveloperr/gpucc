@@ -634,6 +634,9 @@ enum Direction { Left = -3, Down, Right = 7, East = Right, Up, };
 typedef enum Flags { First = 0x20, Second, Last = First } Flags;
 typedef enum { Empty = 0, Final = Second, Following } Label;
 enum { Alternate = Down, FollowingAlternate };
+enum Sizes { Base = First, Extra = Base + 50, Next, Calculated = Next - 3 * (Extra % 7) };
+int select_extra() { return Extra; }
+int select_calculated() { return Calculated; }
 int select_up() { return Up; }
 int select_next() { return Following; }
 int select_alias() { return Last; }
@@ -699,6 +702,8 @@ extern "C" int select_up();
 extern "C" int select_next();
 extern "C" int select_alias();
 extern "C" int select_negative();
+extern "C" int select_extra();
+extern "C" int select_calculated();
 extern "C" int view_size();
 enum Shade { Zero, Red = 4, Blue = 9, Green = 521, Crimson = Red, Dim = -1, White = 18 };
 extern "C" int flip_blue(unsigned);
@@ -714,6 +719,7 @@ int same_lock(const volatile int *, const volatile int *);
 int other_lock(volatile int *, volatile int *);
 int main() {
     if (select_up() != 8 || select_next() != 34 || select_alias() != 32 || select_negative() != -1) return 5;
+    if (select_extra() != 82 || select_calculated() != 68) return 10;
     if (flip_blue(0) != Red || flip_blue(1) != White) return 6;
     if (tint(Dim) != Green || tint(Green) != Red || tint(White) != White) return 7;
     if (scaled(Red, 0, 15) != 15 || scaled(Green, 1, 15) != 8 || scaled(Blue, 1, 15) != 15) return 8;
@@ -1822,6 +1828,8 @@ reject 'int f(int); long f(int);'
 reject 'int f(); extern "C" int f();'
 reject 'int f(int *); int f(const int *);'
 reject 'int f(int, ...);'
+reject 'enum E { A = 4, B = 3 * (A + 2), C = 1 / (B - 18) };'
+reject 'enum E { A = 2147483647, B = A + 1 };'
 reject 'int f(char *const v[]); int f(char **);'
 reject 'extern "C" int f(char *const v[][]);'
 reject 'int f(int); int g() { return f(); }'
