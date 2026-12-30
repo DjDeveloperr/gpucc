@@ -1690,6 +1690,63 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/stream-check.c" "$tmp/stream.o" -o "$tmp/stream"
 timeout 15 qemu-aarch64-static "$tmp/stream"
 
+cat >"$tmp/bits.cc" <<'SRC'
+extern "C" {
+int take_first(unsigned *p) {
+    const int index = __builtin_ffs(*p) - 1;
+    *p &= *p - 1;
+    return index;
+}
+void take_run(unsigned long *bits, int *index, int *width) {
+    if (*bits == 0xffffffffffffffffUL) {
+        *index = 0;
+        *width = 64;
+        *bits = 0;
+        return;
+    }
+    *index = __builtin_ffsl(*bits) - 1;
+    *width = __builtin_ffsll(~(*bits >> *index)) - 1;
+    *bits &= ~(((1UL << *width) - 1) << *index);
+}
+int high(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
+int high64(unsigned long x) { return x ? 64 - __builtin_clzll(x) : 0; }
+int low(unsigned x) { return x ? __builtin_ctz(x) : -1; }
+int low64(unsigned long x) { return x ? __builtin_ctzl(x) : -1; }
+int weight(unsigned x) { return __builtin_popcount(x); }
+int weight64(unsigned long x) { return __builtin_popcountll(x); }
+}
+SRC
+cat >"$tmp/bits-check.c" <<'SRC'
+extern int take_first(unsigned *);
+extern void take_run(unsigned long *, int *, int *);
+extern int high(unsigned), low(unsigned), weight(unsigned);
+extern int high64(unsigned long), low64(unsigned long), weight64(unsigned long);
+int main(void) {
+    unsigned long x = 0;
+    for (unsigned i = 0; i < 1024; ++i) {
+        if (i > 128) x = x * 6364136223846793005UL + 1;
+        else if (i > 64) x = ~0UL << (i - 65);
+        else if (i) x = 1UL << (i - 1);
+        unsigned u = x, p = u;
+        if (take_first(&p) != __builtin_ffs(u) - 1 || p != (u & (u - 1))) return 1;
+        if (low(u) != __builtin_ffs(u) - 1 || low64(x) != __builtin_ffsl(x) - 1) return 2;
+        if (high(u) != (u ? 32 - __builtin_clz(u) : 0) ||
+            high64(x) != (x ? 64 - __builtin_clzl(x) : 0)) return 3;
+        if (weight(u) != __builtin_popcount(u) || weight64(x) != __builtin_popcountl(x)) return 4;
+        if (!x) continue;
+        unsigned long bits = x, expected = x;
+        int start, count, first = __builtin_ctzl(x), end = first;
+        while (end < 64 && ((x >> end) & 1)) expected ^= 1UL << end++;
+        take_run(&bits, &start, &count);
+        if (start != first || count != end - first || bits != expected) return 5;
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/bits.cc" -o "$tmp/bits.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/bits-check.c" "$tmp/bits.o" -o "$tmp/bits-test"
+timeout 15 qemu-aarch64-static "$tmp/bits-test"
+
 cat >"$tmp/null.cc" <<'SRC'
 typedef decltype(nullptr) Null;
 unsigned width(Null n) { return sizeof(n); }

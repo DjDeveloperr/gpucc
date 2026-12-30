@@ -1361,6 +1361,165 @@ struct Parser {
         return take(TK_RPAREN) && take(TK_SEMI);
     }
 
+    // The AArch64 backend already emits these integer operations. Match
+    // the operand width here, including LP64 long and long long aliases,
+    // before leaving the operation and any pointer load in the stream.
+    __device__ static unsigned word_bits(Kind k) {
+        if (k == Kind::Int || k == Kind::UInt) return 32;
+        if (k == Kind::Long || k == Kind::ULong || k == Kind::LongLong || k == Kind::ULongLong)
+            return 64;
+        return 0;
+    }
+
+    __device__ Kind word_operand(bool store = false) {
+        bool indirect = take(TK_STAR);
+        Symbol* arg = lookup();
+        if (!arg || arg->role != Value || ts.d_kind[arg->name+1] == TK_LBRACK ||
+            arg->type.pointers != unsigned(indirect) || arg->type.volatile_base ||
+            (store && (!indirect || arg->type.const_mask))) return Kind::Invalid;
+        Kind k = indirect ? arg->type.base : arg->type.kind;
+        if (!word_bits(k)) return Kind::Invalid;
+        ++pos;
+        return k;
+    }
+
+    __device__ static unsigned bit_builtin(TokKind k) {
+        if (k == TK_BUILTIN_FFS || k == TK_BUILTIN_CLZ || k == TK_BUILTIN_CTZ ||
+            k == TK_BUILTIN_POPCOUNT) return 32;
+        if (k == TK_BUILTIN_FFSLL || k == TK_BUILTIN_CLZLL || k == TK_BUILTIN_CTZLL ||
+            k == TK_BUILTIN_POPCOUNTLL) return 64;
+        return 0;
+    }
+
+    __device__ static bool unsigned_word(Kind t) {
+        return t == Kind::UInt || t == Kind::ULong || t == Kind::ULongLong;
+    }
+
+    // The lexer stores integers modulo 2^64. Bound the spelling before
+    // relying on the value, including full-width unsigned decimal masks.
+    __device__ bool word_literal(unsigned bits) {
+        if (!integer()) return false;
+        uint32_t i = pos-1;
+        const char* text = ts.d_src + ts.d_off[i];
+        unsigned n = ts.d_len[i];
+        if (n > 16) {
+            if (text[0] == '0') {
+                bool hex = text[1] == 'x' || text[1] == 'X';
+                unsigned first = hex ? 2 : 1;
+                while (first < n && text[first] == '0') ++first;
+                unsigned end = first;
+                while (end < n && is_xdigit_ch(text[end])) ++end;
+                unsigned digits = end - first;
+                if (hex ? digits > 16 : (digits > 22 || (digits == 22 && text[first] > '1')))
+                    return false;
+                return bits == 64 || ts.d_val[i] <= UINT32_MAX;
+            }
+            unsigned digits = 0;
+            while (digits < n && is_digit_ch(text[digits])) ++digits;
+            if (digits > 20) return false;
+            if (digits == 20) {
+                const char* limit = "18446744073709551615";
+                for (unsigned j = 0; j < digits; ++j) {
+                    if (text[j] > limit[j]) return false;
+                    if (text[j] != limit[j]) break;
+                }
+            }
+            if (!(ts.d_flags[i] & TF_UNSIGNED) && ts.d_val[i] > INT64_MAX) return false;
+        }
+        return bits == 64 || ts.d_val[i] <= UINT32_MAX;
+    }
+
+    // A word read, optionally complemented or shifted by a scalar count.
+    // Keep the typed loads and shifts in the backend. A cast of an integer
+    // literal can establish the word width before the first shift.
+    __device__ bool mask_expression(unsigned bits, bool builtin) {
+        unsigned depth = 0;
+        for (unsigned i = 0; i < 16; ++i) {
+            uint32_t first = pos;
+            bool cast = false;
+            for (;;) {
+                take(TK_TILDE);
+                if (!take(TK_LPAREN)) break;
+                Symbol* alias = lookup();
+                if (kind() == TK_UNSIGNED || (alias && alias->role == Alias)) {
+                    Scalar t;
+                    if (!type(t) || !unsigned_word(t.kind) || word_bits(t.kind) != bits ||
+                        !take(TK_RPAREN)) return false;
+                    cast = true;
+                    break;
+                }
+                if (++depth > 8) return false;
+            }
+            if (cast || (!builtin && kind() == TK_INT)) {
+                if (!word_literal(bits)) return false;
+                // Only a trailing arithmetic constant may take the
+                // width of the preceding word through promotion.
+                bool trailing = i && pos == first+1 && (kind() == TK_RPAREN || kind() == TK_SEMI);
+                if (!cast && !trailing) {
+                    unsigned flags = ts.d_flags[pos-1];
+                    if (!(flags & TF_UNSIGNED) || bool(flags & (TF_LONG | TF_LLONG)) != (bits == 64))
+                        return false;
+                }
+            } else {
+                Kind t = word_operand();
+                if (word_bits(t) != bits || (!builtin && !unsigned_word(t))) return false;
+            }
+            for (;;) {
+                if (take(TK_SHL) || take(TK_SHR)) {
+                    if (kind() == TK_INT) {
+                        if (!word_literal(32) || ts.d_val[pos-1] >= bits) return false;
+                    } else if (word_bits(word_operand()) != 32) return false;
+                    if (kind() != TK_RPAREN && kind() != TK_SEMI) return false;
+                }
+                if (!builtin && (take(TK_MINUS) || take(TK_PLUS) || take(TK_AMP) ||
+                                 take(TK_PIPE) || take(TK_CARET))) break;
+                if (!depth) return true;
+                if (!take(TK_RPAREN)) return false;
+                --depth;
+            }
+        }
+        return false;
+    }
+
+    __device__ bool bit_call(unsigned bits) {
+        ++pos;
+        return take(TK_LPAREN) && mask_expression(bits, true) && take(TK_RPAREN);
+    }
+
+    // Permit stores of constants or an integer bit-count result, and
+    // bitwise updates through a writable unsigned word pointer.
+    __device__ bool mask_update() {
+        Kind t = word_operand(true);
+        if (t == Kind::Invalid) return false;
+        if (take(TK_ASSIGN)) {
+            if (unsigned bits = bit_builtin(kind())) {
+                if (t != Kind::Int || !bit_call(bits)) return false;
+                if (take(TK_MINUS) || take(TK_PLUS)) {
+                    if (!word_literal(32) || ts.d_val[pos-1] > INT32_MAX - 64 ||
+                        (ts.d_flags[pos-1] & (TF_UNSIGNED | TF_LONG | TF_LLONG))) return false;
+                }
+            } else if (!word_literal(word_bits(t)) ||
+                       (!unsigned_word(t) && ts.d_val[pos-1] > (t == Kind::Int ? INT32_MAX : INT64_MAX)))
+                return false;
+        } else if (!unsigned_word(t) ||
+                   (!take(TK_AND_ASSIGN) && !take(TK_OR_ASSIGN) && !take(TK_XOR_ASSIGN)) ||
+                   !mask_expression(word_bits(t), false)) return false;
+        return take(TK_SEMI);
+    }
+
+    // A guarded return can handle a sentinel word before the normal
+    // path. Every statement in the branch must be a checked store.
+    __device__ bool mask_guard() {
+        if (!take(TK_IF) || !take(TK_LPAREN)) return false;
+        Kind t = word_operand();
+        if (!unsigned_word(t) || !take(TK_EQ)) return false;
+        bool grouped = take(TK_LPAREN);
+        if (!word_literal(word_bits(t)) || (grouped && !take(TK_RPAREN)) ||
+            !take(TK_RPAREN) || !take(TK_LBRACE) || kind() != TK_STAR) return false;
+        do { if (!mask_update()) return false; } while (kind() == TK_STAR);
+        return take(TK_RETURN) && take(TK_SEMI) && take(TK_RBRACE);
+    }
+
     __device__ bool same_parameter(Scalar a, Scalar b) const {
         a.restricted = b.restricted = false;
         return a.same_as(b);
@@ -1466,12 +1625,17 @@ struct Parser {
         int remaining[32]; // -1 grouping, -2 builtin_expect, positive call arity
         unsigned depth = 0;
         uint64_t question = 0;
-        bool operand = true, dereference = false;
+        bool operand = true, dereference = false, pointer_op = false;
         for (;;) {
             TokKind k = kind();
             if (operand) {
                 if (k == TK_PLUS || k == TK_MINUS || k == TK_STAR || k == TK_AMP ||
-                    k == TK_BANG || k == TK_TILDE) { dereference = k == TK_STAR; ++pos; continue; }
+                    k == TK_BANG || k == TK_TILDE) {
+                    dereference = k == TK_STAR;
+                    pointer_op |= dereference || k == TK_AMP;
+                    ++pos;
+                    continue;
+                }
                 bool parens = k == TK_LPAREN && pos+3 < ts.total_tokens &&
                     ts.d_kind[pos+1] == TK_IDENT && ts.d_kind[pos+2] == TK_RPAREN &&
                     ts.d_kind[pos+3] == TK_ARROW;
@@ -1486,6 +1650,9 @@ struct Parser {
                         dereference = false;
                         continue;
                     }
+                } else if (unsigned bits = bit_builtin(k)) {
+                    if (pointer_op || use != NeedValue || !word_bits(target.kind) || !bit_call(bits))
+                        return false;
                 } else if (k == TK_BUILTIN_BSWAP16 || k == TK_BUILTIN_BSWAP32 || k == TK_BUILTIN_BSWAP64) {
                     ++pos;
                     if (!take(TK_LPAREN)) return false;
@@ -1625,7 +1792,7 @@ struct Parser {
                     ++pos;
                 } else if (!integer() && !floating()) return false;
                 operand = false;
-                dereference = false;
+                dereference = pointer_op = false;
             } else if (!depth && (void_call || use == ReturnVoid)) {
                 return void_call && take(TK_SEMI);
             } else if (take(TK_QUEST)) {
@@ -4051,6 +4218,14 @@ struct Parser {
                     } else if (!expression(NeedValue, result, no_calls)) return false;
                     returned = true;
                     break;
+                }
+                if (kind() == TK_IF && returns_void) {
+                    if (no_calls || !mask_guard()) return false;
+                    continue;
+                }
+                if (kind() == TK_STAR) {
+                    if (no_calls || !mask_update()) return false;
+                    continue;
                 }
                 bool named_cast = kind() == TK_IDENT && spelling("static_cast");
                 if (named_cast || (kind() == TK_LPAREN && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_VOID)) {

@@ -775,6 +775,48 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
                  "int size(decltype(nullptr) n) { return sizeof(n); }"
                  "int use() { return size(nullptr); } extern \"C\" void *clear() { return nullptr; }",
                  "_Z4sizeDn _Z4sizeDn _Z3usev _Z4sizeDn clear"));
+    assert(lower(R"cpp(extern "C" {
+        typedef unsigned long Word;
+        static inline int pop(unsigned *p) {
+            const int bit = __builtin_ffs(*p) - 1;
+            *p &= *p - 1;
+            return bit;
+        }
+        void span(Word *w, int *pos, int *size) {
+            if (*w == (18446744073709551615UL)) {
+                *w = 0; *pos = 0; *size = 64; return;
+            }
+            *pos = __builtin_ffsl(*w) - 1;
+            *size = __builtin_ffsll(~(*w >> *pos)) - 1;
+            *w &= ~(((((Word)1) << *size) - 1) << *pos);
+        }
+        int width(unsigned x) { return x ? 32 - __builtin_clz(x) : 0; }
+        int ones(Word x) { return __builtin_popcountll(x); }
+        int zeros(const Word *x) { return __builtin_ctzl(*x); }
+        void clear(Word *w) { if (*w == 0xffffffffffffffffULL) { *w = 0; return; } }
+    })cpp", "pop span width ones zeros clear"));
+    for (const char *bad : {
+        "int f(unsigned x) { return __builtin_ffsll(x); }",
+        "int f(unsigned long x) { return __builtin_clz(x); }",
+        "int f(float x) { return __builtin_popcount(x); }",
+        "int f(unsigned *x) { return __builtin_ctz(x); }",
+        "int f(int x) { return __builtin_ffs(x,x); }",
+        "int f(int x) { return __builtin_ffs(*x); }",
+        "int f(int x) { return &(__builtin_ffs(x)); }",
+        "int f(int x) { return __builtin_ffs(unknown); }",
+        "int f() { int a[1] = {1}; return __builtin_ffs(a); }",
+        "void f(const unsigned *x) { *x &= *x - 1; }",
+        "void f(unsigned *x) { *x &= *x - ; }",
+        "void f(unsigned *x) { *x |= 1u << 32; }",
+        "void f(unsigned long *x) { *x |= *x ^ (1u << 40); }",
+        "void f(unsigned *x) { *x ^= 1u << 2 << 1; }",
+        "void f(unsigned *x, int *p) { *p = __builtin_ffs(*x) + 2147483647; }",
+        "void f(unsigned *x) { if (*x == 0xffffffff) { *x = 1; } }",
+        "void f(unsigned *x) { if (*x == 4294967296UL) { *x = 1; return; } }",
+        "void f(unsigned long *x) { *x = 0x10000000000000000; }",
+        "void f(unsigned long *x) { *x = 02000000000000000000000; }",
+        "void f(unsigned long *x) { *x = 18446744073709551616UL; }"
+    }) assert(!lower(bad));
     assert(lower("static inline unsigned swap(unsigned x) { (static_cast<void>(0));"
                  "return __builtin_bswap32(x); } unsigned trigger() { return swap(3); }",
                  "_ZL4swapj _Z7triggerv _ZL4swapj"));
