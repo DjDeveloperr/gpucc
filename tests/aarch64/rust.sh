@@ -10,6 +10,58 @@ trap 'rm -rf "$tmp"' EXIT
 "$tmp/attributes"
 echo 'Rust ARM64 cold placement, non-inlined calls and caller locations passed'
 
+# Opt in to a real AArch64 Rust caller against the host-recorded instructions.
+if [[ ${GPUCC_TEST_RUST_ABI:-0} == 1 ]]; then
+    (
+        cd "$tmp"
+        cat >caller.rs <<'RS'
+#![no_std]
+extern "Rust" {
+    #[track_caller] fn isolated(s: &'static str) -> usize;
+    #[track_caller] fn invoke(s: &'static str) -> usize;
+    #[track_caller] fn signal_error(s: &'static str) -> u32;
+    #[track_caller] fn probe(s: &'static str) -> usize;
+}
+static MESSAGE: &str = "a\0é🦀";
+#[track_caller]
+#[no_mangle]
+pub fn inspect(s: &'static str) -> usize {
+    if s.as_ptr() != MESSAGE.as_ptr() || s.len() != MESSAGE.len() { return 0; }
+    core::panic::Location::caller().line() as usize
+}
+#[no_mangle]
+pub unsafe extern "C" fn check() -> u32 {
+    if isolated("") != 0 || isolated(MESSAGE) != 8 { return 1; }
+    if invoke("foo") != 3 || invoke(MESSAGE) != 8 { return 2; }
+    if signal_error(MESSAGE) != line!() { return 3; }
+    if probe(MESSAGE) != line!() as usize { return 4; }
+    0
+}
+RS
+        rustc --edition 2021 --target aarch64-unknown-linux-gnu -C panic=abort -O \
+            --crate-type lib --emit=obj caller.rs
+        for opt in 0 1; do
+            ./attributes "$opt" >recorded.s
+            # Also link a copy of the wrapper to a rustc callee that
+            # observes all three registers at the original call site.
+            sed -n '/^\.global invoke$/,/^\.reloc invoke+/p' recorded.s |
+                sed 's/invoke/probe/g; s/isolated/inspect/g' >probe.s
+            cat >start.s <<'ASM'
+.text
+.global _start
+_start:
+    bl check
+    mov x8, #93
+    svc #0
+ASM
+            aarch64-linux-gnu-as start.s recorded.s probe.s -o recorded.o
+            aarch64-linux-gnu-ld -Ttext=0x100010000 -o abi recorded.o caller.o
+            timeout 5 qemu-aarch64-static ./abi
+            echo "Rust ARM64 str ABI passed with emitter setting $opt"
+        done
+    )
+fi
+
 # Optional integration test for a CUDA host with the ARM64 test toolchain.
 if (( !$# )); then exit 0; fi
 gpucc=$1

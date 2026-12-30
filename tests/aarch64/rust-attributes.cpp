@@ -9,14 +9,21 @@
 template<class T> T atomicOr(T* p,T v) { return std::atomic_ref(*p).fetch_or(v); }
 template<class T> T atomicMax(T* p,T v) { return *p=std::max(*p,v); }
 
-static void run(uint64_t flags, bool capacity, int tracked_job = -1) {
+static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool strings = false, bool dump = false) {
     std::string src = R"rs(#![no_std]
 #[cfg(any())] #[cold] #[no_mangle] pub extern "C" fn removed()->u32{1}
 #[inline(never)] #[cold] #[no_mangle] pub extern "C" fn isolated(x:u32)->u32{x+7}
 #[no_mangle] pub extern "C" fn invoke(y:u32)->u32{isolated(y)}
 #[cold] #[export_name="signal_error"] pub extern "C" fn signal(x:u32)->u32{x}
 )rs";
-    if (tracked_job >= 0) src = R"rs(#![no_std]
+    if (strings) src = R"rs(#![no_std]
+#[inline(never)] #[cold] #[no_mangle] #[track_caller]
+pub const fn isolated(msg:&'static str)->usize{msg.len()}
+#[track_caller] #[no_mangle] pub const fn invoke(text:&'static str)->usize{isolated(text)}
+#[cold] #[export_name="signal_error"] #[track_caller]
+pub const fn signal(s:&'static str)->u32{return core::panic::Location::caller().line();}
+)rs";
+    else if (tracked_job >= 0) src = R"rs(#![no_std]
 #[inline(never)] #[cold] #[no_mangle] #[track_caller]
 pub const fn isolated(x:u32,y:u32)->u32{core::panic::Location::caller().line()}
 #[track_caller] #[no_mangle] pub const fn invoke(a:u32,b:u32)->u32{isolated(a,b)}
@@ -81,19 +88,34 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
     auto& job=jobs[tracked_job < 0 ? 1 : tracked_job];
     if (tracked_job >= 0) {
         const auto& fn=types[job.type_id];
-        unsigned explicit_args=tracked_job==2 ? 0 : 2;
+        unsigned explicit_args=tracked_job==2 && !strings ? 0 : 2;
         assert(fn.members_count==explicit_args+1);
         const auto& location=params[fn.members_start+explicit_args];
         const auto& ptr=types[location.type_id];
         assert(ptr.kind==TY_PTR && ptr.size==8 && ptr.base==TID_U32);
+        if (strings) {
+            const auto& data=params[fn.members_start];
+            const auto& len=params[fn.members_start+1];
+            const auto& bytes=types[data.type_id];
+            assert(bytes.kind==TY_PTR && bytes.base==TID_U8 && bytes.size==8);
+            assert(len.type_id==TID_U64 && fn.base==(tracked_job==2 ? TID_U32 : TID_U64));
+            assert(data.name_hash!=len.name_hash && data.name_hash!=location.name_hash);
+            if (tracked_job==0) assert(val[job.body_start+2]==len.name_hash);
+            if (tracked_job==1) {
+                assert(val[job.body_start+4]==data.name_hash);
+                assert(val[job.body_start+6]==len.name_hash);
+            }
+        }
         // { return isolated(a,b,ptr); } or { return ptr[index]; }
-        unsigned use=job.body_start+(tracked_job==1 ? 8 : 2);
-        assert(use+1<job.body_end);
-        assert(kinds[use]==TK_IDENT && val[use]==location.name_hash);
-        if (tracked_job==1) assert(kinds[use+1]==TK_RPAREN);
-        else {
-            assert(kinds[use+1]==TK_LBRACK && kinds[use+2]==TK_INT && kinds[use+3]==TK_RBRACK);
-            assert(val[use+2]==(tracked_job==0 ? 4 : 5));
+        if (!strings || tracked_job!=0) {
+            unsigned use=job.body_start+(tracked_job==1 ? 8 : 2);
+            assert(use+1<job.body_end);
+            assert(kinds[use]==TK_IDENT && val[use]==location.name_hash);
+            if (tracked_job==1) assert(kinds[use+1]==TK_RPAREN);
+            else {
+                assert(kinds[use+1]==TK_LBRACK && kinds[use+2]==TK_INT && kinds[use+3]==TK_RBRACK);
+                assert(val[use+2]==(tracked_job==0 || strings ? 4 : 5));
+            }
         }
     }
     IrOp ops[128]{};
@@ -114,6 +136,20 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
     };
     lower();
     assert(!job.error_code && job.code_len);
+    if (dump) {
+        // Assemble the recorded words and branch relocation for a rustc
+        // caller without running the GPU driver or translating the body.
+        const char* names[]={"isolated","invoke","signal_error"};
+        const char* name=names[tracked_job];
+        printf(".text\n.global %s\n%s:\n",name,name);
+        assert(!(job.code_len%4));
+        for (unsigned i=0; i<job.code_len/4; ++i) printf(".inst 0x%08x\n",words[i]);
+        if (job.reloc_count) {
+            unsigned kind=(unsigned(relocs[0].type_hi)<<8)|relocs[0].type;
+            assert(kind==282 || kind==283);
+            printf(".reloc %s+%u, R_AARCH64_%s26, isolated\n",name,relocs[0].offset,kind==283 ? "CALL" : "JUMP");
+        }
+    }
     if (tracked_job==0 || tracked_job==2) {
         assert(!job.reloc_count);
         return;
@@ -139,12 +175,20 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
     assert(job.error_code==-118);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc==2) {
+        assert(!strcmp(argv[1],"0") || !strcmp(argv[1],"1"));
+        for (int job=0; job<3; ++job)
+            run(argv[1][0]=='0' ? 0 : CF_A64_OPT|CF_A64_OPT3,true,job,true,true);
+        return 0;
+    }
     run(0,false);
     run(0,true);
     run(CF_A64_OPT|CF_A64_OPT3,true);
     for (int job=0; job<3; ++job) {
         run(0,true,job);
         run(CF_A64_OPT|CF_A64_OPT3,true,job);
+        run(0,true,job,true);
+        run(CF_A64_OPT|CF_A64_OPT3,true,job,true);
     }
 }

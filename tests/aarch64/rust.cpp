@@ -38,8 +38,8 @@ struct Input {
         std::vector<uint16_t> packed_kinds(n);
         uint8_t state = S_CODE;
         for (unsigned i = 0; i < n; ++i) {
-            if (!(i % LEX_CHUNK)) starts[i / LEX_CHUNK] = find_chunk_safe_start(src.data(), n, i, state);
-            state = dfa_apply(dfa_char_trans(src[i]), state);
+            if (!(i % LEX_CHUNK)) starts[i / LEX_CHUNK] = find_chunk_safe_start(src.data(), n, i, state, !rust);
+            state = dfa_apply(lex_transition(src[i], !rust), state);
         }
         for (unsigned i = 0; i < chunks; ++i) {
             threadIdx.x = i;
@@ -289,6 +289,57 @@ static void caller_tests() {
         assert(ts.d_val[pointer+1] == ts.d_val[pointer+5]);
         assert(ts.d_kind[pointer+7] == TK_INT && ts.d_val[pointer+7] == 4);
     }
+}
+
+static void str_tests() {
+    const std::string pre = "#![no_std]\n", track = "#[track_caller]#[no_mangle]pub ";
+    const std::string leaf = "fn size(s:&'static str)->usize{s.len()}";
+    const std::string target = "#[inline(never)]" + track + "const " + leaf;
+    const std::string wrapper = track + "fn call(t:&'static str)->usize{size(t)}";
+    const std::string line = "core::panic::Location::caller().line()";
+    const std::string coord = "#[inline(never)]" + track + "fn read(s:&'static str)->u32{" + line + "}";
+    auto accept = [](const std::string& text) {
+        Input input(text);
+        TuDesc tu{};
+        gpu_rust::k_lower(input.ts, &tu, nullptr);
+        assert(!tu.error_code && tu.tok_count && tu.tok_count <= input.ts.total_tokens);
+        for (unsigned i = 1; i < tu.tok_count; ++i)
+            assert(input.offsets[i-1] <= input.offsets[i]);
+    };
+    // Slide the lifetime over every chunk boundary. A following comment
+    // must stay a comment even with quotes and whitespace inside.
+    for (unsigned i = 0; i < LEX_CHUNK; ++i)
+        accept(pre + std::string(i, ' ') + target + " // ' \" text \n" + wrapper);
+    accept(pre + "type Count=usize;" + track + "fn len(msg:& 'static\nstr,)->Count{return msg.len();}");
+    accept(pre + coord + track + "fn next(x:&'static str)->u32{read(x)}");
+    accept(pre + target + wrapper + "#[no_mangle]pub extern \"C\" fn id(x:u32)->u32{x}");
+    check(pre + "type str=u32;" + target);
+    check(pre + "#[no_mangle]pub extern \"C\" " + leaf);
+    check(pre + track + leaf + wrapper);
+    check(pre + coord + track + "fn next(x:u32)->u32{read(x)}");
+    check(pre + "#[inline(never)]" + track + "fn read(x:u32)->u32{" + line + "}" +
+          track + "fn next(s:&'static str)->u32{read(s)}");
+    check(pre + target + track + "const fn call(x:usize)->usize{size(x)}");
+    check(pre + target + track + "fn call(s:&'static str)->usize{size(s.len())}");
+    check(pre + target + track + "fn call(s:&'static str)->usize{size(\"s\")}");
+    check(pre + target + track + "fn call(s:&'static str)->usize{size(s,s)}");
+    check(pre + target + track + "fn call(s:&'static str)->usize{size(t)}");
+    check(pre + target + track + "fn call(s:&'static str)->!{panic!(\"{}\",s);}");
+    check(pre + track + "fn bad(s:&'static str)->u32{s.len()}");
+    check(pre + track + "fn bad(s:&'static str)->u64{s.len()}");
+    check(pre + track + "fn bad(s:usize)->usize{s.len()}");
+    for (auto bad : {"str", "&str", "&'a str", "&'_ str", "&' static str", "&'staticstr",
+                     "&'static str'", "&&'static str", "&'static mut str", "&'static [u8]",
+                     "&'static u32", "&'static str,t:u32", "u32,t:&'static str", "&'static str,t:&'static str"})
+        check(pre + "#[cfg(any())]" + track + "fn bad(s:" + bad + ")->u32{" + line + "}" + target);
+    for (auto bad : {"s", "s.len", "s.len(1)", "t.len()", "s.len()+1", "s.as_ptr()", "s[0]",
+                     "return s.len()", "s.len();", "s.len() @", "s.len() 'ignored", "panic!(\"{}\",s);"})
+        check(pre + "#[cfg(any())]" + track + "fn bad(s:&'static str)->usize{" + bad + "}" + target);
+    // Many minimal forwarding bodies would overtake unread source tokens.
+    std::string many = pre + target;
+    for (unsigned i = 0; i < 24; ++i)
+        many += track + "fn call" + std::to_string(i) + "(s:&'static str)->usize{size(s)}";
+    check(many);
 }
 
 static void alias_tests() {
@@ -624,6 +675,7 @@ int main() {
     cfg_tests();
     export_tests();
     caller_tests();
+    str_tests();
     alias_tests();
     constant_tests();
     constant_arithmetic_tests();

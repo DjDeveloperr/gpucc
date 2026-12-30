@@ -10,6 +10,10 @@ static void check(const uint32_t* words, unsigned len) {
     for (unsigned i = 0; i < len; ++i)
         expected = DfaComposeOp{}(expected, dfa_char_trans(bytes[i]));
     assert(lex_chunk_transition(words, len) == expected);
+    expected = DFA_IDENTITY;
+    for (unsigned i = 0; i < len; ++i)
+        expected = DfaComposeOp{}(expected, dfa_char_trans(bytes[i] == '\'' ? 'a' : bytes[i]));
+    assert(lex_chunk_transition(words, len, false) == expected);
 }
 
 int main() {

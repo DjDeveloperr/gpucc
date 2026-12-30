@@ -383,6 +383,7 @@ enum TokKind : uint8_t {
     TK_COMMA,       // ,
     TK_HASH,        // #
     TK_HASHHASH,    // ##
+    TK_APOSTROPHE,  // Rust lifetime marker
 
     TK_COUNT
 };

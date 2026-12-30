@@ -16,12 +16,13 @@ struct Parser {
     // In-place lowering retains the exported identifier token. The original
     // Rust name can be different, so keep its immutable span as well.
     enum Abi : uint8_t { CAbi, Tracked, TrackedConst };
-    struct Function { unsigned off, len, symbol, arity; Scalar result; bool never; Abi abi; };
+    struct Function { unsigned off, len, symbol, arity; Scalar result; bool never, str_param; Abi abi; };
     unsigned attributed = 0;
     Function functions[max_functions]{};
     unsigned params[max_params]{};
     unsigned nfunc = 0, nargs = 0;
     Scalar type = Invalid;
+    bool str_param = false;
 
     // Each scalar expression equates the types of its local operands. An
     // annotation, parameter, constant, literal suffix or return fixes that
@@ -182,8 +183,7 @@ struct Parser {
     }
     __device__ bool signed_type() const { return type == I32 || type == I64 || type == ISize; }
 
-    // Compact into the consumed prefix. The attribute and ABI qualifiers
-    // alone pay for all synthetic tokens. Keep source offsets in order.
+    // Compact into the consumed prefix. Keep source offsets in order.
     __device__ void emit(TokKind k, unsigned at) {
         ts.d_kind[out] = k;
         ts.d_off[out] = ts.d_off[at];
@@ -670,6 +670,21 @@ struct Parser {
         ts.d_val[out-1] = fnv1a_hash(")", 1);
     }
 
+    // For a single &'static str, name the data pointer with the opening
+    // paren and retain the Rust parameter name for its usize byte length.
+    __device__ void emit_str_data(unsigned open) {
+        emit(TK_IDENT, open);
+        ts.d_val[out-1] = fnv1a_hash("(", 1);
+    }
+
+    __device__ bool str_length() {
+        if (!str_param || kind() != TK_IDENT || !contains(params, nargs)) return false;
+        unsigned receiver = pos++;
+        if (!take(TK_DOT) || !word("len") || !take(TK_LPAREN) || !take(TK_RPAREN)) return false;
+        emit(TK_IDENT, receiver);
+        return true;
+    }
+
     __device__ bool path_separator() {
         return take(TK_COLON) && !separated() && take(TK_COLON);
     }
@@ -704,11 +719,19 @@ struct Parser {
             // definition must be callable during constant evaluation too.
             if ((abi == CAbi) != (f.abi == CAbi) ||
                 (abi == TrackedConst && f.abi != TrackedConst)) return false;
-            if (!f.never || f.arity != nargs || f.result != type ||
+            if (!f.never || f.arity != nargs || f.str_param != str_param || f.result != type ||
                 !dev_streq(ts.d_src + f.off, f.len, ts.d_src + ts.d_off[f.symbol], ts.d_len[f.symbol]))
                 return false;
+            // A string call grows by two data tokens, two location
+            // tokens and the tail semicolon. Repeated short wrappers
+            // can exhaust the space saved by earlier declarations.
+            if (str_param && out + 5 > pos) return false;
             emit(TK_IDENT, pos++);
             emit(TK_LPAREN, pos++);
+            if (str_param) {
+                emit_str_data(pos-1);
+                emit(TK_COMMA, pos-1);
+            }
             for (unsigned j = 0; j < nargs; ++j) {
                 if (j) {
                     if (!take(TK_COMMA)) return false;
@@ -760,7 +783,7 @@ struct Parser {
             if (!forward(previous, abi)) return false;
             attrs |= TF_RUST_FORWARD;
         } else if (abi != CAbi) {
-            if (!caller_coordinate()) return false;
+            if (type == USize ? !str_length() : !caller_coordinate()) return false;
         } else if (!result_expression(result)) return false;
         if ((explicit_return && !take(TK_SEMI)) || !take(TK_RBRACE)) return false;
         emit(TK_SEMI, pos-1);
@@ -809,7 +832,7 @@ struct Parser {
                 dev_streq(ts.d_src + ts.d_off[prev.symbol], ts.d_len[prev.symbol],
                           ts.d_src + ts.d_off[symbol], ts.d_len[symbol])) return false;
         }
-        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out, nargs, type, bool(attrs & TF_RUST_NEVER), abi};
+        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out, nargs, type, bool(attrs & TF_RUST_NEVER), str_param, abi};
         return true;
     }
 
@@ -858,12 +881,20 @@ struct Parser {
         if (!symbol) symbol = fn;
         if (!take(TK_LPAREN)) return false;
         nargs = 0;
+        str_param = false;
         type = Invalid;
         while (kind() != TK_RPAREN) {
             if (nargs == max_params || !name() || contains(params, nargs) || lookup_constant())
                 return false;
             params[nargs++] = pos++;
             if (!take(TK_COLON)) return false;
+            if (abi != CAbi && take(TK_AMP)) {
+                if (nargs != 1 || !take(TK_APOSTROPHE) || separated() || !word("static") ||
+                    lookup_scalar() || !word("str")) return false;
+                str_param = true;
+                take(TK_COMMA);
+                break;
+            }
             Scalar arg = scalar();
             if (!arg || (type && type != arg)) return false;
             type = arg;
@@ -883,10 +914,21 @@ struct Parser {
         emit(TK_IDENT, symbol);
         emit(TK_LPAREN, fn+1);
         if (!nargs && abi == CAbi) emit(TK_VOID, close);
+        if (str_param) {
+            // AArch64 Rust ABI: x0 = bytes, x1 = length, x2 = &Location.
+            emit(TK_UNSIGNED, fn+1);
+            emit(TK_CHAR_KW, fn+1);
+            emit(TK_STAR, fn+1);
+            emit_str_data(fn+1);
+            emit(TK_COMMA, fn+1);
+        }
         for (unsigned i = 0; i < nargs; ++i) {
             unsigned arg = params[i];
             if (i) emit(TK_COMMA, arg-1);
-            emit_type(arg);
+            if (str_param) {
+                emit(TK_UNSIGNED, arg);
+                emit(TK_LONG, arg);
+            } else emit_type(arg);
             params[i] = out;
             emit(TK_IDENT, arg);
         }

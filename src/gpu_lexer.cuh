@@ -32,14 +32,20 @@ __device__ __forceinline__ bool lex_dfa_special(unsigned char c) {
     return c == '\\' || (c < 64 && ((mask >> (c & 31)) & 1u));
 }
 
-__device__ __forceinline__ uint64_t lex_chunk_transition(const uint32_t* words, uint32_t len) {
+// Rust mode treats an apostrophe as lifetime punctuation. The chunk scan
+// and the search for a safe boundary must agree with both tokenizer passes.
+__device__ __forceinline__ uint64_t lex_transition(unsigned char c, bool c_mode) {
+    return dfa_char_trans(!c_mode && c == '\'' ? 'a' : c);
+}
+
+__device__ __forceinline__ uint64_t lex_chunk_transition(const uint32_t* words, uint32_t len, bool c_mode = true) {
     static_assert(LEX_CHUNK == 32, "one event bit per byte");
     DfaComposeOp op;
     uint64_t acc = DFA_IDENTITY;
     const unsigned char* bytes = (const unsigned char*)words;
     if (len < LEX_CHUNK) {
         // Only the last chunk can be short. Never read its padding.
-        for (uint32_t i = 0; i < len; ++i) acc = op(acc, dfa_char_trans(bytes[i]));
+        for (uint32_t i = 0; i < len; ++i) acc = op(acc, lex_transition(bytes[i], c_mode));
         return acc;
     }
 
@@ -56,14 +62,14 @@ __device__ __forceinline__ uint64_t lex_chunk_transition(const uint32_t* words, 
     uint32_t events = 1u | special | (special << 1);
     while (events) {
         unsigned i = __ffs(events) - 1;
-        acc = op(acc, dfa_char_trans(bytes[i]));
+        acc = op(acc, lex_transition(bytes[i], c_mode));
         events &= events - 1;
     }
     return acc;
 }
 
 // Step 1: Bank-conflict-free SMEM-buffered 32B DFA transition reduction (4B word unpack -> 4x fewer SMEM loads!)
-__global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uint64_t* __restrict__ chunk_trans, uint32_t num_chunks) {
+__global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uint64_t* __restrict__ chunk_trans, uint32_t num_chunks, bool c_mode) {
     __shared__ uint32_t s_src4[LEX_BLOCK * LEX_PAD_W];
 
     uint32_t block_base = blockIdx.x * (LEX_CHUNK * LEX_BLOCK);
@@ -93,7 +99,7 @@ __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uin
     if (c_end > block_len) c_end = block_len;
     uint32_t clen = (c_end > c_start) ? (c_end - c_start) : 0;
 
-    chunk_trans[cid] = lex_chunk_transition(s_src4 + threadIdx.x * LEX_PAD_W, clen);
+    chunk_trans[cid] = lex_chunk_transition(s_src4 + threadIdx.x * LEX_PAD_W, clen, c_mode);
 }
 
 // ============================================================
@@ -425,12 +431,12 @@ __device__ __forceinline__ void parse_number_token(
 // or a comment or `<<=` or `1.5e-3`) is owned by EXACTLY ONE chunk with ZERO duplication or splitting!
 
 __device__ __forceinline__ uint32_t find_chunk_safe_start(
-    const char* __restrict__ src, uint32_t n, uint32_t pos, uint8_t st)
+    const char* __restrict__ src, uint32_t n, uint32_t pos, uint8_t st, bool c_mode = true)
 {
     if (pos == 0) return 0;
     while (pos < n) {
         unsigned char c = (unsigned char)__ldg(&src[pos]);
-        uint8_t next_st = dfa_apply(dfa_char_trans(c), st);
+        uint8_t next_st = dfa_apply(lex_transition(c, c_mode), st);
         if (st == S_CODE && (lex_is_space(c) || c == '\0')) return pos;
         if (st == S_SLASH && (lex_is_space(c) || c == '\0')) return pos;
         if (st == S_LCOM && c == '\n') return pos;
@@ -596,7 +602,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
         uint16_t flags = 0;
 
         // Wide string/char literal L"..." / L'...'
-        if (c == 'L' && i + 1 < n) {
+        if (c_mode && c == 'L' && i + 1 < n) {
             unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
             if (c1 == '"' || c1 == '\'') {
                 flags = TF_WIDE;
@@ -614,6 +620,9 @@ __device__ __forceinline__ uint32_t tokenize_range(
                 if (cc == '\\' && i + 1 < n) i += 2;
                 else i++;
             }
+        } else if (!c_mode && c == '\'') {
+            kind = TK_APOSTROPHE;
+            i++;
         } else if (c == '\'') {
             kind = TK_CHAR;
             i++;
@@ -745,13 +754,13 @@ __global__ void k_lex_find_starts(
     const char* __restrict__ src, uint32_t n,
     const uint64_t* __restrict__ chunk_prefix,
     uint32_t* __restrict__ chunk_starts,
-    uint32_t num_chunks)
+    uint32_t num_chunks, bool c_mode)
 {
     uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
     if (cid >= num_chunks) return;
     if (cid == 0) { chunk_starts[0] = 0; return; }
     uint8_t entry_st = dfa_apply(chunk_prefix[cid], S_CODE);
-    chunk_starts[cid] = find_chunk_safe_start(src, n, cid * LEX_CHUNK, entry_st);
+    chunk_starts[cid] = find_chunk_safe_start(src, n, cid * LEX_CHUNK, entry_st, c_mode);
 }
 
 // Pass 1b: Dedicated ultra-lean token counter (48 warps/SM, ZERO SMEM, ZERO kind/flags/switch!)
@@ -773,7 +782,7 @@ __global__ void k_lex_count_chunks(
         unsigned char c = (unsigned char)__ldg(&src[i]);
         if (lex_is_space(c)) { i++; continue; }
         if (lex_is_id_s(c)) {
-            if (c == 'L' && i + 1 < n) {
+            if (c_mode && c == 'L' && i + 1 < n) {
                 unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
                 if (c1 == '"' || c1 == '\'') {
                     i += 2;
@@ -798,6 +807,7 @@ __global__ void k_lex_count_chunks(
             i = lex_number_end(src, n, i, c, c_mode);
             count++; continue;
         }
+        if (!c_mode && c == '\'') { i++; count++; continue; }
         if (c == '"' || c == '\'') {
             i++;
             while (i < n) {
@@ -1059,9 +1069,9 @@ inline void run_gpu_data_parallel_lexer(
 
     CUDA_CHECK(cudaEventRecord(L.e0));
     // Stage 2a: Bank-conflict-free 4B-unpack 32B DFA Monoid Prefix Scan -> 48-warp safe-starts!
-    k_dfa_chunk_reduce<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_trans, num_chunks);
+    k_dfa_chunk_reduce<<<bgrid, LEX_BLOCK>>>(ts.d_src, n, d_chunk_trans, num_chunks, c_mode);
     CUDA_CHECK(cub::DeviceScan::ExclusiveScan(d_temp, temp_bytes_dfa, d_chunk_trans, d_chunk_prefix, compose_op, DFA_IDENTITY, num_chunks));
-    k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks);
+    k_lex_find_starts<<<grid, 256>>>(ts.d_src, n, d_chunk_prefix, d_chunk_starts, num_chunks, c_mode);
     CUDA_CHECK(cudaEventRecord(L.e1));
 
     bool tr_lex = (getenv("GPUCC_TRACE") != nullptr);
