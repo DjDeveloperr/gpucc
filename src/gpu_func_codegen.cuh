@@ -2561,7 +2561,9 @@ struct FuncCompilerT {
         uint64_t flags = env->compile_flags;
         if (!(flags & CF_AARCH64) || !(flags & CF_A64_OPT) ||
             (flags & (CF_FREESTANDING | CF_NO_BUILTIN)) || id<0 || (unsigned)id>=env->num_syms ||
-            ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count!=3 || ft.base!=TID_VOIDPTR)
+            ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count!=3 || ft.base!=TID_VOIDPTR ||
+            ft.members_start>env->num_params || 3>env->num_params-ft.members_start ||
+            ft.members_start>env->max_params || 3>env->max_params-ft.members_start)
             return None;
         const SymRec& fn = env->syms[id];
         bool fill = fn.name_hash==decl_fnv1a_cstr("memset");
@@ -2579,6 +2581,15 @@ struct FuncCompilerT {
         return fill ? Fill : move ? Move : Copy;
     }
 #endif
+
+    // An enclosing expression may have an outstanding eight-byte push.
+    // Preserve the exact stack cursor across a call, including AArch64 x15.
+    __device__ __forceinline__ void save_call_stack() {
+        a.mov_rr64(R11, RSP);
+        a.sub_ri64(RSP, 16);
+        a.and_ri64(RSP, -16);
+        a.mov_mr64(RSP, 0, R11);
+    }
 
     // ---- Expression Parser & Codegen (Precedence Climbing!) ----
     // Emit function call! `fn_val` has either callee function type or fn-ptr type;
@@ -2929,10 +2940,7 @@ struct FuncCompilerT {
         }
         // Dynamic 16-byte stack alignment + stack arg space!
         int32_t stack_bytes = ((stack_qwords * 8 + 15) & ~15);
-        a.mov_rr64(R11, RSP);
-        a.sub_ri64(RSP, 16);
-        a.and_ri64(RSP, -16);
-        a.mov_mr64(RSP, 0, R11); // saved original RSP at [rsp + stack_bytes]!
+        save_call_stack();
         if (stack_bytes > 0) a.sub_ri64(RSP, stack_bytes);
 
         // Populate stack arguments at [rsp + off]
@@ -6914,6 +6922,90 @@ struct FuncCompilerT {
     }
 
     // ---- Local Aggregate / Scalar / Designated Initializer Codegen ----
+#ifdef GPUCC_ARCH_D_ONLY
+    // TypeRec loses volatile qualifiers. Check the declaration and the
+    // fields of a flat record before replacing byte stores with a libcall.
+    // Follow simple scalar typedef chains, declining opaque declarations.
+    __device__ bool a64_plain_zero_range(unsigned first, unsigned end, bool fields) const {
+        if (first>=end || end-first>512) return false;
+        for (unsigned i=first; i<end; ++i) {
+            unsigned k=cur.kinds[i];
+            if (k==TK_VOLATILE || k==TK_TYPEOF || (fields && (k==TK_STRUCT || k==TK_UNION)))
+                return false;
+            if (k!=TK_IDENT) continue;
+            unsigned use=i;
+            for (unsigned depth=0;; ++depth) {
+                if (cur.vals[use]==decl_fnv1a_cstr("_Atomic")) return false;
+                int id=tu_find_sym(*env,cur.src,env->sym_hash,cur.vals[use],
+                                   cur.src+cur.offs[use],cur.lens[use]);
+                if (id<0 || env->syms[id].kind!=SYM_TYPEDEF) break;
+                unsigned off=env->syms[id].name_off, lo=0, hi=use;
+                if (depth>=8 || (off & 0xc0000000u)) return false;
+                while (lo<hi) {
+                    unsigned mid=lo+(hi-lo)/2;
+                    if (cur.offs[mid]<off) lo=mid+1;
+                    else hi=mid;
+                }
+                if (lo==use || !lo || cur.offs[lo]!=off || cur.kinds[lo+1]!=TK_SEMI) return false;
+                bool alias=cur.kinds[lo-1]==TK_IDENT;
+                if (alias) use=--lo;
+                while (!alias && lo && cur.kinds[lo-1]!=TK_TYPEDEF) {
+                    unsigned token=cur.kinds[--lo];
+                    if (token!=TK_SIGNED && token!=TK_UNSIGNED && token!=TK_CHAR_KW &&
+                        token!=TK_SHORT && token!=TK_INT_KW && token!=TK_LONG &&
+                        token!=TK_BOOL && token!=TK_FLOAT_KW && token!=TK_DOUBLE) return false;
+                }
+                if (!lo || cur.kinds[lo-1]!=TK_TYPEDEF) return false;
+                if (lo>1 && cur.kinds[lo-2]!=TK_SEMI && cur.kinds[lo-2]!=TK_RBRACE &&
+                    cur.kinds[lo-2]!=TK_EOF) return false;
+                if (!alias) break;
+            }
+        }
+        return true;
+    }
+
+    // Only introduce a call at an automatic declaration, where parameters
+    // are already homed and the initializer may itself make ordinary calls.
+    __device__ __noinline__ bool a64_zero_local(int32_t slot, const TypeRec& t, unsigned start) {
+        uint64_t flags=env->compile_flags;
+        unsigned bytes=t.size;
+        if (!(flags & CF_A64_GNU) || (flags & (CF_KERNEL_MODEL | CF_A64_COFF)) ||
+            (t.kind!=TY_ARRAY && t.kind!=TY_STRUCT && t.kind!=TY_UNION) ||
+            env->pch_src || num_ltypedefs || t.is_atomic || t.addr_space) return false;
+        // Reuse a verified library declaration without synthesizing symbols.
+        int id=tu_find_sym(*env,cur.src,env->sym_hash,decl_fnv1a_cstr("memset"),"memset",6);
+        if (id<0 || (unsigned)id>=env->num_syms || env->syms[id].type_id>=env->num_types ||
+            env->syms[id].type_id>=env->max_types ||
+            a64_memory_library(id,env->types[env->syms[id].type_id])!=a64_memory::Fill)
+            return false;
+
+        if (!a64_plain_zero_range(start,cur.pos,false)) return false;
+        const TypeRec* elem=&t;
+        for (unsigned depth=0; elem->kind==TY_ARRAY; ++depth) {
+            if (depth>=24 || elem->base>=env->max_types || elem->is_vla) return false;
+            elem=env->types+elem->base;
+        }
+        if (elem->is_atomic || elem->addr_space) return false;
+        if (elem->kind==TY_STRUCT || elem->kind==TY_UNION) {
+            unsigned end=elem->definition_end;
+            if (!cur.ts->d_match || !end || end>cur.pos || cur.kinds[end-1]!=TK_RBRACE) return false;
+            unsigned open=cur.ts->d_match[end-1];
+            if (open>=end-1 || cur.kinds[open]!=TK_LBRACE ||
+                !a64_plain_zero_range(open,end,true)) return false;
+        }
+
+        // Keep the entire object address-taken for promotion. A normal
+        // IR_CALL_SYM exposes the clobbers, relocation and non-leaf PAC.
+        save_call_stack();
+        a.lea(RDI,RBP,slot,bytes);
+        a.mov_ri32(RSI,0);
+        a.mov_ri64(RDX,bytes);
+        a.call_sym(id);
+        a.mov_rm64(RSP,RSP,0);
+        return true;
+    }
+#endif
+
     __device__ __noinline__ void emit_zero_stack(int32_t rbp_off, uint32_t sz) {
         if (sz == 0) return;
         if (sz <= 32) {
@@ -6932,7 +7024,8 @@ struct FuncCompilerT {
         }
     }
 
-    __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth) {
+    __device__ __noinline__ void gen_local_init(uint32_t tid, int32_t base_rbp_off, bool zero_done, int depth,
+                                                unsigned decl_start = UINT32_MAX) {
         if (expression_too_deep(depth)) return;
         // Strip C99 compound literal prefix `(raw_spinlock_t){...}` and parenthesized `((kernel_cap_t){...})`!
         // ONLY when initializing an aggregate/array AND the compound literal is the ENTIRE initializer (no trailing `.field` or binary ops!).
@@ -6987,7 +7080,13 @@ struct FuncCompilerT {
         }
 
         if (cur.kind() == TK_LBRACE) {
-            if (!zero_done && t.size > 0) emit_zero_stack(base_rbp_off, t.size);
+            if (!zero_done && t.size > 0) {
+#ifdef GPUCC_ARCH_D_ONLY
+                if (decl_start==UINT32_MAX || t.size<=a64_memory::MaxBytes ||
+                    !a64_zero_local(base_rbp_off,t,decl_start))
+#endif
+                    emit_zero_stack(base_rbp_off, t.size);
+            }
             cur.pos++;
             if (cur.kind()==TK_RBRACE) warnings |= env->warnings.enabled & AW_C2X;
             // In a braced aggregate, a lone integer zero initializes the
@@ -7624,6 +7723,7 @@ struct FuncCompilerT {
         uint16_t flags = 0, align_ov = 0;
         DeclAttrInfo base_attr{};
         LocalTypedefTable lt = get_ltabs();
+        unsigned decl_start=cur.pos;
         uint32_t base_tid = parse_type_specifiers(cur, *env, flags, align_ov, 0, &lt, &base_attr);
         const bool local_tls = (env->compile_flags & CF_AARCH64) && (flags & SF_THREAD);
         // A synthetic static belongs to one function. Expanding its declaration
@@ -8012,7 +8112,10 @@ struct FuncCompilerT {
                                 }
                             }
                         }
-                        if (!fast_init_done) gen_local_init(decl_tid, slot, false, depth + 1);
+                        if (!fast_init_done)
+                            gen_local_init(decl_tid, slot, false, depth + 1,
+                                           (dflags & SF_VOLATILE) || cur.kind()!=TK_LBRACE ?
+                                           UINT32_MAX : decl_start);
                     } else if (env->compile_flags & CF_AUTO_ZERO) {
                         emit_zero_stack(slot, vt.size);
                     }
