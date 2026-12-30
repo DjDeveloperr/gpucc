@@ -1,6 +1,8 @@
 // Single-lane run of the Rust lowering, declaration pass and ARM64 recorder.
 // Panic ABI tests also run the production ELF layout and emission kernels.
+#include <chrono>
 #include "emitter-test.hpp"
+#include "driver-test.hpp"
 #define GPUCC_LEXER_DEVICE_ONLY
 #define __syncthreads() ((void)0)
 #include "gpu_rust.cuh"
@@ -12,16 +14,19 @@ template<class T> T atomicOr(T* p,T v) { return std::atomic_ref(*p).fetch_or(v);
 template<class T> T atomicMax(T* p,T v) { return *p=std::max(*p,v); }
 
 #include "elf-block-test.hpp"
+#define __syncthreads() elf_test::suspend(elf_test::barrier)
+#include "gpu_a64_layout.cuh"
+#undef __syncthreads
 
 static void write_object(TuDesc& tu, TuEnv& env, FuncJob& job, const char* src,
-                         const uint8_t* code, const RelocRec* relocs) {
+                         const uint8_t* code, const RelocRec* relocs, A64LayoutOptions opts) {
     unsigned failed=UINT32_MAX, bytes=0, offset=0;
-    assert(tu.func_count==1 && !tu.func_start);
-    k_a64_split_sections(&env,src,&failed,&tu,&job,relocs,false);
+    assert(tu.func_count==(opts.kind ? 2 : 1) && !tu.func_start);
+    k_a64_split_sections(&env,src,&failed,&tu,&job,relocs,opts.kind==1);
     assert(failed==UINT32_MAX);
     ElfOutputDesc desc{};
-    elf_test::run([&] { k_elf_layout_tus(&tu,1,&env,&job,1,src,&desc,&bytes); });
-    assert(bytes && bytes==desc.out_size && desc.has_cust_exec && !desc.text_size);
+    elf_test::run([&] { k_elf_layout_tus(&tu,1,&env,&job,tu.func_count,src,&desc,&bytes); });
+    assert(bytes && bytes==desc.out_size && desc.has_cust_exec && bool(desc.text_size)==bool(opts.kind));
     std::vector<uint8_t> out(bytes);
     std::vector<unsigned> map(env.max_syms);
     elf_test::run([&] {
@@ -29,7 +34,24 @@ static void write_object(TuDesc& tu, TuEnv& env, FuncJob& job, const char* src,
                        map.data(),env.max_syms,0,{},&failed);
     });
     assert(failed==UINT32_MAX);
-    if (fwrite(out.data(),1,bytes,stdout)!=bytes) std::abort();
+    if (opts.kind) {
+        gridDim.x=1;
+        for (threadIdx.x=0; threadIdx.x<128; ++threadIdx.x)
+            k_elf_emit_funcs(&env,&job,tu.func_count,code,relocs,&desc,out.data(),map.data(),env.max_syms,&failed);
+        assert(failed==UINT32_MAX);
+        VfsFileEntry file{};
+        opts.files=&file;
+        opts.paths="test.rs";
+        std::vector<uint8_t> formatted(2*bytes+a64_layout::extra_bytes);
+        static a64_layout::Writer writer;
+        elf_test::run([&] {
+            a64_layout::k_write(opts,&tu,&env,&desc,out.data(),formatted.data(),&writer,1,map.data(),env.max_syms);
+        });
+        assert(desc.out_size && !desc.out_off);
+        formatted.resize(desc.out_size);
+        out.swap(formatted);
+    }
+    if (fwrite(out.data(),1,out.size(),stdout)!=out.size()) std::abort();
 }
 
 static std::string fixture(uint64_t flags, int tracked_job, bool strings, bool panic) {
@@ -69,8 +91,13 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
 }
 
 static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool strings = false,
-                bool dump = false, const char* core = nullptr, bool frame = false) {
-    auto src=fixture(flags,tracked_job,strings,core);
+                bool dump = false, const char* core = nullptr, bool frame = false, const CliOpts* opt=nullptr) {
+    std::string src;
+    if (opt) {
+        std::ifstream input(opt->inputs.at(0));
+        assert(input);
+        src.assign(std::istreambuf_iterator<char>(input),{});
+    } else src=fixture(flags,tracked_job,strings,core);
     uint64_t id=core ? gpu_rust::core_id(core) : 0;
     assert(!core || id);
     unsigned n=src.size()+1;
@@ -82,6 +109,7 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     TokenStreamSoA ts{};
     ts.rust=true;
     ts.rust_options.force_frame_pointers=frame;
+    if (opt) ts.rust_options=opt->rust_options;
     ts.d_src=src.data(); ts.src_size=ts.cap_tokens=n; ts.src_cap=src.size();
     ts.d_kind=kinds.data(); ts.d_off=off.data(); ts.d_len=len.data();
     ts.d_val=val.data(); ts.d_flags=tf.data(); ts.d_match=match.data();
@@ -99,7 +127,8 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
         }
         return cfg.pack();
     }();
-    gpu_rust::k_lower(ts,&tu,packed.empty() ? nullptr : packed.data(),id);
+    const auto& cfg=opt ? opt->rust_cfg : packed;
+    gpu_rust::k_lower(ts,&tu,cfg.empty() ? nullptr : cfg.data(),id);
     assert(!tu.error_code && tu.tok_count);
     ts.total_tokens=tu.tok_count;
     assert(tf[tu.tok_count-1]==TF_RUST_ATTRS);
@@ -114,7 +143,9 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     env.syms=syms; env.max_syms=8;
     env.compile_flags=CF_AARCH64|CF_FREESTANDING|CF_NO_BUILTIN|flags;
     CustomSecRec sections[1]{};
-    char names[160]{};
+    char names[384]{};
+    uint8_t rodata[16]{};
+    env.rodata=rodata; env.rodata_cap=sizeof(rodata);
     env.custom_secs=sections; env.max_custom_secs=capacity;
     env.synth_names=names; env.synth_cap=sizeof(names);
     static FuncScratch scratch;
@@ -136,7 +167,7 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
         env.synth_cap=56; // room for only one core symbol
     }
     unsigned bad=0;
-    k_a64_decl_capacity(&env,1,&bad,ts,&tu,jobs,3);
+    k_a64_decl_capacity(&env,1,&bad,ts,&tu,jobs,3,opt ? opt->layout.rust : RustCrate{});
     if (!capacity) { assert(bad==UINT32_MAX); return; }
     if (deferred) {
         assert(!bad && !jobs[0].type_id && syms[0].type_id==UINT32_MAX);
@@ -159,7 +190,7 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
         return std::string(tu_str_ptr(env,ts.d_src,syms[i].name_off),syms[i].name_len);
     };
     if (core) {
-        assert(env.num_params==9);
+        assert(env.num_params==(opt ? 11 : 9));
         for (unsigned i=1; i<=2; ++i) {
             const auto& target=types[syms[i].type_id];
             assert(target.members_count==3 && params[target.members_start+1].type_id==(i==1 ? TID_U64 : TID_VOIDPTR));
@@ -170,8 +201,8 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
             assert(a64_rust::core_function(env,ts.d_src,id,i==2)<0);
             syms[i]=saved;
         }
-        assert(env.num_syms==3 && jobs[0].func_flags==(FJ_RUST_COLD|FJ_RUST_PANIC));
-        assert(syms[0].no_return && symbol(0)=="rust_build_error");
+        assert(env.num_syms==(opt ? 4 : 3) && jobs[0].func_flags==(FJ_RUST_COLD|FJ_RUST_PANIC));
+        assert(syms[0].no_return && (opt || symbol(0)=="rust_build_error"));
         assert(!syms[1].no_return && symbol(1)=="_RNvXsi_Nt"+std::string(core)+"4core3fmteNtB5_7Display3fmt");
         assert(syms[2].no_return && symbol(2)=="_RNvNt"+std::string(core)+"4core9panicking9panic_fmt");
     } else {
@@ -231,6 +262,21 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
     };
     lower();
     assert(!job.error_code && job.code_len);
+    if (opt) {
+        assert(job.reloc_count==5 && env.rust_formatter==4 && env.rodata_size==2);
+        auto finish=[&](unsigned code_cap,unsigned rel_cap) {
+            a64_rust::k_formatter(&env,&tu,jobs,1,reinterpret_cast<uint8_t*>(words),code_cap,
+                                  relocs,rel_cap,bumps,frame);
+        };
+        finish(bumps[2],8);
+        assert(bumps[40]==UINT32_MAX && tu.func_count==1);
+        finish(sizeof(words),bumps[3]);
+        assert(bumps[40]==UINT32_MAX && tu.func_count==1);
+        finish(sizeof(words),8);
+        assert(bumps[40]==1 && jobs[1].reloc_count==1);
+        write_object(tu,env,job,ts.d_src,reinterpret_cast<const uint8_t*>(words),relocs,opt->layout);
+        return;
+    }
     if (frame) {
         const bool pac=flags & CF_A64_PAC_RET;
         if (core) {
@@ -265,7 +311,7 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
         if (!core && framed) assert(words[job.code_len/4-2]==0xd50323bf); // AUTIASP
     }
     if (dump && core) {
-        write_object(tu,env,job,ts.d_src,reinterpret_cast<const uint8_t*>(words),relocs);
+        write_object(tu,env,job,ts.d_src,reinterpret_cast<const uint8_t*>(words),relocs,{});
     } else if (dump) {
         // Assemble the recorded words and branch relocation for a rustc
         // caller without running the GPU driver or translating the body.
@@ -340,6 +386,16 @@ static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool string
 }
 
 int main(int argc, char** argv) {
+    if (argc>1 && !strcmp(argv[1],"--object")) {
+        CliOpts opt;
+        if (!parse_cli_opts(argc-1,argv+1,opt) || !opt.rust || !opt.rust_core || !opt.layout.rust.name[0]) return 1;
+        char core[16]="Cs";
+        unsigned n=2;
+        a64_rust::base62(core,n,opt.rust_core);
+        core[n]='_';
+        run(opt.compile_flags,true,0,true,true,core,opt.rust_options.force_frame_pointers,&opt);
+        return 0;
+    }
     if (argc==2 || argc==3) {
         uint64_t flags=std::stoull(argv[1]);
         assert(flags & CF_AARCH64);

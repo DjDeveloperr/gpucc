@@ -215,6 +215,7 @@ struct A64LayoutOptions {
     const char* paths = nullptr;
     const char* data = nullptr;
     unsigned num_files = 0, paths_size = 0, data_size = 0;
+    RustCrate rust{};
 };
 
 void gpu_run_backend_arch_d(

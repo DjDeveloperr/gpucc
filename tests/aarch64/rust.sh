@@ -9,7 +9,7 @@ sed '/^#include "gpu_a64_data_asm.cuh"/d; /^struct DaemonState {/,$d' src/main.c
 "${CXX:-c++}" -std=c++17 -Isrc -Itests/aarch64/coff -I"$tmp" tests/aarch64/rust-driver.cpp -o "$tmp/driver"
 "$tmp/driver" 2>"$tmp/driver.log" || { cat "$tmp/driver.log" >&2; exit 1; }
 echo 'Rust ARM64 driver and soft-float option checks passed'
-"${CXX:-c++}" -std=c++20 -O0 -ffunction-sections -Wl,--gc-sections -Isrc -Itests/aarch64/coff \
+"${CXX:-c++}" -std=c++20 -O0 -ffunction-sections -Wl,--gc-sections -Isrc -Itests/aarch64/coff -I"$tmp" \
     tests/aarch64/rust-attributes.cpp -o "$tmp/attributes"
 "$tmp/attributes"
 echo 'Rust ARM64 cold placement, non-inlined calls and caller locations passed'
@@ -95,6 +95,57 @@ ASM
         core=$(aarch64-linux-gnu-nm -g --defined-only "$lib"/libcore-*.rlib 2>/dev/null |
             sed -n 's/.* T _RNvNt\(Cs[0-9a-zA-Z]*_\)4core9panicking9panic_fmt$/\1/p')
         [[ $core =~ ^Cs[0-9a-zA-Z]+_$ ]]
+        if [[ $target == aarch64-unknown-none-softfloat ]]; then
+            # Exercise dependency discovery without copying the library.
+            mkdir deps
+            ln -s "$lib"/libcore-*.rmeta deps/libcore.rmeta
+            ln -s "$lib"/libcompiler_builtins-*.rmeta deps/libcompiler_builtins.rmeta
+            cat >entry.rs <<'RS'
+//! Example library.
+#![no_std]
+/// Report a failure.
+#[unsafe(export_name="dispatch_fault")] #[track_caller] #[cold] #[inline(never)]
+pub const fn dispatch(reason:&'static str)->!{panic!("{}",reason)}
+RS
+            base=(--target="$target" -Cpanic=abort -Copt-level=2 -Cforce-frame-pointers=y
+                  -Zfunction-sections=n -Csymbol-mangling-version=v0 -Ccodegen-units=1
+                  --crate-type rlib --sysroot=/dev/null -L./deps --emit=obj=reference.o entry.rs)
+            neutral=(-Zbinary_dep_depinfo=y -Astable_features -Aunused_features -Dnon_ascii_idents
+                     -Dunsafe_op_in_unsafe_fn -Wmissing_docs -Wrust_2018_idioms -Wunreachable_pub
+                     -Wclippy::all -Wclippy::as_ptr_cast_mut -Wclippy::as_underscore -Wclippy::cast_lossless
+                     -Aclippy::collapsible_if -Aclippy::collapsible_match -Aclippy::comparison_chain
+                     -Wclippy::ignored_unit_patterns -Aclippy::incompatible_msrv -Wclippy::mut_mut
+                     -Wclippy::needless_bitwise_bool -Aclippy::needless_lifetimes
+                     -Wclippy::no_mangle_with_rust_abi -Wclippy::ptr_as_ptr -Wclippy::ptr_cast_constness
+                     -Wclippy::ref_as_ptr -Wclippy::undocumented_unsafe_blocks -Aclippy::uninlined_format_args
+                     -Wclippy::unnecessary_safety_comment -Wclippy::unnecessary_safety_doc
+                     -Aclippy::unwrap_or_default -Wrustdoc::missing_crate_level_docs
+                     -Wrustdoc::unescaped_backticks -Wclippy::float_arithmetic -Cembed-bitcode=n -Clto=n
+                     -Cforce-unwind-tables=n -Crelocation-model=static -Zmerge-functions=disabled
+                     -Cforce-unwind-tables=n -Cdebug-assertions=n -Coverflow-checks=y
+                     --remap-path-prefix="$PWD/"= --remap-path-scope=macro -Zunstable-options)
+            for crate in example _alpha; do
+                args=(--edition=2024 "${base[@]}" --crate-name "$crate")
+                RUSTC_BOOTSTRAP=1 rustc "${args[@]}" "${neutral[@]}"
+                ./attributes --object "${args[@]}" "${neutral[@]}" >unit.o
+                cmp reference.o unit.o
+                ./attributes --object "${args[@]}" >plain.o
+                cmp plain.o unit.o
+            done
+            if ./attributes --object "${args[@]}" --emit=dep-info=unit.d --emit=metadata=unit.rmeta >bad.o 2>err; then
+                exit 1
+            fi
+            grep -q 'dep-info.*metadata' err
+            [[ ! -s bad.o && ! -e unit.d && ! -e unit.rmeta ]]
+            if ./driver "${args[@]}" --rust-core-1-100=Cs1_ 2>err; then exit 1; fi
+            # Wrong crate in place of core, then a truncated metadata file.
+            ln -sf "$lib"/libcompiler_builtins-*.rmeta deps/libcore.rmeta
+            if ./driver "${args[@]}" 2>err; then exit 1; fi
+            rm deps/libcore.rmeta
+            printf rust >deps/libcore.rmeta
+            if ./driver "${args[@]}" 2>err; then exit 1; fi
+            echo "Rust ARM64 named library objects match rustc, unsupported outputs and dependencies rejected"
+        fi
         cat >panic.rs <<'RS'
 #![no_std]
 #![no_main]
@@ -147,8 +198,18 @@ fn panic(info: &PanicInfo) -> ! {
 }
 RS
         for opt in "${levels[@]}"; do
-            flags=$(./driver "${opts[@]}" "$opt" --rust-core-1-100="$core" -c "${GPUCC_TEST_RUST_BUILD_ERROR:-exports.rs}")
-            ./attributes "$flags" "$core" >panic.o
+            if [[ $opt == -Copt-level=2 ]]; then
+                cat >export.rs <<'RS'
+#![no_std]
+#[export_name="rust_build_error"] #[track_caller] #[cold] #[inline(never)]
+pub const fn fail(reason:&'static str)->!{panic!("{}",reason)}
+RS
+                ./attributes --object --edition=2021 "${opts[@]}" "$opt" --rust-core-1-100="$core" \
+                    --crate-type rlib --crate-name failures --emit=obj=panic.o "${GPUCC_TEST_RUST_BUILD_ERROR:-export.rs}" >panic.o
+            else
+                flags=$(./driver "${opts[@]}" "$opt" --rust-core-1-100="$core" -c "${GPUCC_TEST_RUST_BUILD_ERROR:-exports.rs}")
+                ./attributes "$flags" "$core" >panic.o
+            fi
             aarch64-linux-gnu-readelf -SWrn panic.o >elf.log
             grep -Eq '\.text\.unlikely\. +PROGBITS .* AX .* 4$' elf.log
             grep -q "R_AARCH64_JUMP26 .*_RNvXsi_Nt${core}4core3fmteNtB5_7Display3fmt " elf.log

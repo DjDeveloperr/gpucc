@@ -2,6 +2,7 @@
 #include "compiler_api.hpp"
 #include "host_vfs.hpp"
 #include "rust_cfg.hpp"
+#include "rust_options.hpp"
 #include "gpu_a64_data_asm.cuh"
 #include <algorithm>
 #include <chrono>
@@ -153,6 +154,8 @@ static void print_usage(FILE* fp) {
         "  --target=aarch64-unknown-none-softfloat  Freestanding ARM64 Rust ELF (-c, panic=abort)\n"
         "  -Zbranch-protection=pac-ret  Sign saved return addresses on the Rust soft-float target\n"
         "  -Cforce-frame-pointers=y     Keep x29 frame records in all soft-float Rust functions\n"
+        "  --edition=2018|2021|2024  Select Rust edition rules for the supported subset\n"
+        "  --emit=obj[=FILE]       Emit one soft-float Rust library object (no metadata or dep-info)\n"
         "  --cfg KEY[=\"VALUE\"]   Rust configuration (also @file of --cfg=... lines)\n"
         "  --rust-core-1-100=Cs..._  AArch64 Rust 1.100 core crate ID for panic formatting\n"
         "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
@@ -495,6 +498,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     PendingInputDefines pending_defines;
     std::vector<std::string> pending_maps;
     gpu_rust::CfgOptions rust_cfg;
+    gpu_rust::ObjectOptions rust_object;
     bool char_set = false, unsupported_blanket_error = false;
     bool fp_maytrap = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
@@ -604,17 +608,71 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             }
             continue;
         }
+        if (a=="--edition" || a.rfind("--edition=",0)==0) {
+            std::string year=a=="--edition" ? (i+1<argc ? argv[++i] : "") : a.substr(10);
+            if (opt.rust_options.edition || (year!="2018" && year!="2021" && year!="2024")) {
+                fprintf(stderr,"gpucc: unsupported or duplicate Rust edition\n");
+                return false;
+            }
+            opt.rust_options.edition=year=="2018" ? 2018 : year=="2021" ? 2021 : 2024;
+            continue;
+        }
+        if (a=="--emit" || a.rfind("--emit=",0)==0) {
+            rust_codegen=true;
+            if (!rust_object.emit(a=="--emit" ? (i+1<argc ? argv[++i] : "") : a.substr(7))) {
+                fprintf(stderr,"gpucc: unsupported or duplicate Rust --emit output\n");
+                return false;
+            }
+            continue;
+        }
+        if (a=="--crate-type" || a.rfind("--crate-type=",0)==0 ||
+            a=="--crate-name" || a.rfind("--crate-name=",0)==0) {
+            rust_codegen=true;
+            std::string arg=a.size()==12 ? (i+1<argc ? argv[++i] : "") : a.substr(13);
+            bool type=a.compare(0,12,"--crate-type")==0;
+            if (type ? rust_object.rlib || arg!="rlib" : !rust_object.name.empty() || arg.empty()) {
+                fprintf(stderr,"gpucc: unsupported or duplicate Rust crate option\n");
+                return false;
+            }
+            if (type) rust_object.rlib=true;
+            else rust_object.name=arg;
+            continue;
+        }
+        if (a.rfind("--remap-path-prefix=",0)==0) {
+            // The only supported macros are cfg! and a tracked panic!
+            // whose location already belongs to the caller.
+            rust_codegen=true;
+            auto eq=a.find('=',sizeof("--remap-path-prefix=")-1);
+            if (eq==std::string::npos || eq==sizeof("--remap-path-prefix=")-1) {
+                fprintf(stderr,"gpucc: invalid Rust path remapping\n");
+                return false;
+            }
+            rust_object.remap=true;
+            continue;
+        }
+        if (a=="--remap-path-scope=macro" || a=="--sysroot=/dev/null" ||
+            a=="-Zunstable-options" || a=="-Coverflow-checks=y") {
+            rust_codegen=true;
+            if (a=="--remap-path-scope=macro") rust_object.macro_scope=true;
+            if (a=="--sysroot=/dev/null") rust_object.no_sysroot=true;
+            if (a=="-Zunstable-options") rust_object.unstable=true;
+            if (a=="-Coverflow-checks=y") opt.rust_options.overflow_checks=true;
+            continue;
+        }
         // Kbuild places codegen options on both sides of --target. Only
         // accept exact settings implemented by the soft-float object path.
         if (a == "-Zbranch-protection=pac-ret" || a == "-Zmerge-functions=disabled" ||
+            a == "-Zbinary_dep_depinfo=y" || a == "-Cembed-bitcode=n" || a == "-Clto=n" ||
+            a == "-Ccodegen-units=1" || a == "-Csymbol-mangling-version=v0" || a == "-Cdebug-assertions=n" ||
             a == "-Cpanic=abort" || a == "-Cforce-unwind-tables=n" || a == "-Cforce-frame-pointers=y" ||
             a == "-Crelocation-model=static" || a == "-Zfunction-sections=n") {
             rust_codegen = true;
             if (a == "-Zbranch-protection=pac-ret") opt.compile_flags |= CF_A64_PAC_RET;
             if (a == "-Cforce-frame-pointers=y") opt.rust_options.force_frame_pointers = true;
             if (a == "-Zmerge-functions=disabled") opt.compile_flags |= CF_A64_NO_ICF;
-            // Abort, no unwind tables, static relocation and unsplit text
-            // are already the only available modes for this target.
+            // One native codegen unit, no LTO, bitcode, unwind tables or
+            // debug assertions. Compiler-provided paths use v0. Binary
+            // dependencies affect only dep-info, rejected below.
             continue;
         }
         if (a == "-Copt-level=0" || a == "-Copt-level=1" || a == "-Copt-level=2" || a == "-Copt-level=3") {
@@ -622,6 +680,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             a = std::string("-O") + a.back();
         }
         if (unsupported_rust.empty() && !a.empty() && a[0]=='-' &&
+            !gpu_rust::object_lint(a) && a.rfind("-L",0)!=0 &&
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" &&
             a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" &&
             a!="-x" && a!="-xrust" && a!="-xnone")
@@ -967,21 +1026,30 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             if (check->option.rfind("-Werror=", 0) == 0) unsupported_arm = check->option;
         }
     }
+    if (rust_object.metadata || rust_object.deps) {
+        fprintf(stderr,"gpucc: unsupported Rust --emit output%s%s (object output only)\n",
+                rust_object.deps ? " dep-info" : "",rust_object.metadata ? " metadata (.rmeta)" : "");
+        return false;
+    }
     if ((rust_softfloat && !opt.rust) || (rust_codegen && !rust_softfloat)) {
         fprintf(stderr, "gpucc: soft-float Rust codegen requires --target=aarch64-unknown-none-softfloat and a Rust input\n");
         return false;
     }
-    if (!opt.rust && (!rust_cfg.entries.empty() || opt.rust_core)) {
-        fprintf(stderr, "gpucc: --cfg and --rust-core-1-100 require a Rust input\n");
+    if (!opt.rust && (!rust_cfg.entries.empty() || opt.rust_core || opt.rust_options.edition)) {
+        fprintf(stderr, "gpucc: --edition, --cfg and --rust-core-1-100 require a Rust input\n");
         return false;
     }
     if (opt.rust) {
+        if (rust_object.object) opt.compile_only=true;
         if (!(opt.compile_flags & CF_AARCH64) || windows || targets != 1 || !opt.compile_only ||
             opt.inputs.size() != 1 || !opt.link_inputs.empty() || !unsupported_rust.empty()) {
-            fprintf(stderr, "gpucc: Rust requires one AArch64 ELF input and -c%s%s\n",
+            fprintf(stderr, "gpucc: Rust requires one AArch64 ELF input and -c or --emit=obj%s%s\n",
                     unsupported_rust.empty() ? "" : ", unsupported argument ", unsupported_rust.c_str());
             return false;
         }
+        if (!rust_object.configure(opt.inputs[0],opt.link_flags,opt.rust_core,opt.layout,opt.out_file)) return false;
+        opt.link_flags.clear(); // -L was consumed by Rust dependency discovery.
+        opt.defines.clear(); // -D lint levels are not C preprocessor definitions.
         opt.rust_cfg = rust_cfg.pack();
         opt.nostdinc = true;
         freestanding = true;

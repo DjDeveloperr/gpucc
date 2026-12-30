@@ -489,14 +489,19 @@ struct Writer {
         if (ns + 2 * h.e_shnum + 8 > max_sym) return 0;
         const Symbol* syms = (const Symbol*)(src + in[table].sh_offset);
         const char* str = (const char*)src + in[in[table].sh_link].sh_offset;
-        unsigned start = length;
-        while (start && path[start - 1] != '/')
-            --start;
-        if (length - start >= sizeof(file)) return 0;
-        for (unsigned i = start; i < length; ++i)
-            file[i - start] = path[i];
-        file[length - start] = 0;
         bool llvm = opts.kind == 1;
+        bool rust = llvm && env.rust_cgu;
+        const char* file_name=file;
+        if (rust) {
+            if (!env.synth_names || env.rust_cgu>env.synth_used || env.synth_used>env.synth_cap) return 0;
+            file_name=env.synth_names+env.rust_cgu-1;
+        } else {
+            unsigned start = length;
+            while (start && path[start - 1] != '/') --start;
+            if (length - start >= sizeof(file)) return 0;
+            for (unsigned i = start; i < length; ++i) file[i - start] = path[i];
+            file[length - start] = 0;
+        }
         auto named = [&](unsigned i, const char* name) {
             const char* p = strings + in[i].sh_name;
             return dev_streq_cstr(p, dev_strlen(p), name);
@@ -602,6 +607,8 @@ struct Writer {
             // prefix. Preserve that offset for both C pointers and .long
             // function - . in module assembly.
             unsigned type=r.r_info;
+            if (rust && (type==275 || type==277) && s.st_info==2 &&
+                in[k].sh_flags==6 && in[i].sh_flags==6) return k;
             if (llvm && (env.compile_flags & CF_KERNEL_MODEL) && s.st_info==2 &&
                 in[k].sh_type==1 && in[k].sh_flags==6 && in[i].sh_type==1 &&
                 (in[i].sh_flags&~1ull)==2 && ((type==261 && module_asm(i)) || type==257))
@@ -659,6 +666,10 @@ struct Writer {
         }
         for (unsigned i = 5; i < h.e_shnum; ++i)
             if (in[i].sh_type == 7) append(i);
+        // Emit all Rust functions before the anonymous template pool.
+        if (rust)
+            for (unsigned i=SEC_FIRST_CUSTOM; i<table; ++i)
+                if (in[i].sh_type==1 && in[i].sh_flags==6) append(i);
         // Module-level assembly precedes compiler-generated definitions.
         for (unsigned i = 5; i < h.e_shnum; ++i)
             if (module_asm(i)) append(i);
@@ -1172,8 +1183,8 @@ struct Writer {
             return k;
         };
         unsigned section_names = names.count;
-        symbol(file, {0, 4, 0, 0xfff1, 0, 0});
-        if (patch || text_alternatives) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
+        symbol(file_name, {0, 4, 0, 0xfff1, 0, 0});
+        if (patch || text_alternatives || (rust && needed[1])) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
         // LLVM emits module assembly and its mapping symbols before
         // function bodies. Section numbering still starts with .text.
         for (unsigned pass = 0; pass < (llvm ? 3u : 1u); ++pass)
@@ -1398,6 +1409,17 @@ struct Writer {
             bool data_only=true;
             for (unsigned i=2; i<comment; ++i) {
                 unsigned old=old_sec[i];
+                // In a Rust codegen unit, a private monomorphization can
+                // reference an external before the first public definition.
+                if (rust && (sec[i].sh_flags&4)) {
+                    for (unsigned j=first_global[old]; j; j=next_sym[j])
+                        if (!intern(j)) return 0;
+                    for (unsigned ri=first_rela[old]; ri; ri=next_rela[ri]) {
+                        const auto* refs=(const Rela*)(src+in[ri].sh_offset);
+                        for (unsigned k=0; k<in[ri].sh_size/sizeof(Rela); ++k)
+                            if (!intern(refs[k].r_info>>32)) return 0;
+                    }
+                }
                 if ((sec[i].sh_flags & 4) && sec[i].sh_size) data_only=false;
                 if (sec[i].sh_type!=4 || !module_asm(in[old].sh_info)) continue;
                 const auto* rel=(const Rela*)(src+in[old].sh_offset);

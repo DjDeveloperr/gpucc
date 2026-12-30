@@ -9,12 +9,13 @@ constexpr unsigned max_functions = 32, max_params = 8, max_depth = 8, max_expr =
 constexpr unsigned max_aliases = 32, max_constants = 64, max_locals = 16, max_helpers = 16;
 enum Scalar : uint8_t { Invalid, I32, U32, I64, U64, ISize, USize, Never };
 constexpr int missing_core = -2;
+constexpr int checked_arithmetic = -3;
 
 struct Parser {
     TokenStreamSoA& ts;
     const uint32_t* cfg;
     uint64_t core = 0;
-    bool needs_core = false;
+    int error = -1;
     unsigned pos = 0, out = 0;
     // In-place lowering retains the exported identifier token. The original
     // Rust name can be different, so keep its immutable span as well.
@@ -113,14 +114,18 @@ struct Parser {
         return false;
     }
 
-    __device__ bool name(bool type_name = false) const {
+    __device__ bool name(bool type_name = false, bool link_name = false) const {
         if (kind() != TK_IDENT || ts.d_len[pos] > 63) return false;
         const char* s = ts.d_src + ts.d_off[pos];
         unsigned len = ts.d_len[pos];
         if (!type_name && len > 1 && s[0] == '_' && s[1] == '_') return false; // backend builtins
         for (unsigned i = 0; i < len; ++i) if (s[i] == '$') return false;
         // Also exclude reserved words which the C lexer treats as identifiers.
-        const char* p = "_ as async await become box crate dyn false final fn gen impl in let loop "
+        // gen became reserved in 2024. The contents of an export_name
+        // string are not Rust identifiers. Preserve the legacy default.
+        if (spelling("gen") && (!ts.rust_options.edition ||
+            (!link_name && ts.rust_options.edition>=2024))) return false;
+        const char* p = "_ as async await become box crate dyn false final fn impl in let loop "
                         "macro match mod move mut override priv pub ref self Self super trait true "
                         "try type union unsafe unsized use virtual where yield abstract";
         while (*p) {
@@ -558,6 +563,12 @@ struct Parser {
                         emit(negative ? TK_MINUS : TK_TILDE, pos++);
                         if (pos-start >= max_expr) return false;
                         k = kind();
+                        // A signed literal (including MIN) is checked below.
+                        // Negating an arbitrary binding may overflow.
+                        if (negative && ts.rust_options.overflow_checks && k==TK_IDENT) {
+                            error=checked_arithmetic;
+                            return false;
+                        }
                     }
                     // The C classifier treats the final 'e' in decimal
                     // usize/isize literals as an exponent. Reparse the
@@ -587,6 +598,13 @@ struct Parser {
                 --depth;
             } else if (k == TK_PLUS || k == TK_MINUS || k == TK_STAR ||
                        k == TK_AMP || k == TK_PIPE || k == TK_CARET) {
+                // The ordinary scalar IR wraps. Never lower a requested
+                // overflow panic to wrapping arithmetic.
+                if (ts.rust_options.overflow_checks &&
+                    (k==TK_PLUS || k==TK_MINUS || k==TK_STAR)) {
+                    error=checked_arithmetic;
+                    return false;
+                }
                 operand = true;
             } else return false;
             emit(k, pos++);
@@ -767,7 +785,7 @@ struct Parser {
         take(TK_SEMI);
         if (!take(TK_RBRACE)) return false;
         if (enabled && !core) {
-            needs_core = true;
+            error = missing_core;
             pos = start;
             return false;
         }
@@ -846,7 +864,7 @@ struct Parser {
         ts.d_len[pos] = len;
         ts.d_kind[pos] = TK_IDENT;
         ts.d_val[pos] = hash;
-        if (!name()) return false;
+        if (!name(false,true)) return false;
         ++pos;
         return true;
     }
@@ -888,6 +906,7 @@ struct Parser {
                 attrs |= TF_RUST_NOINLINE;
             } else {
                 bool wrapped = word("unsafe");
+                if (ts.rust_options.edition>=2024 && !wrapped) return false;
                 if (exported || (wrapped && !take(TK_LPAREN))) return false;
                 if (word("export_name")) {
                     if (!export_name()) return false;
@@ -900,7 +919,9 @@ struct Parser {
         }
         if (!exported || !word("pub")) return false;
         if (abi == CAbi) {
-            if (!word("extern") || !separated() || !word("\"C\"") || !separated()) return false;
+            // Rust 2021 reserves adjacent identifier/string prefixes.
+            if (!word("extern") || (ts.rust_options.edition!=2018 && !separated()) ||
+                !word("\"C\"") || !separated()) return false;
         } else if (word("const")) abi = TrackedConst;
         if (!word("fn") || !name() ||
             (enabled && (lookup_constant() || lookup_helper()))) return false;
@@ -983,6 +1004,8 @@ struct Parser {
     }
 
     __device__ bool lower() {
+        unsigned edition=ts.rust_options.edition;
+        if (edition && edition!=2018 && edition!=2021 && edition!=2024) return false;
         if (!coverage()) return false;
         pos = 0;
         if (!take(TK_HASH) || !take(TK_BANG) || !take(TK_LBRACK) ||
@@ -1014,7 +1037,7 @@ static __global__ void k_lower(TokenStreamSoA ts, TuDesc* tu, const uint32_t* cf
         return;
     }
     tu->tok_count = 0;
-    tu->error_code = parser.needs_core ? missing_core : -1;
+    tu->error_code = parser.error;
     unsigned off = parser.pos < ts.total_tokens ? ts.d_off[parser.pos] : ts.src_size;
     tu->error_line = 1;
     for (unsigned i = 0; i < off && i < ts.src_size; ++i)

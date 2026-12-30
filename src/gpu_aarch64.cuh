@@ -906,7 +906,7 @@ static __host__ __device__ bool a64_decl_overflow(const TuEnv& e) {
 // Run before inline classification and reachability, when the raw jobs
 // still correspond one-for-one to the Rust definitions in source order.
 static __device__ bool a64_rust_attributes(const TokenStreamSoA& ts, const TuDesc& tu,
-                                            TuEnv& env, FuncJob* jobs, unsigned capacity) {
+                                            TuEnv& env, FuncJob* jobs, unsigned capacity, RustCrate crate={}) {
     if (!ts.total_tokens || !ts.d_kind || !ts.d_val || !ts.d_flags || !env.syms || !jobs) return false;
     unsigned end = ts.total_tokens-1;
     uint64_t expected = ts.d_val[end];
@@ -928,7 +928,7 @@ static __device__ bool a64_rust_attributes(const TokenStreamSoA& ts, const TuDes
         if (!flags) continue;
         if (flags & ~(TF_RUST_NOINLINE|TF_RUST_COLD|TF_RUST_FORWARD|TF_RUST_PANIC)) return false;
         if ((flags & TF_RUST_PANIC) &&
-            ((flags & TF_RUST_FORWARD) || !bindings.bind(ts,env,job))) return false;
+            ((flags & TF_RUST_FORWARD) || !bindings.bind(ts,env,job,crate))) return false;
         ++marked;
         if (flags & TF_RUST_NOINLINE) sym.is_inline_asm = INLINE_NEVER;
         if (flags & TF_RUST_FORWARD) job.func_flags |= FJ_RUST_FORWARD;
@@ -952,12 +952,14 @@ static __device__ bool a64_rust_attributes(const TokenStreamSoA& ts, const TuDes
 
 static __global__ void k_a64_decl_capacity(TuEnv* envs, unsigned count, unsigned* bad,
                                            TokenStreamSoA ts, const TuDesc* tus,
-                                           FuncJob* raw, unsigned capacity) {
+                                           FuncJob* raw, unsigned capacity, RustCrate crate={}) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i>=count) return;
     if (a64_decl_overflow(envs[i])) atomicMax(bad,i+1);
+    else if (crate.name[0] && (!ts.rust || count!=1 || !a64_rust::codegen_unit(envs[i],crate)))
+        atomicMax(bad,UINT32_MAX);
     else if (!i && count==1 && ts.total_tokens && ts.d_flags && ts.d_flags[ts.total_tokens-1]==TF_RUST_ATTRS &&
-             !a64_rust_attributes(ts,tus[i],envs[i],raw,capacity)) atomicMax(bad,UINT32_MAX);
+             !a64_rust_attributes(ts,tus[i],envs[i],raw,capacity,crate)) atomicMax(bad,UINT32_MAX);
 }
 
 // For a supported Rust forwarding body, prove the optimizer kept one
@@ -2001,7 +2003,7 @@ static __global__ void k_arch_d_lower_a64(
         job.frame_bytes=16;
         if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
     } else if (sequence && (env.warnings.enabled & AW_FRAME)) {
-        job.frame_bytes=panic ? 64 : (ops[0].r1==4 ? 32 : 16);
+        job.frame_bytes=panic ? (env.rust_formatter ? 48 : 64) : (ops[0].r1==4 ? 32 : 16);
         if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
     } else if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
         for (unsigned i=0; i<fm.ir_len; ++i) {
@@ -2027,7 +2029,7 @@ static __global__ void k_arch_d_lower_a64(
     if (panic && !a.error) a64_rust::emit(a,ops,force_frame);
     else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
     else if (sibling) tail.emit(a);
-    else if (simple) leaf.emit(a,force_frame);
+    else if (simple) leaf.emit(a,nullptr,force_frame);
     else if (guarded) ratio.emit(a,saves_lr);
     else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
         if ((env.compile_flags & CF_NO_SSE) && ((ops[i].op>=IR_MOVSD_RR && ops[i].op<=IR_CVTTSS2SI64) || ops[i].op==IR_A64_FCVT_SH || ops[i].op==IR_A64_FP ||

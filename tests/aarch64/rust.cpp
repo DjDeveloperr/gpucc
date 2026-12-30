@@ -65,9 +65,11 @@ struct Input {
     }
 };
 
-static void check(const std::string& rust, const std::string& c = "", const uint32_t* cfg = nullptr) {
+static void check(const std::string& rust, const std::string& c = "", const uint32_t* cfg = nullptr,
+                  RustOptions options = {}) {
     Input input(rust);
     auto& ts = input.ts;
+    ts.rust_options=options;
     TuDesc tu{};
     gpu_rust::k_lower(ts, &tu, cfg);
     bool ok = !tu.error_code;
@@ -173,6 +175,34 @@ static void cfg_tests() {
             assert(gpu_rust::configured(table.data(), key.data(), key.size()));
         printf("Verified %u generated Rust cfg entries\n", table[0]);
     }
+}
+
+static void edition_tests() {
+    const std::string pre="#![no_std]\n", api="pub extern \"C\" fn ";
+    const std::string bare="#[no_mangle]", wrapped="#[unsafe(no_mangle)]";
+    const std::string item="unit()->u32{1}", result="unsigned int unit(void){return 1U;}";
+    for (uint16_t year : {2018,2021,2024}) {
+        RustOptions opts{false,false,year};
+        check(pre+bare+api+item,year==2024 ? "" : result,nullptr,opts);
+        check(pre+"#[export_name=\"unit\"]"+api+"renamed()->u32{1}",year==2024 ? "" : result,nullptr,opts);
+        check(pre+wrapped+api+item,result,nullptr,opts);
+        check(pre+"#[unsafe(export_name=\"unit\")]"+api+"other()->u32{1}",result,nullptr,opts);
+        check(pre+wrapped+"pub extern\"C\" fn "+item,year==2018 ? result : "",nullptr,opts);
+        check(pre+wrapped+api+"gen()->u32{1}",year==2024 ? "" : "unsigned int gen(void){return 1U;}",nullptr,opts);
+        check(pre+wrapped+api+"f(gen:u32)->u32{gen}",year==2024 ? "" :
+              "unsigned int f(unsigned int gen){return gen;}",nullptr,opts);
+        check(pre+"#[unsafe(export_name=\"gen\")]"+api+item,"unsigned int gen(void){return 1U;}",nullptr,opts);
+        for (auto name : {"async","await","try","dyn","r#gen"})
+            check(pre+wrapped+api+name+"()->u32{1}","",nullptr,opts);
+        check(pre+wrapped+"unsafe extern \"C\" { fn x(); }","",nullptr,opts);
+        check(pre+"#[track_caller]"+wrapped+"pub fn fail(s:&'static str)->!{panic!(s)}","",nullptr,opts);
+    }
+    RustOptions checked{false,true,2021};
+    auto body=pre+bare+api+"f(x:i32)->i32{";
+    for (auto expr : {"x+1","x-1","x*2","-x","let y=x+1; y","if cfg!(OK){x}else{x-1}"})
+        check(body+expr+"}","",nullptr,checked);
+    check(body+"x & -1}","unsigned int f(unsigned int x){return x & -1U;}",nullptr,checked);
+    check(pre+"const X:u32=1+2;"+bare+api+"unit()->u32{X}","unsigned int unit(void){return 3U;}",nullptr,checked);
 }
 
 static void export_tests() {
@@ -734,6 +764,7 @@ static void local_tests() {
 
 int main() {
     cfg_tests();
+    edition_tests();
     export_tests();
     caller_tests();
     str_tests();

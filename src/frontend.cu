@@ -92,7 +92,9 @@ bool gpu_run_frontend(
         CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
         if (result.error_code) {
             if (result.error_code == gpu_rust::missing_core)
-                fprintf(stderr, "gpucc: AArch64: Rust panic at line %u requires --rust-core-1-100=Cs..._\n", result.error_line);
+                fprintf(stderr, "gpucc: AArch64: Rust panic at line %u requires --rust-core-1-100=Cs..._ or soft-float crate dependencies\n", result.error_line);
+            else if (result.error_code == gpu_rust::checked_arithmetic)
+                fprintf(stderr, "gpucc: AArch64: unsupported Rust arithmetic with -Coverflow-checks=y at line %u\n", result.error_line);
             else fprintf(stderr, "gpucc: AArch64: unsupported Rust syntax or type at line %u\n", result.error_line);
             return false;
         }

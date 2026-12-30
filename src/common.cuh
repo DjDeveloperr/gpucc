@@ -509,6 +509,14 @@ struct PpChunk {
 
 struct RustOptions {
     bool force_frame_pointers;
+    bool overflow_checks;
+    uint16_t edition;
+};
+
+// One named rlib codegen unit. An empty name selects gpucc's native ELF.
+struct RustCrate {
+    uint64_t id;
+    char name[64];
 };
 
 struct TokenStreamSoA {

@@ -5700,7 +5700,7 @@ static void run_arch_d_pipeline(
     // Slot 20 is still zero until the layout pass. Check on the existing
     // declaration sync, before initializers can use incomplete metadata.
     if (arm64) k_a64_decl_capacity<<<(num_tus+127)/128,128>>>(
-        d_envs,num_tus,d_bumps+20,ts,d_tus,d_raw_jobs,MAX_JOBS_TU);
+        d_envs,num_tus,d_bumps+20,ts,d_tus,d_raw_jobs,MAX_JOBS_TU,layout.rust);
     // Read [9]=n_def, [10]=n_def_structs, [17]=n_def_inits, [19]=n_slow_str in ONE tiny D2H!
     uint32_t h_3a_cnts[12] = {};
     CUDA_CHECK(cudaMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
@@ -6039,7 +6039,7 @@ static void run_arch_d_pipeline(
         if (tr) CUDA_CHECK(cudaEventRecord(se_4));
 
         uint32_t live_alloc = total_funcs ? total_funcs : 1;
-        d_jobs = P.jobs.ensure<FuncJob>(live_alloc);
+        d_jobs = P.jobs.ensure<FuncJob>(live_alloc + (ts.rust && layout.rust.name[0] ? 1u : 0u));
         k_reach_compact_live<<<num_tus, 256>>>(
             d_flat_raw, d_foff, d_fcnt, d_live_off, d_live_cnt, num_tus,
             d_job_alive, d_tus, d_jobs, d_keys_in, d_vals_in);
@@ -6968,6 +6968,19 @@ static void run_arch_d_pipeline(
         report(bad[1],AW_EMPTY_BODY,"empty-body","empty conditional body");
         report(bad[3],AW_IGNORED_QUAL,"ignored-qualifiers","qualified function return type");
         if (out.failed) return;
+    }
+    if (arm64 && ts.rust && layout.rust.name[0]) {
+        a64_rust::k_formatter<<<1,1>>>(d_envs,d_tus,d_jobs,total_funcs,d_code_arena,CODE_ARENA_CAP,
+            d_reloc_arena,RELOC_ARENA_CAP,d_bumps,ts.rust_options.force_frame_pointers);
+        unsigned added;
+        CUDA_CHECK(cudaMemcpy(&added,d_bumps+40,sizeof(added),cudaMemcpyDeviceToHost));
+        if (added>1) {
+            fprintf(stderr,"gpucc: AArch64: cannot emit Rust Display formatter\n");
+            out.failed=true;
+            return;
+        }
+        total_funcs+=added;
+        prof.total_funcs=total_funcs;
     }
     if (arm64) {
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
