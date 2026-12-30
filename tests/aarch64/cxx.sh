@@ -1536,22 +1536,43 @@ extern "C" void discard(int x) { legacy(x); }
 int stale(int) __attribute__((deprecated));
 int stale(int x) { return x + 1; }
 extern "C" int invoke(int x) { return stale(x); }
+extern "C" {
+    extern int replacement(void) noexcept(true);
+    extern int original(void) noexcept(true);
+    extern int original(void) noexcept(true) __asm__ ("" "replacement")
+        __attribute__((__deprecated__("use " "replacement instead")));
+}
+namespace legacy_api { using ::original; }
+extern "C" int dispatch() { return legacy_api::original(); }
 SRC
 deprecated=("${cc[@]}" -std=gnu++17 -O2 -c "$tmp/deprecated.cc")
 "${deprecated[@]}" -o "$tmp/deprecated.o" 2>"$tmp/deprecated.log"
-test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 5
+test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 6
+grep -Fq "is deprecated: use replacement instead" "$tmp/deprecated.log"
+aarch64-linux-gnu-nm -u "$tmp/deprecated.o" >"$tmp/deprecated.nm"
+grep -Eq ' U replacement$' "$tmp/deprecated.nm"
+if grep -Eq ' U original$' "$tmp/deprecated.nm"; then exit 1; fi
+cat >"$tmp/deprecated-check.c" <<'SRC'
+int legacy(int x) { return x; }
+int replacement(void) { return 47; }
+int dispatch(void);
+int main(void) { return dispatch() != 47; }
+SRC
+aarch64-linux-gnu-gcc -O2 -static "$tmp/deprecated-check.c" "$tmp/deprecated.o" -o "$tmp/deprecated-test"
+timeout 15 qemu-aarch64-static "$tmp/deprecated-test"
 if "${deprecated[@]}" -Werror=deprecated-declarations -o "$tmp/obsolete.o" 2>"$tmp/deprecated.log"; then
     exit 1
 fi
 test ! -e "$tmp/obsolete.o"
-test "$(grep -Fc '[-Werror=deprecated-declarations]' "$tmp/deprecated.log")" = 5
+grep -Fq "is deprecated: use replacement instead" "$tmp/deprecated.log"
+test "$(grep -Fc '[-Werror=deprecated-declarations]' "$tmp/deprecated.log")" = 6
 "${deprecated[@]}" -Werror=deprecated-declarations -Wno-deprecated-declarations \
     -o "$tmp/quiet.o" 2>"$tmp/deprecated.log"
 if grep -q 'deprecated-declarations' "$tmp/deprecated.log"; then exit 1; fi
 cmp "$tmp/deprecated.o" "$tmp/quiet.o"
 "${deprecated[@]}" -Werror=deprecated-declarations -Wno-error=deprecated-declarations \
     -o "$tmp/warn.o" 2>"$tmp/deprecated.log"
-test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 5
+test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 6
 cmp "$tmp/deprecated.o" "$tmp/warn.o"
 
 cat >"$tmp/array.cc" <<'SRC'
@@ -1902,6 +1923,8 @@ reject 'namespace A { template<class T, class T> class Pair; }'
 reject "$(sed 's/copy += step/copy -= step/' "$cursor")"
 reject "$(sed 's/Delta(left) != Delta(right)/Delta(left) != Delta(left)/' "$cursor")"
 reject 'int f() asm("bad-label");'
+reject 'int f() __attribute__((deprecated("reason", "extra")));'
+reject 'int f() __attribute__((deprecated(L"wide")));'
 reject $'#pragma GCC visibility push(default)\nint missing_pop();'
 reject $'#pragma GCC visibility pop\nint missing_push();'
 reject $'#pragma GCC visibility push(unsupported)\nint bad();\n#pragma GCC visibility pop'

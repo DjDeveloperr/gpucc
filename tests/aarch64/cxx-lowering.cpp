@@ -1665,8 +1665,64 @@ extern "C" int invoke(int x) { return stale(x); }
                  gpu_cxx::source_tail, false, false, "", 0, 1, "", false, 2));
     assert(!lower("extern \"C\" int old(int) __attribute__((deprecated)); int run(int i) {return old(i);}",
                   "", sizeof(gpu_cxx::Diagnostic)-1));
+    const std::string redirect_warning = R"cpp(extern "C" {
+    extern int advance(void) noexcept(true);
+    extern int previous(void) noexcept(true);
+    extern int previous(void) noexcept(true) __asm__ ("" "advance")
+        __attribute__((__deprecated__("use " "advance instead")));
+    extern int previous(void) noexcept(true);
+}
+namespace dispatch { using ::previous; }
+extern "C" int invoke() { return dispatch::previous(); }
+extern "C" int direct() { return advance(); }
+)cpp";
+    const std::string redirect_names = "advance previous previous previous invoke previous direct advance";
+    auto reason_at = [&](const char* name, unsigned line, const std::string& message, bool error = false) {
+        std::string expected = deprecated_at(name, line, error);
+        return expected.insert(expected.find(" at preprocessed"), ": " + message);
+    };
+    const unsigned warning_space = sizeof(gpu_cxx::Deprecation) + sizeof(gpu_cxx::Diagnostic);
+    assert(lower(redirect_warning, redirect_names, warning_space, false, true, "", 0, 1,
+                 reason_at("previous", 9, "use advance instead")));
+    assert(!lower(redirect_warning, redirect_names, warning_space, false, true, "", 0, 1,
+                  reason_at("previous", 9, "use advance instead", true), false, 2));
+    assert(lower(redirect_warning, redirect_names, 0, false, true, "", 0, 1, "", false, 0));
+    assert(!lower(redirect_warning, "", warning_space-1));
+    assert(!lower(redirect_warning, "", sizeof(gpu_cxx::Deprecation)-1));
+    const std::string multiple_messages = R"cpp(extern "C" int first() __attribute__((deprecated("old")));
+extern "C" int before() { return first(); }
+extern "C" int first() __attribute__((deprecated("use \"new\" or " "a\\b, 100%")));
+extern "C" int second() __attribute__((deprecated("another")));
+extern "C" int first() __attribute__((deprecated));
+extern "C" int after() { return first() + second(); }
+)cpp";
+    assert(lower(multiple_messages, "first before first first second first after first second",
+                 gpu_cxx::source_tail, false, false, "", 0, 1,
+                 reason_at("first", 2, "old") + reason_at("first", 6, "use \"new\" or a\\b, 100%") +
+                 reason_at("second", 6, "another")));
+    const std::string message_limit(gpu_cxx::max_deprecation_bytes, 'x');
+    auto with_message = [](const std::string& text) {
+        return "extern \"C\" int api() __attribute__((deprecated(\"" + text + "\")));\n"
+               "extern \"C\" int call() { return api(); }";
+    };
+    assert(lower(with_message(message_limit), "api call api", warning_space, false, true, "", 0, 1,
+                 reason_at("api", 2, message_limit)));
+    assert(!lower(with_message(message_limit+"x")));
+    assert(!lower(with_message(message_limit+"x"), "", 0, false, true, "", 0, 1, "", false, 0));
+    assert(lower(with_message(""), "api call api", warning_space, false, true, "", 0, 1, reason_at("api", 2, "")));
+    assert(lower("int warn(int) __attribute__((deprecated(\"use now\")));\n"
+                 "int warn(int n) { return n; }\n"
+                 "int next(int n) { return warn(n); }", "_Z4warni _Z4warni _Z4nexti _Z4warni",
+                 gpu_cxx::source_tail, false, false, "", 0, 1, reason_at("warn", 3, "use now")));
     for (const char* bad : {
-        "int f() __attribute__((deprecated(\"reason\")));",
+        R"cpp(int f() __attribute__((deprecated()));)cpp",
+        R"cpp(int f() __attribute__((deprecated("one", "two")));)cpp",
+        R"cpp(int f() __attribute__((deprecated(L"wide")));)cpp",
+        R"cpp(int f() __attribute__((deprecated("zero\0")));)cpp",
+        R"cpp(int f() __attribute__((deprecated("invalid\q")));)cpp",
+        R"cpp(int f() __attribute__((deprecated("one" L"two")));)cpp",
+        R"cpp(int f() __attribute__((deprecated("one" "two"))); int f() asm("bad-label");)cpp",
+        R"cpp(int f() asm("first") __attribute__((deprecated("old"))); int f() asm("second");)cpp",
         "int f() __attribute__((__deprecated__(1)));",
         "int f() __attribute__((deprecated,other));",
         "int f() __attribute__((deprecated);",

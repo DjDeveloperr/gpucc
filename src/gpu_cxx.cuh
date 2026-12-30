@@ -142,7 +142,14 @@ constexpr unsigned enum_buckets = 512, max_enumerators = 4096;
 constexpr unsigned enum_heads_bytes = enum_buckets * sizeof(uint32_t);
 constexpr unsigned abs_punctuation_bytes = sizeof("<0?-:") - 1;
 constexpr unsigned offset_text_bytes = sizeof("struct{}.=0") - 1;
-constexpr unsigned source_tail = offset_text_bytes + abs_punctuation_bytes + enum_heads_bytes + max_enumerators * sizeof(Enumerator) +
+// Message-bearing attributes are sparse. Keep them outside the shared
+// symbol records and retain the original literal tokens until expansion.
+struct Deprecation {
+    uint32_t owner, first, previous;
+};
+constexpr unsigned max_deprecation_bytes = 255;
+constexpr unsigned source_tail = max_symbols * sizeof(Deprecation) + offset_text_bytes + abs_punctuation_bytes +
+                                 enum_heads_bytes + max_enumerators * sizeof(Enumerator) +
                                  (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
                                  3 * sizeof("__attribute__((visibility(\"protected\")))");
 
@@ -151,8 +158,9 @@ enum class Warning : uint8_t { UnusedResult, Deprecated };
 struct Diagnostic {
     uint32_t line;
     Warning warning;
-    bool error;
+    bool error, has_message;
     char name[a64_mangle::detail::MaxId + 1];
+    char message[max_deprecation_bytes + 1];
 };
 
 inline bool report_diagnostics(FILE* stream, const Diagnostic* records, uint32_t count, bool color) {
@@ -163,8 +171,9 @@ inline bool report_diagnostics(FILE* stream, const Diagnostic* records, uint32_t
         const char* level = a64_severity(r.error, color);
         const char* prefix = r.error ? "error=" : "";
         if (r.warning == Warning::Deprecated)
-            fprintf(stream, "gpucc: AArch64: %s: '%s' is deprecated at preprocessed line %u "
-                    "[-W%sdeprecated-declarations]\n", level, r.name, r.line, prefix);
+            fprintf(stream, "gpucc: AArch64: %s: '%s' is deprecated%s%s at preprocessed line %u "
+                    "[-W%sdeprecated-declarations]\n", level, r.name, r.has_message ? ": " : "",
+                    r.message, r.line, prefix);
         else
             fprintf(stream, "gpucc: AArch64: %s: ignoring return value of '%s' declared with "
                     "attribute 'nodiscard' at preprocessed line %u [-W%sunused-result]\n",
@@ -182,7 +191,7 @@ struct Parser {
     uint32_t next_name = ts.src_size;
     bool short_wchar = false, optimize = false;
     uint8_t unused_result_severity = 1, deprecated_severity = 1;
-    uint32_t diagnostic_count = 0, diagnostic_offset = 0, diagnostic_line = 1;
+    uint32_t diagnostic_count = 0, diagnostic_offset = 0, diagnostic_line = 1, deprecations = 0;
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
     uint32_t attributes = 0, integer_abs = 0, enum_updates = 0, state_calls = 0;
@@ -1224,9 +1233,53 @@ struct Parser {
         }
     }
 
+    // Read the same literal sequence at declaration and diagnostic time.
+    // Reject unsupported escapes and nonprinting characters before storing
+    // any reference, even if the caller disabled deprecation warnings.
+    __device__ bool deprecation_text(uint32_t& token, char* output = nullptr) const {
+        if (token >= ts.total_tokens || ts.d_kind[token] != TK_STR) return false;
+        unsigned used = 0;
+        do {
+            uint32_t off = ts.d_off[token], len = ts.d_len[token];
+            if (off >= ts.src_size || len > ts.src_size-off || len < 2) return false;
+            const char* text = ts.d_src + off;
+            if (text[0] != '"' || text[len-1] != '"') return false;
+            for (uint32_t i = 1; i < len-1; ++i) {
+                char c = text[i];
+                if (c == '\\') {
+                    if (++i == len-1) return false;
+                    c = text[i];
+                    if (c != '\\' && c != '"' && c != '\'' && c != '?') return false;
+                } else if (c == '"' || c < 32 || c > 126) return false;
+                if (used == max_deprecation_bytes) return false;
+                if (output) output[used] = c;
+                ++used;
+            }
+        } while (++token < ts.total_tokens && ts.d_kind[token] == TK_STR);
+        if (output) output[used] = 0;
+        return true;
+    }
+
+    __device__ bool deprecation_attribute(Symbol& fn) {
+        fn.deprecated = true;
+        ++pos;
+        if (!take(TK_LPAREN)) return true;
+        uint32_t first = pos;
+        if (!deprecation_text(pos) || !take(TK_RPAREN)) return false;
+        if (!deprecated_severity) return true;
+        // The newest explicit message wins. A plain redeclaration retains
+        // the last message. The canonical name token survives imports.
+        Deprecation note{fn.name, first, deprecations};
+        if (next_name > ts.src_cap || ts.src_cap-next_name < sizeof(note)) return false;
+        memcpy(ts.d_src+next_name, &note, sizeof(note));
+        deprecations = next_name;
+        next_name += sizeof(note);
+        return true;
+    }
+
     // Keep the location and spelling before the call is rewritten. Scan
     // each prefix just once across both kinds of diagnostic.
-    __device__ bool diagnose(uint32_t name, Warning warning) {
+    __device__ bool diagnose(uint32_t name, Warning warning, uint32_t owner = 0) {
         uint8_t severity = warning == Warning::Deprecated ? deprecated_severity : unused_result_severity;
         if (!severity) return true;
         Diagnostic record{};
@@ -1237,6 +1290,18 @@ struct Parser {
         record.line = diagnostic_line;
         record.warning = warning;
         record.error = severity == 2;
+        if (warning == Warning::Deprecated) {
+            for (uint32_t at = deprecations; at;) {
+                Deprecation note;
+                memcpy(&note, ts.d_src+at, sizeof(note));
+                if (note.owner == owner) {
+                    if (!deprecation_text(note.first, record.message)) return false;
+                    record.has_message = true;
+                    break;
+                }
+                at = note.previous;
+            }
+        }
         uint32_t n = ts.d_len[name];
         if (n > ts.src_size - off) return false;
         if (n >= sizeof(record.name)) n = sizeof(record.name)-1;
@@ -1252,7 +1317,7 @@ struct Parser {
     // and an overload with the same spelling may still be current.
     __device__ bool mark_called(Symbol& fn, uint32_t name) {
         fn.called = true;
-        return !fn.deprecated || diagnose(name, Warning::Deprecated);
+        return !fn.deprecated || diagnose(name, Warning::Deprecated, fn.name);
     }
 
     // Instantiate a checked T(Enum) conversion. Keep the template argument
@@ -3222,10 +3287,7 @@ struct Parser {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             if (spelling("__pure__") || spelling("__const__") || spelling("__cold__")) ++pos;
             else if (spelling("__deprecated__") || spelling("deprecated")) {
-                // Message arguments are outside this grammar. The enclosing
-                // parser requires both closing parentheses immediately.
-                fn.deprecated = true;
-                ++pos;
+                if (!deprecation_attribute(fn)) return false;
             } else if (spelling("__format__")) {
                 ++pos;
                 if (!take(TK_LPAREN) || !(spelling("__printf__") || spelling("__scanf__"))) return false;
