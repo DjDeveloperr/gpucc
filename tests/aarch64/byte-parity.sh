@@ -12,6 +12,12 @@ int unavailable(void *a, void *b, const void *c, void *d, int *n) { return -95; 
 int lower_limit(void) { return -65536; }
 _Bool enabled(void *unused) { return 1; }
 SRC
+cat >"$tmp/retained-pairs.c" <<'SRC'
+int first, second, third;
+static int *a __attribute__((used,section(".anchors"))) = &first;
+static int *b __attribute__((used,section(".anchors"))) = &second;
+static int *c __attribute__((used,section(".anchors"))) = &third;
+SRC
 # Ordinary non-PIC readonly objects share a section and relocation
 # list. Keep a separate control with the same alignment and split data.
 cat >"$tmp/ro-pair.c" <<'SRC'
@@ -288,6 +294,8 @@ for stem, command in [
     ('leaf-constants', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                         '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                         '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('retained-pairs', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('dense', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden',

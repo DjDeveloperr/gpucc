@@ -1,6 +1,7 @@
 #pragma once
 #include "gpu_elf.cuh"
 #include "gpu_a64_data_window.cuh"
+#include "gpu_a64_addrsig.cuh"
 
 // An opt-in ELF writer for comparing AArch64 objects with
 // LLVM MC and GNU as. Input is the GPU's own ELF and symbol metadata. No
@@ -1103,6 +1104,24 @@ struct Writer {
                 dst[pos++] = value;
                 return true;
             };
+            if (!have_deferred && !in[1].sh_size && first_global[4] && !first_local[4] &&
+                (env.compile_flags & CF_KERNEL_MODEL)) {
+                unsigned live=0;
+                for (unsigned j=1; j<ns; ++j) live+=significant[j];
+                for (unsigned k=SEC_FIRST_CUSTOM; k<table; ++k) {
+                    unsigned ri=first_rela[k];
+                    if (!ri || next_rela[ri] || first_global[k] || !first_local[k] ||
+                        module_asm(k) || in[k].sh_type!=1 || in[k].sh_flags!=3 ||
+                        in[k].sh_size!=4ull*live || in[ri].sh_size!=sizeof(Rela)*(live/2) ||
+                        (live&1)) continue;
+                    auto refs=(const Rela*)(src+in[ri].sh_offset);
+                    unsigned j=first_local[k], g=first_global[4];
+                    if (!retained_pairs(syms,ns,next_sym,significant,k,j,g,refs,live/2)) continue;
+                    for (; j; j=next_sym[j],g=next_sym[g])
+                        if (!address(new_sym[g]) || !address(new_sym[j])) return 0;
+                    break;
+                }
+            }
             if (have_deferred) {
                 // External declarations may be interleaved with the private
                 // definitions at first use, before the initializer's label.

@@ -1,9 +1,36 @@
 // Exercise the device ELF checks on CPU, including opaque references that
 // must keep the complete initializer arena.
 #include "gpu_a64_data_window.cuh"
+#include "gpu_a64_addrsig.cuh"
 #include <cassert>
 
+static void address_order() {
+    Elf64_Sym_Dev symbols[8]{};
+    Elf64_Rela_Dev refs[3]{};
+    uint16_t next[8]={0,2,3,0,5,6};
+    bool live[8]={false,true,true,true,true,true,true};
+    for (unsigned i=0; i<3; ++i) {
+        symbols[i+1]={0,1,0,5,8*i,8};
+        symbols[i+4]={0,17,0,4,4*i,4};
+        refs[i]={8*i,(uint64_t(i+4)<<32)|257,0};
+    }
+    auto valid=[&] { return a64_layout::retained_pairs(symbols,8,next,live,5,1,4,refs,3); };
+    assert(valid());
+    for (unsigned i=0; i<3; ++i) {
+        live[i+1]=false; assert(!valid()); live[i+1]=true;
+        live[i+4]=false; assert(!valid()); live[i+4]=true;
+        refs[i].r_addend=1; assert(!valid()); refs[i].r_addend=0;
+        refs[i].r_offset+=4; assert(!valid()); refs[i].r_offset-=4;
+        refs[i].r_info^=1ull<<32; assert(!valid()); refs[i].r_info^=1ull<<32;
+        symbols[i+4].st_shndx=3; assert(!valid()); symbols[i+4].st_shndx=4;
+        symbols[i+1].st_size=4; assert(!valid()); symbols[i+1].st_size=8;
+    }
+    next[6]=1; assert(!valid()); next[6]=0;
+    next[2]=8; assert(!valid());
+}
+
 int main() {
+    address_order();
     Elf64_Shdr_Dev sec[7]{};
     sec[3].sh_type=1;
     sec[3].sh_flags=3;
