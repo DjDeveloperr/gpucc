@@ -13,7 +13,7 @@ using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
-    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion
+    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion, ClassTemplate
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -1188,6 +1188,7 @@ struct Parser {
                         s->role == Alias || s->role == Opaque || s->role == Record ||
                         s->role == VaList || s->role == CallbackType || s->role == EnumType ||
                         s->role == ScopedEnum || s->role == TypeTrait || s->role == TraitAlias ||
+                        s->role == ClassTemplate ||
                         s->type.by_value() || s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == EnumConversion)
@@ -1593,20 +1594,60 @@ struct Parser {
         return true;
     }
 
-    __device__ bool trait_declaration() {
-        uint32_t start = pos++, param = 0;
+    // Forward declarations introduce an incomplete class template. Keep
+    // its arity and explicit specialization set distinct from a defined
+    // trait. Neither a type layout nor a callable symbol exists yet.
+    __device__ bool class_forward(unsigned arity, const uint32_t* params) {
+        for (unsigned i = 0; i < arity; ++i)
+            if (params[i] && trait_name(params[i])) return false;
+        Symbol* primary = lookup_in(scope_id);
+        if (!primary) {
+            if (!arity || !add(ClassTemplate)) return false;
+            symbols[count-1].arity = arity;
+            return true;
+        }
+        if (primary->role != ClassTemplate || !take(TK_IDENT)) return false;
+        if (arity) return primary->arity == arity;
+        Scalar arg;
+        if (primary->arity != 1 || !take(TK_LT) || !type(arg) || arg.is_const || !take(TK_GT))
+            return false;
+        unsigned bit = arg.kind == Kind::Void ? 1u << unsigned(Kind::Void) : trait_argument(arg);
+        if (!bit) return false;
+        primary->label |= bit;
+        return true;
+    }
+
+    __device__ bool template_declaration() {
+        uint32_t start = pos++, params[3] = {};
+        unsigned arity = 0;
         if (!take(TK_LT)) return false;
         if (!take(TK_GT)) {
-            if ((!spelling("typename") && !spelling("class")) || !take(TK_IDENT) ||
-                kind() != TK_IDENT || reserved()) return false;
-            param = pos++;
+            do {
+                if (arity == 3 || (!spelling("typename") && !spelling("class")) || !take(TK_IDENT))
+                    return false;
+                if (kind() == TK_IDENT) {
+                    if (reserved()) return false;
+                    for (unsigned i = 0; i < arity; ++i)
+                        if (params[i] && trait_name(params[i])) return false;
+                    params[arity] = pos++;
+                }
+                ++arity;
+            } while (take(TK_COMMA));
             if (!take(TK_GT)) return false;
         }
-        uint32_t old_wide = wide, old_narrow = narrow;
-        bool function = param && kind() == TK_LBRACK;
-        if (function) {
+        uint32_t param = params[0], old_wide = wide, old_narrow = narrow;
+        bool is_struct = take(TK_STRUCT);
+        bool is_class = !is_struct && spelling("class") && take(TK_IDENT);
+        Symbol* prior = is_struct ? lookup_in(scope_id) : nullptr;
+        bool forward = is_class || (is_struct && ((prior && prior->role == ClassTemplate) ||
+                       (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_SEMI)));
+        bool function = !is_struct && !is_class && param && kind() == TK_LBRACK;
+        if (forward) {
+            if (!class_forward(arity, params)) return false;
+        } else if (arity > 1 || (arity && !param)) return false;
+        else if (function) {
             if (!attributed_enum_function(param)) return false;
-        } else if (take(TK_STRUCT)) {
+        } else if (is_struct) {
             if (param && trait_name(param)) return false;
             Symbol* trait = lookup_in(scope_id);
             if (!trait) {
@@ -3176,7 +3217,7 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("template")) {
-                if (!scope_id || blocks != namespace_blocks || !trait_declaration()) return false;
+                if (!scope_id || blocks != namespace_blocks || !template_declaration()) return false;
                 continue;
             }
             if (kind() == TK_IDENT && spelling("using")) {

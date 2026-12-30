@@ -954,6 +954,27 @@ test "$(grep -Fc '[-Wunused-result]' "$tmp/unused.log")" = 2
 cmp "$tmp/unused.o" "$tmp/muted.o"
 cmp "$tmp/unused.o" "$tmp/demoted.o"
 
+cat >"$tmp/forwards.cc" <<'SRC'
+namespace storage {
+    template<typename> class Pool;
+    template<> class Pool<void>;
+    template<class, typename> struct Linked;
+    template<class Key> struct Codec;
+    template<> struct Codec<char>;
+    template<> struct Codec<wchar_t>;
+    template<> struct Codec<char16_t>;
+    template<> struct Codec<char32_t>;
+}
+namespace storage {
+    template<class X> class Pool;
+    template<> class Pool<void>;
+    template<typename A, class B> struct Linked;
+}
+extern "C" int probe(int x) { return x + 1; }
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/forwards.cc" -o "$tmp/forwards.o"
+test "$(aarch64-linux-gnu-nm -g --defined-only "$tmp/forwards.o" | awk '{print $3}')" = probe
+
 cat >"$tmp/traits.cc" <<'SRC'
 extern "C++" {
 namespace packet {
@@ -1369,6 +1390,9 @@ reject() {
 }
 reject 'char *f(char *) asm("a"); const char *f(const char *) asm("b");'
 reject 'extern "C" { int f(); static int f() { return 1; } }'
+reject 'namespace A { template<typename> class Pool; template<class, class> class Pool; }'
+reject 'namespace A { template<> class Missing<void>; }'
+reject 'namespace A { template<class T, class T> class Pair; }'
 reject 'int f() asm("bad-label");'
 reject $'#pragma GCC visibility push(default)\nint missing_pop();'
 reject $'#pragma GCC visibility pop\nint missing_push();'

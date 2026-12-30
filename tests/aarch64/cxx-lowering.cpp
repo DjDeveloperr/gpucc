@@ -1355,6 +1355,49 @@ extern "C" int explicit_drop(unsigned char x) {
         edit_conversion("return K(v)", "return K(v); return K(v)"),
         edit_conversion("noexcept", "noexcept(false)")
     }) assert(!lower(bad));
+    const std::string forwards = R"cpp(namespace storage {
+    template<typename> class Pool;
+    template<> class Pool<void>;
+    template<class, typename> struct Linked;
+    template<class Key> struct Codec;
+    template<> struct Codec<char>;
+    template<> struct Codec<wchar_t>;
+    template<> struct Codec<char16_t>;
+    template<> struct Codec<char32_t>;
+}
+namespace storage {
+    template<class X> class Pool;
+    template<> class Pool<void>;
+    template<typename A, class B> struct Linked;
+    template<class, class Key, typename> class Triple;
+}
+)cpp";
+    for (bool narrow : {false, true})
+        assert(lower(forwards + "extern \"C\" int probe() { return 1; }", "probe", 0, narrow, true));
+    assert(lower(forwards + "namespace second { template<class, class> struct Pool; }"));
+    for (const char* bad : {
+        "template<class A, class A> class Same;",
+        "template<typename T> struct T;",
+        "template<class> class int;",
+        "template<class,> class Extra;",
+        "template<class...> class Pack;",
+        "template<int> class Number;",
+        "template<> struct Unknown<int>;",
+        "template<> struct Linked<char>;",
+        "template<> class Pool<int, int>;",
+        "template<> class Pool<Missing>;",
+        "template<class> struct Linked;",
+        "template<class X> class Pool<X>;",
+        "template<typename> struct Pool {};",
+        "template<> struct Codec<char> {};",
+        "template<class> struct Missing {};",
+        "typedef int Pool;",
+        "int Codec();",
+        "int call() { return Codec(); }",
+        "static_assert(sizeof(Pool<int>) == 1);"
+    }) assert(!lower(forwards + "namespace storage { " + bad + " }"));
+    assert(!lower(forwards + "namespace second { template<> class Pool<void>; }"));
+    assert(!lower(forwards + "static_assert(sizeof(storage::Codec<char>) == 1);"));
     const std::string traits = R"cpp(extern "C++" {
 namespace packet {
     enum class Code : unsigned short {};
