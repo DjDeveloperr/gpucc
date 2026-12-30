@@ -21,9 +21,9 @@ struct Scalar {
     Kind base;
     uint8_t pointers, const_mask;
     bool restricted;
-    uint16_t record; // one-based index of the original complete typedef
+    uint16_t record; // one-based index of a complete typedef or named enum
 
-    __device__ bool by_value() const { return record && !pointers; }
+    __device__ bool by_value() const { return record && !pointers && kind != Kind::Named; }
     // Extended formats are supported in layout queries and signatures,
     // never as values for the generic floating-point arithmetic path.
     __device__ bool layout_float() const {
@@ -870,6 +870,8 @@ struct Parser {
                         if (!take(TK_LPAREN)) return false;
                         s->called = true;
                         if (!s->cxx && s->inline_callee[0]) use_name(callee, s->inline_callee[0]);
+                        if (s->first.kind == Kind::Named)
+                            return qualified_start == start && enum_call(*s, use, target);
                         if (s->records)
                             return qualified_start == start && record_call(*s, use, target);
                         if (s->alternate)
@@ -1033,6 +1035,138 @@ struct Parser {
             }
         }
         return take(TK_SEMI);
+    }
+
+    __device__ bool enum_type(Scalar& t) {
+        if (!take(TK_ENUM)) return false;
+        Symbol* tag = lookup_in(0);
+        if (!tag || tag->role != EnumType || tag->name != tag->start + 1) return false;
+        t = {};
+        t.kind = Kind::Named;
+        t.record = uint16_t(tag - symbols + 1);
+        ++pos;
+        return true;
+    }
+
+    __device__ bool enum_value(const Scalar& t) {
+        if (kind() != TK_IDENT) return false;
+        Enumerator item;
+        if (enumerator(pos, item)) {
+            if (item.owner != symbols[t.record-1].start || (scope_id && lookup_in(scope_id))) return false;
+        } else {
+            Symbol* arg = lookup();
+            if (!arg || arg->role != Value || !arg->type.same_as(t)) return false;
+        }
+        ++pos;
+        return true;
+    }
+
+    __device__ bool integral_value(uint32_t first = 0) {
+        Symbol* arg = lookup();
+        return arg && arg >= symbols + first && arg->role == Value && arg->type.kind >= Kind::Bool &&
+               arg->type.kind <= Kind::ULongLong && ts.d_kind[arg->name+1] != TK_LBRACK &&
+               take(TK_IDENT);
+    }
+
+    // A checked switch helper can feed an integer wrapper directly. Do
+    // not let the generic scalar call parser accept a different enum or a
+    // raw integer in place of the tagged argument.
+    __device__ bool enum_call(const Symbol& fn, Use use, Scalar target) {
+        if (use != NeedValue || target.kind < Kind::Bool || target.kind > Kind::ULongLong ||
+            !enum_value(fn.first)) return false;
+        for (unsigned i = 1; i < fn.arity; ++i)
+            if (!take(TK_COMMA) || (!integer() && !integral_value())) return false;
+        return take(TK_RPAREN) && take(TK_SEMI);
+    }
+
+    __device__ bool switch_condition(uint32_t globals) {
+        take(TK_BANG);
+        return integral_value(globals);
+    }
+
+    __device__ bool switch_return(const Symbol& fn, uint32_t globals) {
+        if (!take(TK_RETURN)) return false;
+        if (fn.type.kind == Kind::Named) {
+            if (kind() == TK_BANG || (kind() == TK_IDENT && pos+1 < ts.total_tokens &&
+                                      ts.d_kind[pos+1] == TK_QUEST)) {
+                if (!switch_condition(globals) || !take(TK_QUEST) || !enum_value(fn.type) ||
+                    !take(TK_COLON)) return false;
+            }
+            return enum_value(fn.type) && take(TK_SEMI);
+        }
+        // Integral results can use arithmetic on the remaining parameters.
+        // The backend retains the expression and computes its conversions.
+        unsigned depth = 0;
+        for (;;) {
+            while (take(TK_LPAREN)) if (++depth > 32) return false;
+            if (!integer() && !integral_value(globals)) return false;
+            while (depth && take(TK_RPAREN)) --depth;
+            if (!depth && take(TK_SEMI)) return true;
+            if (!take(TK_PLUS) && !take(TK_MINUS) && !take(TK_STAR) &&
+                !take(TK_SLASH) && !take(TK_PERCENT)) return false;
+        }
+    }
+
+    // C linkage, including internal helpers. Retain every case, stacked
+    // label and return in the stream. Require a default and no fallthrough
+    // from executable statements. No recursive parsing or per-thread table.
+    __device__ bool enum_switch(Symbol& fn, uint32_t globals) {
+        if (fn.type.kind != Kind::Named &&
+            (fn.type.kind < Kind::Bool || fn.type.kind > Kind::ULongLong)) return false;
+        if (!enum_type(fn.first) || !add(Value, fn.first)) return false;
+        fn.arity = 1;
+        while (take(TK_COMMA)) {
+            Scalar t;
+            if (fn.arity == 3 || !type(t) || t.kind < Kind::Bool || t.kind > Kind::ULongLong ||
+                !add(Value, t)) return false;
+            fn.trailing[fn.arity - 1] = t;
+            ++fn.arity;
+        }
+        if (!take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+        if (take(TK_IF) && (!take(TK_LPAREN) || !switch_condition(globals) ||
+            !take(TK_RPAREN) || !switch_return(fn, globals))) return false;
+        if (!take(TK_SWITCH) || !take(TK_LPAREN) || lookup() != symbols + globals ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+
+        // Borrow the free name tail for this switch, then reuse it on the
+        // next declaration. Key by value, so aliased case labels collide.
+        constexpr unsigned slots = 512, bytes = slots * sizeof(int32_t);
+        if (next_name >= ts.src_cap || ts.src_cap - next_name < bytes) return false;
+        char* cases = ts.d_src + next_name;
+        memset(cases, 0, bytes);
+        unsigned labels = 0;
+        bool fallback = false, zero = false;
+        while (kind() != TK_RBRACE) {
+            do {
+                if (take(TK_CASE)) {
+                    Enumerator item;
+                    if (labels++ == slots/2 || kind() != TK_IDENT || !enumerator(pos, item) ||
+                        item.owner != symbols[fn.first.record-1].start) return false;
+                    ++pos;
+                    if (!item.value) {
+                        if (zero) return false;
+                        zero = true;
+                    } else {
+                        unsigned slot = uint32_t(item.value) & (slots-1);
+                        for (;;) {
+                            int32_t seen;
+                            char* dst = cases + slot*sizeof(seen);
+                            memcpy(&seen, dst, sizeof(seen));
+                            if (!seen) { memcpy(dst, &item.value, sizeof(seen)); break; }
+                            if (seen == item.value) return false;
+                            slot = (slot+1) & (slots-1);
+                        }
+                    }
+                } else if (!fallback && take(TK_DEFAULT)) fallback = true;
+                else return false;
+                if (!take(TK_COLON)) return false;
+            } while (kind() == TK_CASE || kind() == TK_DEFAULT);
+            if (!switch_return(fn, globals)) return false;
+        }
+        if (!labels || !fallback || !take(TK_RBRACE) || !take(TK_RBRACE)) return false;
+        fn.role = Definition;
+        count = globals;
+        return true;
     }
 
     // For the supported AAPCS64 scalar types, size equals alignment.
@@ -1593,7 +1727,9 @@ struct Parser {
         if (inlined && !inline_attributes(always)) return false;
         uint32_t start = pos;
         Scalar result;
-        if (!type(result, linkage == C, true)) return false;
+        if (kind() == TK_ENUM) {
+            if (linkage != C || !enum_type(result)) return false;
+        } else if (!type(result, linkage == C, true)) return false;
         bool layout_only = result.layout_only();
         uint32_t type_end = pos;
         bool leaf = inlined && !always && take(TK_ATTRIBUTE);
@@ -1604,8 +1740,8 @@ struct Parser {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
             // Namespace-scope const can have internal linkage in C++.
-            if (layout_only || scope_id || inlined || internal || result.by_value() || (!single && linkage != C && !external) ||
-                result.kind == Kind::Void || result.kind == Kind::NullPtr ||
+            if (result.kind == Kind::Named || layout_only || scope_id || inlined || internal ||
+                result.by_value() || (!single && linkage != C && !external) || result.kind == Kind::Void || result.kind == Kind::NullPtr ||
                 result.is_const || !add(Value, result)) return false;
             mark_visibility(start, visibility);
             if (take(TK_ASSIGN)) {
@@ -1619,6 +1755,7 @@ struct Parser {
         Symbol* prior = lookup_in(scope_id);
         if (prior) {
             if (terminal || prior->nonempty || prior->callback_parameter ||
+                prior->first.kind == Kind::Named || result.kind == Kind::Named ||
                 (prior->role != Function && prior->role != Definition)) return false;
             if (prior->cxx && prior->inline_callee[0] && !prior->alternate) return false;
             if (linkage != Inherit && (linkage == Cxx) != prior->cxx) return false;
@@ -1651,6 +1788,10 @@ struct Parser {
             if (!same(prev++, name) || ts.d_kind[prev++] != TK_LPAREN) return false;
         }
         if (!take(TK_LPAREN)) return false;
+        if (result.kind == Kind::Named || kind() == TK_ENUM) {
+            if (fn.cxx || prior || inlined || terminal || scope_id || layout_only) return false;
+            return enum_switch(fn, globals);
+        }
         a64_mangle::Type params[max_params];
         Scalar first{};
         bool array_parameter = false, variadic = false;
@@ -2063,7 +2204,9 @@ struct Parser {
             }
             if (take(TK_EXTENSION) && kind() != TK_EXTERN && kind() != TK_TYPEDEF &&
                 kind() != TK_STATIC && kind() != TK_ENUM) return false;
-            if (take(TK_ENUM)) {
+            if (kind() == TK_ENUM && pos+2 < ts.total_tokens &&
+                (ts.d_kind[pos+1] == TK_LBRACE || ts.d_kind[pos+2] == TK_LBRACE)) {
+                ++pos;
                 if (scope_id || !enumeration(false)) return false;
                 continue;
             }

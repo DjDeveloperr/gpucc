@@ -816,6 +816,10 @@ int select_negative() { return FollowingAlternate; }
                                 gpu_cxx::max_enumerators * sizeof(gpu_cxx::Enumerator);
     assert(lower(many + "End = Item0};", "", enum_bytes));
     assert(!lower(many + "End = Item0};", "", enum_bytes-1));
+    const auto large_switch = many + "End = Item0}; extern \"C\" { "
+        "int code(enum Many m) { switch(m) { case End: return 1; default: return 2; } } }";
+    assert(lower(large_switch, "code", enum_bytes + 512*sizeof(int32_t)));
+    assert(!lower(large_switch, "", enum_bytes + 512*sizeof(int32_t) - 1));
     assert(!lower(many + "End, Extra};"));
     assert(!lower(many + "Item0};"));
     for (const char* bad : {
@@ -831,6 +835,75 @@ int select_negative() { return FollowingAlternate; }
         "enum E { A }; int f() { return E; }", "enum E { A }; int *f() { return A; }",
         "typedef enum E { X };", "enum E { A } object;", "enum E { A }"
     }) assert(!lower(bad));
+    assert(lower(R"cpp(extern "C" {
+enum Shade { Zero, Red = 4, Blue = 9, Green = 521, Crimson = Red, Dim = -1, White = 18 };
+static inline enum Shade flip(enum Shade s, unsigned high) {
+    switch (s) {
+        case Zero:
+        case Red: return Green;
+        case Blue: return !high ? Red : White;
+        case Green: return Blue;
+        case Dim: return Red;
+        default: return s;
+    }
+}
+int flip_blue(unsigned high) { return flip(Blue, high); }
+enum Shade tint(enum Shade s) {
+    switch (s) {
+        case Dim: return Green;
+        case Green: return Crimson;
+        default: return s;
+    }
+}
+unsigned scaled(enum Shade s, unsigned flag, unsigned n) {
+    if (!flag) return n;
+    switch (s) {
+        case Red:
+        case Green: return (((n) + (2) - 1) / (2));
+        default: return n;
+    }
+}
+}
+)cpp", "flip flip_blue flip tint scaled"));
+    const std::string shades =
+        "extern \"C\" { enum S { A, B, X = B, Y = A }; enum Other { O }; ";
+    const std::string choose = shades + "static inline enum S f(enum S s, int flag) { switch(s) { ";
+    const std::string body = "case A: return B; default: return s; } }";
+    const auto scratch = gpu_cxx::enum_heads_bytes + 5*sizeof(gpu_cxx::Enumerator) + 512*sizeof(int32_t);
+    assert(lower(choose + body + "}", "f", scratch));
+    assert(!lower(choose + body + "}", "", scratch-1));
+    for (const char* bad : {
+        "case A: return A;", "default: return A;", "case A: case A: return B; default: return B;",
+        "case A: case Y: return B; default: return B;", "case X: case B: return A; default: return A;",
+        "case A: return B; default: default: return s;", "case O: return A; default: return s;",
+        "case A: return O; default: return s;", "case A: return 1; default: return s;",
+        "case B: return flag ? A : O; default: return s;", "case A: return flag; default: return s;",
+        "case A: return !unknown ? B : A; default: return s;", "case B: break; default: return s;",
+        "case B: return A; default:", "case A: return A; case B: return A; default: throw 1;"
+    }) assert(!lower(choose + bad + "} } }"));
+    for (const char* bad : {
+        "int g() { return f(O, 1); }", "int g() { return f(0, 1); }",
+        "int g() { return f(A); }", "int g() { return f(A, 1, 2); }",
+        "int g(int *p) { return f(A, p); }", "void *g() { return f(A, 1); }",
+        "int f(int, int);", "enum S f(enum S s, int flag) { return A; }"
+    }) assert(!lower(choose + body + bad + "}"));
+    for (const char* bad : {
+        "int f(enum S s) { switch (s) { case A: return s; default: return 1; } }",
+        "int f(enum S s, int n) { switch (n) { case A: return n; default: return 1; } }",
+        "int f(enum S s, int n) { switch (s) { case A: return *n; default: return 1; } }",
+        "int f(enum Missing s) { switch (s) { case A: return 2; default: return 1; } }",
+        "enum S f(enum S s) { switch (s) { case A: return B; default: return s; } return B; }"
+    }) assert(!lower(shades + bad + "}"));
+    std::string labels = "extern \"C\" { enum Large {", cases;
+    for (int i = 0; i <= 256; ++i) {
+        auto name = "Key" + std::to_string(i);
+        labels += name + "=" + std::to_string(i*512) + ",";
+        if (i < 256) cases += "case " + name + ":";
+    }
+    labels += "}; int pick(enum Large k) { switch (k) { ";
+    const std::string end_cases = "return 1; default: return 0; } } }";
+    assert(lower(labels + cases + end_cases, "pick"));
+    assert(!lower(labels + cases + "case Key256:" + end_cases));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";

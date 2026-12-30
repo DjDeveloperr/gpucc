@@ -599,6 +599,35 @@ int select_next() { return Following; }
 int select_alias() { return Last; }
 int select_negative() { return FollowingAlternate; }
 }
+extern "C" {
+enum Shade { Zero, Red = 4, Blue = 9, Green = 521, Crimson = Red, Dim = -1, White = 18 };
+static inline enum Shade flip(enum Shade s, unsigned high) {
+    switch (s) {
+        case Zero:
+        case Red: return Green;
+        case Blue: return !high ? Red : White;
+        case Green: return Blue;
+        case Dim: return Red;
+        default: return s;
+    }
+}
+int flip_blue(unsigned high) { return flip(Blue, high); }
+enum Shade tint(enum Shade s) {
+    switch (s) {
+        case Dim: return Green;
+        case Green: return Crimson;
+        default: return s;
+    }
+}
+unsigned scaled(enum Shade s, unsigned flag, unsigned n) {
+    if (!flag) return n;
+    switch (s) {
+        case Red:
+        case Green: return (((n) + (2) - 1) / (2));
+        default: return n;
+    }
+}
+}
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC
@@ -620,6 +649,10 @@ extern "C" int select_up();
 extern "C" int select_next();
 extern "C" int select_alias();
 extern "C" int select_negative();
+enum Shade { Zero, Red = 4, Blue = 9, Green = 521, Crimson = Red, Dim = -1, White = 18 };
+extern "C" int flip_blue(unsigned);
+extern "C" enum Shade tint(enum Shade);
+extern "C" unsigned scaled(enum Shade, unsigned, unsigned);
 long adjust(long);
 long fold(long, unsigned long);
 extern "C" int mode_size();
@@ -630,6 +663,9 @@ int same_lock(const volatile int *, const volatile int *);
 int other_lock(volatile int *, volatile int *);
 int main() {
     if (select_up() != 8 || select_next() != 34 || select_alias() != 32 || select_negative() != -1) return 5;
+    if (flip_blue(0) != Red || flip_blue(1) != White) return 6;
+    if (tint(Dim) != Green || tint(Green) != Red || tint(White) != White) return 7;
+    if (scaled(Red, 0, 15) != 15 || scaled(Green, 1, 15) != 8 || scaled(Blue, 1, 15) != 15) return 8;
     if (adjust(0x100000000L) != 0x100000003L) return 4;
     void *p = request(32);
     if (!p || calls != 2) return 3;
