@@ -1678,6 +1678,33 @@ grep -Eq ' U dispatch$' "$tmp/worker.nm"
 aarch64-linux-gnu-gcc -static "$tmp/worker-check.c" "$tmp/worker.o" -o "$tmp/worker-test"
 timeout 15 qemu-aarch64-static "$tmp/worker-test"
 
+cat >"$tmp/callback-check.c" <<'SRC'
+typedef int (*Visitor)(const void *, unsigned, void *);
+void traverse(void *, unsigned, unsigned, Visitor, void *);
+void publish(void (*)(int), int);
+static int data[3] = {7, 8, 9}, sum;
+static int accumulate(const void *p, unsigned i, void *ctx) {
+    if (ctx != &sum || p != &data[i]) return -1;
+    return *(const int *)p;
+}
+void visit(void *base, unsigned count, unsigned step, Visitor op, void *ctx) {
+    if (base != data || count != 3 || step != sizeof(int) || op != accumulate) return;
+    for (unsigned i = 0; i < count; ++i)
+        sum += op((char *)base + i * step, i, ctx);
+}
+static void add(int n) { sum += n; }
+void signal_value(void (*notify)(int), int value) { notify(value); }
+int main(void) {
+    traverse(data, 3, sizeof(int), accumulate, &sum);
+    if (sum != 24) return 1;
+    publish(add, 13);
+    return sum != 37;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$(dirname "$0")/cxx-callback.cc" -o "$tmp/callback.o"
+aarch64-linux-gnu-gcc -static "$tmp/callback-check.c" "$tmp/callback.o" -o "$tmp/callback-test"
+timeout 15 qemu-aarch64-static "$tmp/callback-test"
+
 cat >"$tmp/array.cc" <<'SRC'
 struct Packet { long words[3]; };
 extern "C" int checkpoint(struct Packet records[2], int option)

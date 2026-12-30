@@ -606,6 +606,37 @@ extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
     }) assert(!lower(bad));
     assert(!lower(worker_fixture + "int bad() { return submit(0, 0, 0); }"));
 
+    std::ifstream callback_file("tests/aarch64/cxx-callback.cc");
+    assert(callback_file);
+    const std::string callbacks((std::istreambuf_iterator<char>(callback_file)), {});
+    assert(lower(callbacks, "visit traverse visit signal_value publish signal_value", 0, false, true));
+    for (const auto& edit : std::vector<std::pair<std::string, std::string>>{
+        {"int (*apply)", "long (*apply)"}, {"int (*apply)", "int (*other)"},
+        {"(*apply)(const void *", "(*apply)(void *"},
+        {"(*apply)(const void *, unsigned", "(*apply)(const void *, int"},
+        {"unsigned, void *), void *state", "unsigned, const void *), void *state"},
+        {"unsigned, void *), void *state", "unsigned), void *state"},
+        {"void *context", "const void *context"}, {"unsigned n", "long n"},
+        {"void *items", "const void *items"}, {"unsigned stride", "unsigned *stride"},
+        {"Action op", "Notify op"}, {"Action op", "unsigned op"},
+        {"void *context)", "void *context, ...)"}, {"void visit", "int visit"},
+        {"void *items", "void *"}, {"visit(items", "traverse(items"},
+        {"visit(items", "unknown(items"}, {"n, stride", "stride, n"},
+        {"apply, state", "state, apply"}, {"apply, state", "apply, items"},
+        {"apply, state", "apply, state + 1"}, {"apply, state", "apply"},
+        {"notify, value", "notify, 1"}, {"Notify notify", "Action notify"}
+    }) {
+        auto changed = callbacks;
+        auto at = changed.find(edit.first);
+        assert(at != std::string::npos);
+        assert(!lower(changed.replace(at, edit.first.size(), edit.second)));
+    }
+    assert(!lower(R"cpp(extern "C" {
+        typedef int (*Four)(int, int, int, int);
+        void send(Four);
+        void relay(int (*fn)(int, int, int, long)) { send(fn); }
+    })cpp"));
+
     const std::string packets = "struct Packet { long words[3]; }; union Flag { int bits; }; extern \"C\" { ";
     const std::string redirect = "int checkpoint(struct Packet records[2], int option) noexcept(true) "
                                  "asm(\"\" \"save_state\") __attribute__((__returns_twice__));";

@@ -4156,18 +4156,65 @@ struct Parser {
         return take(TK_RPAREN);
     }
 
-    // A typedef keeps its signature for checked indirect calls. An
-    // anonymous callback declarator is restricted to prototypes.
+    // A named parameter with an explicit declarator owns its signature.
+    // Parameters declared through a typedef refer to the original instead.
     __device__ bool callback_pointer(Scalar result, bool alias) {
         if (result.layout_only() || result.record || result.kind == Kind::NullPtr ||
             !take(TK_LPAREN) || !take(TK_STAR)) return false;
         Symbol* signature = nullptr;
-        if (alias) {
-            if (!add(CallbackType, result)) return false;
+        if (alias || kind() == TK_IDENT) {
+            if (!add(alias ? CallbackType : Callback, result)) return false;
             signature = &symbols[count-1];
             signature->start = count - 1;
-        } else if (kind() == TK_IDENT && !add(Value)) return false;
+        }
         return take(TK_RPAREN) && callback_parameters(signature);
+    }
+
+    // Scalar has no function-pointer kind. Compare the result and every
+    // argument explicitly, rejecting signatures longer than our storage.
+    __device__ bool same_callback(const Symbol& arg, const Symbol& expected) const {
+        if (arg.role != Callback) return false;
+        const Symbol& actual = symbols[arg.start];
+        if (actual.arity > 3 || actual.arity != expected.arity ||
+            !actual.type.same_as(expected.type)) return false;
+        for (unsigned i = 0; i < actual.arity; ++i) {
+            const Scalar& a = i ? actual.trailing[i-1] : actual.first;
+            const Scalar& b = i ? expected.trailing[i-1] : expected.first;
+            if (!a.same_as(b)) return false;
+        }
+        return true;
+    }
+
+    // A C wrapper may pass named parameters directly to a prototype
+    // containing callback typedefs. Revisit the parameter types because
+    // signatures with more than three arguments don't fit in Symbol.
+    __device__ bool callback_forward(const Symbol& fn, unsigned globals) {
+        Symbol* dest = lookup();
+        if (count != globals+fn.arity || fn.inner_restrict || !dest || dest == &fn ||
+            dest->role != Function || dest->cxx || !dest->callback_parameter ||
+            dest->arity != fn.arity || dest->variadic || dest->array_parameter ||
+            dest->records || dest->inner_restrict || dest->no_return ||
+            !dest->type.same_as(fn.type)) return false;
+        uint32_t call = pos, old_wide = wide, old_narrow = narrow;
+        pos = dest->name+2;
+        for (unsigned i = 0; i < fn.arity; ++i) {
+            const Symbol& arg = symbols[globals+i];
+            Scalar expected;
+            Symbol* alias = nullptr;
+            if ((i && !take(TK_COMMA)) || !type(expected, false, false, &alias, TypeUse::Parameter))
+                return false;
+            if (alias ? !same_callback(arg, *alias) :
+                (arg.role != Value || !same_parameter(arg.type, expected))) return false;
+            take(TK_IDENT);
+        }
+        if (!take(TK_RPAREN)) return false;
+        wide = old_wide;
+        narrow = old_narrow;
+        pos = call;
+        if (!take(TK_IDENT) || !take(TK_LPAREN)) return false;
+        for (unsigned i = 0; i < fn.arity; ++i)
+            if ((i && !take(TK_COMMA)) || !take_binding(symbols+globals+i)) return false;
+        return take(TK_RPAREN) && take(TK_SEMI) && take(TK_RBRACE) && mark_called(*dest, call);
     }
 
     // Only definitions with static initialization. Imported C++ thread
@@ -5239,7 +5286,9 @@ struct Parser {
                 if (fn.cxx || fn.label || fn.variadic || fn.nothrow || leaf || fn.records ||
                     fn.array_parameter || fn.role == Definition || !take(TK_LBRACE) ||
                     (inlined && !c_inline_body(fn, name))) return false;
-                if (fn.arity == 2 || fn.arity == 3) {
+                if (returns_void) {
+                    if (inlined || !callback_forward(fn, globals)) return false;
+                } else if (fn.arity == 2 || fn.arity == 3) {
                     if (inlined || !worker_body(fn, globals)) return false;
                 } else if (!comparison_body(fn, globals)) return false;
                 fn.role = Definition;
