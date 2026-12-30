@@ -98,6 +98,71 @@ inspect seh >"$tmp/unwind-reference"
 inspect calls >"$tmp/actual"
 diff -u "$tmp/unwind-reference" "$tmp/actual"
 echo 'ARM64 COFF direct calls, unwind records and rejection cases passed'
+# Keep the two tail branches visible in Clang's reference. The CPU test
+# starts with allocated IR and exercises the GPU kernels as single lanes.
+"${CXX:-c++}" -std=c++20 -ffunction-sections -Wl,--gc-sections -Isrc -I"$src" \
+    "$src/sections.cpp" -o "$tmp/sections"
+"$tmp/sections" "$tmp/split-ms.obj" "$tmp/split-gnu.obj"
+echo 'double scale_by(double x, int n) { return x; }' |
+    clang "${opts[@]}" -x c - -o "$tmp/scale.obj"
+
+inspect_split() {
+    local obj=$tmp/$1.obj opt
+    llvm-readobj --sections --symbols "$obj" | awk '
+        /^  Section {/ { section=1 }
+        /^  Symbol {/ { section=0 }
+        /Number:/ && section { id=$2 }
+        /Name:/ { name=$2 }
+        /RawDataSize:/ { size=$2 }
+        /RelocationCount:/ { rel=$2 }
+        /Characteristics / { flags=$3 }
+        /IMAGE_SCN_LNK_COMDAT/ { header[id]=name " " size " " rel " " flags; ++count }
+        /Section:/ && !section { id=$3; gsub(/[()]/,"",id) }
+        /StorageClass:/ { storage=$2 }
+        /Value:/ { value=$2 }
+        /ComplexType:/ { type=$2 }
+        /Length:/ { len=$2 }
+        /Checksum:/ { crc=$2 }
+        /Number:/ && !section { assoc=$2 }
+        /Selection: NoDuplicates/ {
+            if (!(id in header) || assoc!=id || storage!="Static" || value!=0) exit 1
+            print header[id], name, len, rel, crc
+            key=id
+            ++defs
+            next
+        }
+        /AuxSymbolCount:/ && key {
+            if (key!=id || type!="Function" || value!=0 || $2!=0) exit 1
+            print name, storage
+            key=0
+        }
+        END { if (key || count!=4 || defs!=4) exit 1 }
+    '
+    llvm-objdump -dr "$obj" | sed -n '/^Disassembly of section/,$p'
+    llvm-nm -P "$obj" | grep -v '^@feat.00 ' | sort
+    llvm-readobj -r "$obj" | sed -n '/IMAGE_REL_/s/ ([0-9]*)$//p'
+    for opt in ref noref; do
+        lld-link /threads:1 /machine:arm64 /entry:answer /subsystem:console /nodefaultlib \
+            "/opt:$opt" /opt:noicf "/out:$tmp/$1-$opt.exe" "$obj" "$tmp/scale.obj"
+        llvm-objdump -s "$tmp/$1-$opt.exe" | sed -n '/^Contents of section/,$p'
+    done
+    # The unreferenced leaf must be discarded and the pointer target retained.
+    llvm-objdump -d "$tmp/$1-ref.exe" >"$tmp/ref.dis"
+    llvm-objdump -d "$tmp/$1-noref.exe" >"$tmp/noref.dis"
+    grep -q '52800540' "$tmp/ref.dis"
+    if grep -q '528003e0' "$tmp/ref.dis"; then exit 1; fi
+    grep -q '528003e0' "$tmp/noref.dis"
+}
+for mode in ms gnu; do
+    flags=("${async[@]}")
+    if [[ $mode == gnu ]]; then flags=("${opts[@]}"); fi
+    clang "${flags[@]}" -fno-inline -ffunction-sections "$src/sections.c" -o "$tmp/clang-$mode.obj"
+    inspect_split "clang-$mode" >"$tmp/split-reference"
+    inspect_split "split-$mode" >"$tmp/split-actual"
+    diff -u "$tmp/split-reference" "$tmp/split-actual"
+done
+echo 'ARM64 COFF COMDATs, tail branches and LLD removal of unused functions passed'
+
 if (( $# )); then
     gpucc=$1
     "$gpucc" "${opts[@]}" "$src/fixture.c" -o "$tmp/device.obj"
@@ -126,6 +191,8 @@ if (( $# )); then
         "$tmp/unused.c" -o "$tmp/quiet.obj" 2>"$tmp/quiet"
     if grep -F 'unused-parameter' "$tmp/quiet"; then exit 1; fi
     cmp "$tmp/warn.obj" "$tmp/quiet.obj"
+    reject "${opts[@]}" -ffunction-sections "$src/nonleaf.c"
+    reject "${async[@]}" -ffunction-sections -fdata-sections "$src/fixture.c"
     reject -Werror=unused-parameter "${opts[@]}" "$tmp/unused.c" 2>"$tmp/promoted"
     grep -F '[-Werror=unused-parameter]' "$tmp/promoted"
     reject "${opts[@]}" -Wno-unknown-coff-check "$tmp/unused.c"

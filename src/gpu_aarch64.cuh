@@ -1272,7 +1272,10 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         bool local_relocs = gnu_split;
         unsigned align = function_alignment(env.compile_flags);
         if (code) {
-            if (!(env.compile_flags & CF_FUNC_SECTIONS) || symbol.section != SEC_TEXT) continue;
+            // COFF owns its COMDATs. Keep the original symbol section and
+            // still run the shared data placement and reachability pass.
+            if ((env.compile_flags & CF_A64_COFF) || !(env.compile_flags & CF_FUNC_SECTIONS) ||
+                symbol.section != SEC_TEXT) continue;
         } else {
             if (symbol.kind != SYM_VAR || (!bss && symbol.section != SEC_DATA)) continue;
             if (!split && !symbol.is_tls && !symbol.read_only) {
@@ -1764,7 +1767,10 @@ static __global__ void k_arch_d_lower_a64(
             a.rel = relocs+ro;
             a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
             // Windows can omit unwind records only for verified frameless paths.
-            if (env.compile_flags & CF_A64_COFF) job.frame.frameless = sibling || simple;
+            if (env.compile_flags & CF_A64_COFF) {
+                job.frame = {};
+                job.frame.frameless = sibling || simple;
+            }
             if (env.compile_flags & CF_A64_UNWIND) {
                 job.frame = {};
                 job.frame.pac = a.sign_return;

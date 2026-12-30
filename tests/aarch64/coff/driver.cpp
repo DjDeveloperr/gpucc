@@ -97,6 +97,16 @@ int main() {
         assert(parse({"gpucc", "-fuse-ld=lld", maytrap, target, "-O2", "-c", src,
                       "-fno-strict-aliasing"}, bounded));
         assert(bounded.compile_flags == (plain.compile_flags | CF_A64_COFF_MAYTRAP));
+        CliOpts combined;
+        assert(parse({"gpucc", "-ffunction-sections", target, maytrap,
+                      "-O2", "-c", src}, combined));
+        assert(combined.compile_flags==(bounded.compile_flags | CF_FUNC_SECTIONS));
+        if (target==win) {
+            CliOpts msvc;
+            assert(parse({"gpucc", target, "-ffunction-sections", "-fasync-exceptions", maytrap,
+                          "-O2", "-c", src}, msvc));
+            assert(msvc.compile_flags==(bounded.compile_flags | CF_FUNC_SECTIONS | CF_A64_COFF_ASYNC));
+        }
         assert(bounded.link_flags.size()==1 && bounded.link_flags.front()=="-fuse-ld=lld");
         assert(predefs({"gpucc", target, "-O2", "-c", src}) ==
                predefs({"gpucc", target, "-O2", "-fno-strict-aliasing", "-c", src, maytrap}));
@@ -104,6 +114,23 @@ int main() {
         reject({"gpucc", target, "-fuse-ld=bfd", "-c", src});
         reject({"gpucc", target, "-fuse-ld=lld", src});
     }
+    for (auto target : {"--target=aarch64-windows", "--target=arm64-pc-windows-msvc",
+                        "--target=aarch64-w64-mingw32", "--target=aarch64-windows-gnu"}) {
+        CliOpts plain, split, reset;
+        assert(parse({"gpucc", target, "-c", src}, plain));
+        assert(parse({"gpucc", "-fno-function-sections", target, "-c", src, "-ffunction-sections"}, split));
+        assert(parse({"gpucc", "-ffunction-sections", target, "-fno-function-sections", "-c", src}, reset));
+        assert(!(plain.compile_flags & CF_FUNC_SECTIONS));
+        assert(plain.compile_flags==reset.compile_flags);
+        assert(split.compile_flags==(plain.compile_flags | CF_FUNC_SECTIONS));
+        bool gnu=std::string(target).find("mingw")!=std::string::npos ||
+                 std::string(target).find("-gnu")!=std::string::npos;
+        assert(bool(split.compile_flags & CF_A64_COFF_MINGW)==gnu);
+        for (auto bad : {"-ffunction-sections=1", "-fno-function-sections=0", "-fdata-sections",
+                         "-fno-data-sections", "-fno-unique-section-names", "-funwind-tables"})
+            reject({"gpucc", "-ffunction-sections", target, "-c", src, bad});
+    }
+    assert(defaults==predefs({"gpucc", "-ffunction-sections", win, "-O2", "-c", src}));
 
     // MSVC C mode changes exception semantics but no predefines.
     const std::string async = "-fasync-exceptions";

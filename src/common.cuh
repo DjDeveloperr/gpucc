@@ -96,6 +96,7 @@ enum CompileFlags : uint64_t {
     CF_ERR_POINTER_TYPES = 1ull << 54,
     CF_ERR_IMPLICIT_INT = 1ull << 55,
     CF_A64_COFF_MAYTRAP = 1ull << 56, // require a checked Windows FP instruction sequence
+    CF_A64_COFF_MINGW = 1ull << 57, // GNU Windows section naming
     CF_ERR_ARRAY_DIV = 1ull << 58,
     CF_NO_BUILTIN_MEMCPY = 1ull << 59,
     CF_NO_BUILTIN_MEMSET = 1ull << 60,

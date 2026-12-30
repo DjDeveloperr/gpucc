@@ -150,6 +150,7 @@ static void print_usage(FILE* fp) {
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
         "  --cfg KEY[=\"VALUE\"]   Rust configuration (also @file of --cfg=... lines)\n"
         "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
+        "  -ffunction-sections     Place each function in a section (ARM64 COFF requires verified leaves)\n"
         "  --target=aarch64-w64-mingw32  Experimental ARM64 COFF (-c, one small C input)\n"
         "  -fasync-exceptions     Verify unwindable ARM64 Windows C subset (--target=aarch64-windows)\n"
         "  --elf-layout=llvm|gnu  Experimental AArch64 ELF layout for small objects\n"
@@ -540,6 +541,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (!warning && unsupported_coff.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" && a!="-pipe" &&
             a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" && a!="-g0" &&
+            a!="-ffunction-sections" && a!="-fno-function-sections" &&
             a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" && a!="-fasync-exceptions" &&
             a!="-nostdinc" && a.rfind("-U",0)!=0 && a!="-fshort-wchar" && a!="-fsigned-char" &&
             a!="-std=c11" && a!="-std=c17" && a!="-std=gnu11" && a!="-std=gnu17" &&
@@ -960,6 +962,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         opt.nostdinc = true; // no Linux or LP64 compiler resource headers
         char_set = true;     // Windows ARM64 defaults to signed char
         if (mingw) {
+            opt.compile_flags |= CF_A64_COFF_MINGW;
             opt.defines.emplace_back("__MINGW32__=1");
             opt.defines.emplace_back("__MINGW64__=1");
         } else opt.defines.emplace_back("_M_ARM64=1");

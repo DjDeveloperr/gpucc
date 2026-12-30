@@ -52,8 +52,12 @@ int main(int argc, char** argv) {
         return res.error;
     };
     assert(run()==ok && res.text==sizeof(code));
-    e.compile_flags|=CF_A64_COFF_ASYNC;
     unsigned bytes=res.bytes;
+    e.compile_flags|=CF_FUNC_SECTIONS;
+    assert(run()==split_frame);
+    e.compile_flags|=CF_A64_COFF_ASYNC;
+    assert(run()==split_frame);
+    e.compile_flags&=~CF_FUNC_SECTIONS;
     assert(run(bytes)==ok);
     f=fopen(argv[2],"wb");
     assert(f && fwrite(out,1,bytes,f)==bytes && !fclose(f));

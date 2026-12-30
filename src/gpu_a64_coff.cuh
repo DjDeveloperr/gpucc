@@ -9,11 +9,12 @@ namespace a64_coff {
 constexpr unsigned capacity = 128 * 1024, section_limit = 32768;
 constexpr unsigned max_symbols = 256, max_functions = 64, max_tokens = 8192;
 constexpr uint64_t required = CF_AARCH64 | CF_A64_COFF | CF_SHORT_WCHAR;
-constexpr uint64_t allowed = required | CF_A64_COFF_ASYNC | CF_A64_COFF_MAYTRAP | CF_A64_OPT | CF_A64_OPT3 | CF_FREESTANDING |
+constexpr uint64_t allowed = required | CF_FUNC_SECTIONS | CF_A64_COFF_MINGW |
+                             CF_A64_COFF_ASYNC | CF_A64_COFF_MAYTRAP | CF_A64_OPT | CF_A64_OPT3 | CF_FREESTANDING |
                              CF_NO_BUILTIN | CF_C17 | CF_STRICT_ANSI |
                              CF_ERR_VLA | CF_ERR_POINTER_ARITH;
 
-enum Error : unsigned { ok, limit, abi, frame, symbol, relocation, async_frame, fp_sequence };
+enum Error : unsigned { ok, limit, abi, frame, symbol, relocation, async_frame, fp_sequence, split_frame };
 struct Result { Error error; unsigned bytes=0, text=0; };
 
 __device__ inline bool range(unsigned off, unsigned size, unsigned cap) {
@@ -25,11 +26,12 @@ __device__ inline bool range(unsigned off, unsigned size, unsigned cap) {
 __device__ inline bool supported_tokens(const TokenStreamSoA& ts) {
     for (unsigned i=0; i<ts.total_tokens; ++i) {
         unsigned k=ts.d_kind[i];
-        if (k==TK_LONG || k==TK_STRUCT || k==TK_UNION || k==TK_ENUM || k==TK_COMPLEX ||
+        if (k>=TK_COUNT || k==TK_LONG || k==TK_STRUCT || k==TK_UNION || k==TK_ENUM || k==TK_COMPLEX ||
             k==TK_ELLIPSIS || k==TK_REGISTER || k==TK_INLINE || k==TK_HASH || k==TK_HASHHASH ||
-            (k>=TK_ATTRIBUTE && k<TK_LPAREN) || (ts.d_flags[i] & (TF_LONG | TF_LDOUBLE | TF_WIDE)))
+            (k>=TK_ATTRIBUTE && k<TK_LPAREN) || (ts.d_flags[i] & (TF_LONG | TF_LLONG | TF_LDOUBLE | TF_WIDE)))
             return false;
         if (k==TK_IDENT) {
+            if (!ts.d_src || !ts.d_off || !ts.d_len) return false;
             unsigned off=ts.d_off[i], n=ts.d_len[i];
             if (!n || !range(off,n,ts.src_size)) return false;
             const char* p=ts.d_src+off;
@@ -45,7 +47,7 @@ __device__ inline bool supported_tokens(const TokenStreamSoA& ts) {
 __device__ inline bool scalar(const TuEnv& e, unsigned id) {
     if (id>=e.num_types) return false;
     const TypeRec& t=e.types[id];
-    if (t.addr_space || t.is_vla || t.is_packed) return false;
+    if (t.addr_space || t.is_atomic || t.is_vla || t.is_packed) return false;
     if (t.kind==TY_PTR) return t.size==8 && t.align==8 && t.base<e.num_types;
     unsigned size=t.kind>=TY_BOOL && t.kind<=TY_U8 ? 1 :
                   t.kind==TY_I16 || t.kind==TY_U16 ? 2 :
@@ -80,7 +82,7 @@ __device__ inline void fixup(uint8_t* p, unsigned off, unsigned index, unsigned 
 }
 
 struct Section {
-    unsigned size, raw, count, rel, align;
+    unsigned size, raw, count, rel, align, owner;
 };
 
 __device__ inline unsigned instruction(const uint8_t* p) {
@@ -134,7 +136,70 @@ __device__ inline bool call_frame(const uint8_t* code, unsigned size) {
            instruction(code+8)==0xaa0803e0 && instruction(code+12)==0xd65f03c0;
 }
 
-// COFF-only sections after the four ordinary TU sections.
+// A COMDAT key must identify one function unambiguously. Only accept
+// ordinary C names, since GNU Windows also uses them in section headers.
+__device__ inline bool valid_split_symbol(const TuEnv& e, const TokenStreamSoA& ts,
+                                         const unsigned* index, unsigned i) {
+    const SymRec& s=e.syms[i];
+    if (s.explicit_section || s.explicit_align || s.no_return) return false;
+    const char* name=ts.d_src+s.name_off;
+    for (unsigned k=0; k<s.name_len; ++k) {
+        char c=name[k];
+        if (!(c>='a' && c<='z') && !(c>='A' && c<='Z') &&
+            !(k && (c=='_' || (c>='0' && c<='9')))) return false;
+    }
+    for (unsigned k=0; k<i; ++k) {
+        if (!index[k]) continue;
+        const SymRec& prev=e.syms[k];
+        if (s.kind==SYM_VAR && s.is_defined && prev.section==s.section &&
+            s.val<prev.val+e.types[prev.type_id].size && prev.val<s.val+e.types[s.type_id].size)
+            return false;
+        if (prev.name_len!=s.name_len) continue;
+        unsigned n=0;
+        while (n<s.name_len && name[n]==ts.d_src[prev.name_off+n]) ++n;
+        if (n==s.name_len) return false;
+    }
+    return true;
+}
+
+// The four ordinary section symbols and their auxiliaries precede the
+// COMDATs. Each COMDAT has a static section symbol, an auxiliary section
+// definition and then its key (the function), even for internal linkage.
+__device__ inline unsigned comdat_symbol(unsigned section) {
+    return 2*(SEC_FIRST_CUSTOM-1) + 3*(section-SEC_FIRST_CUSTOM);
+}
+
+// COFF's section checksum is reflected CRC-32 with zero initial state
+// and no final complement, over the bytes before applying relocations.
+__device__ inline unsigned checksum(const uint8_t* p, unsigned size) {
+    unsigned crc=0;
+    for (unsigned i=0; i<size; ++i) {
+        crc^=p[i];
+        for (unsigned bit=0; bit<8; ++bit)
+            crc=(crc>>1) ^ ((crc & 1) ? 0xedb88320u : 0u);
+    }
+    return crc;
+}
+
+// Both signatures have already passed supported_type. Match the register
+// forwarding and optional constant argument emitted by A64SiblingCall.
+__device__ inline bool tail_signature(const TuEnv& e, const TypeRec& from, const TypeRec& to,
+                                      const uint8_t* code, unsigned size) {
+    if (from.base!=to.base || from.members_count!=1 || to.members_count!=size/4) return false;
+    unsigned arg=e.types[e.params[from.members_start].type_id].kind;
+    unsigned first=e.types[e.params[to.members_start].type_id].kind;
+    unsigned second=size==8 ? e.types[e.params[to.members_start+1].type_id].kind : 0;
+    if (arg==TY_PTR)
+        return (from.base==TID_I32 || from.base==TID_U32) && first==TY_PTR &&
+               (size==4 || (second==TY_PTR && instruction(code)==0xd2800001));
+    if ((arg!=TY_F32 && arg!=TY_F64) || (from.base!=TID_F32 && from.base!=TID_F64)) return false;
+    if (size==4) return first==arg;
+    unsigned other=first==arg ? second : first;
+    return (first==arg || second==arg) && other>=TY_BOOL && other<=TY_U32 &&
+           (instruction(code) & ~0x001fffe0u)==0x52800000;
+}
+
+// Unsplit objects may instead need unwind sections after the four ordinary sections.
 constexpr unsigned xdata=5, pdata=6;
 __device__ inline void unwind(uint8_t* out, const Section* sec, unsigned n,
                               unsigned base, unsigned length) {
@@ -159,18 +224,30 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
                                const FuncJob* jobs, unsigned nf, const uint8_t* code, unsigned code_cap,
                                const RelocRec* relocs, unsigned reloc_cap, uint8_t* out, unsigned cap) {
     if (nf>max_functions || ts.total_tokens>max_tokens || e.num_syms>max_symbols ||
+        (ts.src_cap && ts.src_size>ts.src_cap) || (ts.cap_tokens && ts.total_tokens>ts.cap_tokens) ||
+        e.expression_exhausted || e.num_fields>e.max_fields ||
         e.num_syms>e.max_syms || e.num_types>e.max_types || e.num_params>e.max_params ||
         e.num_data_relocs>max_symbols || e.num_data_relocs>e.max_data_relocs ||
         e.rodata_size>e.rodata_cap || e.data_size>e.data_cap || e.data_size>section_limit ||
         e.rodata_size>section_limit || e.bss_size>section_limit || e.storage_exhausted ||
         e.symbols_exhausted || e.field_scratch_exhausted || e.param_scratch_exhausted) return {limit};
+    const bool split=e.compile_flags & CF_FUNC_SECTIONS;
+    const bool mingw=e.compile_flags & CF_A64_COFF_MINGW;
+    if (!out || (nf && !jobs) || (e.num_syms && (!e.syms || !ts.d_src)) ||
+        (e.num_types && !e.types) || (e.num_params && !e.params) ||
+        (e.data_size && !e.data) || (e.rodata_size && !e.rodata) ||
+        (e.num_data_relocs && !e.data_relocs) ||
+        (ts.total_tokens && (!ts.d_kind || !ts.d_flags))) return {limit};
     if ((e.compile_flags & required)!=required || (e.compile_flags & ~allowed) ||
+        (mingw && (e.compile_flags & CF_A64_COFF_ASYNC)) ||
         e.num_custom_secs || e.num_cdata_items || e.num_top_asms || e.has_real_asm ||
         e.num_compound_literals || !supported_tokens(ts)) return {abi};
 
-    // Keep the internal section numbers. Each section has a static COFF
-    // symbol and an auxiliary definition ahead of the named symbols.
-    Section sec[pdata+1]{};
+    // Preserve the fixed data section numbers. With function sections
+    // .text stays empty and each live job gets its own section number.
+    Section sec[SEC_FIRST_CUSTOM+max_functions]{};
+    uint8_t function_section[max_symbols]{};
+    unsigned sections=SEC_FIRST_CUSTOM-1, text_bytes=0;
     sec[SEC_TEXT].align=4;
     sec[SEC_RODATA].size=e.rodata_size;
     sec[SEC_DATA].count=e.num_data_relocs;
@@ -180,18 +257,37 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
     for (unsigned i=0; i<e.num_syms; ++i) value[i]=UINT32_MAX;
     for (unsigned i=0; i<nf; ++i) {
         const FuncJob& j=jobs[i];
-        if (j.func_flags & 16u) continue; // dead, removed by post-IR reachability
+        if (j.func_flags & 16u) {
+            // Reachability clears the definition and lowering clears both counts.
+            if (split && (j.tu_id || j.sym_id>=e.num_syms || j.code_len || j.reloc_count ||
+                e.syms[j.sym_id].kind!=SYM_FUNC || e.syms[j.sym_id].is_defined ||
+                e.syms[j.sym_id].linkage!=LINK_LOCAL)) return {symbol};
+            continue;
+        }
         if (j.tu_id || j.sym_id>=e.num_syms || value[j.sym_id]!=UINT32_MAX ||
             e.syms[j.sym_id].kind!=SYM_FUNC || !e.syms[j.sym_id].is_defined ||
             e.syms[j.sym_id].section!=SEC_TEXT || j.type_id!=e.syms[j.sym_id].type_id) return {symbol};
         if (j.error_code || (j.func_flags & 64u) || j.jump_head || j.bug_head ||
             !j.code_len || (j.code_len & 3)) return {frame};
-        Section& text=sec[SEC_TEXT];
-        if (!range(j.code_off,j.code_len,code_cap) || !range(text.size,j.code_len,section_limit) ||
-            !range(j.reloc_off,j.reloc_count,reloc_cap)) return {limit};
+        if (!code || (j.reloc_count && !relocs) || !range(j.code_off,j.code_len,code_cap) ||
+            !range(text_bytes,j.code_len,section_limit) || !range(j.reloc_off,j.reloc_count,reloc_cap))
+            return {limit};
         if (j.reloc_count>1) return {relocation};
         const uint8_t* start=code+j.code_off;
-        if (j.frame.frameless) {
+        if (split) {
+            // No associative .pdata/.xdata yet. Prove the complete leaf
+            // sequence even when asynchronous exceptions were not requested.
+            if (j.frame.frameless!=1 || j.frame.pac || j.frame.save_base || j.frame.leave_pc ||
+                (j.code_off & 3) || !async_leaf(start,j.code_len,j.reloc_count!=0)) return {split_frame};
+            for (unsigned pc : j.frame.save_pc) if (pc) return {split_frame};
+            for (unsigned k=0; k<i; ++k) {
+                const FuncJob& prev=jobs[k];
+                if (prev.func_flags & 16u) continue;
+                if (j.code_off<prev.code_off+prev.code_len && prev.code_off<j.code_off+j.code_len)
+                    return {frame};
+                if (j.reloc_count && prev.reloc_count && j.reloc_off==prev.reloc_off) return {relocation};
+            }
+        } else if (j.frame.frameless) {
             // These leaf forms perform no trapping FP arithmetic. FABS
             // and FNEG only change the sign bit. A tail transfer delegates
             // to the original callee without speculating any operation.
@@ -207,18 +303,26 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
             if (!j.reloc_count || !call_frame(start,j.code_len)) return {frame};
             ++frames;
         }
+        unsigned section=split ? ++sections : SEC_TEXT;
+        function_section[j.sym_id]=section;
+        Section& text=sec[section];
+        text.owner=j.sym_id;
+        text.align=4;
+        text_bytes+=j.code_len;
         value[j.sym_id]=text.size;
         text.size+=j.code_len;
         text.count+=j.reloc_count;
     }
 
     // At most max_functions records, each 12 bytes of .xdata, 8 of .pdata.
-    sec[xdata].align=sec[pdata].align=4;
-    sec[xdata].size=12*frames;
-    sec[pdata].size=8*frames;
-    sec[pdata].count=2*frames;
-    unsigned sections=frames ? pdata : 4;
-    unsigned ns=2*sections, strings=4;
+    if (frames) {
+        sections=pdata;
+        sec[xdata].align=sec[pdata].align=4;
+        sec[xdata].size=12*frames;
+        sec[pdata].size=8*frames;
+        sec[pdata].count=2*frames;
+    }
+    unsigned ns=split ? comdat_symbol(sections+1) : 2*sections, strings=4;
     for (unsigned i=0; i<e.num_syms; ++i) {
         const SymRec& s=e.syms[i];
         if (s.kind==SYM_TYPEDEF || (s.linkage==LINK_LOCAL && !s.is_defined)) continue;
@@ -251,7 +355,11 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
             value[i]=unsigned(s.val);
             if (s.section==SEC_DATA && value[i]+t.size>dest.size) dest.size=value[i]+t.size;
         }
-        index[i]=ns++;
+        if (split && !valid_split_symbol(e,ts,index,i)) return {symbol};
+        if (split && function_section[i]) {
+            index[i]=comdat_symbol(function_section[i])+2;
+            if (mingw && 6+s.name_len>8) strings+=6+s.name_len+1;
+        } else index[i]=ns++;
         if (s.name_len>8) strings+=s.name_len+1;
     }
     if (ns==2*sections) return {symbol};
@@ -272,22 +380,45 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
     put(out+8,symtab);
     put(out+12,ns);
     put(out+strtab,strings);
+    unsigned name_off=4;
     for (unsigned i=1; i<=sections; ++i) {
         const Section& s=sec[i];
-        const char* name=i==SEC_TEXT ? ".text" : i==SEC_RODATA ? ".rdata" : i==SEC_DATA ? ".data" :
+        bool comdat=split && i>=SEC_FIRST_CUSTOM;
+        bool executable=comdat || i==SEC_TEXT;
+        const char* name=executable ? ".text" : i==SEC_RODATA ? ".rdata" : i==SEC_DATA ? ".data" :
                          i==SEC_BSS ? ".bss" : i==xdata ? ".xdata" : ".pdata";
-        unsigned flags=i==SEC_TEXT ? 0x60000020 : i==SEC_DATA ? 0xc0000040 :
+        unsigned flags=executable ? 0x60000020 : i==SEC_DATA ? 0xc0000040 :
                        i==SEC_BSS ? 0xc0000080 : 0x40000040;
         unsigned al=s.align==8 ? 4 : s.align==4 ? 3 : s.align==2 ? 2 : 1;
         uint8_t* h=out+20+40*(i-1);
-        for (unsigned j=0; name[j]; ++j) h[j]=name[j];
+        unsigned sym=comdat ? comdat_symbol(i) : 2*(i-1);
+        uint8_t* p=out+symtab+18*sym;
+        if (comdat && mingw) {
+            const SymRec& fn=e.syms[s.owner];
+            unsigned len=6+fn.name_len;
+            uint8_t* dest=len<=8 ? h : out+strtab+name_off;
+            copy(dest,".text$",6);
+            copy(dest+6,ts.d_src+fn.name_off,fn.name_len);
+            if (len>8) {
+                // Long section headers use /decimal. The section symbol
+                // uses a binary offset into the same COFF string table.
+                put(p+4,name_off);
+                h[0]='/';
+                unsigned digits=1;
+                for (unsigned n=name_off; n>=10; n/=10) ++digits;
+                for (unsigned n=name_off; digits; n/=10) h[digits--]='0'+n%10;
+                name_off+=len+1;
+            } else copy(p,h,8);
+        } else {
+            for (unsigned j=0; name[j]; ++j) h[j]=name[j];
+            copy(p,h,8);
+        }
         put(h+16,s.size);
         put(h+20,s.raw);
         put(h+24,s.rel);
         put(h+32,s.count,2);
-        put(h+36,flags | (al<<20));
-        uint8_t* p=out+symtab+36*(i-1);
-        copy(p,h,8);
+        put(h+36,flags | (al<<20) | (comdat ? 0x1000u : 0u)); // IMAGE_SCN_LNK_COMDAT
+        if (comdat) p[32]=1; // IMAGE_COMDAT_SELECT_NODUPLICATES
         put(p+12,i,2);
         p[16]=3; p[17]=1;
         put(p+18,s.size);
@@ -295,7 +426,6 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         put(p+30,i,2);
     }
     copy(out+sec[SEC_RODATA].raw,e.rodata,e.rodata_size);
-    unsigned name_off=4;
     for (unsigned i=0; i<e.num_syms; ++i) {
         if (!index[i]) continue;
         const SymRec& s=e.syms[i];
@@ -308,7 +438,7 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
             name_off+=s.name_len+1;
         }
         put(p+8,value[i]);
-        put(p+12,s.section,2);
+        put(p+12,function_section[i] ? function_section[i] : s.section,2);
         if (s.kind==SYM_FUNC && s.is_defined) p[14]=0x20;
         p[16]=s.linkage==LINK_STATIC ? 3 : 2;
         // Exclude stale initializer storage moved to .rdata, and zero padding.
@@ -321,7 +451,13 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         if (j.func_flags & 16u) continue;
         unsigned base=value[j.sym_id];
         if (!index[j.sym_id]) return {symbol};
-        copy(out+sec[SEC_TEXT].raw+base,code+j.code_off,j.code_len);
+        unsigned section=function_section[j.sym_id];
+        const Section& text=sec[section];
+        copy(out+text.raw+base,code+j.code_off,j.code_len);
+        if (split) {
+            put(out+symtab+18*comdat_symbol(section)+26,checksum(code+j.code_off,j.code_len));
+            next=text.rel;
+        }
         if (!j.reloc_count) continue;
         const RelocRec& r=relocs[j.reloc_off];
         if (r.src_sec || r.addend || r.target_kind!=REL_SYM || r.target_id>=e.num_syms ||
@@ -330,6 +466,8 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         if (j.frame.frameless) {
             if (type!=282 || r.offset!=j.code_len-4 ||
                 instruction(code+j.code_off+r.offset)!=0x14000000) return {relocation};
+            if (split && !tail_signature(e,e.types[j.type_id],e.types[e.syms[r.target_id].type_id],
+                                         code+j.code_off,j.code_len)) return {abi};
         } else {
             if (type!=283 || r.offset!=call_offset) return {relocation};
             const TypeRec& from=e.types[j.type_id];
@@ -361,7 +499,7 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         } else return {relocation};
         fixup(out+sec[SEC_DATA].rel+10*i,r.offset,target,14); // IMAGE_REL_ARM64_ADDR64
     }
-    return {ok,end,sec[SEC_TEXT].size};
+    return {ok,end,text_bytes};
 }
 
 static __global__ void emit(const TuEnv* envs, TokenStreamSoA ts, const FuncJob* jobs, unsigned nf,
