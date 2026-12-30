@@ -88,6 +88,30 @@ grep -Eq ' T dispatch$' "$tmp/calls.cpp.nm"
 aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/calls"
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
+cat >"$tmp/query.cc" <<'SRC'
+namespace versioned {
+inline namespace revision __attribute__((__abi_tag__("r1"))) {}
+__attribute__((__always_inline__))
+constexpr inline bool querying() noexcept { return __builtin_is_constant_evaluated(); }
+}
+static_assert(versioned::querying(), "constant query required");
+static_assert(__builtin_is_constant_evaluated());
+extern "C" bool runtime() { return versioned::querying(); }
+extern "C" bool direct() { return __builtin_is_constant_evaluated(); }
+SRC
+cat >"$tmp/query-main.c" <<'SRC'
+_Bool runtime(void);
+_Bool direct(void);
+int main(void) { return runtime() || direct(); }
+SRC
+"${cc[@]}" -std=c++17 -c "$tmp/query.cc" -o "$tmp/query.o"
+aarch64-linux-gnu-nm "$tmp/query.o" >"$tmp/query.nm"
+grep -Eq ' T runtime$' "$tmp/query.nm"
+grep -Eq ' T direct$' "$tmp/query.nm"
+if grep -Eq 'querying|__builtin_is_constant_evaluated' "$tmp/query.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -static "$tmp/query-main.c" "$tmp/query.o" -o "$tmp/query"
+timeout 15 qemu-aarch64-static "$tmp/query"
+
 cat >"$tmp/terminal.cc" <<'SRC'
 namespace fatal {
 #pragma GCC visibility push(default)
@@ -492,6 +516,8 @@ reject $'#pragma GCC visibility push(default)\nint missing_pop();'
 reject $'#pragma GCC visibility pop\nint missing_push();'
 reject $'#pragma GCC visibility push(unsupported)\nint bad();\n#pragma GCC visibility pop'
 reject 'extern "C++" __attribute__((__noreturn__,__always_inline__)) inline void f() noexcept { void g() noexcept; g(); }'
+reject 'static_assert(!__builtin_is_constant_evaluated());'
+reject 'namespace outer { inline namespace inner __attribute__((__abi_tag__("r1"))) { int f(); } }'
 reject 'int f(wchar_t); int f(unsigned);'
 reject 'thread_local int value = make_value();'
 reject 'extern thread_local int value;'

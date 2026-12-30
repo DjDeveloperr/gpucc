@@ -10,7 +10,10 @@
 // An unrecognized declaration or expression fails the entire translation unit.
 namespace gpu_cxx {
 using a64_mangle::Kind;
-enum Role : uint8_t { Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback, Namespace, BlockFunction };
+enum Role : uint8_t {
+    Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
+    Namespace, InlineNamespace, BlockFunction, ConstantQuery
+};
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
     bool is_const;
@@ -139,7 +142,7 @@ struct Parser {
         Symbol* member = lookup_in(uint16_t(s - symbols + 1));
         // Parameters and automatic locals are never namespace members.
         if (!member || (member->role != Alias && member->role != Function &&
-                        member->role != Definition)) return nullptr;
+                        member->role != Definition && member->role != ConstantQuery)) return nullptr;
         return member;
     }
 
@@ -168,6 +171,7 @@ struct Parser {
         // the ABI prefix too, so a source name can never alias a lowered one.
         const char* id = ts.d_src + ts.d_off[pos];
         if (ts.d_len[pos] >= 2 && id[0] == '_' && id[1] == 'Z') return true;
+        if (spelling("__builtin_is_constant_evaluated")) return true;
         const char* words =
             "alignas alignof and and_eq bitand bitor bool catch char16_t char32_t class "
             "compl constexpr const_cast decltype delete dynamic_cast explicit export false "
@@ -619,7 +623,20 @@ struct Parser {
         return true;
     }
 
-    __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false) {
+    // Materialize the query result in parentheses to preserve precedence.
+    // A const initializer may receive trial constant evaluation, so reject
+    // it unless the context is known to require a constant expression.
+    __device__ bool evaluate_query(bool constant) {
+        uint32_t name = pos - 1;
+        if (!take(TK_LPAREN) || !take(TK_RPAREN)) return false;
+        ts.d_kind[name] = TK_LPAREN;
+        ts.d_kind[name+1] = TK_INT;
+        ts.d_val[name+1] = constant;
+        return true;
+    }
+
+    __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false,
+                               bool runtime = true) {
         if (target.kind == Kind::NullPtr || (target.pointers && spelling("nullptr")))
             return null_literal() && take(TK_SEMI);
         const uint32_t start = pos;
@@ -687,14 +704,20 @@ struct Parser {
                 } else if (k == TK_IDENT && (spelling("true") || spelling("false"))) {
                     ts.d_val[pos] = spelling("true");
                     ts.d_kind[pos++] = TK_INT;
+                } else if (k == TK_IDENT && spelling("__builtin_is_constant_evaluated")) {
+                    ++pos;
+                    if (!runtime || !evaluate_query(false)) return false;
                 } else if (k == TK_IDENT) {
                     const uint32_t qualified_start = pos;
                     Symbol* s = resolve();
-                    if (!s || s->role == Namespace || s->role == Alias || s->role == Opaque || s->role == Record ||
+                    if (!s || s->role == Namespace || s->role == InlineNamespace ||
+                        s->role == Alias || s->role == Opaque || s->role == Record ||
                         s->role == VaList || s->type.by_value() || s->type.kind == Kind::NullPtr ||
                         s->prototype_only) return false;
                     ++pos;
-                    if (s->role == Value || s->role == ThreadValue) {
+                    if (s->role == ConstantQuery) {
+                        if (!runtime || !evaluate_query(false)) return false;
+                    } else if (s->role == Value || s->role == ThreadValue) {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
                     } else {
                         const uint32_t callee = pos - 1;
@@ -775,7 +798,7 @@ struct Parser {
         if (storage && kind() != TK_CONST) return false;
         Scalar t;
         if (!type(t) || t.kind == Kind::Void || !add(Value, t)) return false;
-        if (!storage && take(TK_ASSIGN)) return expression(NeedValue, t);
+        if (!storage && take(TK_ASSIGN)) return expression(NeedValue, t, false, !t.is_const);
         if (t.kind == Kind::NullPtr || !take(TK_LBRACK) || !integer()) return false;
         uint64_t size = ts.d_val[pos-1];
         if (!size || !take(TK_RBRACK) || !take(TK_ASSIGN) || !take(TK_LBRACE)) return false;
@@ -1169,8 +1192,9 @@ struct Parser {
         }
     }
 
-    __device__ bool terminal_attributes(bool wrapper) {
-        bool noreturn = false, always = false, cold = false;
+    __device__ bool terminal_attributes(bool& always) {
+        bool noreturn = false, cold = false;
+        always = false;
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             do {
@@ -1182,7 +1206,7 @@ struct Parser {
             } while (take(TK_COMMA));
             if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
         }
-        return noreturn && always == wrapper;
+        return noreturn;
     }
 
     __device__ bool terminal_signature(Role role) {
@@ -1201,13 +1225,13 @@ struct Parser {
     // A direct, argument-free, always-inline tail call has no conversions
     // or cleanup. Both functions must be noreturn and noexcept so forwarding
     // the checked call cannot bypass an exception boundary.
-    __device__ bool terminal_forwarder() {
-        const uint32_t start = pos - 1; // reuse the linkage string token
-        if (!terminal_attributes(true) || !take(TK_INLINE) ||
-            !terminal_signature(Definition) || !take(TK_LBRACE)) return false;
+    __device__ bool terminal_forwarder(uint32_t start) {
+        if (!take(TK_INLINE) || !terminal_signature(Definition) || !take(TK_LBRACE)) return false;
         Symbol& fn = symbols[count-1];
         const uint32_t prototype = pos;
-        if (!terminal_signature(BlockFunction) || !terminal_attributes(false) || !take(TK_SEMI)) return false;
+        bool always;
+        if (!terminal_signature(BlockFunction) || !terminal_attributes(always) || always || !take(TK_SEMI))
+            return false;
         Symbol& target = symbols[count-1];
         const uint32_t call = pos;
         if (lookup_in(scope_id) != &target || !take(TK_IDENT) || !take(TK_LPAREN) ||
@@ -1225,7 +1249,8 @@ struct Parser {
     }
 
     enum Linkage { Inherit, C, Cxx };
-    __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal) {
+    __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal,
+                                bool terminal = false) {
         bool inlined = external && take(TK_INLINE);
         bool always = false;
         if (inlined && !inline_attributes(always)) return false;
@@ -1236,7 +1261,7 @@ struct Parser {
         bool leaf = inlined && !always && take(TK_ATTRIBUTE);
         if (leaf && (!take(TK_LPAREN) || !take(TK_LPAREN) || !spelling("__leaf__") ||
                      !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_RPAREN))) return false;
-        if (kind() != TK_IDENT) return false;
+        if (kind() != TK_IDENT || (terminal && result.kind != Kind::Void)) return false;
         if (pos + 1 < ts.total_tokens && ts.d_kind[pos+1] != TK_LPAREN) {
             // A single linkage declaration without an initializer declares
             // an external object. Inside a linkage block it defines storage.
@@ -1255,7 +1280,7 @@ struct Parser {
         const uint32_t name = pos;
         Symbol* prior = lookup_in(scope_id);
         if (prior) {
-            if (prior->role != Function && prior->role != Definition) return false;
+            if (terminal || (prior->role != Function && prior->role != Definition)) return false;
             if (prior->cxx && prior->inline_callee[0] && !prior->alternate) return false;
             if (linkage != Inherit && (linkage == Cxx) != prior->cxx) return false;
             if (internal && !prior->internal) return false;
@@ -1343,6 +1368,7 @@ struct Parser {
         fn.arity = arity;
         bool different = fn.cxx && !result.same_as(fn.type);
         if (!prototype_suffix(fn, prior != nullptr, different, entry, inlined, strings)) return false;
+        if (terminal && (!fn.nothrow || fn.label || kind() != TK_SEMI)) return false;
         if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
         if (inlined && fn.cxx) {
             if (!inline_forwarder(fn, name, result, params, globals)) return false;
@@ -1389,6 +1415,83 @@ struct Parser {
         return true;
     }
 
+    // Inline namespaces may acquire members on reopening. Register the
+    // name and its ABI tag, but reject any member until nested lookup and
+    // tagged mangling are implemented.
+    __device__ bool inline_namespace() {
+        const uint32_t start = pos++;
+        if (!spelling("namespace") || !take(TK_IDENT)) return false;
+        Symbol* space = lookup_in(scope_id);
+        if (space) {
+            if (space->role != InlineNamespace) return false;
+            ++pos;
+        } else {
+            if (!add(InlineNamespace)) return false;
+            space = &symbols[count-1];
+        }
+        if (!take(TK_ATTRIBUTE) || !take(TK_LPAREN) || !take(TK_LPAREN) ||
+            !spelling("__abi_tag__") || !take(TK_IDENT) || !take(TK_LPAREN) || kind() != TK_STR)
+            return false;
+        const char* tag = ts.d_src + ts.d_off[pos];
+        unsigned n = ts.d_len[pos];
+        if (n < 3 || n > a64_mangle::detail::MaxId + 2 || tag[0] != '"' || tag[n-1] != '"' ||
+            !is_ident_start_ch((unsigned char)tag[1])) return false;
+        for (unsigned i = 2; i+1 < n; ++i)
+            if (!is_ident_cont_ch((unsigned char)tag[i])) return false;
+        if (space->label && !dev_streq(ts.d_src + ts.d_off[space->label], ts.d_len[space->label], tag, n))
+            return false;
+        space->label = pos++;
+        if (!take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_RPAREN) ||
+            !take(TK_LBRACE) || !take(TK_RBRACE)) return false;
+        for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+        return true;
+    }
+
+    __device__ bool constant_query() {
+        if (take(TK_ATTRIBUTE) && (!take(TK_LPAREN) || !take(TK_LPAREN) ||
+            !spelling("__always_inline__") || !take(TK_IDENT) || !take(TK_RPAREN) ||
+            !take(TK_RPAREN))) return false;
+        if (!spelling("constexpr") || !take(TK_IDENT)) return false;
+        ts.d_kind[pos-1] = TK_STATIC;
+        Scalar result;
+        if (!take(TK_INLINE) || !type(result) || result.kind != Kind::Bool || result.is_const ||
+            (!scope_id && spelling("main")) || !add(ConstantQuery, result) || !take(TK_LPAREN) ||
+            !take(TK_RPAREN) || !spelling("noexcept") || !take(TK_IDENT)) return false;
+        ts.d_kind[pos-1] = TK_EXTENSION;
+        Symbol& fn = symbols[count-1];
+        fn.cxx = fn.internal = fn.nothrow = true;
+        return mangle(fn, fn.name, fn.name, nullptr) && take(TK_LBRACE) && take(TK_RETURN) &&
+               spelling("__builtin_is_constant_evaluated") && take(TK_IDENT) && evaluate_query(false) &&
+               take(TK_SEMI) && take(TK_RBRACE);
+    }
+
+    // This subset can decide boolean literals, integers and constant
+    // evaluation queries without invoking the C expression generator.
+    __device__ bool static_assertion() {
+        const uint32_t start = pos++;
+        if (!take(TK_LPAREN)) return false;
+        bool negate = take(TK_BANG), value;
+        if (kind() == TK_INT) {
+            if (!integer()) return false;
+            value = ts.d_val[pos-1] != 0;
+        } else if (kind() == TK_IDENT && (spelling("true") || spelling("false"))) {
+            value = spelling("true");
+            ++pos;
+        } else {
+            if (!spelling("__builtin_is_constant_evaluated")) {
+                Symbol* s = resolve();
+                if (!s || s->role != ConstantQuery) return false;
+            }
+            if (!take(TK_IDENT) || !evaluate_query(true)) return false;
+            value = ts.d_val[pos-2] != 0;
+        }
+        if (value == negate) { pos = start; return false; }
+        if (take(TK_COMMA) && !take(TK_STR)) return false;
+        if (!take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+        return true;
+    }
+
     __device__ bool lower() {
         // The top two bits of backend name offsets identify PCH/synthetic strings.
         if (ts.src_size > 0x40000000u - source_tail) return false;
@@ -1409,6 +1512,18 @@ struct Parser {
             if (scope_id && take(TK_RBRACE)) {
                 scope_id = 0;
                 ts.d_kind[pos-1] = TK_SEMI;
+                continue;
+            }
+            if (kind() == TK_IDENT && spelling("static_assert")) {
+                if (!static_assertion()) return false;
+                continue;
+            }
+            if (kind() == TK_INLINE && scope_id) {
+                if (blocks || !inline_namespace()) return false;
+                continue;
+            }
+            if (!blocks && (kind() == TK_ATTRIBUTE || (kind() == TK_IDENT && spelling("constexpr")))) {
+                if (!constant_query()) return false;
                 continue;
             }
             if (kind() == TK_IDENT && spelling("namespace")) {
@@ -1487,7 +1602,11 @@ struct Parser {
                 }
             }
             if (single && linkage == Cxx && kind() == TK_ATTRIBUTE) {
-                if (!terminal_forwarder()) return false;
+                uint32_t start = pos - 1; // linkage string becomes static for an inline body
+                bool always;
+                if (!terminal_attributes(always)) return false;
+                if (always ? !terminal_forwarder(start) : !declaration(true, Cxx, false, false, true))
+                    return false;
                 continue;
             }
             bool internal = !external && linkage != C && take(TK_STATIC);

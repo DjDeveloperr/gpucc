@@ -61,6 +61,9 @@ static bool lower(const std::string& source, const std::string& expected = "",
                    "__attribute__((visibility(" + value + ")))");
             visibility += value;
         }
+        if (kinds[i] == TK_INT && text == "(") {
+            assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] == 0);
+        }
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
         if (text == "char16_t" || text == "wchar_t" || text == "char32_t") {
             assert(kinds[i] == TK_UNSIGNED);
@@ -113,6 +116,46 @@ static bool lower(const std::string& source, const std::string& expected = "",
 
 int main() {
     assert(lower(""));
+    const std::string query = R"cpp(namespace versioned {
+inline namespace revision __attribute__((__abi_tag__("r1"))) {}
+__attribute__((__always_inline__))
+constexpr inline bool querying() noexcept { return __builtin_is_constant_evaluated(); }
+}
+static_assert(versioned::querying(), "constant query required");
+static_assert(__builtin_is_constant_evaluated());
+extern "C" bool runtime() { return versioned::querying(); }
+extern "C" bool direct() { return __builtin_is_constant_evaluated(); }
+)cpp";
+    const std::string query_names = "_ZN9versionedL8queryingEv runtime direct";
+    assert(lower(query, query_names));
+    assert(lower(query + R"cpp(namespace versioned {
+        inline namespace revision __attribute__((__abi_tag__("r1"))) {}
+        static_assert(querying());
+    })cpp", query_names));
+    assert(lower("static_assert(true); static_assert(1); static_assert(!false); static_assert(!0);"));
+    assert(lower("namespace report { extern \"C++\" __attribute__((__noreturn__)) "
+                 "__attribute__((__cold__)) void fail(const char *, int) noexcept; }",
+                 "_ZN6report4failEPKci"));
+    for (const char* bad : {
+        "static_assert(false);", "static_assert(0);", "static_assert(!versioned::querying());",
+        "static_assert(!__builtin_is_constant_evaluated());", "static_assert(runtime());",
+        "static_assert(versioned::querying(1));", "static_assert(versioned::querying(), 99);",
+        "bool test() { const bool c = versioned::querying(); return c; }",
+        "bool test() { const int c = __builtin_is_constant_evaluated(); return c; }",
+        "bool test() { return versioned::querying(1); }", "bool __builtin_is_constant_evaluated();",
+        "constexpr inline bool q() noexcept { return false; }",
+        "constexpr inline bool q() noexcept { return __builtin_is_constant_evaluated(1); }",
+        "constexpr inline bool q() { return __builtin_is_constant_evaluated(); }",
+        "namespace versioned { inline namespace revision __attribute__((__abi_tag__(\"r2\"))) {} }",
+        "namespace versioned { inline namespace nested __attribute__((__abi_tag__(\"t\"))) { int f(); } }",
+        "namespace versioned { inline namespace nested __attribute__((__abi_tag__(\"9bad\"))) {} }",
+        "namespace versioned { inline namespace nested __attribute__((__abi_tag__(\"b-ad\"))) {} }",
+        "namespace versioned { inline namespace nested __attribute__((__abi_tag__(\"\"))) {} }",
+        "namespace versioned { int revision(); }", "namespace versioned { int f() { return revision(); } }",
+        "extern \"C++\" __attribute__((__noreturn__)) void f();",
+        "extern \"C++\" __attribute__((__noreturn__)) int f() noexcept;",
+        "extern \"C++\" __attribute__((__cold__)) void f() noexcept;"
+    }) assert(!lower(query + bad));
     const std::string terminal = R"cpp(namespace fatal {
 #pragma GCC visibility push(default)
 extern "C++" __attribute__((__noreturn__, __always_inline__))
