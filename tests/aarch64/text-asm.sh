@@ -613,6 +613,23 @@ named
 .endr
 named
 SRC
+# These local labels collide with 1 and 2 in the symbol index. Repeated
+# forward and backward references must still bind to the nearest occurrence.
+cat >symbol-chain.S <<'SRC'
+1:  b 1f
+.Lhash4049:
+    b 1b
+    b 1f
+    b .Lhash4049
+1:  b 2f
+    b 1b
+2:  b .Lhash5672
+    b 2f
+    b 2b
+.Lhash5672:
+2:  b .Lhash4049
+    ret
+SRC
 cat >resume-text.S <<'SRC'
 .section ".only","ax"
     nop
@@ -1241,7 +1258,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S symbol-chain.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o

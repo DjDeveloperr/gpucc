@@ -5,7 +5,7 @@
 #include <filesystem>
 #include <fstream>
 
-// AArch64 preprocessed assembly, read-only data sections or a single code section.
+// AArch64 preprocessed assembly, including named code and data sections.
 // The host supplies only the bytes requested by .incbin. Both parsing and
 // object construction stay on device. Unsupported statements fail the TU.
 namespace a64_data_asm {
@@ -210,6 +210,9 @@ struct Image {
     a64_layout::NameTable<max_labels+4+max_sections> names;
     a64_text_asm::Plan text;
 };
+// One allocation per assembly input, shared by parse and layout. Keep the
+// bounded tables and macro buffers here, off the device call stack.
+static_assert(sizeof(Image)<=1024*1024, "assembly scratch exceeds 1 MiB");
 
 __global__ void parse(const char* src, unsigned n, Image* image) {
     auto& plan=image->plan;

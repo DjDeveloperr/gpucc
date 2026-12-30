@@ -95,6 +95,7 @@ struct Symbol {
     uint64_t absolute;
     bool global, declared, defined, function, constant, sized, weak, export_label;
     bool named_label, alias, secondary, rodata, metadata, object;
+    uint16_t previous;
 };
 struct Export {
     unsigned label, target, offset, size;
@@ -394,6 +395,10 @@ struct Plan {
     Sections sections;
     Expression expression;
     unsigned code[max_words], count, alignment, nsym, nfix, nrel, nmacro, nalias, line;
+    // One-based indices let the zeroed device allocation supply empty chains.
+    static constexpr unsigned buckets=2048;
+    static_assert(max_section_symbols<=UINT16_MAX);
+    uint16_t heads[buckets];
     Symbol symbols[max_section_symbols];
     Fixup fix[max_section_fixups];
     struct Literal { char name[128]; unsigned n; } literals[max_literals];
@@ -483,14 +488,24 @@ struct Plan {
     __device__ Symbol* symbol(Token name, bool create, bool backward=false) {
         if (!name.n || name.n>=sizeof(symbols[0].name) ||
             (name.s[0]=='.' && !name.local()) || name.s[0]=='$') return nullptr;
-        for (unsigned i=nsym; i; --i) {
+        auto& head=heads[fnv1a_hash(name.s,name.n)%buckets];
+        for (unsigned i=head; i; i=symbols[i-1].previous) {
             Symbol& s=symbols[i-1];
-            if (name.numeric() && s.defined!=backward) continue;
+            if (!name.is(s.name)) continue;
+            // Only the latest numeric occurrence can be pending. A backward
+            // reference skips it, while a forward one starts a new occurrence
+            // as soon as it encounters the latest definition.
+            if (name.numeric() && s.defined!=backward) {
+                if (backward) continue;
+                break;
+            }
             // Export labels reserve their names but are never text operands.
-            if (name.is(s.name)) return s.export_label ? nullptr : &s;
+            return s.export_label ? nullptr : &s;
         }
         if (!create || nsym==(sections.count ? max_section_symbols : max_symbols)) return nullptr;
         Symbol& s=symbols[nsym++];
+        s.previous=head;
+        head=nsym;
         for (unsigned i=0; i<name.n; ++i) s.name[i]=name.s[i];
         return &s;
     }
