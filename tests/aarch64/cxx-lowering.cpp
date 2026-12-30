@@ -2322,6 +2322,53 @@ extern "C" int view_size() { return sizeof(View) + alignof(enum Direction) + siz
     }) assert(!lower(std::string("enum E { Item };") + bad));
     assert(lower("enum Edge { Min = -2147483648, Max = 2147483647, Reset = 1, Next };"
                  "int value() { return Next; }", "_Z5valuev"));
+    const std::string enum_routes = R"cpp(
+        enum Choice { Left = -3, Alias = Left, Right = 4 };
+        enum Other { Wrong = -3 };
+        extern "C" unsigned first(unsigned n) { return n + 3; }
+        unsigned second(unsigned n) { return n ^ 5u; }
+        template<Choice C> inline unsigned choose(unsigned n) {
+            if (C == Left) return first(n);
+            else return second(n);
+        }
+    )cpp";
+    assert(lower(enum_routes, "first _Z6secondj"));
+    assert(lower(enum_routes + R"cpp(
+        extern "C" unsigned a(unsigned x) { return choose<Alias>(x); }
+        extern "C" unsigned b(unsigned x) { return choose<Right>(x); }
+        template<Choice K> inline unsigned swap(unsigned n) {
+            if (K != Left) return first(n);
+            else return second(n);
+        }
+        extern "C" unsigned c(unsigned x) { return swap<Alias>(x); }
+        extern "C" unsigned d(unsigned x) { return swap<Right>(x); }
+    )cpp", "first _Z6secondj a first b _Z6secondj c _Z6secondj d first"));
+    for (const char *bad : {
+        "unsigned f(unsigned x) { return choose<Wrong>(x); }",
+        "unsigned f(unsigned x) { return choose<-3>(x); }",
+        "unsigned f(unsigned x) { return choose<Left,Right>(x); }",
+        "unsigned f(unsigned x) { return choose<Unknown>(x); }",
+        "unsigned f(unsigned x) { return choose(x); }",
+        "unsigned f(unsigned x) { return choose<Left>(x,x); }",
+        "unsigned f(unsigned x) { return choose<Left>(missing); }",
+        "unsigned f(unsigned long x) { return choose<Left>(x); }",
+        "unsigned f(unsigned x) { return choose<Left>(x) + 1; }",
+        "int f(unsigned x) { return choose<Left>(x); }",
+        "unsigned f(unsigned x) { return &choose<Left>; }",
+        "unsigned choose(unsigned n) { return n; }"
+    }) assert(!lower(enum_routes + bad));
+    for (auto edit : {std::pair<const char*, const char*>{"Choice C", "Other C"},
+                      {"Choice C", "Choice Right"}, {"Choice C", "Choice n"},
+                      {"Choice C", "Choice C, Choice D"}, {"C == Left", "C == Wrong"},
+                      {"C == Left", "n == Left"}, {"C == Left", "C = Left"},
+                      {"return first(n)", "return first(n,n)"}, {"return second(n)", "return first(C)"},
+                      {"return second(n)", "return missing(n)"}, {"return second(n)", "return choose(n)"},
+                      {"return second(n)", "return second(n) + 1"},
+                      {"unsigned second", "int second"}, {"second(unsigned n)", "second(int n)"}}) {
+        auto invalid = enum_routes;
+        invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
+        assert(!lower(invalid));
+    }
     // The declaration pass still sees the expression. Independently
     // check the frontend's value by colliding it with a switch label.
     auto check_enum = [&](const std::string& expr, int expected) {

@@ -1804,6 +1804,36 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/bits-check.c" "$tmp/bits.o" -o "$tmp/bits-test"
 timeout 15 qemu-aarch64-static "$tmp/bits-test"
 
+cat >"$tmp/dispatch.cc" <<'SRC'
+enum Mode { Add = -2, Again = Add, Toggle = 7 };
+extern "C" unsigned bump(unsigned x) { return x + 11; }
+unsigned invert(unsigned x) { return x ^ 0x80000001u; }
+template<Mode M> inline unsigned transform(unsigned n) {
+    if (M == Add) return bump(n);
+    else return invert(n);
+}
+extern "C" unsigned add(unsigned x) { return transform<Add>(x); }
+extern "C" unsigned alias(unsigned x) { return transform<Again>(x); }
+extern "C" unsigned toggle(unsigned x) { return transform<Toggle>(x); }
+SRC
+cat >"$tmp/dispatch-check.c" <<'SRC'
+extern unsigned add(unsigned), alias(unsigned), toggle(unsigned);
+int main(void) {
+    unsigned x = ~0u;
+    for (unsigned i = 0; i < 1024; ++i) {
+        if (add(x) != x + 11 || alias(x) != x + 11 || toggle(x) != (x ^ 0x80000001u)) return 1;
+        x = x * 1664525u + 1013904223u;
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/dispatch.cc" -o "$tmp/dispatch.o"
+aarch64-linux-gnu-nm "$tmp/dispatch.o" >"$tmp/dispatch.nm"
+grep -Eq ' T _Z6invertj$' "$tmp/dispatch.nm"
+if grep -q transform "$tmp/dispatch.nm"; then exit 1; fi
+aarch64-linux-gnu-gcc -O2 -static "$tmp/dispatch-check.c" "$tmp/dispatch.o" -o "$tmp/dispatch-test"
+timeout 15 qemu-aarch64-static "$tmp/dispatch-test"
+
 cat >"$tmp/null.cc" <<'SRC'
 typedef decltype(nullptr) Null;
 unsigned width(Null n) { return sizeof(n); }

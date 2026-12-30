@@ -14,6 +14,7 @@ enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     ExternalArray, ArrayAlias,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
+    EnumDispatch,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
     OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass
@@ -90,6 +91,7 @@ struct Symbol {
     // record identity of a fourth pointer parameter. C++ uses both
     // slots for forwarding targets, indexed by pointee const. Scoped
     // enums use them for the left and right shift trait indices instead.
+    // Enum dispatch stores one-based callee indices by comparison result.
     // Class templates store defaults for the second and third parameters.
     // Integer-pair records store the two field names in declaration order.
     uint32_t inline_callee[2];
@@ -1879,6 +1881,9 @@ struct Parser {
                         return !no_calls && qualified_start == start && use != ReturnVoid &&
                                enum_conversion(*s, pos-1, use == Discard ? Kind::Void : target.kind,
                                                use == Discard) && take(TK_SEMI);
+                    if (s->role == EnumDispatch)
+                        return !no_calls && qualified_start == start && use == NeedValue &&
+                               enum_dispatch_call(*s, pos-1, target.kind);
                     if (s->role == ConstantQuery) {
                         if ((!runtime && !s->start) || !evaluate_query(false, s)) return false;
                     } else if (s->role == Value || s->role == ThreadValue) {
@@ -2211,6 +2216,78 @@ struct Parser {
         t.kind = Kind::Named;
         t.record = uint16_t(tag - symbols + 1);
         ++pos;
+        return true;
+    }
+
+    // Non-type enum parameter selecting between two unary calls. Both
+    // names are nondependent, so resolve and check both at definition
+    // time, even when no specialization is ever requested.
+    __device__ bool enum_dispatch_template() {
+        uint32_t start = pos++;
+        if (!take(TK_LT)) return false;
+        Symbol* tag = lookup_in(0);
+        if (!tag || tag->role != EnumType || !take(TK_IDENT)) return false;
+        uint32_t parameter = pos;
+        Enumerator item;
+        Scalar result;
+        if (kind() != TK_IDENT || lookup() || reserved() || enumerator(pos, item) ||
+            !take(TK_IDENT) || !take(TK_GT) || !take(TK_INLINE) || !type(result) ||
+            !word_bits(result.kind) || result.is_const || result.volatile_base ||
+            spelling("main") || trait_name(parameter) || !add(EnumDispatch, result)) return false;
+        Symbol& fn = symbols[count-1];
+        fn.start = tag->start;
+        unsigned globals = count;
+        if (!take(TK_LPAREN) || !type(fn.first) || !word_bits(fn.first.kind) ||
+            fn.first.is_const || fn.first.volatile_base || trait_name(parameter) ||
+            !add(Value, fn.first) || !take(TK_RPAREN) || !take(TK_LBRACE) ||
+            !take(TK_IF) || !take(TK_LPAREN) || !trait_name(parameter) || !take(TK_IDENT))
+            return false;
+        bool eq = take(TK_EQ);
+        if ((!eq && !take(TK_NE)) || !enumerator(pos, item) || item.owner != fn.start ||
+            !take(TK_IDENT) || !take(TK_RPAREN)) return false;
+        fn.label = uint32_t(item.value);
+        for (unsigned i = 0; i < 2; ++i) {
+            if (i && !take(TK_ELSE)) return false;
+            if (!take(TK_RETURN)) return false;
+            Symbol* callee = lookup_in(0);
+            if (!callee || callee->role != Definition || callee->prototype_only ||
+                callee->arity != 1 || callee->variadic || callee->alternate || callee->label ||
+                callee->inline_callee[0] || callee->inline_callee[1] ||
+                !callee->type.same_as(result) || !same_parameter(callee->first, fn.first) ||
+                !mark_called(*callee, pos) || !take(TK_IDENT) || !take(TK_LPAREN) ||
+                lookup() != symbols+globals || !take(TK_IDENT) || !take(TK_RPAREN) ||
+                !take(TK_SEMI)) return false;
+            fn.inline_callee[i ? !eq : eq] = uint32_t(callee - symbols + 1);
+        }
+        if (!take(TK_RBRACE)) return false;
+        pop_symbols(globals);
+        // No addressable specialization is needed for direct calls.
+        for (uint32_t i = start; i < pos; ++i) {
+            ts.d_kind[i] = TK_SEMI;
+            ts.d_flags[i] = 0;
+        }
+        return true;
+    }
+
+    __device__ bool enum_dispatch_call(const Symbol& fn, uint32_t name, Kind result) {
+        Enumerator arg;
+        if (result != fn.type.kind || !take(TK_LT) || lookup() || !enumerator(pos, arg) ||
+            arg.owner != fn.start || !take(TK_IDENT) || !take(TK_GT)) return false;
+        uint32_t close = pos-1;
+        if (!take(TK_LPAREN) || kind() != TK_IDENT || word_operand() != fn.first.kind ||
+            !take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        // Compare values rather than names so synonymous enumerators
+        // instantiate the same arm. Preserve the callee's ABI spelling.
+        const Symbol& callee = symbols[fn.inline_callee[uint32_t(arg.value) == fn.label]-1];
+        for (uint32_t i = name; i < close; ++i) ts.d_kind[i] = TK_EXTENSION;
+        ts.d_kind[close] = TK_IDENT;
+        use_name(close, callee.name);
+        if (!callee.cxx) {
+            uint32_t end = pos;
+            pos = close;
+            if (lookup() != &callee) return false;
+            pos = end;
+        }
         return true;
     }
 
@@ -5040,7 +5117,8 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("template")) {
-                if (!scope_id || blocks != namespace_blocks || !template_declaration()) return false;
+                if (blocks != namespace_blocks ||
+                    !(scope_id ? template_declaration() : enum_dispatch_template())) return false;
                 continue;
             }
             if (kind() == TK_IDENT && spelling("using")) {
