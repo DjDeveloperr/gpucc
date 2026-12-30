@@ -6,7 +6,7 @@
 namespace a64_icf {
 constexpr unsigned slots=4096, max_functions=2048;
 constexpr uint64_t required=CF_A64_GNU | CF_FUNC_SECTIONS | CF_A64_OPT3;
-constexpr uint64_t excluded=CF_A64_COFF | CF_A64_NO_TAIL | CF_A64_DWARF4 |
+constexpr uint64_t excluded=CF_A64_COFF | CF_A64_NO_TAIL | CF_A64_NO_ICF | CF_A64_DWARF4 |
                             CF_A64_PATCH_4_2 | CF_A64_PAC_RET | CF_STACK_STRONG |
                             CF_KERNEL_MODEL;
 __host__ __device__ inline bool enabled(uint64_t flags) {

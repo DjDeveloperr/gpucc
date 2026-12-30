@@ -409,6 +409,12 @@ class ParityTest(TestCase):
         self.assertEqual(parity.target_flags(args), args[1:-1])
         self.assertEqual(parity.unreplayed_flags(args), ['-marm64x'])
 
+    def test_ipa_folding_order(self):
+        args = ['gcc', '-fno-ipa-icf', '-O3', '-foptimize-sibling-calls',
+                '-fipa-icf-functions', '-fno-ipa-icf-functions', '-fipa-icf-variables']
+        self.assertEqual(parity.target_flags(args), args[1:-1])
+        self.assertEqual(parity.unreplayed_flags(args), args[-1:])
+
     def test_debug_and_linker_flags(self):
         args = ['gcc', '-g0', '-gdwarf-4', '-g', '-fcf-protection=none', '-fuse-ld=lld',
                 '-gdwarf-5', '-fasync-exceptions']

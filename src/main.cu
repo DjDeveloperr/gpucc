@@ -725,6 +725,9 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("-fstrict-flex-arrays", 0) == 0) unsupported_arm = a;
         else if (a == "-fno-optimize-sibling-calls") opt.compile_flags |= CF_A64_NO_TAIL;
         else if (a == "-foptimize-sibling-calls") opt.compile_flags &= ~CF_A64_NO_TAIL;
+        else if (a == "-fno-ipa-icf" || a == "-fno-ipa-icf-functions")
+            opt.compile_flags |= CF_A64_NO_ICF;
+        else if (a == "-fipa-icf-functions") opt.compile_flags &= ~CF_A64_NO_ICF;
         else if (a == "-fasynchronous-unwind-tables" || a == "-funwind-tables") {
             unwind_explicit = true;
             opt.compile_flags |= CF_A64_UNWIND;
@@ -1022,7 +1025,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
         opt.compile_flags &= ~(CF_A64_V82 | CF_ALIGN_16 | CF_ALIGN_32 | CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
-                               CF_A64_OPT | CF_A64_OPT3 | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO |
+                               CF_A64_OPT | CF_A64_OPT3 | CF_A64_NO_ICF | CF_STRICT_ALIGN | CF_A64_TINY | CF_NO_MATH_ERRNO |
                                CF_NO_BUILTIN_MEMCPY | CF_NO_BUILTIN_MEMSET | CF_NO_BUILTIN_MEMMOVE);
     }
     if (opt.cxx && !opt.nostdinc && !opt.nostdincxx) arm64_cxx_dirs(opt.system_dirs);

@@ -297,6 +297,7 @@ def target_flags(args):
              '-g', '-g0', '-gdwarf-4',
              '-Wa,-march=armv8.5-a', '-Wa,-march=armv8-a', '-fintegrated-as', '-mstrict-align', '-mno-strict-align', '-fms-anonymous-structs',
              '-ffixed-x18', '-mlittle-endian', '-fno-common', '-fno-omit-frame-pointer',
+             '-fno-ipa-icf', '-fno-ipa-icf-functions', '-fipa-icf-functions',
              '-foptimize-sibling-calls', '-fno-optimize-sibling-calls', '-fasynchronous-unwind-tables', '-funwind-tables',
              '-fno-asynchronous-unwind-tables', '-fno-unwind-tables',
              '-fno-strict-aliasing', '-fno-strict-overflow', '-fno-delete-null-pointer-checks',

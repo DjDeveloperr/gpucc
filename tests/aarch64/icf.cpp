@@ -9,6 +9,8 @@ void atomicMin(unsigned* dst,unsigned value) { if (value<*dst) *dst=value; }
 
 int main() {
     TuDesc tu{};
+    // Compaction may place this TU after earlier live jobs.
+    tu.func_start=2;
     tu.func_count=3;
     TuEnv env{};
     TypeRec types[21]{};
@@ -50,11 +52,15 @@ int main() {
         original_relocs[2*i+1]={8,4,0,27,REL_SYM,0,1};
     }
     auto check=[&](unsigned mask) {
-        FuncJob jobs[3]; uint32_t code[12]; RelocRec relocs[6];
-        memcpy(jobs,originals,sizeof(jobs));
+        FuncJob packed[5]{};
+        IrFuncMeta packed_meta[5]{};
+        auto jobs=packed+tu.func_start;
+        memcpy(packed_meta+tu.func_start,meta,sizeof(meta));
+        uint32_t code[12]; RelocRec relocs[6];
+        memcpy(jobs,originals,sizeof(originals));
         memcpy(code,original_code,sizeof(code));
         memcpy(relocs,original_relocs,sizeof(relocs));
-        a64_icf::fold(&env,&tu,ts,jobs,meta,ir,code,relocs);
+        a64_icf::fold(&env,&tu,ts,packed,packed_meta,ir,code,relocs);
         for (unsigned i=0;i<3;++i) {
             const auto& job=jobs[i];
             if (mask&(1u<<i)) {
@@ -99,6 +105,7 @@ int main() {
     change(tokens[0],TK_ATTRIBUTE,0);
     change(env.num_top_asms,1,0);
     change(env.compile_flags,env.compile_flags|CF_A64_NO_TAIL,0);
+    change(env.compile_flags,env.compile_flags|CF_A64_NO_ICF,0);
     change(env.compile_flags,env.compile_flags|CF_A64_DWARF4,0);
     change(env.compile_flags,env.compile_flags|CF_A64_PATCH_4_2,0);
     change(env.compile_flags,env.compile_flags&~CF_FUNC_SECTIONS,0);

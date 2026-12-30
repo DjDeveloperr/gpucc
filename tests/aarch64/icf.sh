@@ -37,6 +37,10 @@ test "$(grep -c R_AARCH64_JUMP26 "$tmp/relocs")" = 1
 grep -Eq 'R_AARCH64_JUMP26.*(\.text\.)?left[[:space:]]' "$tmp/relocs"
 aarch64-linux-gnu-gcc -O2 -static "$tmp/check.c" "$tmp/first.o" -o "$tmp/check"
 qemu-aarch64-static "$tmp/check"
-"$1" "${flags[@]}" -fno-optimize-sibling-calls -o "$tmp/ordinary.o"
-aarch64-linux-gnu-readelf -Wr "$tmp/ordinary.o" >"$tmp/relocs"
-if grep -q R_AARCH64_JUMP26 "$tmp/relocs"; then exit 1; fi
+for option in -fno-optimize-sibling-calls -fno-ipa-icf -fno-ipa-icf-functions; do
+    "$1" "$option" "${flags[@]}" -o "$tmp/ordinary.o"
+    aarch64-linux-gnu-readelf -Wr "$tmp/ordinary.o" >"$tmp/relocs"
+    if grep -q R_AARCH64_JUMP26 "$tmp/relocs"; then exit 1; fi
+done
+"$1" "${flags[@]}" -fno-ipa-icf-functions -fipa-icf-functions -o "$tmp/restored.o"
+cmp "$tmp/first.o" "$tmp/restored.o"
