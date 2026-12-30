@@ -1830,6 +1830,161 @@ struct Parser {
         return true;
     }
 
+    // The subscript of a range operation names the word containing
+    // the current bit. Grouping the pointer does not change its type.
+    __device__ bool range_word(Symbol* array, Symbol* first) {
+        bool pointer = take(TK_LPAREN);
+        if (!take_binding(array) || (pointer && !take(TK_RPAREN)) || !take(TK_LBRACK)) return false;
+        bool group = take(TK_LPAREN);
+        bool bit = group && take(TK_LPAREN);
+        return take_binding(first) && (!bit || take(TK_RPAREN)) && take(TK_SLASH) &&
+               word_width(array->type.base) && (!group || take(TK_RPAREN)) && take(TK_RBRACK);
+    }
+
+    // Finite integer expressions with a single indexed read or compound
+    // store. A dynamic shift must use the checked offset or a remainder
+    // modulo the element width. Keep conditional arms and all operations
+    // in the token stream for ordinary short-circuit code generation.
+    __device__ bool range_expression(Symbol* array, Symbol* first, Symbol* offset,
+                                     Symbol* span, bool test) {
+        uint32_t begin = pos;
+        unsigned depth = 0, question = 0, shifts = 0;
+        bool operand = true, accessed = false, shifted = false;
+        Kind element = array->type.base;
+        for (unsigned i = 0; i < 192; ++i) {
+            if (operand) {
+                bool unary = take(TK_TILDE) || take(TK_BANG);
+                bool grouped = kind() == TK_LPAREN && pos+2 < ts.total_tokens &&
+                               ts.d_kind[pos+1] == TK_IDENT && ts.d_kind[pos+2] == TK_RPAREN;
+                if (grouped) ++pos;
+                bool pointer = lookup() == array;
+                if (grouped) --pos;
+                if (pointer) {
+                    if (accessed || (!test && (unary ||
+                        (pos != begin && ts.d_kind[pos-1] != TK_LPAREN))) ||
+                        !range_word(array, first)) return false;
+                    accessed = true;
+                    if (!test) {
+                        if (!take(TK_AND_ASSIGN) && !take(TK_OR_ASSIGN) && !take(TK_XOR_ASSIGN))
+                            return false;
+                        continue;
+                    }
+                } else if (take(TK_LPAREN)) {
+                    if (spelling("static_cast")) {
+                        // A grouped discard followed by a zero result.
+                        uint32_t cast = pos;
+                        if (!depth || unary || ts.d_kind[cast-2] != TK_LPAREN ||
+                            !take(TK_IDENT) || !take(TK_LT) || !take(TK_VOID) || !take(TK_GT) ||
+                            !take(TK_LPAREN) || !word_constant(0) || !take(TK_RPAREN) ||
+                            !take(TK_RPAREN) || !take(TK_COMMA) || !word_constant(0) ||
+                            kind() != TK_RPAREN) return false;
+                        ts.d_kind[cast] = TK_EXTENSION;
+                        ts.d_kind[cast+1] = TK_LPAREN;
+                        ts.d_kind[cast+3] = TK_RPAREN;
+                    } else {
+                        if (++depth > 16) return false;
+                        continue;
+                    }
+                } else if (kind() == TK_INT) {
+                    if (!word_literal(word_bits(element)) ||
+                        (ts.d_val[pos-1] > 1 && ts.d_val[pos-1] != word_bits(element))) return false;
+                } else {
+                    Symbol* value = lookup();
+                    if ((value != first && value != offset && value != span) || !take(TK_IDENT))
+                        return false;
+                }
+                operand = false;
+                continue;
+            }
+
+            // Higher-precedence arithmetic would change the shift count.
+            if (shifted && (kind() == TK_PLUS || kind() == TK_MINUS ||
+                            kind() == TK_SLASH || kind() == TK_PERCENT)) return false;
+            shifted = false;
+            unsigned level = 1u << depth;
+            if (shifts & level) {
+                if (!take(TK_PERCENT) || !word_width(element) || kind() != TK_RPAREN) return false;
+                shifts &= ~level;
+                shifted = true;
+            }
+            if (depth && take(TK_RPAREN)) {
+                if (question & level) return false;
+                --depth;
+            } else if (take(TK_SLASH) || take(TK_PERCENT)) {
+                if (!word_width(element)) return false;
+            } else if (take(TK_SHL) || take(TK_SHR)) {
+                if (take_binding(offset)) {
+                    shifted = true;
+                    continue;
+                }
+                if (kind() != TK_LPAREN) return false;
+                shifts |= level << 1;
+                operand = true;
+            } else if (take(TK_QUEST)) {
+                if (question & level) return false;
+                question |= level;
+                operand = true;
+            } else if (take(TK_COLON)) {
+                if (!(question & level)) return false;
+                question &= ~level;
+                operand = true;
+            } else if (take(TK_PLUS) || take(TK_MINUS) || take(TK_AMP) || take(TK_PIPE) ||
+                       take(TK_CARET) || take(TK_EQ) || take(TK_NE)) operand = true;
+            else return accessed && !depth && !question && !shifts && take(test ? TK_RPAREN : TK_SEMI);
+        }
+        return false;
+    }
+
+    // Each iteration advances by min(bits left in word, bits left in
+    // range). Check all four operands of the conditional, including the
+    // repeated uses, before allowing the span to advance the counter.
+    __device__ bool range_loop(unsigned globals, const Symbol& fn) {
+        bool test = fn.type.kind == Kind::Bool;
+        if ((!test && fn.type.kind != Kind::Void) || fn.arity != 3 || count != globals+3)
+            return false;
+        Symbol* array = symbols+globals;
+        Symbol* first = array+1;
+        Symbol* last = array+2;
+        Kind element = array->type.base;
+        if (array->role != Value || array->type.pointers != 1 || element != Kind::UInt ||
+            ts.d_kind[array->name+1] != TK_COMMA || ts.d_kind[first->name+1] != TK_COMMA ||
+            ts.d_kind[last->name+1] != TK_RPAREN || array->type.volatile_base ||
+            (!test && array->type.const_mask) || first->type.is_const ||
+            !take(TK_WHILE) || !take(TK_LPAREN) ||
+            lookup() != first || word_operand() != Kind::Int || !take(TK_LE) ||
+            lookup() != last || word_operand() != Kind::Int ||
+            !take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+        unsigned before = count;
+        Scalar t;
+        if (!type(t) || t.kind != Kind::UInt || t.volatile_base || !add(Value, t) ||
+            !take(TK_ASSIGN) || !take_binding(first) || !take(TK_PERCENT) ||
+            !word_width(element) || !take(TK_SEMI)) return false;
+        Symbol* offset = symbols+before;
+        if (!type(t) || t.kind != Kind::UInt || t.volatile_base || !add(Value, t) ||
+            !take(TK_ASSIGN) || !take(TK_LPAREN)) return false;
+        Symbol* span = offset+1;
+        for (unsigned i = 0; i < 2; ++i) {
+            if ((i && !take(TK_QUEST)) || !take(TK_LPAREN) || !word_width(element) ||
+                !take(TK_MINUS) || !take_binding(offset) || !take(TK_RPAREN) ||
+                !take(i ? TK_COLON : TK_LT) || !take(TK_LPAREN) || !take_binding(last) ||
+                !take(TK_MINUS) || !take_binding(first) || !take(TK_PLUS) ||
+                !word_constant(1) || !take(TK_RPAREN)) return false;
+        }
+        if (!take(TK_RPAREN) || !take(TK_SEMI) ||
+            (test && (!take(TK_IF) || !take(TK_LPAREN))) ||
+            !range_expression(array, first, offset, span, test)) return false;
+        if (test) {
+            if (!take(TK_RETURN) || (!spelling("true") && !spelling("false"))) return false;
+            ts.d_val[pos] = spelling("true");
+            ts.d_kind[pos++] = TK_INT;
+            if (!take(TK_SEMI)) return false;
+        }
+        if (!take_binding(first) || !take(TK_ADD_ASSIGN) || !take_binding(span) ||
+            !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        pop_symbols(before);
+        return true;
+    }
+
     __device__ bool counted_mask_loop(unsigned globals, Symbol* counter) {
         if (counter->type.kind != Kind::UInt || !word_literal(32) || ts.d_val[pos-1] ||
             !take(TK_SEMI) || lookup() != counter || !take(TK_IDENT) ||
@@ -4871,6 +5026,10 @@ struct Parser {
                     } else if (!expression(NeedValue, result, no_calls)) return false;
                     returned = true;
                     break;
+                }
+                if (kind() == TK_WHILE) {
+                    if (no_calls || !range_loop(globals, fn)) return false;
+                    continue;
                 }
                 if (kind() == TK_FOR) {
                     if (no_calls || !bit_loop(globals)) return false;

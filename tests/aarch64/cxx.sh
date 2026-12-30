@@ -1925,6 +1925,47 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/bits-check.c" "$tmp/bits.o" -o "$tmp/bits-test"
 timeout 15 qemu-aarch64-static "$tmp/bits-test"
 
+cat >"$tmp/range.cc" <<'SRC'
+extern "C" void toggle(unsigned *p, int bit, int last) {
+    while (bit <= last) {
+        unsigned off = bit % 32;
+        unsigned len = ((32-off) < (last-bit+1u) ? (32-off) : (last-bit+1u));
+        p[bit/32] ^= (len == 32 ? ~0u : (1u << (len % 32)) - 1u) << off;
+        bit += len;
+    }
+}
+extern "C" bool any(const unsigned *p, int bit, int last) {
+    while (bit <= last) {
+        unsigned off = bit % 32;
+        unsigned len = ((32-off) < (last-bit+1u) ? (32-off) : (last-bit+1u));
+        if (len == 0 ? ((static_cast<void>(0)), 0) :
+            ((p[bit/32] >> off) & (len == 32 ? ~0u : (1u << (len % 32)) - 1u)))
+            return true;
+        bit += len;
+    }
+    return false;
+}
+SRC
+cat >"$tmp/range-check.c" <<'SRC'
+extern void toggle(unsigned *, int, int);
+extern _Bool any(const unsigned *, int, int);
+int main(void) {
+    for (int a = 0; a <= 96; ++a) for (int b = a-1; b < 96; ++b) {
+        unsigned p[3] = {0}, expected[3] = {0};
+        for (int i = a; i <= b; ++i) expected[i/32] |= 1u << (i%32);
+        toggle(p, a, b);
+        for (int i = 0; i < 3; ++i) if (p[i] != expected[i]) return 1;
+        if (any(p, a, b) != (a <= b) || any(p, 0, a-1) || any(p, b+1, 95)) return 2;
+        toggle(p, a, b);
+        if (any(p, 0, 95)) return 3;
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/range.cc" -o "$tmp/range.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/range-check.c" "$tmp/range.o" -o "$tmp/range-test"
+timeout 15 qemu-aarch64-static "$tmp/range-test"
+
 cat >"$tmp/dispatch.cc" <<'SRC'
 enum Mode { Add = -2, Again = Add, Toggle = 7 };
 extern "C" unsigned bump(unsigned x) { return x + 11; }

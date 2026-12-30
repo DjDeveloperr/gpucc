@@ -1072,6 +1072,46 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
         assert(!lower(shift_words + invalid));
     }
+    const std::string ranges = R"cpp(extern "C" {
+        void toggle(unsigned *p, int bit, int last) {
+            while (bit <= last) {
+                unsigned off = bit % 32;
+                unsigned len = ((32-off) < (last-bit+1u) ? (32-off) : (last-bit+1u));
+                p[bit/32] ^= (len == 32 ? ~0u : (1u << (len % 32)) - 1u) << off;
+                bit += len;
+            }
+        }
+        bool any(const unsigned *p, int bit, int last) {
+            while (bit <= last) {
+                unsigned off = bit % 32;
+                unsigned len = ((32-off) < (last-bit+1u) ? (32-off) : (last-bit+1u));
+                if (len == 0 ? ((static_cast<void>(0)), 0) :
+                    ((p[bit/32] >> off) & (len == 32 ? ~0u : (1u << (len % 32)) - 1u)))
+                    return true;
+                bit += len;
+            }
+            return false;
+        }
+    })cpp";
+    assert(lower(ranges, "toggle any"));
+    for (auto edit : {std::pair<const char*, const char*>{"toggle(unsigned", "toggle(const unsigned"},
+                      {"int bit", "unsigned bit"}, {"int bit", "const int bit"},
+                      {"bit <= last", "bit < last"}, {"bit <= last", "bit <= bit"},
+                      {"bit % 32", "bit % 0"}, {"bit % 32", "last % 32"},
+                      {"(32-off) :", "(32-len) :"}, {"last-bit+1u", "last-bit+0u"},
+                      {"p[bit/32]", "p[last/32]"}, {"p[bit/32]", "p[bit/64]"},
+                      {"p[bit/32]", "1u + p[bit/32]"}, {"^=", "="}, {"^=", "+="},
+                      {"len % 32", "len % 0"}, {"len % 32", "len + 1 % 32"},
+                      {"<< off", "<< len"}, {"<< off", "<< off + 1"},
+                      {"<< (len % 32)", "<< (len % 32) + 1"}, {"bit += len", "bit -= len"},
+                      {"bit += len", "bit += off"}, {"bit += len", "last += len"},
+                      {"static_cast<void>(0)", "static_cast<int>(0)"},
+                      {"static_cast<void>(0)", "static_cast<void>(missing())"},
+                      {"return true", "return unknown"}, {"return false", "return len"}}) {
+        auto invalid = ranges;
+        invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
+        assert(!lower(invalid));
+    }
     std::string walk = "unsigned f(unsigned x) { unsigned out = 0; "
                        "for (unsigned w = x, n; n = __builtin_ffs(w), w; w &= w - 1) "
                        "out ^= n; return out; }";
