@@ -175,6 +175,61 @@ static void cfg_tests() {
     }
 }
 
+static void export_tests() {
+    const std::string pre = "#![no_std]\n", api = "pub extern \"C\" fn ";
+    const std::string fn = api + "local(x:u32)->u32{x}";
+    const std::string attr = "#[export_name = \"abi_v2\"]";
+    const std::string first = attr + fn;
+    const std::string abi = "unsigned int abi_v2(unsigned int x){return x;}";
+    check(pre + first, abi);
+    check(pre + "/// Alias.\r\ntype Word=u32;\n///\nconst N:Word=3;\n"
+                "/// Exported entry.\n#[unsafe(export_name=\"entry_2\")]"
+                "/// Additional docs.\n#[cfg(all())]\n///\n" + api +
+                "local(x:Word)->u32{x+N} /// More.\n#[no_mangle]" + api + "zero()->u64{0}",
+          "unsigned int entry_2(unsigned int x){return x+3U;}"
+          "unsigned long zero(void){return 0UL;}");
+    check(pre + "#[cfg(any())]" + first + first, abi);
+    check(pre + first + attr + "#[cfg(any())]" + fn, abi);
+    check(pre + first + "#[unsafe(export_name=\"local\")]" + api + "abi_v2()->u32{0}",
+          abi + "unsigned int local(void){return 0U;}");
+
+    // The source name and the external symbol must each remain unique even
+    // after in-place emission has overwritten the original function tokens.
+    const std::string middle = "#[no_mangle]" + api + "middle(a:u64,b:u64)->u64{a+b}";
+    check(pre + first + middle + "#[export_name=\"other\"]" + fn);
+    check(pre + first + middle + attr + api + "other()->u32{1}");
+    check(pre + first + "#[no_mangle]" + api + "abi_v2()->u32{1}");
+    check(pre + "#[no_mangle]" + api + "abi_v2()->u32{1}" + first);
+    check(pre + "const local:u32=1;" + first);
+    check(pre + attr + "pub fn local()->u32{0}");
+    check(pre + attr + "pub const fn local()->u32{0}");
+    check(pre + "#[inline(never)]" + first);
+    check(pre + "#[track_caller]" + first);
+    check(pre + "#[cold]" + first);
+    check(pre + "#[no_mangle]" + first);
+    check(pre + attr + "#[unsafe(no_mangle)]" + fn);
+    check(pre + attr + attr + fn);
+    check(pre + "#[cfg(any())]#[export_name=\"x-y\"]" + fn + first);
+    check(pre + "#[cfg(any())]" + attr + api + "bad()->u32{invalid()}" + first);
+    for (auto bad : {"", "=", "(\"sym\")", "=name", "=L\"sym\"", "=r\"sym\"", "=\"\"",
+                     "=\"sym\"x", "=\"1bad\"", "=\"_\"", "=\"__builtin_bad\"", "=\"a$b\"",
+                     "=\"fn\"", "=\"signed\"", "=\"two words\"", "=\"bad-name\"",
+                     "=\"bad\\x20\"", "=\"bad\\0\"", "=\"bad\nname\"", "=\"ok\",", "=\"a\"\"b\""})
+        check(pre + "#[export_name" + bad + "]" + fn);
+    std::string longest(63, 's');
+    check(pre + "#[export_name=\"" + longest + "\"]" + fn,
+          "unsigned int " + longest + "(unsigned int x){return x;}");
+    check(pre + "#[export_name=\"" + longest + "z\"]" + fn);
+    check("/// before crate\n" + pre + first);
+    check(pre + first + "\n/// dangling");
+    check(pre + "/// bad\rdoc\n" + first);
+    check(pre + attr + "pub /// misplaced\nextern \"C\" fn local()->u32{0}");
+    check(pre + attr + api + "f(x:/// misplaced\nu32)->u32{x}");
+    check(pre + attr + api + "f()->u32{let x=1; /// misplaced\nx}");
+    check(pre + "#[export_name=/// misplaced\n\"entry\"]" + fn);
+    check(pre + first + "\n//// ordinary", abi);
+}
+
 static void alias_tests() {
     const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
     const std::string types = "type __count = usize; pub type Count = __count; type Delta = isize;";
@@ -442,6 +497,7 @@ static void local_tests() {
 
 int main() {
     cfg_tests();
+    export_tests();
     alias_tests();
     constant_tests();
     constant_arithmetic_tests();
@@ -487,7 +543,7 @@ int main() {
     check(pre + f + " /* unterminated");
     check(pre + f + "\nuse core::ptr;");
     check(pre + "#[cfg(any())]\n" + f);
-    check(pre + "/// doc\n" + f);
+    check(pre + "/// doc\n" + f, "unsigned int f(unsigned int x){return x;}");
     check(pre + "#define x 1\n" + f);
     check(pre + "pub extern \"C\" fn f()->i32{1}");
     check(pre + "#[no_mangle] pub extern \"Rust\" fn f()->i32{1}");

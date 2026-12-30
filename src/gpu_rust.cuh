@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "gpu_lexer.cuh"
 #include "rust_cfg.hpp"
 
 // A whole-unit recognizer between the parallel lexer and structural indexer.
@@ -13,7 +13,11 @@ struct Parser {
     TokenStreamSoA& ts;
     const uint32_t* cfg;
     unsigned pos = 0, out = 0;
-    unsigned functions[max_functions]{}, params[max_params]{};
+    // In-place lowering retains the exported identifier token. The original
+    // Rust name can be different, so keep its immutable span as well.
+    struct Function { unsigned off, len, symbol; };
+    Function functions[max_functions]{};
+    unsigned params[max_params]{};
     unsigned nfunc = 0, nargs = 0;
     Scalar type = Invalid;
 
@@ -67,14 +71,22 @@ struct Parser {
                 const char* s = ts.d_src + end;
                 if (is_space_ch(*s)) { ++end; continue; }
                 if (off-end < 2 || s[0] != '/' || s[1] != '/') return false;
-                // Only leading inner line docs can describe the crate.
-                bool doc = off-end > 2 && s[2] == '!';
-                if ((doc && pos) || (off-end > 2 && s[2] == '/')) return false;
+                bool inner = off-end > 2 && s[2] == '!';
+                bool outer = off-end > 2 && s[2] == '/' && (off-end == 3 || s[3] != '/');
+                if (inner && pos) return false;
+                if (outer) {
+                    // A line doc attaches to an item, including between
+                    // attributes. Do not discard docs in signatures or bodies.
+                    if (!pos || !(kind() == TK_HASH || spelling("pub") ||
+                                  spelling("type") || spelling("const"))) return false;
+                    TokKind prev = TokKind(ts.d_kind[pos-1]);
+                    if (prev != TK_RBRACK && prev != TK_RBRACE && prev != TK_SEMI) return false;
+                }
                 end += 2;
                 while (end < off && ts.d_src[end] != '\n') {
                     unsigned char c = ts.d_src[end++];
                     if (!c || c >= 128) return false;
-                    if (doc && c == '\r' && (end == off || ts.d_src[end] != '\n')) return false;
+                    if ((inner || outer) && c == '\r' && (end == off || ts.d_src[end] != '\n')) return false;
                 }
             }
             end = off + len;
@@ -589,8 +601,43 @@ struct Parser {
         return fixed == (1u << nlocal) - 1;
     }
 
+    // Accept a literal identifier only. Reuse the interior source span and
+    // supply exactly the identifier hash expected by the structural indexer.
+    __device__ bool export_name() {
+        if (!take(TK_ASSIGN) || kind() != TK_STR) return false;
+        unsigned len = ts.d_len[pos];
+        const char* s = ts.d_src + ts.d_off[pos];
+        if (len < 3 || len > 65 || s[0] != '"' || s[len-1] != '"') return false;
+        ++s;
+        len -= 2;
+        if (!is_ident_start_ch(s[0])) return false;
+        for (unsigned i = 1; i < len; ++i)
+            if (!is_ident_cont_ch(s[i])) return false;
+        uint64_t hash = fnv1a_hash(s, len);
+        if (classify_keyword_hash_fast(s[0], hash, len) != TK_IDENT) return false;
+        ++ts.d_off[pos];
+        ts.d_len[pos] = len;
+        ts.d_kind[pos] = TK_IDENT;
+        ts.d_val[pos] = hash;
+        if (!name()) return false;
+        ++pos;
+        return true;
+    }
+
+    __device__ bool register_function(unsigned fn, unsigned symbol) {
+        if (nfunc == max_functions) return false;
+        for (unsigned i = 0; i < nfunc; ++i) {
+            const Function& prev = functions[i];
+            if (dev_streq(ts.d_src + prev.off, prev.len, ts.d_src + ts.d_off[fn], ts.d_len[fn]) ||
+                dev_streq(ts.d_src + ts.d_off[prev.symbol], ts.d_len[prev.symbol],
+                          ts.d_src + ts.d_off[symbol], ts.d_len[symbol])) return false;
+        }
+        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out};
+        return true;
+    }
+
     __device__ bool function() {
-        unsigned start = pos, previous_out = out;
+        unsigned start = pos, previous_out = out, symbol = 0;
         bool enabled = true, exported = false;
         while (take(TK_HASH)) {
             if (!take(TK_LBRACK)) return false;
@@ -602,17 +649,21 @@ struct Parser {
                 enabled &= value;
             } else {
                 bool wrapped = word("unsafe");
-                if (exported || (wrapped && !take(TK_LPAREN)) || !word("no_mangle") ||
-                    (wrapped && !take(TK_RPAREN))) return false;
+                if (exported || (wrapped && !take(TK_LPAREN))) return false;
+                if (word("export_name")) {
+                    if (!export_name()) return false;
+                    symbol = pos-1;
+                } else if (!word("no_mangle")) return false;
+                if (wrapped && !take(TK_RPAREN)) return false;
                 exported = true;
             }
             if (!take(TK_RBRACK)) return false;
         }
         if (!exported || !word("pub") || !word("extern") || !separated() || !word("\"C\"") ||
             !separated() || !word("fn") || !name() ||
-            (enabled && (nfunc == max_functions || contains(functions, nfunc) || lookup_constant())))
-            return false;
+            (enabled && lookup_constant())) return false;
         unsigned fn = pos++;
+        if (!symbol) symbol = fn;
         if (!take(TK_LPAREN)) return false;
         nargs = 0;
         type = Invalid;
@@ -633,8 +684,8 @@ struct Parser {
         type = result;
 
         emit_type(start);
-        if (enabled) functions[nfunc++] = out;
-        emit(TK_IDENT, fn);
+        if (enabled && !register_function(fn, symbol)) return false;
+        emit(TK_IDENT, symbol);
         emit(TK_LPAREN, fn+1);
         if (!nargs) emit(TK_VOID, close);
         for (unsigned i = 0; i < nargs; ++i) {

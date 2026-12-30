@@ -28,8 +28,9 @@ pub extern "C" fn mix(a: u64, b: u64) -> u64 {
     let factor: u64 = 3;
     return bits * factor;
 }
-#[no_mangle]
-pub extern "C" fn answer() -> u32 { 00042 }
+/// Give this function an ABI name distinct from its Rust name.
+#[export_name = "answer"]
+pub extern "C" fn internal_answer() -> u32 { 00042 }
 #[cfg(all(MODULE, CONFIG_FAST = "y"))]
 #[no_mangle]
 pub extern "C" fn mode() -> u32 { if cfg!(CONFIG_FAST) { 1 } else { 2 } }
@@ -57,7 +58,10 @@ printf '%s\n' '--cfg=CONFIG_FAST="y"' >"$tmp/cfg"
 timeout 15 qemu-aarch64-static "$tmp/check"
 cp "$tmp/api.rs" "$tmp/forced.c"
 "${cc[@]}" -x rust -c "$tmp/forced.c" -o "$tmp/forced.o"
-aarch64-linux-gnu-nm "$tmp/forced.o" | grep ' T mix$'
+aarch64-linux-gnu-nm "$tmp/forced.o" >"$tmp/symbols"
+grep ' T mix$' "$tmp/symbols"
+grep ' T answer$' "$tmp/symbols"
+if grep -q ' internal_answer$' "$tmp/symbols"; then exit 1; fi
 reject() {
     if "$gpucc" "$@" -o "$tmp/bad.o" 2>"$tmp/err" || test -e "$tmp/bad.o"; then
         echo "unexpected success or object for $*" >&2
