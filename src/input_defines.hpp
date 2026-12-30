@@ -1,6 +1,7 @@
 #pragma once
 
 #include <charconv>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -39,6 +40,10 @@ inline bool valid_coff_define(std::string_view def) {
     const auto parsed = std::from_chars(value.data(), end, n, base);
     return parsed.ec == std::errc() && parsed.ptr == end && n <= 0x7fffffffU;
 }
+
+// Each -U removes all builtins and definitions of that name preceding it.
+// Record the first index in cli_defines that survives the last -U.
+using CoffUndefines = std::map<std::string, size_t, std::less<>>;
 
 // Indices refer to the expanded input list, before the scheduler reorders it.
 // Each pending option records how many ordinary -Ds preceded it.

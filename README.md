@@ -89,6 +89,8 @@ The COFF path uses the ARM64 warning checks, including `-Wall`, `-Wextra` and pe
 
 Use up to 1,024 object-like `-D` definitions, including `-DFEATURE` (value 1), `-DAPI=` (empty) and `-DVERSION=0x700`. Explicit nonempty values must be unsuffixed decimal or hexadecimal integers from 0 through 2,147,483,647. The driver rejects octal literals, expressions, strings, function-like macros and special names such as `__KERNEL__` and `__LINE__` on the command line.
 
+Use `-UNAME` or `-U NAME` to remove a predefined macro or an earlier definition. The driver applies `-D` and `-U` in command-line order after target defaults, even when options precede `--target`. For example, `-DLEVEL=1 -ULEVEL -DLEVEL=2` leaves `LEVEL` defined as 2. The 1,024-option limit counts both switches, including repeated names.
+
 This is a restricted C subset with no system include paths. ARM64EC, stack frames, aggregates, variadic functions, TLS, attributes, assembly, identifiers starting with an underscore and all `long` declarations are outside the subset. The shared frontend still uses LP64 internally. Unsupported options and object records fail compilation. There is no host compiler or assembler fallback.
 
 Run `tests/aarch64/coff.sh` to check synthetic compiler records on the CPU against Clang and LLD. Pass `./build/gpucc` as its argument to also exercise compilation and rejection cases on a CUDA machine.

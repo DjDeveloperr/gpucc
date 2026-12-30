@@ -1719,7 +1719,8 @@ struct HostVfsBuilder {
         DaemonVfsCache* dcache = nullptr,
         const std::vector<std::string>& macro_maps = {},
         bool cxx = false,
-        const InputDefines& input_defines = {})
+        const InputDefines& input_defines = {},
+        const CoffUndefines& coff_undefines = {})
     {
         daemon_cache = raw_source_limit ? nullptr : dcache; // cached C files have normalized bytes
         close_inc_dir_fds();
@@ -1913,7 +1914,24 @@ struct HostVfsBuilder {
                 pd.append(def.data() + eq + 1, def.size() - eq - 1); pd.push_back('\n');
             }
         };
-        for (const auto& def : cli_defines) append_define(pd, def);
+        // The device predefine table accepts only #define records. Resolve
+        // -U here, including the Windows defaults generated above.
+        if (!coff_undefines.empty()) {
+            std::istringstream builtins(pd);
+            pd.clear();
+            for (std::string line; std::getline(builtins, line); ) {
+                const auto body = std::string_view(line).substr(sizeof("#define ") - 1);
+                if (!coff_undefines.count(body.substr(0, body.find_first_of(" ("))))
+                    pd.append(line).push_back('\n');
+            }
+        }
+        for (size_t i = 0; i < cli_defines.size(); ++i) {
+            if (!coff_undefines.empty()) {
+                auto it = coff_undefines.find(object_define_name(cli_defines[i]));
+                if (it != coff_undefines.end() && i < it->second) continue;
+            }
+            append_define(pd, cli_defines[i]);
+        }
         predefs = std::move(pd);
 
         paths_buf.reserve(tu_paths.size() >= 256 ? (1024 * 1024) : (128 * 1024));

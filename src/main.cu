@@ -57,6 +57,7 @@ struct CliOpts {
     std::vector<std::string> inc_dirs;
     std::vector<std::string> defines;
     InputDefines input_defines;
+    CoffUndefines coff_undefines;
     std::vector<std::string> force_includes;
     std::vector<std::string> macro_maps;
     std::vector<std::string> system_dirs, dep_targets;
@@ -135,6 +136,7 @@ static void print_usage(FILE* fp) {
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
+        "  -U<name>               Undefine preprocessor macro (ARM64 COFF)\n"
         "  --input-define=N:NAME[=VALUE]  Define an object macro for ARM64 Linux C input N (zero-based)\n"
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
@@ -467,6 +469,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::string unsupported_arm, unsupported_coff, unsupported_rust;
     bool windows = false, mingw = false;
     unsigned targets = 0;
+    size_t undef_count = 0;
     bool lto = false, fat_lto = false, unwind_explicit = false;
     uint64_t error_flags = 0;
     WarningSelection named_warnings, warning_subgroups;
@@ -530,7 +533,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" && a!="-pipe" &&
             a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" && a!="-g0" &&
             a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" &&
-            a!="-nostdinc" && a!="-fshort-wchar" && a!="-fsigned-char" &&
+            a!="-nostdinc" && a.rfind("-U",0)!=0 && a!="-fshort-wchar" && a!="-fsigned-char" &&
             a!="-std=c11" && a!="-std=c17" && a!="-std=gnu11" && a!="-std=gnu17" &&
             a!="-fno-addrsig" && a!="-march=armv8-a" && a!="-ffixed-x18" &&
             a!="--no-default-config" && a.rfind("-I",0)!=0 && a.rfind("-D",0)!=0)
@@ -597,6 +600,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         else if (a == "-D" && i + 1 < argc) { opt.defines.push_back(argv[++i]); }
         else if (a.rfind("-D", 0) == 0) { opt.defines.push_back(a.substr(2)); }
+        else if (a.rfind("-U", 0) == 0) {
+            std::string name = a == "-U" && i + 1 < argc ? argv[++i] : a.substr(2);
+            // The conditional evaluator recognizes __has_attribute even without a macro.
+            if (name.find('=') != std::string::npos || name == "__has_attribute" ||
+                !valid_coff_define(name)) {
+                fprintf(stderr, "gpucc: invalid or unsupported macro name '-U%s'\n", name.c_str());
+                return false;
+            }
+            opt.coff_undefines[name] = opt.defines.size();
+            ++undef_count;
+        }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
         else if (a.rfind("-fmacro-prefix-map=", 0) == 0 || a.rfind("-ffile-prefix-map=", 0) == 0) {
             auto map = a.substr(a.find('=') + 1);
@@ -879,6 +893,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         return false;
     }
     if (!(opt.compile_flags & CF_AARCH64)) opt.data_asm = false;
+    if (undef_count && !windows) {
+        fprintf(stderr, "gpucc: -U requires an ARM64 COFF target\n");
+        return false;
+    }
     const size_t cli_define_count = opt.defines.size();
     if (windows) {
         if (opt.cxx || !unsupported_coff.empty() || targets!=1 || !opt.compile_only || opt.inputs.size()!=1 ||
@@ -888,8 +906,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             return false;
         }
         // Leave space for the target builtins in the 2048-entry predefine table.
-        if (cli_define_count > 1024) {
-            fprintf(stderr, "gpucc: ARM64 COFF supports at most 1024 -D options\n");
+        if (cli_define_count + undef_count > 1024) {
+            fprintf(stderr, "gpucc: ARM64 COFF supports at most 1024 combined -D and -U options\n");
             return false;
         }
         for (const auto& def : opt.defines) {
@@ -1021,7 +1039,11 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         opt.defines.push_back(freestanding ? "__STDC_HOSTED__=0" : "__STDC_HOSTED__=1");
         // Command-line definitions take precedence over target predefines.
-        if (windows) std::rotate(opt.defines.begin(), opt.defines.begin() + cli_define_count, opt.defines.end());
+        if (windows) {
+            std::rotate(opt.defines.begin(), opt.defines.begin() + cli_define_count, opt.defines.end());
+            for (auto& entry : opt.coff_undefines)
+                entry.second += opt.defines.size() - cli_define_count;
+        }
         if (!char_set) opt.compile_flags |= CF_UNSIGNED_CHAR;
     } else {
         opt.compile_flags &= ~(CF_A64_V82 | CF_ALIGN_16 | CF_ALIGN_32 | CF_A64_NO_TAIL | CF_A64_CRYPTO | CF_A64_AS_V85 | CF_A64_UNWIND | CF_A64_PAC_RET | CF_A64_PATCH_4_2 | CF_VIS_HIDDEN | CF_ALIGN_8 | CF_FUNC_SECTIONS | CF_DATA_SECTIONS | CF_A64_PIC | CF_AUTO_ZERO |
@@ -1307,6 +1329,8 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.defines) { env_key.append("D:"); env_key.append(s); env_key.push_back('\0'); }
+        for (const auto& [name, pos] : opt.coff_undefines)
+            env_key.append("U:").append(name).append(":").append(std::to_string(pos)).push_back('\0');
         for (size_t i = 0; i < opt.input_defines.size(); ++i) {
             env_key.append("T:").append(std::to_string(i)).push_back('\0');
             for (const auto& def : opt.input_defines[i]) env_key.append("TD:").append(def).push_back('\0');
@@ -1351,7 +1375,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps, opt.cxx, opt.input_defines);
+            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps, opt.cxx, opt.input_defines, opt.coff_undefines);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);

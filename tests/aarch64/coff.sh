@@ -5,12 +5,21 @@ cd "$(dirname "$0")/../.."
 src=tests/aarch64/coff
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# Exercise the real parser and predefine upload bytes without device code.
+sed '/^#include "gpu_a64_data_asm.cuh"/d; /^struct DaemonState {/,$d' src/main.cu >"$tmp/driver.inc"
+"${CXX:-c++}" -std=c++17 -Isrc -I"$src" -I"$tmp" "$src/driver.cpp" -o "$tmp/driver"
+"$tmp/driver" 2>"$tmp/driver.log" || { cat "$tmp/driver.log" >&2; exit 1; }
+echo 'ARM64 COFF driver and predefine checks passed'
+
 target=--target=aarch64-w64-mingw32
 opts=("$target" -O3 -ffreestanding -fno-addrsig -c)
 clang "${opts[@]}" "$src/fixture.c" -o "$tmp/ref.obj"
-# Exercise both spellings of -D with options before and after the target.
-defs=(-D__BUILD__ -D _API= -DVERSION=0x2a -DVALUE=17)
+# Exercise both spellings of -D and -U with options before and after the target.
+defs=(-U_WIN64 -D__BUILD__ -D _API= -DVERSION=3 -U VERSION -DVERSION=0x2a -DVALUE=17 -DOLD -UOLD)
 cat >"$tmp/defines.c" <<'SRC'
+#if defined(_WIN64) || defined(OLD)
+#error command line undefinition failed
+#endif
 #if __BUILD__ != 1 || !defined(_API) || VERSION != 42
 #error missing command line definitions
 #endif
@@ -82,7 +91,7 @@ if (( $# )); then
     reject --target=arm64ec-pc-windows-msvc -c "$src/fixture.c"
     reject -DTEST -target arm64ec-windows -c "$src/fixture.c"
     reject -DTEST "${opts[@]}" -fasync-exceptions "$src/fixture.c"
-    reject -DTEST "${opts[@]}" -UOTHER "$src/fixture.c"
+    reject -DTEST "${opts[@]}" -UOTHER= "$src/fixture.c"
     reject -DTEST=0x80000000 "${opts[@]}" "$src/fixture.c"
     reject "${opts[@]}" -D 'TEST(x)=x' "$src/fixture.c"
     reject "${opts[@]}" "$src/fixture.c" -D

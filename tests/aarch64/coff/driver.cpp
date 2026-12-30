@@ -1,0 +1,86 @@
+// Compile the driver through parse_cli_opts with the CPU-only CUDA shim.
+// No allocation or transfer through the CUDA runtime is allowed here.
+#include <cassert>
+#include <cstdlib>
+#include <string>
+#include <vector>
+using cudaError_t = int;
+enum { cudaSuccess, cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost };
+const char* cudaGetErrorString(cudaError_t) { std::abort(); }
+int cudaFree(void*);
+template<class T> int cudaMalloc(T**, size_t);
+int cudaMemcpy(void*, const void*, size_t, int) { std::abort(); }
+int cudaFreeHost(void*) { std::abort(); }
+int cudaMallocHost(char**, size_t) { std::abort(); }
+
+#include "driver.inc"
+
+using Args = std::vector<std::string>;
+
+static bool parse(Args args, CliOpts& opt) {
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    return parse_cli_opts(argv.size(), argv.data(), opt);
+}
+
+static std::string predefs(const Args& args) {
+    CliOpts opt;
+    assert(parse(args, opt));
+    HostVfsBuilder vfs;
+    auto ids = vfs.build_host(opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
+                              opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
+                              nullptr, 0, nullptr, opt.macro_maps, opt.cxx, opt.input_defines,
+                              opt.coff_undefines);
+    assert(ids.size() == 1);
+    return {vfs.upload_ptr + vfs.off_predefs, vfs.predefs.size()};
+}
+
+static void reject(const Args& args) {
+    CliOpts opt;
+    assert(!parse(args, opt));
+}
+
+int main() {
+    const std::string src = "tests/aarch64/coff/fixture.c";
+    const std::string win = "--target=aarch64-windows";
+    const auto defaults = predefs({"gpucc", win, "-O2", "-c", src});
+    assert(defaults.find("#define _M_ARM64 1\n") != std::string::npos);
+    assert(defaults.find("#define _WIN32 1\n") != std::string::npos);
+    assert(defaults.find("#define __OPTIMIZE__ 1\n") != std::string::npos);
+    assert(defaults == predefs({"gpucc", "-UABSENT", win, "-O2", "-c", src}));
+
+    const auto defs = predefs({"gpucc", "-DOLD", "-DOLD=3", "-U_WIN32", "-U", "_M_ARM64",
+                               "-U__OPTIMIZE__", "-target", "aarch64-windows", "-O2", "-c", src,
+                               "-UOLD", "-DOLD=9", "-U", "OLD", "-DOLD_SUFFIX", "-UABSENT",
+                               "-D_WIN32=2", "-D", "EMPTY=", "-UEMPTY", "-DEMPTY="});
+    assert(defs.find("#define OLD ") == std::string::npos);
+    assert(defs.find("#define OLD_SUFFIX 1\n") != std::string::npos);
+    assert(defs.find("#define _M_ARM64 ") == std::string::npos);
+    assert(defs.find("#define __OPTIMIZE__ ") == std::string::npos);
+    assert(defs.find("#define _WIN32 1\n") == std::string::npos);
+    assert(defs.find("#define _WIN64 1\n") != std::string::npos);
+    assert(defs.find("#define _WIN32 2\n#define EMPTY \n") != std::string::npos);
+    const auto mingw = predefs({"gpucc", "-U__MINGW32__", "--target=aarch64-w64-mingw32",
+                                "-c", src, "-DNAME", "-UNAME", "-DNAME=7", "-U_WIN64"});
+    assert(mingw.find("#define __MINGW32__ ") == std::string::npos);
+    assert(mingw.find("#define __MINGW64__ 1\n") != std::string::npos);
+    assert(mingw.find("#define _WIN64 ") == std::string::npos);
+    assert(mingw.find("#define NAME 1\n") == std::string::npos);
+    assert(mingw.find("#define NAME 7\n") != std::string::npos);
+
+    for (auto bad : {"-U", "-U=", "-UFOO=", "-UFOO=1", "-U1", "-UA-B", "-UF(x)",
+                     "-UX\n#define Y", "-U__KERNEL__", "-Udefined", "-U__FILE__", "-U__LINE__",
+                     "-U__COUNTER__", "-U__has_include", "-U__has_attribute", "-fasync-exceptions",
+                     "-fexceptions", "-ffp-exception-behavior=maytrap", "-mabi=arm64ec"})
+        reject({"gpucc", "-UOTHER", win, "-c", src, bad});
+    reject({"gpucc", win, "-c", src, "-U", "-fasync-exceptions"});
+    reject({"gpucc", "-DBAD=abc", "-UBAD", win, "-c", src});
+    reject({"gpucc", "-UOTHER", "-target", "arm64ec-windows", "-c", src});
+    reject({"gpucc", "-UOTHER", "--target=x86_64-windows", "-c", src});
+    reject({"gpucc", "-UOTHER", "--target=aarch64-linux-gnu", "-c", src});
+    Args limit = {"gpucc", win, "-c", src, "-DVALUE=1"};
+    limit.insert(limit.end(), 1023, "-UVALUE");
+    assert(predefs(limit).find("#define VALUE ") == std::string::npos);
+    limit.push_back("-UVALUE");
+    reject(limit);
+}
