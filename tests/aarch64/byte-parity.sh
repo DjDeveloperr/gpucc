@@ -54,6 +54,19 @@ const struct record alpha = { 2, 44, 1 };
 static const void *r __attribute__((used,section(".anchors"))) = &alpha;
 asm(".section \".export_symbol\",\"a\" ; __export_symbol_alpha: ; .asciz \"\" ; .ascii \"\" \"\\0\" ; .balign 8 ; .quad alpha ; .previous");
 SRC
+cat >"$tmp/attach.c" <<'SRC'
+struct result;
+extern struct result *lookup(const char *, struct result *);
+struct result *current;
+static void *anchor __attribute__((used,section(".pointers"))) = &current;
+asm(".section \".export_symbol\",\"a\" ; __export_symbol_current: ; .asciz \"\" ; .ascii \"\" \"\\0\" ; .balign 8 ; .quad current ; .previous");
+__attribute__((section(".startup.text"),cold))
+int attach(void) {
+    current=lookup("probe",(void *)0);
+    if (!current) return -37;
+    return 0;
+}
+SRC
 cat >"$tmp/retained-pairs.c" <<'SRC'
 int first, second, third;
 static int *a __attribute__((used,section(".anchors"))) = &first;
@@ -515,6 +528,12 @@ for stem, command in [
     ('records', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                         '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                         '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('attach', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
+                '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
+                '-fstack-protector-strong', '-mstack-protector-guard=sysreg',
+                '-mstack-protector-guard-reg=sp_el0', '-mstack-protector-guard-offset=512',
+                '-fno-optimize-sibling-calls', '-mgeneral-regs-only',
+                '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
 ]:
     source = stem + '.c'
     args = command + ['-c', source, '-o', stem + '.o']

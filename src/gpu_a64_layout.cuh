@@ -778,10 +778,30 @@ struct Writer {
                 }
             }
         }
+        auto retained_pointer = [&](unsigned k, unsigned target) {
+            unsigned j=first_local[k], ri=first_rela[k];
+            if (!j || first_global[k] || next_sym[j] || !significant[j] || syms[j].st_info!=1 ||
+                syms[j].st_value || syms[j].st_size!=8 || in[k].sh_type!=1 || in[k].sh_flags!=3 ||
+                in[k].sh_size!=8 || module_asm(k) || !ri || next_rela[ri] ||
+                in[ri].sh_size!=sizeof(Rela)) return false;
+            const auto& r=*(const Rela*)(src+in[ri].sh_offset);
+            return !r.r_offset && !r.r_addend && r.r_info==((uint64_t(target)<<32)|257);
+        };
+        unsigned zero=first_global[4];
+        // A retained initializer preceding a custom function can
+        // materialize a tentative definition before the function's
+        // string literal. Require a single pointer to the entire BSS
+        // object and a pool used exclusively by this code section.
+        unsigned before_literal=0;
+        if (owner==2 && code_section && pool.count==1 && !in[1].sh_size &&
+            !in[3].sh_size && zero && !first_local[4] && !next_sym[zero] &&
+            !syms[zero].st_value && syms[zero].st_info==17 && syms[zero].st_size==in[4].sh_size) {
+            for (unsigned k=SEC_FIRST_CUSTOM; k<code_section; ++k)
+                if (retained_pointer(k,zero)) before_literal=k;
+        }
         // LLVM materializes an unreferenced tentative definition at
         // end of file. Keep a referenced BSS object at its first use,
         // including references through the section symbol.
-        unsigned zero=first_global[4];
         bool late_bss=llvm && (env.compile_flags & CF_KERNEL_MODEL) &&
             !in[1].sh_size && in[4].sh_type==8 && in[4].sh_size && zero &&
             !first_local[4] && !next_sym[zero] && !first_rela[4] &&
@@ -822,13 +842,7 @@ struct Writer {
                 bool padded=true;
                 for (unsigned i=1; i<=8; ++i) padded&=end[-int(i)]==0;
                 for (unsigned k=SEC_FIRST_CUSTOM; padded && k<shared; ++k) {
-                    unsigned j=first_local[k], ri=first_rela[k];
-                    if (!j || first_global[k] || next_sym[j] || !significant[j] ||
-                        syms[j].st_info!=1 || syms[j].st_value || syms[j].st_size!=8 ||
-                        in[k].sh_type!=1 || in[k].sh_flags!=3 || in[k].sh_size!=8 ||
-                        module_asm(k) || !ri || next_rela[ri] || in[ri].sh_size!=sizeof(Rela)) continue;
-                    const auto& r=*(const Rela*)(src+in[ri].sh_offset);
-                    if (!r.r_offset && !r.r_addend && r.r_info==((uint64_t(g)<<32)|257)) {
+                    if (retained_pointer(k,g)) {
                         retained=k;
                         break;
                     }
@@ -926,11 +940,12 @@ struct Writer {
                 }
             }
             if (i==SEC_DATA && callbacks) append(callbacks);
-            if (i==retained || (owner>2 && i==2)) continue;
+            if (i==retained || ((owner>2 || before_literal) && i==2)) continue;
             if (owner>2 && i==owner && !late_pool) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i) && !block_object(i)) append(i);
+            if (i==before_literal) append(2);
         }
         if (retained) append(retained);
         if (late_pool) append(2);

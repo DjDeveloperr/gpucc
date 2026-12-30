@@ -1,6 +1,6 @@
 #pragma once
 
-// AAPCS64 direct void calls need only a frame record if no locals survive
+// AAPCS64 direct calls need only a frame record if no locals survive
 // a call. Match the complete recorder output before register allocation so
 // that displaced helper calls also disappear from the reachability graph.
 namespace a64_call_sequence {
@@ -171,6 +171,74 @@ __device__ __noinline__ bool array_call(const TuEnv& env, const TokenStreamSoA& 
     return true;
 }
 
+// Forward a nonvolatile global pointer store into its immediate null
+// test. The only call precedes the store, so the tested value remains
+// in x0. Keep the literal, callee and destination visible to liveness.
+__device__ __noinline__ bool store_result(const TuEnv& env, const TokenStreamSoA& ts,
+                                         const TuDesc& tu, const FuncJob& f, IrOp* p) {
+    if ((env.compile_flags&CF_A64_TINY) || env.pch_src || !ts.d_off || !ts.d_kind ||
+        !frame(p,32,32) || !op(p[3],IR_NOP) ||
+        !op(p[4],IR_MOV_SYM_32S,RAX,REL_SYM,p[4].imm) || p[4].imm>=env.num_syms ||
+        !op(p[5],IR_PUSH,RAX) || !op(p[6],IR_LEA_RIP_RELOC,RAX,REL_RODATA,p[6].imm) ||
+        p[6].imm>=env.rodata_size || !op(p[7],IR_MOV_MR64,RBP,RAX,uint64_t(-16)) ||
+        !op(p[8],IR_MOV_RI64,RAX) || !op(p[9],IR_MOV_MR64,RBP,RAX,uint64_t(-24)) ||
+        !op(p[10],IR_MOV_RR64,R11,RSP) || !op(p[11],IR_SUB_RI64,RSP,0,16) ||
+        !op(p[12],IR_AND_RI64,RSP,0,uint64_t(-16)) || !op(p[13],IR_MOV_MR64,RSP,R11) ||
+        !op(p[14],IR_MOV_RM64,RDI,RBP,uint64_t(-16)) ||
+        !op(p[15],IR_MOV_RM64,RSI,RBP,uint64_t(-24)) ||
+        !op(p[16],IR_CALL_SYM,0,REL_SYM,p[16].imm) || p[16].imm>=env.num_syms ||
+        !op(p[17],IR_MOV_RM64,RSP,RSP) || !op(p[18],IR_POP,RCX) ||
+        !op(p[19],IR_MOV_MR64,RCX,RAX) || !op(p[20],IR_MOV_SYM_32S,RAX,REL_SYM,p[4].imm) ||
+        !op(p[21],IR_MOV_RM64,RAX,RAX) || !op(p[22],IR_TEST_RR64,RAX,RAX) ||
+        !op(p[23],IR_SETCC,CC_E,RAX) || !op(p[24],IR_TEST_RR64,RAX,RAX) ||
+        !op(p[25],IR_JCC,CC_E,0,28) || !op(p[26],IR_MOV_RI64,RAX,0,p[26].imm) ||
+        ~p[26].imm>65535 || !op(p[27],IR_JMP,0,0,30) ||
+        !op(p[28],IR_MOV_RI64,RAX) || !op(p[29],IR_JMP,0,0,30)) return false;
+    const auto& dest=env.syms[p[4].imm];
+    if (dest.kind!=SYM_VAR || !dest.is_defined || dest.linkage!=LINK_GLOBAL ||
+        dest.section!=SEC_BSS || dest.is_tls || dest.is_alias || dest.is_weak || dest.read_only ||
+        dest.asm_name_len || dest.retain_object || dest.explicit_section ||
+        !pointer(env,dest.type_id) || env.types[dest.type_id].size!=8 ||
+        (dest.object_align ? dest.object_align : env.types[dest.type_id].align)<8) return false;
+    const auto& callee=env.syms[p[16].imm];
+    if (callee.kind!=SYM_FUNC || callee.no_return || callee.type_id>=env.num_types) return false;
+    const auto& ft=env.types[callee.type_id];
+    if (ft.kind!=TY_FUNC || ft.is_variadic || !pointer(env,ft.base) || ft.members_count!=2 ||
+        env.num_params<2 || ft.members_start>env.num_params-2 ||
+        !pointer(env,env.params[ft.members_start].type_id) ||
+        !pointer(env,env.params[ft.members_start+1].type_id)) return false;
+    // A typedef may conceal a volatile pointer. Require an explicit
+    // unqualified pointer declaration and no volatile or asm in the body.
+    unsigned lo=tu.tok_start, hi=f.body_start;
+    if (hi>=f.body_end || f.body_end>=ts.total_tokens || (dest.name_off&0xc0000000u)) return false;
+    while (lo<hi) {
+        unsigned m=lo+(hi-lo)/2;
+        if (ts.d_off[m]<dest.name_off) lo=m+1;
+        else hi=m;
+    }
+    if (lo<=tu.tok_start || lo>=f.body_start || ts.d_off[lo]!=dest.name_off ||
+        ts.d_kind[lo-1]!=TK_STAR || ts.d_kind[lo]!=TK_IDENT || ts.d_kind[lo+1]!=TK_SEMI) return false;
+    // A cast through a volatile typedef also loses its qualifiers in
+    // the recorder. Both the assignment and the test must be direct.
+    const auto* k=ts.d_kind;
+    if (f.body_end-f.body_start<8 || k[f.body_start+1]!=TK_IDENT ||
+        k[f.body_start+2]!=TK_ASSIGN) return false;
+    bool test=false;
+    for (unsigned i=f.body_start+1; i<f.body_end; ++i) {
+        if (k[i]==TK_VOLATILE || k[i]==TK_ASM) return false;
+        if (k[i]!=TK_IF) continue;
+        if (test || f.body_end-i<5 || k[i-1]!=TK_SEMI || k[i+1]!=TK_LPAREN ||
+            k[i+2]!=TK_BANG || k[i+3]!=TK_IDENT || k[i+4]!=TK_RPAREN) return false;
+        test=true;
+    }
+    if (!test) return false;
+    p[0]={IR_A64_CALL_SEQUENCE,2,0,0,0,p[26].imm};
+    p[1]=p[6];
+    p[2]=p[16];
+    p[3]=p[4];
+    return true;
+}
+
 __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, const TuDesc& tu,
                                  const FuncJob* jobs, IrOp* ir, IrFuncMeta* meta, unsigned j) {
     const FuncJob& f=jobs[j];
@@ -178,8 +246,13 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
     const TypeRec& ft=env.types[f.type_id];
     unsigned n=meta[j].ir_len;
     if (f.error_code || (f.func_flags&(1u|16u|64u|256u|512u|1024u)) || n<13 || n>62 ||
-        ft.kind!=TY_FUNC || ft.base!=TID_VOID || ft.is_variadic || ft.members_count>2) return false;
+        ft.kind!=TY_FUNC || ft.is_variadic || ft.members_count>2) return false;
     IrOp* p=ir+meta[j].ir_off;
+    if (ft.base==TID_I32 && !ft.members_count && n==32 && store_result(env,ts,tu,f,p)) {
+        meta[j].ir_len=4;
+        return true;
+    }
+    if (ft.base!=TID_VOID) return false;
     if (ft.members_count==2) {
         if (!array_call(env,ts,tu,f,p,n)) return false;
         meta[j].ir_len=3;
@@ -207,8 +280,14 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
 
 __device__ inline void emit(A64Emitter& a, const IrOp* ops, unsigned n) {
     a.emit(0xa9bf7bfd); // stp x29,x30,[sp,#-16]!
-    unsigned first=1;
-    if (ops[0].r1) {
+    unsigned first=1, end=n;
+    if (ops[0].r1==2) {
+        a.reloc(ops[1],275); a.emit(0x90000000); // adrp x0, literal
+        a.reloc(ops[1],277); a.emit(0x91000000); // add x0,x0,:lo12:literal
+        a.emit(0xaa1f03e1); // mov x1,xzr
+        first=2;
+        end=3;
+    } else if (ops[0].r1==1) {
         if (a.rel) atomicOr((uint32_t*)&a.env->syms[ops[1].imm].is_referenced,REF_ADDRESS_ARG);
         a.reloc(ops[1],275); a.emit(0x90000008); // adrp x8, array
         a.reloc(ops[1],277); a.emit(0x91000108); // add x8, x8, :lo12:array
@@ -219,9 +298,17 @@ __device__ inline void emit(A64Emitter& a, const IrOp* ops, unsigned n) {
         first=2;
     } else if (ops[0].aux) a.addr(0,0,ops[0].aux);
     a.emit(0x910003fd); // mov x29,sp
-    for (unsigned i=first; i<n; ++i) {
+    for (unsigned i=first; i<end; ++i) {
         a.reloc(ops[i],283);
         a.emit(0x94000000); // bl
+    }
+    if (ops[0].r1==2) {
+        a.emit(0x12800009 | (unsigned(~ops[0].imm)<<5)); // movn w9,#~error
+        a.emit(0xf100001f); // cmp x0,#0
+        a.emit(0xaa0003e8); // mov x8,x0
+        a.emit(0x1a9f0120); // csel w0,w9,wzr,eq
+        a.reloc(ops[3],275); a.emit(0x90000009); // adrp x9, destination
+        a.reloc(ops[3],286); a.emit(0xf9000128); // str x8,[x9,:lo12:destination]
     }
     a.emit(0xa8c17bfd); // ldp x29,x30,[sp],#16
     if (a.sign_return) a.emit(0xd50323bf);

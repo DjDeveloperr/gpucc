@@ -161,6 +161,7 @@ int main(int argc,char** argv) {
     run_tu_decl_pass_dev(ts,tu,env,jobs,3,tu.func_count,&scratch.dscr);
     bool pointer=std::atoi(argv[1])==1;
     bool array=std::atoi(argv[1])==3;
+    bool store=std::atoi(argv[1])==4;
     assert(tu.func_count==(pointer ? 2 : 1));
     for (unsigned j=0;j<tu.func_count;++j) {
         auto& job=jobs[j];
@@ -186,7 +187,27 @@ int main(int argc,char** argv) {
         }
     }
     unsigned nops=meta[j].ir_len;
-    auto& target=types[syms[ops[meta[j].ir_off+(array ? nops-4 : pointer ? 20 : 9)].imm].type_id];
+    auto& target=types[syms[ops[meta[j].ir_off+(array ? nops-4 : pointer ? 20 : store ? 16 : 9)].imm].type_id];
+    if (store) {
+        auto& dest=syms[ops[4].imm];
+        auto& type=types[dest.type_id];
+        dest.retain_object=1; assert(!fold()); dest.retain_object=0;
+        type.is_atomic=1; assert(!fold()); type.is_atomic=0;
+        dest.is_tls=1; assert(!fold()); dest.is_tls=0;
+        auto align=dest.object_align;
+        dest.object_align=4; assert(!fold()); dest.object_align=align;
+        auto& load=ops[20].imm;
+        ++load; assert(!fold()); --load;
+        auto& error=ops[26].imm;
+        auto value=error;
+        error=4; assert(!fold());
+        error=uint64_t(-65537); assert(!fold()); error=value;
+        auto& token=kinds[jobs[j].body_start+1];
+        auto kind=token;
+        token=TK_VOLATILE; assert(!fold()); token=kind;
+        auto result=target.base;
+        target.base=TID_U64; assert(!fold()); target.base=result;
+    }
     if (array) {
         auto& table=syms[ops[8].imm];
         table.is_tls=1; assert(!fold()); table.is_tls=0;
@@ -231,8 +252,21 @@ int main(int argc,char** argv) {
     RelocRec rel[8]{};
     threadIdx.x=j;
     k_arch_d_lower_a64(jobs,tu.func_count,&env,ops,meta,positions,code,bumps,sizeof(code),rel,8,ts,&tu,nullptr);
-    assert(!jobs[j].error_code && jobs[j].reloc_count==(j==1 ? 1 : 3));
+    assert(!jobs[j].error_code && jobs[j].reloc_count==(store ? 5 : j==1 ? 1 : 3));
     assert(jobs[j].frame_bytes==16 && (jobs[j].warnings & AW_FRAME));
+    if (store) {
+        assert(meta[j].ir_len==4 && ops[0].r1==2);
+        unsigned types[]={275,277,283,275,286}, offsets[]={24,28,40,60,64};
+        for (unsigned i=0; i<5; ++i) {
+            const auto& r=rel[jobs[j].reloc_off+i];
+            assert(r.offset==offsets[i] && !r.addend && (r.type|(r.type_hi<<8))==types[i]);
+            assert(r.target_kind==(i<2 ? REL_RODATA : REL_SYM));
+            assert(r.target_id==ops[i<2 ? 1 : i==2 ? 2 : 3].imm);
+        }
+        unsigned len=jobs[j].code_len;
+        assert(fwrite(code+jobs[j].code_off,1,len,stdout)==len);
+        return 0;
+    }
     if (array) {
         unsigned failed=UINT32_MAX;
         k_a64_split_sections(&env,ts.d_src,&failed,&tu,jobs,rel,true);

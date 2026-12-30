@@ -1,5 +1,5 @@
 #!/bin/bash
-# CPU-only comparison of complete ELF objects, then run both on AArch64.
+# Compare ELF objects or instruction bytes and relocations on CPU, then run the linked fixtures.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 tmp=$(mktemp -d)
@@ -18,7 +18,12 @@ compare() {
         -mbranch-protection=pac-ret -falign-functions=8 -fpatchable-function-entry=4,2 \
         -fstack-protector-strong -mstack-protector-guard=sysreg -mstack-protector-guard-reg=sp_el0 \
         -mstack-protector-guard-offset=512 -c sample.c -o reference.o
-    cmp "$1.o" reference.o
+    if [[ $1 == 4 ]]; then
+        aarch64-linux-gnu-objcopy -O binary --only-section=.text reference.o text.bin
+        cmp "$1.o" text.bin
+    else
+        cmp "$1.o" reference.o
+    fi
 }
 cat >sample.c <<'SRC'
 struct key { unsigned long value; };
@@ -56,6 +61,17 @@ void dispatch(void *ctx, void *base) { send(ctx, data, $count, base+88, 19); }
 SRC
     compare 3
 done
+cat >sample.c <<'SRC'
+struct result;
+extern struct result *lookup(const char *, struct result *);
+struct result *current;
+int attach(void) {
+    current=lookup("probe",(void *)0);
+    if (!current) return -37;
+    return 0;
+}
+SRC
+compare 4
 cat >check.c <<'SRC'
 struct record { unsigned long data[3]; unsigned char v; };
 static struct record r;
