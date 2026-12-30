@@ -6,7 +6,7 @@
 // No macro expansion, implicit declarations, or pass-through Rust tokens.
 namespace gpu_rust {
 constexpr unsigned max_functions = 32, max_params = 8, max_depth = 8, max_expr = 64;
-constexpr unsigned max_aliases = 32, max_constants = 64, max_locals = 16;
+constexpr unsigned max_aliases = 32, max_constants = 64, max_locals = 16, max_helpers = 16;
 enum Scalar : uint8_t { Invalid, I32, U32, I64, U64, ISize, USize };
 
 struct Parser {
@@ -39,6 +39,17 @@ struct Parser {
     struct Constant { unsigned off, len; Scalar type; unsigned init; uint64_t value; };
     Constant constants[max_constants]{};
     unsigned nconst = 0;
+
+    // Private helpers can only be called by const initializers. Resolve
+    // every call before compaction invalidates parameter and body tokens.
+    struct Helper {
+        unsigned off, len, body, count;
+        unsigned names[max_params];
+        Scalar args[max_params], result;
+        bool called;
+    };
+    Helper helpers[max_helpers]{};
+    unsigned nhelper = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -219,9 +230,45 @@ struct Parser {
         }
         return nullptr;
     }
-    __device__ bool constant_item() {
-        if (!word("const") || nconst == max_constants || !name(true) || lookup_constant())
-            return false;
+    __device__ Helper* lookup_helper() {
+        if (kind() != TK_IDENT) return nullptr;
+        for (unsigned i = 0; i < nhelper; ++i) {
+            Helper& h = helpers[i];
+            if (dev_streq(ts.d_src + ts.d_off[pos], ts.d_len[pos], ts.d_src + h.off, h.len))
+                return &h;
+        }
+        return nullptr;
+    }
+    __device__ bool const_function() {
+        if (nhelper == max_helpers || !name() || lookup_helper() || lookup_constant()) return false;
+        Helper& h = helpers[nhelper++];
+        h.off = ts.d_off[pos];
+        h.len = ts.d_len[pos++];
+        if (!take(TK_LPAREN)) return false;
+        while (kind() != TK_RPAREN) {
+            if (h.count == max_params || !name() || contains(h.names, h.count)) return false;
+            h.names[h.count] = pos++;
+            if (!take(TK_COLON)) return false;
+            Scalar arg = scalar();
+            if (!arg) return false;
+            h.args[h.count++] = arg;
+            if (!take(TK_COMMA)) break;
+        }
+        if (!take(TK_RPAREN) || !take(TK_ARROW)) return false;
+        h.result = scalar();
+        if (!h.result || !take(TK_LBRACE)) return false;
+        h.body = pos;
+        while (kind() != TK_RBRACE) {
+            if (kind() == TK_EOF || pos-h.body == max_expr || kind() == TK_LBRACE) return false;
+            ++pos;
+        }
+        ++pos;
+        return true;
+    }
+    __device__ bool constant_item(bool visible) {
+        if (!word("const")) return false;
+        if (word("fn")) return !visible && const_function();
+        if (nconst == max_constants || !name(true) || lookup_constant() || lookup_helper()) return false;
         unsigned id = pos++;
         if (!take(TK_COLON)) return false;
         Scalar declared = scalar();
@@ -291,14 +338,14 @@ struct Parser {
     // (N - 1) as u64 must check the subtraction in N's type, even when
     // the literal precedes N. Each node consumes at least one input token.
     struct Term {
-        enum Kind : uint8_t { Literal, Reference, Cast, Binary } kind;
+        enum Kind : uint8_t { Literal, Reference, Cast, Binary, Complement } kind;
         Scalar type;
         TokKind op;
         uint8_t lhs, rhs, offset;
     };
     static_assert(max_expr <= 255, "initializer indices must fit in a byte");
 
-    __device__ bool evaluate(Constant& c, Term* terms, uint64_t* values, unsigned n) {
+    __device__ bool evaluate(Constant& c, unsigned start, Term* terms, uint64_t* values, unsigned n) {
         Term& root = terms[n-1];
         if (root.type && root.type != c.type) return false;
         root.type = c.type;
@@ -307,20 +354,21 @@ struct Parser {
         for (unsigned i = n; i-- > 0;) {
             Term& t = terms[i];
             if (!t.type) t.type = I32;
-            if (t.kind == Term::Binary) {
+            if (t.kind == Term::Binary || t.kind == Term::Complement)
                 terms[t.lhs].type = t.type;
-                if (t.op != TK_SHL) terms[t.rhs].type = t.type;
-            }
+            if (t.kind == Term::Binary && t.op != TK_SHL) terms[t.rhs].type = t.type;
         }
         for (unsigned i = 0; i < n; ++i) {
             const Term& t = terms[i];
-            pos = c.init + t.offset;
+            pos = start + t.offset;
             type = t.type;
             uint64_t mask = wide() ? UINT64_MAX : UINT32_MAX;
             uint64_t& value = values[i];
             if (t.kind == Term::Binary) {
                 value = values[t.rhs];
                 if (!fold(t.op, values[t.lhs], value, mask)) return false;
+            } else if (t.kind == Term::Complement) {
+                value = ~values[t.lhs] & mask;
             } else if (t.kind == Term::Cast) {
                 value = values[t.lhs];
                 // Only i32 needs sign extension. All other sources are
@@ -347,16 +395,50 @@ struct Parser {
     // on forward references so no partial result can escape.
     __device__ bool initializer(Constant& c) {
         pos = c.init;
+        Helper* h = lookup_helper();
+        uint64_t args[max_params];
+        if (h) {
+            // A call must be the complete initializer. Each input is a
+            // literal or another const item. No nested evaluation stack.
+            ++pos;
+            if (h->result != c.type || !take(TK_LPAREN)) return false;
+            for (unsigned i = 0; i < h->count; ++i) {
+                if (i && !take(TK_COMMA)) return false;
+                type = h->args[i];
+                bool negative = take(TK_MINUS);
+                if (negative && !signed_type()) return false;
+                if (const Constant* ref = lookup_constant()) {
+                    if (type != ref->type) return false;
+                    if (ref->init) return true;
+                    args[i] = ref->value;
+                    if (negative && args[i] == (1ull << (wide() ? 63 : 31))) return false;
+                } else {
+                    Scalar suffix;
+                    if (!literal(args[i], suffix) || (suffix && suffix != type) ||
+                        !in_range(args[i], negative)) return false;
+                }
+                if (negative) args[i] = (0-args[i]) & (wide() ? UINT64_MAX : UINT32_MAX);
+                ++pos;
+            }
+            if (h->count) take(TK_COMMA);
+            if (!take(TK_RPAREN) || kind() != TK_SEMI) return false;
+            pos = h->body;
+        }
+        unsigned start = pos;
         Term terms[max_expr];
         uint64_t values[max_expr];
+        // For a parenthesis marker, lhs records a leading complement.
         struct Frame { TokKind op; uint8_t lhs, offset; };
         Frame stack[max_expr/2];
         unsigned n = 0, count = 0, depth = 0;
         for (;;) {
             bool shift = count && stack[count-1].op == TK_SHL;
-            while (!shift && take(TK_LPAREN)) {
+            while (!shift) {
+                bool invert = kind() == TK_BANG && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN;
+                if (invert) ++pos;
+                if (!take(TK_LPAREN)) break;
                 if (++depth > max_depth || count == max_expr/2) return false;
-                stack[count++] = {TK_LPAREN, 0, 0};
+                stack[count++] = {TK_LPAREN, uint8_t(invert), uint8_t(pos-1-start)};
             }
             TokKind prefix = TK_EOF;
             if (!shift && (kind() == TK_MINUS || kind() == TK_BANG)) {
@@ -364,14 +446,20 @@ struct Parser {
                 ++pos;
             }
             Term& atom = terms[n];
-            atom = {Term::Literal, Invalid, prefix, 0, 0, uint8_t(pos-c.init)};
+            atom = {Term::Literal, Invalid, prefix, 0, 0, uint8_t(pos-start)};
             if (kind() == TK_IDENT) {
-                const Constant* ref = lookup_constant();
-                if (!ref) return false;
-                if (ref->init) return true;
                 atom.kind = Term::Reference;
-                atom.type = ref->type;
-                values[n] = ref->value;
+                unsigned arg = h ? find_name(h->names, h->count) : 0;
+                if (h && arg < h->count) {
+                    atom.type = h->args[arg];
+                    values[n] = args[arg];
+                } else {
+                    const Constant* ref = lookup_constant();
+                    if (!ref) return false;
+                    if (ref->init) return true;
+                    atom.type = ref->type;
+                    values[n] = ref->value;
+                }
             } else if (!literal(values[n], atom.type) || (shift && atom.type)) return false;
             ++n;
             ++pos;
@@ -384,7 +472,7 @@ struct Parser {
                 while (word("as")) {
                     Scalar dest = scalar();
                     if (!dest || kind() == TK_SHL) return false;
-                    terms[n] = {Term::Cast, dest, TK_EOF, uint8_t(n-1), 0, uint8_t(pos-2-c.init)};
+                    terms[n] = {Term::Cast, dest, TK_EOF, uint8_t(n-1), 0, uint8_t(pos-2-start)};
                     ++n;
                 }
                 unsigned rank = precedence(kind());
@@ -403,12 +491,18 @@ struct Parser {
                 if (take(TK_RPAREN)) {
                     if (!depth) return false;
                     --depth;
-                    --count;
-                } else if (kind() == TK_SEMI) {
-                    return !depth && evaluate(c, terms, values, n);
+                    Frame open = stack[--count];
+                    if (open.lhs) {
+                        terms[n] = {Term::Complement, terms[n-1].type, TK_BANG, uint8_t(n-1), 0, open.offset};
+                        ++n;
+                    }
+                } else if (kind() == (h ? TK_RBRACE : TK_SEMI)) {
+                    if (depth || !evaluate(c, start, terms, values, n)) return false;
+                    if (h) h->called = true;
+                    return true;
                 } else {
                     if (!rank || count == max_expr/2) return false;
-                    stack[count++] = {kind(), uint8_t(n-1), uint8_t(pos-c.init)};
+                    stack[count++] = {kind(), uint8_t(n-1), uint8_t(pos-start)};
                     ++pos;
                     break;
                 }
@@ -417,6 +511,13 @@ struct Parser {
     }
     __device__ bool resolve_constants() {
         unsigned end = pos, pending = nconst;
+        for (unsigned i = 0; i < nhelper; ++i) {
+            const Helper& h = helpers[i];
+            for (unsigned j = 0; j < h.count; ++j) {
+                pos = h.names[j];
+                if (lookup_constant()) return false; // includes later declarations
+            }
+        }
         while (pending) {
             unsigned before = pending;
             for (unsigned i = 0; i < nconst; ++i) {
@@ -427,6 +528,9 @@ struct Parser {
             }
             if (before == pending) return false; // cycle, even in unused constants
         }
+        // Do not discard a body that was never checked by evaluation.
+        for (unsigned i = 0; i < nhelper; ++i)
+            if (!helpers[i].called) { pos = helpers[i].body; return false; }
         pos = end;
         return true;
     }
@@ -661,7 +765,7 @@ struct Parser {
         }
         if (!exported || !word("pub") || !word("extern") || !separated() || !word("\"C\"") ||
             !separated() || !word("fn") || !name() ||
-            (enabled && lookup_constant())) return false;
+            (enabled && (lookup_constant() || lookup_helper()))) return false;
         unsigned fn = pos++;
         if (!symbol) symbol = fn;
         if (!take(TK_LPAREN)) return false;
@@ -709,9 +813,9 @@ struct Parser {
         if (!take(TK_HASH) || !take(TK_BANG) || !take(TK_LBRACK) ||
             !word("no_std") || !take(TK_RBRACK)) return false;
         while (spelling("type") || spelling("const") || spelling("pub")) {
-            word("pub");
+            bool visible = word("pub");
             if (spelling("const")) {
-                if (!constant_item()) return false;
+                if (!constant_item(visible)) return false;
             } else if (!type_alias()) return false;
         }
         if (!resolve_constants()) return false;

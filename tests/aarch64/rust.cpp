@@ -447,6 +447,70 @@ static void constant_cast_tests() {
         check(pre + "type Word=u32; const X:" + bad + ";" + id);
 }
 
+static void const_function_tests() {
+    const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
+    const std::string get = api + "get()->usize{X}", zero = api + "get()->usize{0}";
+    const std::string id = "const fn id(x:usize)->usize{x}";
+    check(pre + "type Size=usize; const X:Size=round(N,64,);"
+          "const fn round(x:Size,b:usize,)->Size{(x+b-1)&!(b-1)}"
+          "const N:Size=round(73,8); const T:usize=!(0usize|1);"
+          + api + "size()->usize{X^N^T}",
+          "unsigned long size(void){return 128UL^80UL^18446744073709551614UL;}");
+    check(pre + "const fn offset(i:u32,d:usize)->usize{BASE+(i*16) as usize+d}"
+          "const X:usize=offset(4u32,2);const BASE:usize=7;" + get,
+          "unsigned long get(void){return 73UL;}");
+    check(pre + "const fn bits(x:i32)->usize{x as usize}"
+          "const X:usize=bits(-2147483648i32);" + get,
+          "unsigned long get(void){return 18446744071562067968UL;}");
+    check(pre + "const fn fixed()->u64{!(1+2)}const V:u64=fixed();"
+          "const fn shift(x:u64,n:i32)->u64{x<<n}const W:u64=shift(V,-SHIFT);"
+          "const SHIFT:i32=-2;" + api + "flags()->u64{W}",
+          "unsigned long flags(void){return 18446744073709551600UL;}");
+    check(pre + "const fn last(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:usize)->usize{h}"
+          "const X:usize=last(1,2,3,4,5,6,7,8);" + get,
+          "unsigned long get(void){return 8UL;}");
+
+    for (auto bad : {"id()", "id(1,2)", "id(1,,)", "id(-1)", "id(1u64)", "id(MISSING)",
+                     "id(1)+1", "id(1+1)", "id(id(1))", "id(X)", "id(1", "id", "id(18446744073709551616)"})
+        check(pre + id + "const X:usize=" + bad + ";" + get);
+    check(pre + id + zero); // unused body would bypass evaluation
+    check(pre + "pub " + id + "const X:usize=id(1);" + get);
+    check(pre + id + id + "const X:usize=id(1);" + get);
+    check(pre + id + "const id:usize=2; const X:usize=id(1);" + get);
+    check(pre + "const id:usize=2;" + id + "const X:usize=id(1);" + get);
+    check(pre + id + "const X:usize=id(1);" + api + "id()->usize{X}");
+    check(pre + id + "const X:usize=id(1);const x:usize=2;" + get);
+    check(pre + id + "const X:usize=id(1);" + api + "rt()->usize{id(2)}");
+    check(pre + id + "const X:usize=id(Y);const Y:usize=id(X);" + get);
+    check(pre + id + "const X:u64=id(1);" + zero);
+    check(pre + id + "const X:usize=id(Y);const Y:u64=0;" + get);
+    for (auto bad : {"(x:u32,x:u32)->usize{x as usize}", "(x:u32)->usize{x}", "(x:u8)->usize{0}",
+                     "(x:u32)->usize{panic!()}", "(x:u32)->usize{1;2}", "(x:u32)->usize{{2}}",
+                     "(x:u32)->usize{x+1usize}", "(x:u32)->usize{!(x+1)}", "(x:u32)->usize{X}",
+                     "(x:u32)->usize{bad(x)}", "(x:u32)->usize{(x+4294967295) as usize}",
+                     "(x:u32)->usize{(x-2) as usize}", "(x:u32)->usize{!()}",
+                     "(x:u32)->usize{!(1}", "(x:u32)->usize{1)}"})
+        check(pre + "const fn bad" + bad + "const X:usize=bad(1);" + get);
+    check(pre + "const fn neg(x:i64)->i64{-x} const X:i64=neg(-9223372036854775808);" + zero);
+    check(pre + "const fn neg(x:i64)->i64{x} const Y:i64=-9223372036854775808;"
+          "const X:i64=neg(-Y);" + zero);
+    check(pre + "const fn add(x:u32)->u32{x+1} const A:u32=add(1);"
+          "const B:u32=add(4294967295);" + zero); // every call checked
+
+    std::string chain = pre;
+    for (unsigned i = 0; i < gpu_rust::max_helpers; ++i) {
+        std::string name = "f" + std::to_string(i);
+        chain += "const fn " + name + "()->usize{1}const K" + std::to_string(i) + ":usize=" + name + "();";
+    }
+    check(chain + zero, "unsigned long get(void){return 0UL;}");
+    check(chain + id + "const X:usize=id(1);" + get);
+    std::string expr = "x";
+    for (unsigned i = 1; i < gpu_rust::max_expr-1; i += 2) expr += "+x";
+    const std::string head = pre + "const fn f(x:usize)->usize{";
+    check(head + expr + "} const X:usize=f(1);" + get, "unsigned long get(void){return 32UL;}");
+    check(head + expr + "+x} const X:usize=f(1);" + get);
+}
+
 static void local_tests() {
     const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
     const std::string decls = pre + "type Word=usize; const MASK:Word=3; const OTHER:u64=2;";
@@ -502,6 +566,7 @@ int main() {
     constant_tests();
     constant_arithmetic_tests();
     constant_cast_tests();
+    const_function_tests();
     local_tests();
     const std::string pre = "#![no_std]\n", api = "#[no_mangle]\npub extern \"C\" fn ";
     const std::string f = api + "f(x:i32)->i32{x}", body = pre + api + "f(x:i32)->i32{";

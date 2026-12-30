@@ -16,6 +16,10 @@ cat >"$tmp/api.rs" <<'RS'
 type __count = usize;
 pub type Count = __count;
 type Delta = isize;
+const fn slot_index(base: u32, slot: u32) -> usize { (base + slot * 8) as usize }
+const INDEX: usize = slot_index(7, 5);
+#[no_mangle]
+pub extern "C" fn position() -> usize { INDEX }
 #[no_mangle]
 pub extern "C" fn increment(n: Count) -> usize { 1usize+n }
 #[no_mangle]
@@ -39,6 +43,7 @@ pub extern "C" fn mode() -> u32 { if cfg!(CONFIG_FAST) { 1 } else { 2 } }
 pub extern "C" fn mode() -> u32 { 3 }
 RS
 cat >"$tmp/check.c" <<'C'
+extern unsigned long position(void);
 extern unsigned long increment(unsigned long);
 extern long negate(long);
 extern int add(int, int);
@@ -47,7 +52,7 @@ extern unsigned answer(void);
 extern unsigned mode(void);
 int main(void) {
     unsigned long a = 0x100000001UL, b = 42;
-    return increment(a) != a + 1 || increment(~0UL) != 0 || negate(-4294967297L) != 4294967297L ||
+    return position() != 47 || increment(a) != a + 1 || increment(~0UL) != 0 || negate(-4294967297L) != 4294967297L ||
            add(-8, 3) != -5 || add(2147483647, 1) != (-2147483647-1) ||
            mix(a, b) != (~a ^ b) * 3UL || answer() != 42 || mode() != 2;
 }
