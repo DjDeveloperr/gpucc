@@ -923,6 +923,61 @@ extern "C" unsigned width() { return sizeof(api::Position); }
                  "namespace B { using ::A::Code; using ::A::test; }"
                  "extern \"C\" int relay(B::Code x) { return B::test(x); }",
                  "_ZN1A4testEi relay _ZN1A4testEi"));
+    const std::string tagged_alloc = R"cpp(struct Entry;
+typedef struct Entry View;
+struct Entry;
+typedef struct Entry Owner;
+struct Entry { unsigned code; };
+extern "C" {
+    int dispose(Owner *p);
+    View *create(unsigned code) __attribute__((__malloc__)) __attribute__((__malloc__(dispose, 1)));
+    Owner *obtain(unsigned n) { return create(n); }
+    int finish(View *v) { return dispose(v); }
+}
+)cpp";
+    assert(lower(tagged_alloc, "dispose create obtain create finish dispose"));
+    auto edit_alloc = [&](const std::string& from, const std::string& to) {
+        auto program = tagged_alloc;
+        size_t at = program.find(from);
+        assert(at != std::string::npos);
+        return program.replace(at, from.size(), to);
+    };
+    for (const auto& bad : {
+        edit_alloc("typedef struct Entry Owner;", "typedef struct Other Owner;"),
+        edit_alloc("typedef struct Entry Owner;", "typedef union Other Owner;"),
+        edit_alloc("Owner *p", "const Owner *p"),
+        edit_alloc("Owner *p", "Owner **p"),
+        edit_alloc("Owner *p", "Owner *p, ..."),
+        edit_alloc("dispose, 1", "dispose, 2"),
+        edit_alloc("Owner *obtain", "struct Other *obtain"),
+        edit_alloc("unsigned n", "unsigned long n"),
+        edit_alloc("View *v", "struct Other *v"),
+        edit_alloc("View *v", "const View *v"),
+        edit_alloc("dispose(v)", "dispose(v + 1)"),
+        edit_alloc("dispose(v)", "dispose(1)"),
+        edit_alloc("dispose(v)", "dispose(create(3))"),
+        edit_alloc("View *create", "int earlier(Owner *p) { return dispose(p); } View *create")
+    }) assert(!lower(bad));
+    assert(lower(edit_alloc("Owner *p", "struct Entry *p"), "dispose create obtain create finish dispose"));
+    assert(lower(edit_alloc("typedef struct Entry Owner;", "typedef struct Entry *Ref; typedef struct Entry Owner;")
+                     .append("extern \"C\" int direct(Ref p) { return dispose(p); }"),
+                 "dispose create obtain create finish dispose direct dispose"));
+    assert(lower("extern \"C\" { typedef union Key A; typedef union Key B; void release(A *);"
+                 "B *make() __attribute__((__malloc__(release,1))); }", "release make"));
+    assert(!lower("extern \"C\" { void release(struct A *); struct B *make() __attribute__((__malloc__(release,1))); }"));
+    assert(!lower("extern \"C\" { typedef struct A *P; typedef struct B *Q;"
+                  "void release(P); Q make() __attribute__((__malloc__(release,1))); }"));
+    assert(!lower("extern \"C\" { typedef struct { int x; } A; typedef struct { int x; } B;"
+                  "void release(A *); B *make() __attribute__((__malloc__(release,1))); }"));
+    assert(!lower("extern \"C\" { typedef struct X *Ref; void drop(struct X *);"
+                  "Ref make() __attribute__((__malloc__(drop,1))); void bad(char *p) { drop(p); } }"));
+    assert(!lower(tagged_alloc + "namespace api { using ::dispose; }"
+                  "extern \"C\" int bad(char *p) { return api::dispose(p); }"));
+    std::string tag_limit;
+    for (unsigned i = 0; i < 63; ++i) tag_limit += "struct Spare" + std::to_string(i) + ";";
+    assert(lower(tag_limit + edit_alloc("Owner *p", "struct Entry *p"),
+                 "dispose create obtain create finish dispose"));
+    assert(!lower(tag_limit + "struct Extra;" + tagged_alloc));
     const std::string relative = R"cpp(extern "C" int transform(int);
 namespace base {
     typedef int Number;

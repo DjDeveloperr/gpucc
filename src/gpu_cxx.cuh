@@ -23,7 +23,9 @@ struct Scalar {
     bool is_const : 1;
     bool volatile_base : 1; // only scalar qualification, never a volatile pointer object
     bool restricted : 1;
-    uint16_t record; // one-based index of a complete typedef or named enum
+    bool direct_tag : 1;
+    uint16_t record : 10; // one-based symbol index of a record typedef or named enum
+    uint16_t tag_index : 6; // zero-based tag for an elaborated struct/union pointer
 
     __device__ bool by_value() const { return record && !pointers && kind != Kind::Named; }
     // Extended formats are supported in layout queries and signatures,
@@ -36,7 +38,8 @@ struct Scalar {
     __device__ bool bfloat() const { return kind == Kind::BFloat16 || base == Kind::BFloat16; }
 
     __device__ bool same_as(const Scalar& other) const {
-        return record == other.record && kind == other.kind && base == other.base &&
+        return record == other.record && direct_tag == other.direct_tag && tag_index == other.tag_index &&
+               kind == other.kind && base == other.base &&
                is_const == other.is_const && volatile_base == other.volatile_base &&
                pointers == other.pointers && const_mask == other.const_mask && restricted == other.restricted;
     }
@@ -363,6 +366,8 @@ struct Parser {
             if (half) ++narrow;
         } else if (allow_record && (take(TK_STRUCT) || take(TK_UNION))) {
             if (!tag()) return false;
+            out.direct_tag = true;
+            out.tag_index = last_tag-1;
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
@@ -841,11 +846,13 @@ struct Parser {
     // Keep complete trivial records as aggregates for the C ABI pass. A
     // direct call must pass an actual object of the same record type at
     // each by-value position. A pointer or a same-sized record is not enough.
+    static constexpr unsigned tagged_contract = 8; // C function tag_id bit
     __device__ bool record_call(const Symbol& fn, Use use, Scalar target) {
+        if (fn.arity > 3 || fn.variadic || fn.array_parameter) return false;
+        bool tagged = !fn.cxx && (fn.tag_id & tagged_contract);
         if (use == NeedValue) {
             target.is_const = fn.type.is_const;
-            if ((target.pointers && target.base == Kind::Invalid && !target.record) ||
-                !target.same_as(fn.type)) return false;
+            if (!record_match(target, fn.type, tagged)) return false;
         } else if (use == ReturnVoid && fn.type.kind != Kind::Void) return false;
         for (unsigned i = 0; i < fn.arity; ++i) {
             if (i && !take(TK_COMMA)) return false;
@@ -855,7 +862,7 @@ struct Parser {
             Scalar t = arg->type;
             t.is_const = expected.is_const;
             t.restricted = expected.restricted;
-            if ((t.pointers && t.base == Kind::Invalid && !t.record) || !t.same_as(expected)) return false;
+            if (!record_match(t, expected, tagged)) return false;
             ++pos;
         }
         return take(TK_RPAREN) && take(TK_SEMI);
@@ -1360,7 +1367,7 @@ struct Parser {
                         if (!s->cxx && s->inline_callee[0]) use_name(callee, s->inline_callee[0]);
                         if (s->first.kind == Kind::Named)
                             return qualified_start == start && enum_call(*s, use, target);
-                        if (s->records)
+                        if (s->records || (!s->cxx && (s->tag_id & tagged_contract)))
                             return qualified_start == start && record_call(*s, use, target);
                         if (s->alternate)
                             return qualified_start == start && overload_call(*s, callee, use, target);
@@ -2136,6 +2143,8 @@ struct Parser {
                 }
                 Scalar pointer{};
                 pointer.pointers = 1;
+                pointer.direct_tag = true;
+                pointer.tag_index = owner-1;
                 pointer.is_const = take(TK_CONST);
                 return add(Alias, pointer);
             }
@@ -2278,6 +2287,29 @@ struct Parser {
         return take(TK_SEMI);
     }
 
+    // Distinct typedefs can name the same struct or union. Match the
+    // original tag for the deallocator contract and its calls, retaining
+    // exact typedef identities for layout and by-value arguments.
+    __device__ unsigned pointer_tag(Scalar t) const {
+        if (t.direct_tag) return t.tag_index+1;
+        if (!t.record) return 0;
+        const Symbol& type = symbols[t.record-1];
+        return type.role == Opaque || type.role == Record ? type.tag_id : 0;
+    }
+
+    __device__ bool record_match(Scalar arg, Scalar result, bool tagged) const {
+        if (arg.pointers && arg.base == Kind::Invalid && !arg.record && !(tagged && arg.direct_tag))
+            return false;
+        if (arg.same_as(result)) return true;
+        if (!tagged || arg.pointers != 1 || result.pointers != 1) return false;
+        unsigned id = pointer_tag(arg);
+        if (!id || id != pointer_tag(result)) return false;
+        arg.record = result.record;
+        arg.direct_tag = result.direct_tag;
+        arg.tag_index = result.tag_index;
+        return arg.same_as(result);
+    }
+
     // Header prototypes use nonthrowing declarations with GNU access
     // contracts. They do not change the call ABI. Keep the attributes in
     // the token stream and reject unknown names, arguments and definitions.
@@ -2364,7 +2396,18 @@ struct Parser {
                             (release->role != Function && release->role != Definition)) return false;
                         Scalar p = release->first;
                         p.is_const = p.restricted = false;
-                        if (!(p.pointers == 1 && p.base == Kind::Void) && !p.same_as(fn.type)) return false;
+                        if (!(p.pointers == 1 && p.base == Kind::Void)) {
+                            if (!record_match(p, fn.type, true)) return false;
+                            // Keep tagged handles checked at every direct
+                            // call, including calls through imported names.
+                            if (pointer_tag(p)) {
+                                if (fn.cxx || release->variadic || release->array_parameter ||
+                                    (release->called && !(release->tag_id & tagged_contract)) ||
+                                    (fn.called && !(fn.tag_id & tagged_contract))) return false;
+                                fn.tag_id |= tagged_contract;
+                                release->tag_id |= tagged_contract;
+                            }
+                        }
                     } else if (!spelling("__builtin_free")) return false;
                     ++pos;
                     if (!take(TK_COMMA) || !integer() || ts.d_val[pos-1] != 1 || !take(TK_RPAREN))

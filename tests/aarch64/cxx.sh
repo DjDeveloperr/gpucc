@@ -1082,6 +1082,46 @@ if "${cc[@]}" -std=gnu++17 -O2 -c "$tmp/throwing.cc" -o "$tmp/throwing.o" 2>"$tm
 test ! -e "$tmp/throwing.o"
 grep -q 'unsupported C++' "$tmp/throwing.err"
 
+cat >"$tmp/alloc-tags.cc" <<'SRC'
+struct Entry;
+typedef struct Entry View;
+struct Entry;
+typedef struct Entry Owner;
+struct Entry { unsigned code; };
+extern "C" {
+    int dispose(Owner *p);
+    View *create(unsigned code) __attribute__((__malloc__)) __attribute__((__malloc__(dispose, 1)));
+    Owner *obtain(unsigned n) { return create(n); }
+    int finish(View *v) { return dispose(v); }
+}
+SRC
+cat >"$tmp/alloc-tags-main.c" <<'SRC'
+#include <stdlib.h>
+struct Entry { unsigned code; };
+struct Entry *obtain(unsigned);
+int finish(struct Entry *);
+struct Entry *create(unsigned n) {
+    struct Entry *p = malloc(sizeof(*p));
+    if (p) p->code = n;
+    return p;
+}
+int dispose(struct Entry *p) {
+    int code = (int)p->code;
+    free(p);
+    return code;
+}
+int main(void) {
+    for (int i = 0; i < 256; ++i) {
+        struct Entry *p = obtain(i);
+        if (!p || finish(p) != i) return 1;
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/alloc-tags.cc" -o "$tmp/alloc-tags.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/alloc-tags.o" "$tmp/alloc-tags-main.c" -o "$tmp/alloc-tags"
+timeout 15 qemu-aarch64-static "$tmp/alloc-tags"
+
 cat >"$tmp/relative.cc" <<'SRC'
 extern "C" int transform(int);
 namespace base {
@@ -1612,6 +1652,8 @@ reject() {
 }
 reject 'char *f(char *) asm("a"); const char *f(const char *) asm("b");'
 reject 'extern "C" { int f(); static int f() { return 1; } }'
+reject 'extern "C" { void drop(struct First *); struct Other *make() __attribute__((__malloc__(drop,1))); }'
+reject 'extern "C" { typedef struct X A; typedef struct X B; void drop(A *); B *make() __attribute__((__malloc__(drop,1))); void bad(char *p) { drop(p); } }'
 reject 'int f(); namespace A { using A::f; }'
 reject 'namespace A { int f(); } namespace B { typedef int A; using A::f; }'
 reject 'namespace A { template<typename> class Pool; template<class, class> class Pool; }'
