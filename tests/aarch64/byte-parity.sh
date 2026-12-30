@@ -149,6 +149,25 @@ struct group entry __attribute__((section(".data.groups"))) = {
 };
 SRC
 done
+# A private record refers back to an already defined public table.
+# The anonymous union determines the emission point of the callbacks.
+for member in read write; do
+cat >"$tmp/nested-public-$member.c" <<SRC
+struct part { unsigned char kind; unsigned count; const struct part *sub; };
+typedef int (*fn)(void);
+extern int read_item(void), write_item(void);
+struct row { union { struct { fn read; }; struct { fn write; }; };
+             const struct part *parts; };
+struct group { const struct row *rows; const char *name; };
+extern const struct part outer[];
+extern struct group entry;
+const struct part outer[2] = {{1,4},{2,6}};
+static const struct part local[2] = {[1]={.kind=5,.sub=outer}};
+static const struct row rows[] = {{.read=read_item},{.$member=write_item,.parts=local}};
+static const char name[] = "label";
+struct group entry __attribute__((section(".data.groups"))) = {rows,name};
+SRC
+done
 # The writable pointer array refers to padded records. The zero table
 # is defined before the nonzero tables despite appearing last at first use.
 cat >"$tmp/padded.c" <<'SRC'
@@ -473,7 +492,7 @@ for stem, command in [
                   '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     *[(f'nested-{member}', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
                             '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables',
-                            '-fno-unwind-tables']) for member in ('first','alternate')],
+                            '-fno-unwind-tables']) for member in ('first','alternate','public-read','public-write')],
     ('padded', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                 '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',

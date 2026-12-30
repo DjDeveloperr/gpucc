@@ -1145,7 +1145,7 @@ static __device__ inline void a64_order_nested_tables(TuEnv& env, unsigned share
     if (shared!=root+1 || env.num_custom_secs!=2 || !env.custom_secs[0].is_write ||
         n<3 || n>env.max_cdata_items || env.num_compound_literals || env.rodata_size) return;
     auto* items=env.cdata_items;
-    unsigned end=0;
+    unsigned end=0, globals=0;
     for (unsigned i=0; i<n; ++i) {
         auto& it=items[i];
         if (it.sym_id>=env.num_syms || !it.size || it.data_off>env.data_size ||
@@ -1156,14 +1156,20 @@ static __device__ inline void a64_order_nested_tables(TuEnv& env, unsigned share
         if (!i) {
             if (!s.explicit_section || s.linkage!=LINK_GLOBAL || s.read_only ||
                 env.types[s.type_id].kind!=TY_STRUCT) return;
-        } else if (s.linkage!=LINK_STATIC || !s.read_only || s.explicit_section ||
-                   env.types[s.type_id].kind!=TY_ARRAY || it.data_off<end ||
-                   it.data_off+it.size>items[0].data_off) return;
+        } else {
+            if (!s.read_only || s.explicit_section || env.types[s.type_id].kind!=TY_ARRAY ||
+                it.data_off<end || it.data_off+it.size>items[0].data_off) return;
+            // Public constant arrays already have definitions when the
+            // descriptor triggers emission of its private dependencies.
+            if (s.linkage==LINK_GLOBAL && i==globals+1) ++globals;
+            else if (s.linkage!=LINK_STATIC) return;
+        }
         if (i) end=it.data_off+it.size;
         it.sec_off=UINT32_MAX;
     }
     // Bound the single-lane scan even for huge dispatch tables.
     if (uint64_t(n)*env.num_data_relocs>MAX_CDATA_ITEMS_TU*16u) return;
+    if (uint64_t(globals)+env.data_size+2>=UINT32_MAX) return;
     unsigned parent=0, direct=0, indirect=0, callbacks=0;
     for (unsigned i=0; i<env.num_data_relocs; ++i) {
         const auto& r=env.data_relocs[i];
@@ -1176,6 +1182,15 @@ static __device__ inline void a64_order_nested_tables(TuEnv& env, unsigned share
             if (it.size>=8 && r.offset>=it.data_off && r.offset-it.data_off<=it.size-8) source=j;
         }
         if (source>=n || r.src_sec!=root+items[source].sec_idx || !target) return;
+        if (source && source<=globals) return;
+        if (target<=globals) {
+            // A nested record can point back into that public prefix.
+            // Require exactly one reference per array, from a private
+            // record. Check the record's depth after all edges are known.
+            if (!source || items[target].sec_off!=UINT32_MAX) return;
+            items[target].sec_off=source;
+            continue;
+        }
         if (source) {
             if (parent && parent!=source) return;
             parent=source;
@@ -1194,18 +1209,24 @@ static __device__ inline void a64_order_nested_tables(TuEnv& env, unsigned share
         // Separate direct and second-level edges. Staging offsets order
         // fields independently of the lanes that emitted their relocations.
         if (target==source) return;
-        items[target].sec_off=(source ? items[0].size+2 : 0)+(r.offset-items[source].data_off);
+        items[target].sec_off=globals+(source ? items[0].size+2 : 0)+(r.offset-items[source].data_off);
     }
-    if (!parent || !callbacks || !direct || !indirect || direct+indirect!=n-1) return;
+    if (!parent || !callbacks || !direct || !indirect || direct+indirect+globals!=n-1) return;
+    unsigned boundary=globals+items[0].size;
+    for (unsigned i=1; i<=globals; ++i) {
+        unsigned source=items[i].sec_off;
+        if (source>=n || items[source].sec_off<=boundary) return;
+        items[i].sec_off=i-1;
+    }
     for (unsigned i=1; i<n; ++i)
         if (i!=parent && env.syms[items[i].sym_id].variant_array) return;
-    items[0].sec_off=items[0].size;
+    items[0].sec_off=boundary;
     if (env.syms[items[parent].sym_id].variant_array) {
         // In this form, nested padded records also require replacement
         // after the callback array. Plain scalar tables may precede it.
         if (direct<2) return;
         for (unsigned i=1; i<n; ++i) {
-            if (items[i].sec_off<items[0].size) continue;
+            if (items[i].sec_off<boundary) continue;
             const auto& array=env.types[env.syms[items[i].sym_id].type_id];
             if (array.base>=env.num_types) return;
             const auto& row=env.types[array.base];
@@ -1220,7 +1241,7 @@ static __device__ inline void a64_order_nested_tables(TuEnv& env, unsigned share
             }
             if (!padding) return;
         }
-        items[parent].sec_off=items[0].size+1;
+        items[parent].sec_off=boundary+1;
     }
     a64_sort_table_items(items,n);
     env.custom_secs[shared-root].nested_tables=1;

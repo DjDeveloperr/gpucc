@@ -5634,6 +5634,10 @@ __device__ inline void run_tu_decl_pass_dev(
                             : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
                         uint32_t doff = tu_alloc_data(env, sz, al);
                         uint32_t gi_start = cur.pos;
+                        if ((env.compile_flags & CF_KERNEL_MODEL) && link==LINK_STATIC &&
+                            env.syms[sid].read_only && vt.kind==TY_ARRAY && cur.kind()==TK_LBRACE &&
+                            ts.d_match && ts.d_match[gi_start]<cur.end)
+                            env.syms[sid].variant_array=uses_variant_record(env,vt,ts,gi_start,ts.d_match[gi_start]);
                         emit_global_init(cur, env, doff, decl_tid, 0, vsec);
                         // Conservatively mark any symbol referenced in global initializers (e.g. function pointer tables!)
                         // 1-entry hash cache eliminates 50K+ redundant lookups for repeated typedefs like `(u64)` in HWEIGHT64!
