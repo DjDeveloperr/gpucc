@@ -82,6 +82,7 @@ struct CliOpts {
     bool is_c11 = false;
     bool cxx = false;
     bool rust = false;
+    uint64_t rust_core = 0;
     std::vector<uint32_t> rust_cfg;
     bool show_help = false;
     uint64_t compile_flags = CF_NONE;
@@ -149,6 +150,7 @@ static void print_usage(FILE* fp) {
         "Advanced & daemon options:\n"
         "  --target=aarch64-linux-gnu  Experimental ARM64 output (Arch D)\n"
         "  --cfg KEY[=\"VALUE\"]   Rust configuration (also @file of --cfg=... lines)\n"
+        "  --rust-core-1-100=Cs..._  AArch64 Rust 1.100 core crate ID for panic formatting\n"
         "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
         "  -ffunction-sections     Place each function in a section (ARM64 COFF requires verified leaves)\n"
         "  --target=aarch64-w64-mingw32  Experimental ARM64 COFF (-c, one small C input)\n"
@@ -573,6 +575,16 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop" ||
             a.rfind("--daemon-pid=", 0) == 0) continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
+        constexpr char core_option[] = "--rust-core-1-100=";
+        if (a.rfind(core_option,0)==0) {
+            uint64_t id = gpu_rust::core_id(a.substr(sizeof(core_option)-1));
+            if (opt.rust_core || !id) {
+                fprintf(stderr, "gpucc: invalid or duplicate Rust core crate ID\n");
+                return false;
+            }
+            opt.rust_core = id;
+            continue;
+        }
         if (a == "--cfg" || a.rfind("--cfg=", 0) == 0) {
             std::string value = a == "--cfg" ? (i+1 < argc ? argv[++i] : "") : a.substr(6);
             if (!rust_cfg.add(value)) {
@@ -927,8 +939,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             if (check->option.rfind("-Werror=", 0) == 0) unsupported_arm = check->option;
         }
     }
-    if (!opt.rust && !rust_cfg.entries.empty()) {
-        fprintf(stderr, "gpucc: --cfg requires a Rust input\n");
+    if (!opt.rust && (!rust_cfg.entries.empty() || opt.rust_core)) {
+        fprintf(stderr, "gpucc: --cfg and --rust-core-1-100 require a Rust input\n");
         return false;
     }
     if (opt.rust) {
@@ -1782,7 +1794,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
                                             opt.preprocess_only || opt.data_asm,
                                             opt.rust ? FrontendLanguage::Rust :
                                             opt.cxx ? FrontendLanguage::Cxx : FrontendLanguage::C,
-                                            bool(opt.compile_flags & CF_SHORT_WCHAR), opt.rust_cfg);
+                                            bool(opt.compile_flags & CF_SHORT_WCHAR), opt.rust_cfg, opt.rust_core);
         if (frontend_ok && check_pch) frontend_ok = check_a64_pch(opt,vfs,dependencies,h_tus);
         if (opt.preprocess_only) {
             if (!frontend_ok || !ts.src_size) { writer_err = true; break; }

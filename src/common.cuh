@@ -384,6 +384,7 @@ enum TokKind : uint8_t {
     TK_HASH,        // #
     TK_HASHHASH,    // ##
     TK_APOSTROPHE,  // Rust lifetime marker
+    TK_RUST_PANIC_STR, // lowered panic!("{}", static_str)
 
     TK_COUNT
 };
@@ -402,8 +403,9 @@ enum TokFlags : uint16_t {
     // carry these bits. No source spelling or token position is synthesized.
     TF_RUST_ATTRS = 1 << 7,
     TF_RUST_COLD = 1 << 8,
-    TF_RUST_NEVER = 1 << 9,
+    TF_RUST_NOINLINE = 1 << 9,
     TF_RUST_FORWARD = 1 << 10,
+    TF_RUST_PANIC = 1 << 11,
 };
 
 // ============================================================
@@ -625,6 +627,7 @@ struct A64InlineTrace {
 
 constexpr unsigned FJ_RUST_FORWARD = 1u << 12;
 constexpr unsigned FJ_RUST_COLD = 1u << 13;
+constexpr unsigned FJ_RUST_PANIC = 1u << 14;
 
 // Rust cold code needs only instruction alignment unless overridden.
 __host__ __device__ constexpr unsigned custom_function_alignment(uint64_t flags, unsigned job) {

@@ -13,6 +13,10 @@ echo 'Rust ARM64 cold placement, non-inlined calls and caller locations passed'
 # Opt in to a real AArch64 Rust caller against the host-recorded instructions.
 if [[ ${GPUCC_TEST_RUST_ABI:-0} == 1 ]]; then
     (
+        if [[ -n ${GPUCC_TEST_RUST_BUILD_ERROR:-} ]]; then
+            GPUCC_TEST_RUST_BUILD_ERROR=$(realpath "$GPUCC_TEST_RUST_BUILD_ERROR")
+            export GPUCC_TEST_RUST_BUILD_ERROR
+        fi
         cd "$tmp"
         cat >caller.rs <<'RS'
 #![no_std]
@@ -58,6 +62,82 @@ ASM
             aarch64-linux-gnu-ld -Ttext=0x100010000 -o abi recorded.o caller.o
             timeout 5 qemu-aarch64-static ./abi
             echo "Rust ARM64 str ABI passed with emitter setting $opt"
+        done
+
+        # Rust core symbols are specific to the target library build. Obtain
+        # only the v0 crate ID from its public symbol table.
+        if [[ $(rustc --version) != "rustc 1.100."* ]]; then
+            echo "panic ABI test requires Rust 1.100" >&2
+            exit 1
+        fi
+        lib=$(rustc --target aarch64-unknown-linux-gnu --print target-libdir)
+        core=$(aarch64-linux-gnu-nm -g --defined-only "$lib"/libcore-*.rlib 2>/dev/null |
+            sed -n 's/.* T _RNvNt\(Cs[0-9a-zA-Z]*_\)4core9panicking9panic_fmt$/\1/p')
+        [[ $core =~ ^Cs[0-9a-zA-Z]+_$ ]]
+        cat >panic.rs <<'RS'
+#![no_std]
+#![no_main]
+use core::arch::{asm, global_asm};
+use core::fmt::{self, Write};
+use core::panic::{Location, PanicInfo};
+
+extern "Rust" {
+    #[track_caller] fn rust_build_error(msg: &'static str) -> !;
+}
+
+global_asm!(".global _start", "_start:", "ldr x0,[sp]", "b trigger");
+static mut EXPECTED: Option<&'static Location<'static>> = None;
+
+#[track_caller]
+unsafe fn invoke(msg: &'static str) -> ! {
+    EXPECTED = Some(Location::caller());
+    rust_build_error(msg)
+}
+
+#[no_mangle]
+unsafe extern "C" fn trigger(argc: usize) -> ! {
+    match argc {
+        1 => invoke(""),
+        2 => invoke("error: {}"),
+        _ => invoke("a\0é🦀"),
+    }
+}
+
+struct Output;
+impl Write for Output {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let count: usize;
+        unsafe {
+            asm!("svc 0", in("x8") 64, inlateout("x0") 1usize => count,
+                 in("x1") s.as_ptr(), in("x2") s.len());
+        }
+        if count == s.len() { Ok(()) } else { Err(fmt::Error) }
+    }
+}
+
+#[panic_handler]
+fn panic(info: &PanicInfo) -> ! {
+    let site = match (info.location(), unsafe { EXPECTED }) {
+        (Some(site), Some(expected)) => core::ptr::eq(site, expected),
+        _ => false,
+    };
+    let ok = site && info.message().as_str().is_none() && write!(Output, "{}", info.message()).is_ok();
+    unsafe { asm!("svc 0", in("x8") 93, in("x0") (!ok) as usize, options(noreturn)); }
+}
+RS
+        for opt in 0 1; do
+            ./attributes "$opt" "$core" >panic.s
+            aarch64-linux-gnu-as panic.s -o panic.o
+            rustc --edition 2021 --target aarch64-unknown-linux-gnu -C panic=abort -O \
+                -C relocation-model=static -C linker=aarch64-linux-gnu-ld -C linker-flavor=ld \
+                -C link-args="-static -Ttext=0x100010000 panic.o" panic.rs -o panic
+            timeout 5 qemu-aarch64-static ./panic >empty
+            test ! -s empty
+            timeout 5 qemu-aarch64-static ./panic a >ascii
+            printf '%s' 'error: {}' | cmp - ascii
+            timeout 5 qemu-aarch64-static ./panic a b >unicode
+            printf 'a\0é🦀' | cmp - unicode
+            echo "Rust ARM64 panic formatting and caller location passed with emitter setting $opt"
         done
     )
 fi
@@ -160,6 +240,20 @@ reject() {
     fi
     grep -q Rust "$tmp/err"
 }
+cat >"$tmp/panic.rs" <<'RS'
+#![no_std]
+#[track_caller] #[no_mangle]
+pub fn fail(msg: &'static str) -> ! { panic!("{}", msg) }
+RS
+reject --target=arm64 -c "$tmp/panic.rs"
+grep -q -- '--rust-core-1-100' "$tmp/err"
+reject --target=arm64 --rust-core-1-100=invalid -c "$tmp/panic.rs"
+reject --target=arm64 --rust-core-1-100=Cs1_ --rust-core-1-100=Cs2_ -c "$tmp/panic.rs"
+reject --target=arm64 --rust-core-1-100=Cs1_ -c "$tmp/check.c"
+"${cc[@]}" -O2 --rust-core-1-100=Cs1_ -c "$tmp/panic.rs" -o "$tmp/panic.o"
+aarch64-linux-gnu-readelf -rW "$tmp/panic.o" >"$tmp/relocations"
+grep -E 'R_AARCH64_JUMP26 .* _RNvXsi_NtCs1_4core3fmteNtB5_7Display3fmt ' "$tmp/relocations"
+grep -E 'R_AARCH64_CALL26 .* _RNvNtCs1_4core9panicking9panic_fmt ' "$tmp/relocations"
 reject -c "$tmp/api.rs"
 reject --target=arm64 "$tmp/api.rs"
 reject --target=arm64 -c "$tmp/api.rs" "$tmp/check.c"

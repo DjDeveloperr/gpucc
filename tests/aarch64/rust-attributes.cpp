@@ -4,12 +4,25 @@
 #define GPUCC_LEXER_DEVICE_ONLY
 #define __syncthreads() ((void)0)
 #include "gpu_rust.cuh"
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 template<class T> T atomicOr(T* p,T v) { return std::atomic_ref(*p).fetch_or(v); }
 template<class T> T atomicMax(T* p,T v) { return *p=std::max(*p,v); }
 
-static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool strings = false, bool dump = false) {
+static std::string fixture(uint64_t flags, int tracked_job, bool strings, bool panic) {
+    if (panic) {
+        if (const char* path=getenv("GPUCC_TEST_RUST_BUILD_ERROR")) {
+            std::ifstream input(path);
+            assert(input);
+            return {std::istreambuf_iterator<char>(input),{}};
+        }
+        return R"rs(#![no_std]
+#[inline(never)] #[cold] #[export_name="rust_build_error"] #[track_caller]
+pub const fn fail(text:&'static str)->!{panic!("{}",text);}
+)rs";
+    }
     std::string src = R"rs(#![no_std]
 #[cfg(any())] #[cold] #[no_mangle] pub extern "C" fn removed()->u32{1}
 #[inline(never)] #[cold] #[no_mangle] pub extern "C" fn isolated(x:u32)->u32{x+7}
@@ -31,6 +44,14 @@ pub const fn isolated(x:u32,y:u32)->u32{core::panic::Location::caller().line()}
 pub const fn signal()->u32{return core::panic::Location::caller().column();}
 )rs";
     else if (flags) src.replace(src.find("{isolated(y)}"),13,"{return isolated(y);}");
+    return src;
+}
+
+static void run(uint64_t flags, bool capacity, int tracked_job = -1, bool strings = false,
+                bool dump = false, const char* core = nullptr) {
+    auto src=fixture(flags,tracked_job,strings,core);
+    uint64_t id=core ? gpu_rust::core_id(core) : 0;
+    assert(!core || id);
     unsigned n=src.size()+1;
     src.resize(n+128);
     std::vector<uint8_t> kinds(n);
@@ -46,7 +67,7 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
         lex_classify_and_store_one(ts.d_src,i,kinds[i],tf[i],off[i],len[i],
                                    ts.d_kind,ts.d_off,ts.d_len,ts.d_val,ts.d_flags);
     TuDesc tu{};
-    gpu_rust::k_lower(ts,&tu,nullptr);
+    gpu_rust::k_lower(ts,&tu,nullptr,id);
     assert(!tu.error_code && tu.tok_count);
     ts.total_tokens=tu.tok_count;
     assert(tf[tu.tok_count-1]==TF_RUST_ATTRS);
@@ -61,32 +82,74 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
     env.syms=syms; env.max_syms=8;
     env.compile_flags=CF_AARCH64|CF_FREESTANDING|CF_NO_BUILTIN|flags;
     CustomSecRec sections[1]{};
-    char names[32]{};
+    char names[160]{};
     env.custom_secs=sections; env.max_custom_secs=capacity;
     env.synth_names=names; env.synth_cap=sizeof(names);
     static FuncScratch scratch;
     FuncJob jobs[3]{};
     run_tu_decl_pass_dev(ts,tu,env,jobs,3,tu.func_count,&scratch.dscr);
-    assert(!tu.error_code && tu.func_count==3 && env.num_syms==3);
-    assert(!a64_rust_attributes(ts,tu,env,jobs,2));
+    assert(!tu.error_code && tu.func_count==(core ? 1 : 3) && env.num_syms==tu.func_count);
+    assert(!a64_rust_attributes(ts,tu,env,jobs,tu.func_count-1));
+    // The production warp scanner can reserve a definition before its
+    // signature has been parsed. Exercise that ordering on optimized runs.
+    bool deferred=core && (flags & CF_A64_OPT);
+    if (deferred) {
+        jobs[0].type_id=0;
+        syms[0].type_id=UINT32_MAX;
+        env.num_params=0;
+        tu_init_builtin_types(env);
+    }
+    if (core && !capacity) {
+        env.max_custom_secs=1;
+        env.synth_cap=56; // room for only one core symbol
+    }
     unsigned bad=0;
     k_a64_decl_capacity(&env,1,&bad,ts,&tu,jobs,3);
     if (!capacity) { assert(bad==UINT32_MAX); return; }
+    if (deferred) {
+        assert(!bad && !jobs[0].type_id && syms[0].type_id==UINT32_MAX);
+        DeferredFuncDecl df{0,0,jobs[0].body_start,jobs[0].body_end,0,0,1,0,0};
+        FuncParamRec buf[8]{};
+        run_deferred_func_decl_dev(ts,df,env,jobs,buf,8,&df);
+        assert(jobs[0].type_id && jobs[0].type_id==syms[0].type_id);
+    }
     assert(!bad && env.num_custom_secs==1 && sections[0].is_exec && !sections[0].is_write);
     assert(!strcmp(tu_str_ptr(env,ts.d_src,sections[0].name_off),".text.unlikely."));
     assert(syms[0].is_inline_asm==INLINE_NEVER && syms[0].section==SEC_FIRST_CUSTOM);
-    assert(jobs[0].func_flags==FJ_RUST_COLD && jobs[2].func_flags==FJ_RUST_COLD);
+
     assert(sections[0].align==4 && custom_function_alignment(env.compile_flags,jobs[0].func_flags)==4);
     assert(custom_function_alignment(CF_ALIGN_8,FJ_RUST_COLD)==8);
     assert(custom_function_alignment(CF_ALIGN_16,FJ_RUST_COLD)==16);
     assert(custom_function_alignment(CF_ALIGN_32,FJ_RUST_COLD)==32);
     assert(custom_function_alignment(0,0)==16);
-    assert(syms[1].section==SEC_TEXT && jobs[1].func_flags==FJ_RUST_FORWARD);
-    assert(syms[2].section==SEC_FIRST_CUSTOM && !syms[2].is_inline_asm);
-    assert(std::string(ts.d_src+syms[2].name_off,syms[2].name_len)=="signal_error");
-
+    auto symbol=[&](unsigned i) {
+        assert(i<env.num_syms);
+        return std::string(tu_str_ptr(env,ts.d_src,syms[i].name_off),syms[i].name_len);
+    };
+    if (core) {
+        assert(env.num_params==9);
+        for (unsigned i=1; i<=2; ++i) {
+            const auto& target=types[syms[i].type_id];
+            assert(target.members_count==3 && params[target.members_start+1].type_id==(i==1 ? TID_U64 : TID_VOIDPTR));
+            // A definition at either reserved path would hijack a core call.
+            auto saved=syms[i];
+            syms[i].linkage=LINK_GLOBAL;
+            syms[i].is_defined=1;
+            assert(a64_rust::core_function(env,ts.d_src,id,i==2)<0);
+            syms[i]=saved;
+        }
+        assert(env.num_syms==3 && jobs[0].func_flags==(FJ_RUST_COLD|FJ_RUST_PANIC));
+        assert(syms[0].no_return && symbol(0)=="rust_build_error");
+        assert(!syms[1].no_return && symbol(1)=="_RNvXsi_Nt"+std::string(core)+"4core3fmteNtB5_7Display3fmt");
+        assert(syms[2].no_return && symbol(2)=="_RNvNt"+std::string(core)+"4core9panicking9panic_fmt");
+    } else {
+        assert(jobs[0].func_flags==FJ_RUST_COLD && jobs[2].func_flags==FJ_RUST_COLD);
+        assert(syms[1].section==SEC_TEXT && jobs[1].func_flags==FJ_RUST_FORWARD);
+        assert(syms[2].section==SEC_FIRST_CUSTOM && !syms[2].is_inline_asm);
+        assert(symbol(2)=="signal_error");
+    }
     auto& job=jobs[tracked_job < 0 ? 1 : tracked_job];
-    if (tracked_job >= 0) {
+    if (!core && tracked_job >= 0) {
         const auto& fn=types[job.type_id];
         unsigned explicit_args=tracked_job==2 && !strings ? 0 : 2;
         assert(fn.members_count==explicit_args+1);
@@ -139,16 +202,42 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
     if (dump) {
         // Assemble the recorded words and branch relocation for a rustc
         // caller without running the GPU driver or translating the body.
-        const char* names[]={"isolated","invoke","signal_error"};
-        const char* name=names[tracked_job];
-        printf(".text\n.global %s\n%s:\n",name,name);
+        auto name=symbol(job.sym_id);
+        printf(".text\n.global %s\n%s:\n",name.c_str(),name.c_str());
         assert(!(job.code_len%4));
         for (unsigned i=0; i<job.code_len/4; ++i) printf(".inst 0x%08x\n",words[i]);
-        if (job.reloc_count) {
-            unsigned kind=(unsigned(relocs[0].type_hi)<<8)|relocs[0].type;
-            assert(kind==282 || kind==283);
-            printf(".reloc %s+%u, R_AARCH64_%s26, isolated\n",name,relocs[0].offset,kind==283 ? "CALL" : "JUMP");
+        for (unsigned i=0; i<job.reloc_count; ++i) {
+            const auto& r=relocs[i];
+            unsigned kind=(unsigned(r.type_hi)<<8)|r.type;
+            assert((kind==282 || kind==283) && !r.addend && r.target_kind==REL_SYM);
+            printf(".reloc %s+%u, R_AARCH64_%s26, %s\n",name.c_str(),r.offset,
+                   kind==283 ? "CALL" : "JUMP",symbol(r.target_id).c_str());
         }
+    }
+    if (core) {
+        assert(fm.ir_len==3 && ops[0].op==IR_A64_RUST_PANIC_STR && job.reloc_count==2);
+        for (unsigned i=0; i<2; ++i) {
+            const auto& r=relocs[i];
+            assert(r.target_kind==REL_SYM && r.target_id==1+i && !r.addend && r.offset<job.code_len);
+            assert((unsigned(r.type_hi)*256+r.type)==282+i);
+            assert(words[r.offset/4]==(i ? 0x94000000 : 0x14000000));
+        }
+        assert(relocs[1].offset+4==job.code_len);
+        auto& count=params[types[job.type_id].members_start+1].type_id;
+        count=TID_U32;
+        lower();
+        assert(job.error_code==-118);
+        job.error_code=0;
+        count=TID_U64;
+        ops[1].imm=ops[2].imm;
+        lower();
+        assert(job.error_code==-118);
+        job.error_code=0;
+        ops[1].imm=1;
+        ops[2].op=IR_NOP;
+        lower();
+        assert(job.error_code==-118);
+        return;
     }
     if (tracked_job==0 || tracked_job==2) {
         assert(!job.reloc_count);
@@ -176,12 +265,19 @@ pub const fn signal()->u32{return core::panic::Location::caller().column();}
 }
 
 int main(int argc, char** argv) {
+    if (argc==3) {
+        run(argv[1][0]=='0' ? 0 : CF_A64_OPT|CF_A64_OPT3,true,0,true,true,argv[2]);
+        return 0;
+    }
     if (argc==2) {
         assert(!strcmp(argv[1],"0") || !strcmp(argv[1],"1"));
         for (int job=0; job<3; ++job)
             run(argv[1][0]=='0' ? 0 : CF_A64_OPT|CF_A64_OPT3,true,job,true,true);
         return 0;
     }
+    run(0,false,0,true,false,"Cs1_");
+    run(0,true,0,true,false,"Cs1_");
+    run(CF_A64_OPT|CF_A64_OPT3,true,0,true,false,"Cs1aAZ9_");
     run(0,false);
     run(0,true);
     run(CF_A64_OPT|CF_A64_OPT3,true);

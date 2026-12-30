@@ -342,6 +342,67 @@ static void str_tests() {
     check(many);
 }
 
+static void panic_tests() {
+    using gpu_rust::core_id;
+    for (auto bad : {"", "core", "Cs_", "Cs0_", "Cs01_", "Cs1", "Cs_1_", "Cs-1_",
+                     "CsZZZZZZZZZZZ_", "Cs123456789abc_", "Cs1_4core"})
+        assert(!core_id(bad));
+    assert(core_id("Cs1_")==1 && core_id("Cs10_")==62 && core_id("CsZ_")==61);
+    const std::string pre = "#![no_std]\n", track = "#[track_caller]#[no_mangle]pub ";
+    const std::string sig = track + "const fn fail(s:&'static str)->!{";
+    const std::string other = track + "fn len(t:&'static str)->usize{t.len()}";
+    const std::string call = "panic!(\"{}\",s)";
+    auto lower = [&](const std::string& src, uint64_t id, int error, unsigned count) {
+        Input input(pre+src);
+        TuDesc tu{};
+        gpu_rust::k_lower(input.ts,&tu,nullptr,id);
+        assert(tu.error_code==error);
+        if (error) {
+            assert(!tu.tok_count && tu.error_line);
+            if (error==gpu_rust::missing_core) assert(tu.error_line==3);
+            return;
+        }
+        assert(tu.tok_count && tu.tok_count<=input.ts.total_tokens);
+        unsigned seen=0;
+        for (unsigned i=1; i<tu.tok_count; ++i) {
+            assert(input.offsets[i-1]<=input.offsets[i]);
+            if (input.kinds[i]!=TK_RUST_PANIC_STR) continue;
+            assert(input.kinds[i-1]==TK_LBRACE && (input.flags[i-1]&TF_RUST_PANIC));
+            assert(input.values[i]==id && input.kinds[i+1]==TK_RBRACE);
+            ++seen;
+        }
+        assert(seen==count);
+    };
+    if (auto path=getenv("GPUCC_TEST_RUST_BUILD_ERROR")) {
+        std::ifstream file(path);
+        assert(file);
+        std::ostringstream text;
+        text << file.rdbuf();
+        Input input(text.str());
+        TuDesc tu{};
+        gpu_rust::k_lower(input.ts,&tu,nullptr,1);
+        assert(!tu.error_code && tu.tok_count>3 && input.kinds[tu.tok_count-3]==TK_RUST_PANIC_STR);
+        puts("Linux build_error.rs passed chunked Rust lexing and panic lowering");
+    }
+    lower(sig+"\n"+call+";}",0,gpu_rust::missing_core,0);
+    lower("#[cfg(any())]"+sig+call+";}"+other,0,0,0);
+    for (unsigned i=0; i<LEX_CHUNK; ++i)
+        lower(sig+std::string(i,' ')+call+";}"+other,1,0,1);
+    lower(sig+call+"}"+track+"fn stop(s:&'static str)->!{"+call+";}",UINT64_MAX,0,2);
+    for (auto bad : {"", "return;", "loop{}", "s.len()", "panic!()", "panic!(s)",
+                     "panic!(\"{}\",t)", "panic!(\"{}\",s.len())", "panic!(\"{}\",s,s)",
+                     "panic!(\"{:?}\",s)", "panic!(\"{s}\")", "panic!(\"{} {}\",s,s)",
+                     "panic!(\"{}\",s);;", "panic!(\"{}\",s);s.len()", "panic!(\"{}\",s) @",
+                     "panic!(\"{}\",s", "panic(\"{}\",s)", "abort!(\"{}\",s)"}) {
+        lower(sig+bad+"}",1,-1,0);
+        lower("#[cfg(any())]"+sig+bad+"}"+other,1,-1,0);
+    }
+    for (auto bad : {"fn fail(s:u32)->!", "fn fail()->!", "fn fail(s:&str)->!",
+                     "fn fail(s:&'static str)->usize", "fn fail(s:&'static str)->!!"})
+        lower(track+bad+"{"+call+";}",1,-1,0);
+    lower("#[no_mangle]pub extern \"C\" fn fail(s:u32)->!{"+call+";}",1,-1,0);
+}
+
 static void alias_tests() {
     const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
     const std::string types = "type __count = usize; pub type Count = __count; type Delta = isize;";
@@ -676,6 +737,7 @@ int main() {
     export_tests();
     caller_tests();
     str_tests();
+    panic_tests();
     alias_tests();
     constant_tests();
     constant_arithmetic_tests();

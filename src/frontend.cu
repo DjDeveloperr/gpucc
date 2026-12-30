@@ -46,7 +46,7 @@ bool gpu_run_frontend(
     CompileProfile& prof,
     const int8_t* d_tu_pch_id,
     std::vector<uint32_t>* dependencies, bool preprocess_only, FrontendLanguage language,
-    bool short_wchar, const std::vector<uint32_t>& rust_cfg)
+    bool short_wchar, const std::vector<uint32_t>& rust_cfg, uint64_t rust_core)
 {
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     bool rust = language == FrontendLanguage::Rust;
@@ -85,11 +85,13 @@ bool gpu_run_frontend(
             cfg = rust_cfg_buffer.ensure<uint32_t>(rust_cfg.size());
             CUDA_CHECK(cudaMemcpy(cfg, rust_cfg.data(), rust_cfg.size()*sizeof(uint32_t), cudaMemcpyHostToDevice));
         }
-        gpu_rust::k_lower<<<1,1>>>(ts, d_tus, cfg);
+        gpu_rust::k_lower<<<1,1>>>(ts, d_tus, cfg, rust_core);
         TuDesc result;
         CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
         if (result.error_code) {
-            fprintf(stderr, "gpucc: AArch64: unsupported Rust syntax or type at line %u\n", result.error_line);
+            if (result.error_code == gpu_rust::missing_core)
+                fprintf(stderr, "gpucc: AArch64: Rust panic at line %u requires --rust-core-1-100=Cs..._\n", result.error_line);
+            else fprintf(stderr, "gpucc: AArch64: unsupported Rust syntax or type at line %u\n", result.error_line);
             return false;
         }
         ts.total_tokens = result.tok_count;

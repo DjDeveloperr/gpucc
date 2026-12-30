@@ -7,16 +7,19 @@
 namespace gpu_rust {
 constexpr unsigned max_functions = 32, max_params = 8, max_depth = 8, max_expr = 64;
 constexpr unsigned max_aliases = 32, max_constants = 64, max_locals = 16, max_helpers = 16;
-enum Scalar : uint8_t { Invalid, I32, U32, I64, U64, ISize, USize };
+enum Scalar : uint8_t { Invalid, I32, U32, I64, U64, ISize, USize, Never };
+constexpr int missing_core = -2;
 
 struct Parser {
     TokenStreamSoA& ts;
     const uint32_t* cfg;
+    uint64_t core = 0;
+    bool needs_core = false;
     unsigned pos = 0, out = 0;
     // In-place lowering retains the exported identifier token. The original
     // Rust name can be different, so keep its immutable span as well.
     enum Abi : uint8_t { CAbi, Tracked, TrackedConst };
-    struct Function { unsigned off, len, symbol, arity; Scalar result; bool never, str_param; Abi abi; };
+    struct Function { unsigned off, len, symbol, arity; Scalar result; bool noinline, str_param; Abi abi; };
     unsigned attributed = 0;
     Function functions[max_functions]{};
     unsigned params[max_params]{};
@@ -719,7 +722,7 @@ struct Parser {
             // definition must be callable during constant evaluation too.
             if ((abi == CAbi) != (f.abi == CAbi) ||
                 (abi == TrackedConst && f.abi != TrackedConst)) return false;
-            if (!f.never || f.arity != nargs || f.str_param != str_param || f.result != type ||
+            if (!f.noinline || f.arity != nargs || f.str_param != str_param || f.result != type ||
                 !dev_streq(ts.d_src + f.off, f.len, ts.d_src + ts.d_off[f.symbol], ts.d_len[f.symbol]))
                 return false;
             // A string call grows by two data tokens, two location
@@ -749,6 +752,30 @@ struct Parser {
             return true;
         }
         return false;
+    }
+
+    // Only this macro form has a checked diverging lowering. The sole
+    // placeholder must refer to the one &'static str binding. Consume the
+    // entire block, including disabled definitions and trailing tokens.
+    __device__ bool panic_body(bool enabled, uint16_t& attrs) {
+        unsigned start = pos;
+        if (!word("panic") || !take(TK_BANG) || !take(TK_LPAREN) ||
+            kind()!=TK_STR || !word("\"{}\"") || !take(TK_COMMA) || kind()!=TK_IDENT || !contains(params,nargs))
+            return false;
+        ++pos;
+        if (!take(TK_RPAREN)) return false;
+        take(TK_SEMI);
+        if (!take(TK_RBRACE)) return false;
+        if (enabled && !core) {
+            needs_core = true;
+            pos = start;
+            return false;
+        }
+        attrs |= TF_RUST_PANIC;
+        emit(TK_RUST_PANIC_STR, start);
+        ts.d_val[out-1] = core;
+        emit(TK_RBRACE, pos-1);
+        return true;
     }
 
     __device__ bool body(unsigned previous, uint16_t& attrs, Abi abi) {
@@ -832,7 +859,7 @@ struct Parser {
                 dev_streq(ts.d_src + ts.d_off[prev.symbol], ts.d_len[prev.symbol],
                           ts.d_src + ts.d_off[symbol], ts.d_len[symbol])) return false;
         }
-        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out, nargs, type, bool(attrs & TF_RUST_NEVER), str_param, abi};
+        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out, nargs, type, bool(attrs & TF_RUST_NOINLINE), str_param, abi};
         return true;
     }
 
@@ -856,9 +883,9 @@ struct Parser {
                 if (attrs & TF_RUST_COLD) return false;
                 attrs |= TF_RUST_COLD;
             } else if (word("inline")) {
-                if ((attrs & TF_RUST_NEVER) || !take(TK_LPAREN) ||
+                if ((attrs & TF_RUST_NOINLINE) || !take(TK_LPAREN) ||
                     !word("never") || !take(TK_RPAREN)) return false;
-                attrs |= TF_RUST_NEVER;
+                attrs |= TF_RUST_NOINLINE;
             } else {
                 bool wrapped = word("unsafe");
                 if (exported || (wrapped && !take(TK_LPAREN))) return false;
@@ -904,11 +931,12 @@ struct Parser {
         if (abi != CAbi && nargs == max_params) return false;
         unsigned close = pos;
         if (!take(TK_RPAREN) || !take(TK_ARROW)) return false;
-        Scalar result = scalar();
+        Scalar result = str_param && take(TK_BANG) ? Never : scalar();
         if (!result || (type && type != result) || !take(TK_LBRACE)) return false;
         type = result;
 
-        emit_type(start);
+        if (type == Never) emit(TK_VOID, start); // no result register, marked no_return at declaration
+        else emit_type(start);
         unsigned previous = nfunc;
         if (enabled && !register_function(fn, symbol, attrs, abi)) return false;
         emit(TK_IDENT, symbol);
@@ -942,7 +970,9 @@ struct Parser {
         emit(TK_RPAREN, close);
         unsigned brace = out;
         emit(TK_LBRACE, pos-1);
-        if (!body(previous, attrs, abi)) return false;
+        if (type == Never) {
+            if (!panic_body(enabled, attrs)) return false;
+        } else if (!body(previous, attrs, abi)) return false;
         if (enabled && attrs) {
             ts.d_flags[brace] = attrs;
             ++attributed;
@@ -975,15 +1005,16 @@ struct Parser {
     }
 };
 
-static __global__ void k_lower(TokenStreamSoA ts, TuDesc* tu, const uint32_t* cfg) {
-    Parser parser{ts, cfg};
+static __global__ void k_lower(TokenStreamSoA ts, TuDesc* tu, const uint32_t* cfg, uint64_t core = 0) {
+    Parser parser{ts, cfg, core};
     tu->pp_off = 0;
     tu->pp_len = ts.src_size;
     if (parser.lower()) {
         tu->tok_count = parser.out;
         return;
     }
-    tu->error_code = -1;
+    tu->tok_count = 0;
+    tu->error_code = parser.needs_core ? missing_core : -1;
     unsigned off = parser.pos < ts.total_tokens ? ts.d_off[parser.pos] : ts.src_size;
     tu->error_line = 1;
     for (unsigned i = 0; i < off && i < ts.src_size; ++i)

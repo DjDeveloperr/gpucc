@@ -876,6 +876,8 @@ static __host__ __device__ bool a64_decl_overflow(const TuEnv& e) {
            e.num_fields > e.max_fields || e.num_params > e.max_params;
 }
 
+#include "gpu_a64_rust.cuh"
+
 // Run before inline classification and reachability, when the raw jobs
 // still correspond one-for-one to the Rust definitions in source order.
 static __device__ bool a64_rust_attributes(const TokenStreamSoA& ts, const TuDesc& tu,
@@ -888,6 +890,7 @@ static __device__ bool a64_rust_attributes(const TokenStreamSoA& ts, const TuDes
         !(env.compile_flags & CF_AARCH64) || (env.compile_flags & (CF_A64_COFF|CF_FUNC_SECTIONS)))
         return false;
     unsigned marked = 0, cold = 0;
+    a64_rust::Bindings bindings{};
     for (unsigned i=0; i<tu.func_count; ++i) {
         FuncJob& job = jobs[i];
         if (job.tu_id || job.sym_id>=env.num_syms || job.body_start>=job.body_end ||
@@ -898,9 +901,11 @@ static __device__ bool a64_rust_attributes(const TokenStreamSoA& ts, const TuDes
             sym.section!=SEC_TEXT || sym.is_inline_asm || sym.is_alias || sym.is_weak) return false;
         unsigned flags = ts.d_flags[job.body_start];
         if (!flags) continue;
-        if (flags & ~(TF_RUST_NEVER|TF_RUST_COLD|TF_RUST_FORWARD)) return false;
+        if (flags & ~(TF_RUST_NOINLINE|TF_RUST_COLD|TF_RUST_FORWARD|TF_RUST_PANIC)) return false;
+        if ((flags & TF_RUST_PANIC) &&
+            ((flags & TF_RUST_FORWARD) || !bindings.bind(ts,env,job))) return false;
         ++marked;
-        if (flags & TF_RUST_NEVER) sym.is_inline_asm = INLINE_NEVER;
+        if (flags & TF_RUST_NOINLINE) sym.is_inline_asm = INLINE_NEVER;
         if (flags & TF_RUST_FORWARD) job.func_flags |= FJ_RUST_FORWARD;
         if (flags & TF_RUST_COLD) {
             if (!cold) {
@@ -1819,7 +1824,7 @@ static __global__ void k_arch_d_lower_a64(
     const TuEnv& env = envs[job.tu_id];
     if (job.func_flags & (16u|64u)) {
         job.warnings=0;
-        if (job.func_flags & (FJ_RUST_FORWARD | FJ_RUST_COLD)) {
+        if (job.func_flags & (FJ_RUST_FORWARD | FJ_RUST_COLD | FJ_RUST_PANIC)) {
             job.error_code=-118;
             atomicMin(bumps+40,j);
             return;
@@ -1907,7 +1912,9 @@ static __global__ void k_arch_d_lower_a64(
     }
     if (!a.error && (env.compile_flags & CF_ERR_RETURN) && a64_falls_through(env,ops,fm.ir_len,off))
         a.error=-108;
-    bool sequence=!a.error && ops[0].op==IR_A64_CALL_SEQUENCE;
+    bool panic=job.func_flags & FJ_RUST_PANIC;
+    if (!a.error && panic && !a64_rust::valid(ts,env,job,ops,fm.ir_len)) a.error=-118;
+    bool sequence=!a.error && (panic || ops[0].op==IR_A64_CALL_SEQUENCE);
     A64SiblingCall tail{};
     bool sibling = !a.error && !sequence && (env.compile_flags & CF_A64_OPT3) &&
         !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);
@@ -1953,7 +1960,7 @@ static __global__ void k_arch_d_lower_a64(
     // The fixed frame includes the x29/x30 pair, aligned locals and
     // register saves after allocation. Frameless paths bypass this IR.
     if (sequence && (env.warnings.enabled & AW_FRAME)) {
-        job.frame_bytes=ops[0].r1==4 ? 32 : 16;
+        job.frame_bytes=panic ? 64 : (ops[0].r1==4 ? 32 : 16);
         if (job.frame_bytes>env.warnings.frame_limit) job.warnings |= AW_FRAME;
     } else if (!a.error && !sibling && !simple && (env.warnings.enabled & AW_FRAME)) {
         for (unsigned i=0; i<fm.ir_len; ++i) {
@@ -1974,7 +1981,8 @@ static __global__ void k_arch_d_lower_a64(
         }
     }
     a.entry(env.compile_flags, nonleaf && !(guarded && ratio.fallback));
-    if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
+    if (panic && !a.error) a64_rust::emit(a,ops);
+    else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
     else if (sibling) tail.emit(a);
     else if (simple) leaf.emit(a);
     else if (guarded) ratio.emit(a,nonleaf);
@@ -2014,7 +2022,8 @@ static __global__ void k_arch_d_lower_a64(
             }
             uint32_t* next_site = &job.bug_head;
             uint32_t* next_jump = &job.jump_head;
-            if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
+            if (panic) a64_rust::emit(a,ops);
+            else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
             else if (sibling) tail.emit(a);
             else if (simple) leaf.emit(a);
             else if (guarded) ratio.emit(a,nonleaf);

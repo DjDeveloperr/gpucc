@@ -22,6 +22,22 @@ __host__ __device__ inline bool valid_cfg(const char* s, unsigned n) {
     return true;
 }
 
+// The Rust ABI is toolchain-specific. Carry the nonzero base-62 digits of
+// the v0 core crate identifier (Cs..._) losslessly in one device token.
+// This is independent of cfg keys and cannot be enabled by a response file.
+inline uint64_t core_id(const std::string& id) {
+    if (id.size()<4 || id.size()>14 || id.compare(0,2,"Cs") || id.back()!='_' || id[2]=='0') return 0;
+    uint64_t value = 0;
+    for (unsigned i=2; i+1<id.size(); ++i) {
+        char c = id[i];
+        unsigned digit = c>='0' && c<='9' ? c-'0' : c>='a' && c<='z' ? c-'a'+10 :
+                         c>='A' && c<='Z' ? c-'A'+36 : 62;
+        if (digit>=62 || value>(UINT64_MAX-digit)/62) return 0;
+        value = value*62 + digit;
+    }
+    return value;
+}
+
 struct CfgOptions {
     std::vector<std::string> entries;
 

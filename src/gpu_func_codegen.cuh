@@ -10731,6 +10731,20 @@ struct FuncCompilerT {
         const TypeRec& ft = env->types[func_type_id];
         ret_tid = ft.base;
 #ifdef GPUCC_ARCH_D_ONLY
+        if ((env->compile_flags & CF_AARCH64) && cur.kind(1)==TK_RUST_PANIC_STR) {
+            if (cur.kind()!=TK_LBRACE || cur.kind(2)!=TK_RBRACE || cur.pos+3!=cur.end ||
+                !(cur.tok_flags() & TF_RUST_PANIC) || !env->syms[func_sym_id].no_return) {
+                err_code=-118;
+                return;
+            }
+            // Keep both calls visible to the symbol reachability pass.
+            uint64_t targets=cur.tok_val(1);
+            a.emit_ir(IR_A64_RUST_PANIC_STR);
+            a.call_sym(uint32_t(targets));
+            a.call_sym(uint32_t(targets>>32));
+            cur.pos=cur.end;
+            return;
+        }
         if ((env->compile_flags & CF_AARCH64) && ret_tid==TID_F80) {
             if (!gen_a64_fabs128(ft)) err_code=-101;
             return;
