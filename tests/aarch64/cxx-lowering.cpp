@@ -447,6 +447,20 @@ extern "C" void launch() { fatal::exit_now(); }
     }) assert(!lower(header + bad));
     for (const char* bad : { "quit(); }", "other(); }", "stop(); stop(); }", "return; }", "}" })
         assert(!lower(header + prototype + bad));
+    assert(pp_cxx_builtin_marker("__GPUCC_CXX_HAS_BUILTIN", 23));
+    assert(!pp_cxx_builtin_marker("__has_builtin", 13));
+    auto probe = [](const std::string& input, bool builtin) {
+        unsigned cursor = 0;
+        int result = pp_feature_probe(input.data(), input.size(), cursor, builtin);
+        assert(cursor == (result < 0 ? 0u : input.size()));
+        return result;
+    };
+    assert(probe(" ( __builtin_is_constant_evaluated )", true) == 1);
+    assert(probe("(__builtin_is_constant_evaluated__)", true) == 0);
+    assert(probe("(__builtin_is_constant_evaluated)", false) == 0);
+    assert(probe("(__aligned__)", true) == 0 && probe("(__aligned__)", false) == 1);
+    assert(probe("(__builtin_unknown)", true) == 0);
+    assert(probe("(__builtin_unknown, 1)", true) == -1 && probe("()", true) == -1);
     auto preserved = [](const std::string& input, bool cxx) {
         char text[128];
         uint32_t n = 0, k = 0, first = 0;

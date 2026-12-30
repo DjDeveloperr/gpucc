@@ -195,6 +195,17 @@ aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/arity-main.cc" "$tmp/arity.o" -o 
 timeout 15 qemu-aarch64-static "$tmp/arity"
 
 cat >"$tmp/query.cc" <<'SRC'
+#ifndef __has_builtin
+#error missing builtin probe
+#endif
+#define QUERY_NAME __builtin_is_constant_evaluated
+#define QUERY(B) __has_builtin(B)
+#if __cplusplus < 201103L || !__has_builtin(__builtin_is_constant_evaluated)
+#error missing constant evaluation
+#endif
+#if !QUERY(QUERY_NAME) || __has_builtin(__builtin_unknown_probe)
+#error incorrect builtin probe
+#endif
 namespace versioned {
 inline namespace revision __attribute__((__abi_tag__("r1"))) {}
 __attribute__((__always_inline__))
@@ -222,6 +233,8 @@ _Bool read_off(void);
 int main(void) { return runtime() || direct() || !read_on() || read_off(); }
 SRC
 "${cc[@]}" -std=c++17 -c "$tmp/query.cc" -o "$tmp/query.o"
+"${cc[@]}" -std=c++17 -Werror=undef -c "$tmp/query.cc" -o "$tmp/query-strict.o"
+cmp "$tmp/query.o" "$tmp/query-strict.o"
 aarch64-linux-gnu-nm "$tmp/query.o" >"$tmp/query.nm"
 grep -Eq ' T runtime$' "$tmp/query.nm"
 grep -Eq ' T direct$' "$tmp/query.nm"

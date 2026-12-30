@@ -1862,6 +1862,9 @@ struct HostVfsBuilder {
             // expansion preserves the argument for the conditional evaluator
             // while ordinary macro redefinition can override the probe.
             pd += "#define __has_attribute(x) __has_attribute(x)\n";
+            // Evaluate this private marker after ordinary argument expansion.
+            // The public probe can still be undefined or overridden.
+            if (cxx) pd += "#define __has_builtin(x) __GPUCC_CXX_HAS_BUILTIN(x)\n";
             // LP64 widths are also used to select algorithms in #if,
             // even when the corresponding sizeof macros are available.
             pd += "#define __SHRT_WIDTH__ 16\n#define __INT_WIDTH__ 32\n"

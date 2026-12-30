@@ -4211,7 +4211,11 @@ struct PpIfVal {
     bool    is_u;
 };
 
-static __device__ __noinline__ int pp_attribute_probe(const char* s, unsigned n, unsigned& p);
+static __device__ inline bool pp_cxx_builtin_marker(const char* s, unsigned len) {
+    return len == 23 && dev_streq_cstr(s, len, "__GPUCC_CXX_HAS_BUILTIN");
+}
+
+static __device__ __noinline__ int pp_feature_probe(const char* s, unsigned n, unsigned& p, bool builtin);
 
 struct PpIfParser {
     const char*        s;
@@ -4291,8 +4295,9 @@ struct PpIfParser {
             if (!st) {
                 // The VFS constant-folder parses expanded tokens here,
                 // before the per-TU iterative evaluator sees the directive.
-                if (nl==15 && dev_streq_cstr(s+ns,nl,"__has_attribute")) {
-                    int probe=pp_attribute_probe(s,n,p);
+                bool builtin = pp_cxx_builtin_marker(s+ns, nl);
+                if (builtin || (nl==15 && dev_streq_cstr(s+ns,nl,"__has_attribute"))) {
+                    int probe=pp_feature_probe(s,n,p,builtin);
                     if (probe>=0) return {active ? probe : 0, false};
                 }
                 skip_ws();
@@ -4698,9 +4703,9 @@ __device__ __noinline__ int pp_if_eval_special_func(
     return 0;
 }
 
-// Direct attribute probes in conditional directives. Honor an explicit
-// macro definition first and accept both GNU spellings of an attribute.
-static __device__ __noinline__ int pp_attribute_probe(const char* s, unsigned n, unsigned& p) {
+// Conditional probes consume a single identifier. Builtins use their
+// exact spelling. Only attributes have two interchangeable GNU spellings.
+static __device__ __noinline__ int pp_feature_probe(const char* s, unsigned n, unsigned& p, bool builtin) {
     unsigned i=p;
     while (i<n && is_space_ch((unsigned char)s[i])) ++i;
     if (i==n || s[i++]!='(') return -1;
@@ -4711,6 +4716,8 @@ static __device__ __noinline__ int pp_attribute_probe(const char* s, unsigned n,
     while (i<n && is_space_ch((unsigned char)s[i])) ++i;
     if (!len || i==n || s[i]!=')') return -1;
     p=i+1;
+    if (builtin)
+        return len==31 && dev_streq_cstr(s+start, len, "__builtin_is_constant_evaluated");
     if (len>4 && s[start]=='_' && s[start+1]=='_' &&
         s[start+len-2]=='_' && s[start+len-1]=='_') { start+=2; len-=4; }
     const char* name=s+start;
@@ -4837,9 +4844,10 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                     expect_val = false;
                     continue;
                 }
-                if (!dead_depth && nl==15 && dev_streq_cstr(s+ns,nl,"__has_attribute") &&
-                    (!st || pp_if_lookup_active(st,sh,s+ns,nl,h)<0)) {
-                    int probe=pp_attribute_probe(s,n,p);
+                bool builtin = !st && pp_cxx_builtin_marker(s+ns, nl);
+                if (!dead_depth && (builtin || (nl==15 && dev_streq_cstr(s+ns,nl,"__has_attribute") &&
+                    (!st || pp_if_lookup_active(st,sh,s+ns,nl,h)<0)))) {
+                    int probe=pp_feature_probe(s,n,p,builtin);
                     if (probe>=0) {
                         if (!push_val(probe,false)) return false;
                         expect_val=false;
