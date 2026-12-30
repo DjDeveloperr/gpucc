@@ -539,7 +539,8 @@ struct Parser {
         if (!allow_layout_only && out.layout_only()) return false;
         if (out.kind == Kind::NullPtr && (prefix || suffix || kind() == TK_STAR)) return false;
         out.is_const = out.is_const || prefix || suffix;
-        if (opaque && kind() != TK_STAR) return false;
+        if ((opaque || (use == TypeUse::Ordinary && record_alignment(out))) && kind() != TK_STAR)
+            return false;
         while (take(TK_STAR)) {
             if (!out.pointer_to()) return false;
             out.is_const = take(TK_CONST);
@@ -3049,7 +3050,15 @@ struct Parser {
         return true;
     }
 
+    // The canonical record holds the typedef alignment across aliases and imports.
+    __device__ unsigned record_alignment(Scalar t) const {
+        return t.by_value() && symbols[t.record-1].role == Record ? symbols[t.record-1].label : 0;
+    }
+
     __device__ unsigned layout_size(Scalar t, bool alignment = false) const {
+        if (alignment) {
+            if (unsigned a = record_alignment(t)) return a;
+        }
         if (!t.pointers && t.record && symbols[t.record-1].role == ArrayAlias) {
             const Symbol& alias = symbols[t.record-1];
             return scalar_layout(alias.first) * (alignment ? 1 : alias.label);
@@ -3227,7 +3236,10 @@ struct Parser {
             } else if (take(TK_COLON)) {
                 if ((field.kind != Kind::Int && field.kind != Kind::UInt) || !integer() ||
                     ts.d_len[pos-1] > 16 || !ts.d_val[pos-1] || ts.d_val[pos-1] > 32) return false;
-            } else if (take(TK_LBRACK) && !field_bound()) return false;
+            } else if (take(TK_LBRACK)) {
+                // A stricter typedef alignment may not divide the record stride.
+                if (record_alignment(field) || !field_bound()) return false;
+            }
             if (!take(TK_SEMI)) return false;
         }
     }
@@ -4792,7 +4804,7 @@ struct Parser {
             } else {
                 Scalar measured;
                 uint32_t old_wide = wide, old_narrow = narrow;
-                if (!layout_type(measured)) return false;
+                if (!layout_type(measured, alignment)) return false;
                 // Evaluated assertions need no downstream token expansion.
                 wide = old_wide;
                 narrow = old_narrow;
@@ -4963,6 +4975,16 @@ struct Parser {
                                  kind() == TK_BUILTIN_VA_LIST)) return false;
                 if (take(TK_STRUCT) || take(TK_UNION)) {
                     if (!record(true)) return false;
+                    if (take(TK_ATTRIBUTE)) {
+                        // Keep the attribute after the typedef name. Moving it
+                        // to the closing brace would change the record itself.
+                        if (symbols[count-1].role != Record || !take(TK_LPAREN) || !take(TK_LPAREN) ||
+                            (!spelling("aligned") && !spelling("__aligned__")) || !take(TK_IDENT)) return false;
+                        if (take(TK_LPAREN) && (!integer() || ts.d_len[pos-1] > 16 ||
+                            ts.d_val[pos-1] != 16 || !take(TK_RPAREN))) return false;
+                        if (!take(TK_RPAREN) || !take(TK_RPAREN)) return false;
+                        symbols[count-1].label = 16;
+                    }
                 } else if (take(TK_BUILTIN_VA_LIST)) {
                     if (!va_list_alias()) return false;
                 } else {

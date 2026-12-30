@@ -1876,11 +1876,16 @@ cat >"$tmp/layout-check.c" <<'SRC'
 unsigned long frame_size(void), frame_alignment(void), count_size(void), wide_alignment(void);
 unsigned long pad_size(void), flags_size(void), hole_alignment(void);
 unsigned long chain_bytes(void), api_bytes(void), chain_alignment(void), api_alignment(void);
+unsigned long payload_size(void), payload_alignment(void), envelope_size(void), envelope_alignment(void);
+unsigned long word_size(void), word_alignment(void);
 int main(void) {
     if (frame_size() != 80 || frame_alignment() != 16) return 1;
     if (count_size() != 16 || wide_alignment() != 16) return 2;
     if (pad_size() != 16 || flags_size() != 4 || hole_alignment() != 4) return 3;
     if (chain_bytes() != 32 || api_bytes() != 24 || chain_alignment() != 8 || api_alignment() != 8) return 4;
+    if (payload_size() != 24 || payload_alignment() != 16) return 5;
+    if (envelope_size() != 48 || envelope_alignment() != 16) return 6;
+    if (word_size() != 4 || word_alignment() != 16) return 7;
 }
 SRC
 "${cc[@]}" -std=c++17 -O2 -c "$(dirname "$0")/cxx-layout.cc" -o "$tmp/layout.o"

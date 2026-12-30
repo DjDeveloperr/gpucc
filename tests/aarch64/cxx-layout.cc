@@ -46,3 +46,15 @@ extern "C" unsigned long chain_bytes() { return sizeof(Chain); }
 extern "C" unsigned long api_bytes() { return sizeof(Api); }
 extern "C" unsigned long chain_alignment() { return alignof(Chain); }
 extern "C" unsigned long api_alignment() { return alignof(Api); }
+
+typedef struct PayloadTag { long slots[3]; } Payload __attribute__((__aligned__));
+typedef Payload Item;
+typedef struct { char first; Item item; char tail; } Envelope;
+typedef union { unsigned data; } Word __attribute__((aligned));
+static_assert(alignof(Item) == 16);
+extern "C" unsigned long payload_size() { return sizeof(Payload); }
+extern "C" unsigned long payload_alignment() { return alignof(Item); }
+extern "C" unsigned long envelope_size() { return sizeof(Envelope); }
+extern "C" unsigned long envelope_alignment() { return alignof(Envelope); }
+extern "C" unsigned long word_size() { return sizeof(Word); }
+extern "C" unsigned long word_alignment() { return alignof(Word); }

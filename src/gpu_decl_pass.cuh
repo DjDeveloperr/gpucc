@@ -570,6 +570,11 @@ __device__ inline void skip_gnu_attrs(
                             else if (mh == decl_fnv1a_cstr("SI") || mh == decl_fnv1a_cstr("__SI__")) attr->mode_bytes = 4;
                             else if (mh == decl_fnv1a_cstr("DI") || mh == decl_fnv1a_cstr("__DI__") || mh == decl_fnv1a_cstr("word") || mh == decl_fnv1a_cstr("__word__")) attr->mode_bytes = 8;
                         } else if ((h == H_ALIGNED || h == H_PALIGNED) &&
+                                   (flags & SF_TYPEDEF) && (env.compile_flags & CF_AARCH64) &&
+                                   i == span.first && span.closed && i + 3 == span.end) {
+                            // A bare GNU aligned typedef requests the target's maximum useful alignment.
+                            if (align_ov < 16) align_ov = 16;
+                        } else if ((h == H_ALIGNED || h == H_PALIGNED) &&
                                    i + 2 < cur.pos && cur.ts->d_kind[i+1] == TK_LPAREN) {
                             if (cur.ts->d_kind[i+2] == TK_INT && i + 3 < cur.pos && cur.ts->d_kind[i+3] == TK_RPAREN) {
                                 uint16_t al = (uint16_t)cur.ts->d_val[i+2];
@@ -3185,6 +3190,21 @@ static __device__ __noinline__ void ensure_type_complete(
     }
 }
 
+__device__ inline uint32_t aligned_typedef(TuEnv& env, TokCursor& cur, uint32_t tid, uint16_t alignment) {
+    if (!alignment || tid >= env.max_types) return tid;
+    const TypeRec& original = env.types[tid];
+    bool record = original.kind == TY_STRUCT || original.kind == TY_UNION;
+    if (record && !original.is_complete) ensure_type_complete(env, cur.ts, tid, cur.dscr);
+    if (alignment <= original.align) return tid;
+    // A GNU typedef changes placement of the alias, leaving the named
+    // record and its size intact. Padding belongs to the enclosing type.
+    TypeRec alias = original;
+    alias.align = alignment;
+    if (!(env.compile_flags & CF_AARCH64))
+        alias.size = (alias.size + alignment - 1) & ~(alignment - 1);
+    return tu_alloc_type(env, alias);
+}
+
 __device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_t lim) {
     if (p + 3u >= lim || __ldg(kinds + p + 1u) != TK_LPAREN) return false;
     bool has_b = false;
@@ -5446,19 +5466,7 @@ __device__ inline void run_tu_decl_pass_dev(
                 uint32_t nl = ts.d_len[name_tok];
 
                 if (dflags & SF_TYPEDEF) {
-                    if (dalign > 0 && decl_tid < env.max_types) {
-                        if (!env.types[decl_tid].is_complete &&
-                            (env.types[decl_tid].kind == TY_STRUCT || env.types[decl_tid].kind == TY_UNION)) {
-                            ensure_type_complete(env, &ts, decl_tid, cur.dscr, 0);
-                        }
-                        if (dalign > env.types[decl_tid].align) {
-                            TypeRec tr = env.types[decl_tid];
-                            tr.align = dalign;
-                            tr.size = (tr.size + dalign - 1) & ~(dalign - 1);
-                            tr.ptr_tid = UINT32_MAX;
-                            decl_tid = tu_alloc_type(env, tr);
-                        }
-                    }
+                    decl_tid = aligned_typedef(env, cur, decl_tid, dalign);
                     int32_t ex = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
                     if (ex < 0) {
                         SymRec sr{};
@@ -10844,19 +10852,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         uint32_t nl = ts.d_len[name_tok];
 
                         if (dflags & SF_TYPEDEF) {
-                            if (dalign > 0 && decl_tid < env.max_types) {
-                                if (!env.types[decl_tid].is_complete &&
-                                    (env.types[decl_tid].kind == TY_STRUCT || env.types[decl_tid].kind == TY_UNION)) {
-                                    ensure_type_complete(env, &ts, decl_tid, cur.dscr, 0);
-                                }
-                                if (dalign > env.types[decl_tid].align) {
-                                    TypeRec tr = env.types[decl_tid];
-                                    tr.align = dalign;
-                                    tr.size = (tr.size + dalign - 1) & ~(dalign - 1);
-                                    tr.ptr_tid = UINT32_MAX;
-                                    decl_tid = tu_alloc_type(env, tr);
-                                }
-                            }
+                            decl_tid = aligned_typedef(env, cur, decl_tid, dalign);
                             int32_t ex = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
                             if (ex < 0) {
                                 SymRec sr{};

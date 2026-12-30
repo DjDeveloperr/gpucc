@@ -1861,12 +1861,30 @@ extern "C" int after() { return first() + second(); }
     assert(layout_file);
     const std::string layout_fixture((std::istreambuf_iterator<char>(layout_file)), {});
     assert(lower(layout_fixture, "frame_size frame_alignment count_size wide_alignment pad_size flags_size hole_alignment "
-                 "chain_bytes api_bytes chain_alignment api_alignment", 0, false, true));
+                 "chain_bytes api_bytes chain_alignment api_alignment payload_size payload_alignment "
+                 "envelope_size envelope_alignment word_size word_alignment", 0, false, true));
+    assert(lower("typedef struct { long x; } A __attribute__((aligned(16)));"
+                 "typedef A B; static_assert(alignof(B) == 16); static_assert(alignof(A*) == 8);"
+                 "struct Container { B field; A *link; };"));
+    const std::string aligned = "typedef struct { int a; int b; } X __attribute__((__aligned__));";
+    for (const char* bad : {
+        "static_assert(alignof(X)==4);", "typedef X Y; static_assert(alignof(Y)==8);",
+        "struct Bad { X items[3]; };", "typedef X Y; struct Bad { Y items[2]; };",
+        "extern \"C\" int consume(X);", "extern \"C\" X make(int,int);"
+    }) assert(!lower(aligned + bad));
+    for (const char* attr : {
+        "aligned()", "aligned(3)", "__aligned__(0)", "aligned(16x)", "aligned(18446744073709551632ULL)",
+        "packed", "aligned, packed", "aligned, aligned", "aligned(16, 16)", "aligned(32)"
+    }) assert(!lower(std::string("typedef struct { long x; } X __attribute__((") + attr + "));"));
     assert(lower("struct Hook { int (*first)(int arg); int (*second)(int arg); int arg; };"));
     assert(lower("typedef __int128 Wide; typedef signed __int128 Wide; static_assert(sizeof(Wide*) == 8);"));
     assert(lower("namespace memory { typedef unsigned __int128 Counter __attribute__((aligned(16))); }"
                  "typedef struct { memory::Counter slots[2]; } Memory; static_assert(alignof(memory::Counter) == 16);"));
     for (const char* bad : {
+        "typedef struct Tag X __attribute__((aligned));",
+        "typedef struct Tag *X __attribute__((aligned));",
+        "typedef union { int v; } X __attribute__((aligned)) __attribute__((aligned));",
+        "typedef struct { int v; } X __attribute__((aligned);",
         "typedef signed __int128 X; typedef unsigned __int128 X;",
         "typedef unsigned __int128 X __attribute__((aligned(8)));",
         "typedef __int128 X __attribute__((__aligned__(32)));",

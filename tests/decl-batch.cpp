@@ -178,8 +178,62 @@ static void check_attributes() {
     assert(!try_exec_fast_extern_var_dev(ts, env, 0, 17)); // missing outer close
 }
 
+// GNU aligned on the typedef controls placement of a field, without
+// introducing padding into the alias or changing the original tag.
+static void check_typedef_alignment() {
+    uint8_t kinds[] = {TK_ATTRIBUTE, TK_LPAREN, TK_LPAREN, TK_IDENT, TK_RPAREN, TK_RPAREN, TK_SEMI};
+    uint64_t values[7]{};
+    TokenStreamSoA ts{};
+    ts.d_kind = kinds;
+    ts.d_val = values;
+    TuEnv env{};
+    TypeRec types[TID_FIRST_CUSTOM + 8]{};
+    FieldRec fields[4]{};
+    env.types = types;
+    env.max_types = TID_FIRST_CUSTOM + 8;
+    env.fields = fields;
+    env.max_fields = 4;
+    env.single_threaded = 1;
+    env.compile_flags = CF_AARCH64;
+    tu_init_builtin_types(env);
+    TokCursor cur{&ts, 0, 7};
+    for (uint64_t name : {decl_fnv1a_cstr("aligned"), decl_fnv1a_cstr("__aligned__")}) {
+        cur.pos = 0;
+        values[3] = name;
+        uint16_t flags = SF_TYPEDEF, align = 0;
+        skip_gnu_attrs(cur, env, flags, align);
+        assert(cur.pos == 6 && align == 16);
+    }
+    TypeRec tag{};
+    tag.kind = TY_STRUCT;
+    tag.is_complete = 1;
+    tag.align = 8;
+    tag.size = 24;
+    tag.members_count = 1;
+    fields[0].type_id = tu_make_array(env, TID_I64, 3, true);
+    unsigned original = tu_alloc_type(env, tag);
+    unsigned ptr = tu_make_ptr(env, original);
+    unsigned alias = aligned_typedef(env, cur, original, 16);
+    assert(types[original].align == 8 && types[original].ptr_tid == ptr);
+    assert(alias != original && types[alias].size == 24 && types[alias].align == 16);
+    assert(types[alias].members_count == 1 && types[alias].ptr_tid == UINT32_MAX);
+    assert(aligned_typedef(env, cur, alias, 16) == alias);
+    assert(types[aligned_typedef(env, cur, TID_I32, 16)].size == 4);
+    TypeRec wrapper{};
+    wrapper.kind = TY_STRUCT;
+    wrapper.members_start = 1;
+    wrapper.members_count = 3;
+    fields[1].type_id = fields[3].type_id = TID_I8;
+    fields[2].type_id = alias;
+    unsigned outer = tu_alloc_type(env, wrapper);
+    assert(layout_struct_fields_dev(env, outer, false, false, 0, true));
+    assert(fields[2].offset == 16 && fields[3].offset == 40);
+    assert(types[outer].size == 48 && types[outer].align == 16);
+}
+
 int main() {
     check_attributes();
+    check_typedef_alignment();
     {
         TuEnv target{};
         target.compile_flags=CF_AARCH64 | CF_KERNEL_MODEL;
