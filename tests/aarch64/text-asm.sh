@@ -798,7 +798,7 @@ walk:
     path compare, x3
 9:  ret
 SRC
-# Force a multi-tile preprocessing gap. Escaped newlines after a comma
+# Force the tiled preprocessing path. Escaped newlines after a comma
 # must not become statement boundaries, even at a worker boundary.
 {
     echo '#define DEST x4'
