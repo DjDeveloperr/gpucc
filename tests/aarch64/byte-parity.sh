@@ -79,6 +79,12 @@ static const unsigned char b[] __attribute__((section(".const.tables"))) = {7,8}
 static const unsigned char c[] __attribute__((section(".const.tables"))) = {9,10,11};
 const struct group entry __attribute__((section(".const.tables"))) = {b,c,a};
 SRC
+# A custom section uses deferred aggregate initialization. Adjacent
+# bit-fields must retain the bytes written by preceding designators.
+cat >"$tmp/bit-init.c" <<'SRC'
+struct bits { unsigned char a:1, b:1, :2, c:4; unsigned short d:12; };
+struct bits flags __attribute__((section(".data.flags"))) = {.a=1,.b=1,.c=10,.d=257};
+SRC
 cat >"$tmp/callback.c" <<'SRC'
 struct hook { int (*check)(void *); };
 static int available(void *data) { return 0; }
@@ -333,6 +339,8 @@ for stem, command in [
                               '-fno-unwind-tables']) for length in (9, 10)],
     ('ro-custom', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                    '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('bit-init', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                   '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                   '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),

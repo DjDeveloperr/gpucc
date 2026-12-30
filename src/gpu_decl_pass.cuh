@@ -4449,6 +4449,33 @@ static __device__ __noinline__ bool try_gnu_fp_init(TokCursor& cur, uint32_t siz
     return true;
 }
 
+// A field may share storage with another initializer or cross a byte
+// boundary. Replace only the selected bits, including repeated designators.
+static __device__ inline void write_init_bits(TuEnv& env, uint32_t off, unsigned bit,
+                                               unsigned width, uint64_t value) {
+    if (off>=env.data_cap || bit/8>=env.data_cap-off) return;
+    off+=bit/8;
+    bit%=8;
+    while (width && off<env.data_cap) {
+        unsigned count=width<8-bit ? width : 8-bit;
+        unsigned mask=((1u<<count)-1u)<<bit;
+        env.data[off]=(env.data[off] & ~mask) | ((unsigned(value)<<bit) & mask);
+        value>>=count;
+        width-=count;
+        bit=0;
+        ++off;
+    }
+}
+
+static __device__ inline void skip_unnamed_fields(const TuEnv& env, uint32_t start,
+                                                   uint32_t count, uint32_t& index) {
+    while (index<count) {
+        const FieldRec& field=env.fields[start+index];
+        if (field.pad!=2 && (!field.bit_width || field.name_len)) break;
+        ++index;
+    }
+}
+
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint16_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) return;
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
@@ -4779,11 +4806,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                         cur.match(TK_ASSIGN);
                         if (bw > 0) {
                             GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                            uint64_t mask = (bw >= 64) ? ~0ULL : ((1ULL << bw) - 1ULL);
-                            uint64_t bits = ((uint64_t)v.ival & mask) << bo;
-                            uint32_t fsz = env.types[cur_tid].size;
-                            for (uint32_t b = 0; b < fsz && cur_off + b < env.data_cap; b++)
-                                env.data[cur_off + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
+                            write_init_bits(env,cur_off,bo,bw,v.ival);
                         } else {
                             emit_global_init(cur, env, cur_off, cur_tid, depth + 1, target_sec, ltabs);
                         }
@@ -4793,21 +4816,12 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                     cur.match(TK_ASSIGN);
                 }
                 // Unnamed bit-fields do not consume positional initializers.
-                while (fidx < t.members_count) {
-                    const FieldRec& field = env.fields[t.members_start + fidx];
-                    if (field.pad != 2 && (!field.bit_width || field.name_len)) break;
-                    ++fidx;
-                }
+                skip_unnamed_fields(env,t.members_start,t.members_count,fidx);
                 if (fidx < t.members_count) {
                     const FieldRec& f = env.fields[t.members_start + fidx];
                     if (f.bit_width > 0) {
                         GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                        uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
-                        uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
-                        uint32_t fsz = env.types[f.type_id].size;
-                        for (uint32_t b = 0; b < fsz && data_off + f.offset + b < env.data_cap; b++) {
-                            env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
-                        }
+                        write_init_bits(env,data_off+f.offset,f.bit_offset,f.bit_width,v.ival);
                     } else if (!try_fast_int(data_off + f.offset, f.type_id)) {
                         emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs);
                     }
@@ -4831,6 +4845,18 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
     }
 
     if (ty_is_scalar(t)) emit_scalar();
+}
+
+// The warp struct walker unwraps individual fields. Preserve the bit
+// position before descending to a scalar, which knows only its base type.
+static __device__ inline void emit_global_field(TokCursor& cur, TuEnv& env, uint32_t off,
+                                                const FieldRec& field, uint16_t section) {
+    if (field.bit_width) {
+        GlobalInitVal v=eval_global_scalar_init(cur,env,1);
+        write_init_bits(env,off+field.offset,field.bit_offset,field.bit_width,v.ival);
+    } else {
+        emit_global_init(cur,env,off+field.offset,field.type_id,1,section);
+    }
 }
 
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
@@ -7274,6 +7300,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                             break;
                         }
                     }
+                    skip_unnamed_fields(env,ws.gs_fstart,ws.gs_nfields,ws.gs_fidx);
                     if (ws.gs_fidx >= ws.gs_nfields) break;
                     const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                     const TypeRec& ft = env.types[f.type_id];
@@ -7307,7 +7334,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_global_field(cur,env,ws.st_doff,f,ws.st_vsec);
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -10433,6 +10460,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             break;
                         }
                     }
+                    skip_unnamed_fields(env,ws.gs_fstart,ws.gs_nfields,ws.gs_fidx);
                     if (ws.gs_fidx >= ws.gs_nfields) break;
                     const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                     const TypeRec& ft = env.types[f.type_id];
@@ -10466,7 +10494,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_global_field(cur,env,ws.st_doff,f,ws.st_vsec);
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -11050,6 +11078,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                     break;
                                                 }
                                             }
+                                            skip_unnamed_fields(env,ws.gs_fstart,ws.gs_nfields,ws.gs_fidx);
                                             if (ws.gs_fidx >= ws.gs_nfields) break;
                                             const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                                             const TypeRec& ft = env.types[f.type_id];
@@ -11083,7 +11112,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                 }
                                             }
                                             ws.gs_pure_lit = 0u;
-                                            emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                                            emit_global_field(cur,env,ws.st_doff,f,ws.st_vsec);
                                             ws.gs_fidx++;
                                             if (!cur.match(TK_COMMA)) break;
                                         }
