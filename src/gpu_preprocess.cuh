@@ -10317,6 +10317,13 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
 
 static constexpr uint32_t PP_MAX_GIANT_SPLITS = 2047u;
 
+// Expansion removes a backslash-newline pair. Splitting immediately after
+// it would add the worker's terminating newline back into a logical line.
+// Check the preceding byte across thread and tile boundaries too.
+__device__ __forceinline__ bool pp_can_cut_line(const char* data, uint32_t start, uint32_t p) {
+    return p == start || data[p - 1] != '\\';
+}
+
 __device__ __forceinline__ uint32_t pp_vfs_giant_compute_splits(
     const char* data, const uint8_t* d_chunk_st, const uint32_t* d_gbloom, const uint32_t* d_hbloom,
     uint32_t gs, uint32_t ge, uint32_t norm_tgt,
@@ -10495,7 +10502,7 @@ __device__ __forceinline__ uint32_t pp_vfs_giant_compute_splits(
                 }
                 if (ch == '\n') {
                     bool heavy_end = cur_h && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
-                    if (p + 1 < ge && pdepth == 0 &&
+                    if (p + 1 < ge && pdepth == 0 && pp_can_cut_line(data,gs,p) &&
                         (heavy_end || ((allow_first || (p + 1 - last_cut >= target)) &&
                                        last_non_ws != 0 && !is_ident_cont_ch((unsigned char)last_non_ws)))) {
                         if (my_cnt < 16u) my_sp[my_cnt] = (p + 1u) | (cur_h ? 0x80000000u : 0u);
@@ -10567,7 +10574,7 @@ __device__ __forceinline__ uint32_t pp_vfs_giant_compute_splits(
                     }
                     if (ch == '\n') {
                         bool heavy_end = cur_h && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
-                        if (p + 1 < ge && pdepth == 0 &&
+                        if (p + 1 < ge && pdepth == 0 && pp_can_cut_line(data,gs,p) &&
                             (heavy_end || ((allow_first || (p + 1 - last_cut >= target)) &&
                                            last_non_ws != 0 && !is_ident_cont_ch((unsigned char)last_non_ws)))) {
                             if (wbase + widx < PP_MAX_GIANT_SPLITS) {
@@ -11018,7 +11025,7 @@ __global__ void k_vfs_giant_tile_split(
                 }
                 if (ch == '\n') {
                     bool heavy_end = cur_h && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
-                    if (p + 1u < gm.ge && pdepth == 0 &&
+                    if (p + 1u < gm.ge && pdepth == 0 && pp_can_cut_line(data,gm.gs,p) &&
                         (heavy_end || ((allow_first || (p + 1u - last_cut >= target)) &&
                                        last_non_ws != 0 && !is_ident_cont_ch((unsigned char)last_non_ws)))) {
                         if (my_cnt < 16u) my_sp[my_cnt] = (p + 1u) | (cur_h ? 0x80000000u : 0u);

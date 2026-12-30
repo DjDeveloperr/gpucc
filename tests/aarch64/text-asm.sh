@@ -787,6 +787,25 @@ walk:
     path compare, x3
 9:  ret
 SRC
+# Force a multi-tile preprocessing gap. Escaped newlines after a comma
+# must not become statement boundaries, even at a worker boundary.
+{
+    echo '#define DEST x4'
+    cat <<'SRC'
+.text
+.macro update dst, \
+              src
+    add \dst, \src, #1
+.endm
+SRC
+    for i in {1..320}; do
+        printf 'update DEST, \\\n       x5\n'
+    done
+} >splice.S
+clang "${flags[@]}" -c splice.S -o expected.o
+assemble splice.S
+cmp expected.o actual.o
+
 cat >suffix.S <<'SRC'
 #define DEST v4
 #define SRC1 v5
