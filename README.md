@@ -87,7 +87,11 @@ The device writer consumes lowered instructions, symbols, data and relocations. 
 
 The COFF path uses the ARM64 warning checks, including `-Wall`, `-Wextra` and per-check severity controls such as `-Werror=unused-parameter`. Unknown warning names and blanket `-Werror` are rejected.
 
-Use up to 1,024 object-like `-D` definitions, including `-DFEATURE` (value 1), `-DAPI=` (empty) and `-DVERSION=0x700`. An explicit nonempty value can be a single identifier or an unsuffixed decimal or hexadecimal integer from 0 through 2,147,483,647. With `-DLEVEL=LEVEL_2`, the preprocessor looks up `LEVEL_2` each time it expands `LEVEL`, so a header can define or change its value. Expanded tokens still have to satisfy the COFF subset. The driver rejects octal literals, expressions, strings, function-like macros and special names such as `__KERNEL__` and `__LINE__` on the command line.
+Use up to 1,024 object-like `-D` definitions, including `-DFEATURE` (value 1), `-DAPI=` (empty) and `-DVERSION=0x700`. An explicit nonempty value can be a single identifier, a narrow string literal or an unsuffixed decimal or hexadecimal integer from 0 through 2,147,483,647. With `-DLEVEL=LEVEL_2`, the preprocessor looks up `LEVEL_2` each time it expands `LEVEL`, so a header can define or change its value.
+
+To pass a string from the shell, keep the double quotes in the argument, as in `'-DLABEL="build 1"'`. Only one unprefixed string is supported, with printable ASCII contents and no backslashes, embedded double quotes or consecutive question marks.
+
+Expanded tokens still have to satisfy the COFF subset. The driver rejects octal literals, expressions, function-like macros and special names such as `__KERNEL__` and `__LINE__` on the command line.
 
 Use `-UNAME` or `-U NAME` to remove a predefined macro or an earlier definition. The driver applies `-D` and `-U` in command-line order after target defaults, even when options precede `--target`. For example, `-DLEVEL=1 -ULEVEL -DLEVEL=2` leaves `LEVEL` defined as 2. The 1,024-option limit counts both switches, including repeated names.
 

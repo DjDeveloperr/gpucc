@@ -16,7 +16,7 @@ opts=("$target" -O3 -ffreestanding -fno-addrsig -c)
 clang "${opts[@]}" "$src/fixture.c" -o "$tmp/ref.obj"
 # Exercise both spellings of -D and -U with options before and after the target.
 defs=(-U_WIN64 -D__BUILD__ -D _API= -DVERSION=3 -U VERSION -DVERSION=0x2a -DVALUE=17 -DOLD -UOLD)
-defs+=(-DLEVEL=_LEVEL_2 -D ENTRY=answer)
+defs+=(-DLEVEL=_LEVEL_2 -D ENTRY=answer '-DLABEL="id=${VALUE} // #"')
 echo '#define _LEVEL_2 VERSION' >"$tmp/levels.h"
 cat >"$tmp/defines.c" <<'SRC'
 #include "levels.h"
@@ -33,6 +33,7 @@ _API int ENTRY(void) { return LEVEL; }
 #undef _LEVEL_2
 #define _LEVEL_2 VALUE
 int initialized = LEVEL;
+const char *label = LABEL;
 SRC
 clang "${opts[@]}" "${defs[@]}" "$tmp/defines.c" -o "$tmp/defines.obj"
 echo 'int foreign_counter; double scale(double x) { return x; } int callee(void) { return 17; }' |
@@ -100,6 +101,7 @@ if (( $# )); then
     reject -DTEST -target arm64ec-windows -c "$src/fixture.c"
     reject -DTEST "${opts[@]}" -fasync-exceptions "$src/fixture.c"
     reject -DTEST "${opts[@]}" -UOTHER= "$src/fixture.c"
+    reject '-DLABEL="bad"token' "${opts[@]}" "$src/fixture.c"
     reject -DTEST=0x80000000 "${opts[@]}" "$src/fixture.c"
     reject "${opts[@]}" -D 'TEST(x)=x' "$src/fixture.c"
     reject "${opts[@]}" "$src/fixture.c" -D

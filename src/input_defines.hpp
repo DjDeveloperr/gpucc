@@ -32,6 +32,15 @@ inline bool valid_coff_define(std::string_view def) {
     if (!valid_coff_identifier(name)) return false;
     if (def.size() <= name.size() + 1) return true;
     auto value = def.substr(name.size() + 1);
+    if (value.front() == '"') {
+        // The preprocessor copies a quoted token verbatim. Keep the quotes
+        // and exclude escapes, trigraphs and any second token.
+        if (value.size() < 2 || value.back() != '"') return false;
+        auto body = value.substr(1, value.size() - 2);
+        for (unsigned char c : body)
+            if (c < ' ' || c > '~' || c == '"' || c == '\\') return false;
+        return body.find("??") == std::string_view::npos;
+    }
     // Preserve a single identifier for rescanning at the point of use.
     // Its definition may come from a later -D or a source header.
     if (value.front() < '0' || value.front() > '9')

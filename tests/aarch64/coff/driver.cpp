@@ -84,6 +84,15 @@ int main() {
     assert(aliases.find("#define OLD ") == std::string::npos);
     assert(aliases.find("#define _LEVEL_2 5\n") == std::string::npos);
 
+    const auto strings = predefs({"gpucc", "-DOLD=\"old\"", "-DLABEL=\"x=${VALUE} // #\"",
+                                  win, "-UOLD", "-D", "OLD=\"\"", "-DVALUE=9", "-c", src});
+    assert(strings.find("#define LABEL \"x=${VALUE} // #\"\n#define OLD \"\"\n"
+                        "#define VALUE 9\n") != std::string::npos);
+    assert(strings.find("#define OLD \"old\"") == std::string::npos);
+    reject({"gpucc", "-DBAD=\"open", "-UBAD", win, "-c", src});
+    reject({"gpucc", win, "-D", "BAD=\"a\"\"b\"", "-c", src});
+    reject({"gpucc", "-DLABEL=\"ok\"", win, "-c", src, "-fasync-exceptions"});
+
     for (auto bad : {"-U", "-U=", "-UFOO=", "-UFOO=1", "-U1", "-UA-B", "-UF(x)",
                      "-UX\n#define Y", "-U__KERNEL__", "-Udefined", "-U__FILE__", "-U__LINE__",
                      "-U__COUNTER__", "-U__has_include", "-U__has_attribute", "-fasync-exceptions",
