@@ -1668,13 +1668,20 @@ struct Parser {
         return mask_expression(word_bits(result), false) && take(TK_SEMI);
     }
 
-    __device__ bool word_branches(Kind result) {
-        if (!unsigned_word(result) || !take(TK_IF) || !take(TK_LPAREN) ||
-            word_operand() == Kind::Invalid ||
-            (!take(TK_GE) && !take(TK_GT) && !take(TK_LE) &&
-             !take(TK_LT) && !take(TK_EQ) && !take(TK_NE))) return false;
+    __device__ bool word_branches(unsigned globals, const Symbol& fn) {
+        Kind result = fn.type.kind;
+        uint32_t guard = pos;
+        if (!unsigned_word(result) || !take(TK_IF) || !take(TK_LPAREN)) return false;
+        Symbol* tested = lookup();
+        if (word_operand() == Kind::Invalid) return false;
+        bool greater = take(TK_GT);
+        if (!greater && !take(TK_GE) && !take(TK_LE) &&
+            !take(TK_LT) && !take(TK_EQ) && !take(TK_NE)) return false;
         uint32_t n;
-        if (!shift_literal(n) || !take(TK_RPAREN) || !word_return(result)) return false;
+        if (!shift_literal(n) || !take(TK_RPAREN)) return false;
+        if (greater && n == 32 && kind() == TK_IDENT)
+            return wide_extract(globals, fn, guard, tested);
+        if (!word_return(result)) return false;
         take(TK_ELSE);
         return word_return(result);
     }
@@ -1831,15 +1838,121 @@ struct Parser {
         return true;
     }
 
-    // The subscript of a range operation names the word containing
-    // the current bit. Grouping the pointer does not change its type.
-    __device__ bool range_word(Symbol* array, Symbol* first) {
+    // Select the word containing the first or final bit. The sum in a
+    // final-bit index must be grouped before division by the width.
+    __device__ bool range_word(Symbol* array, Symbol* first, Symbol* length = nullptr) {
         bool pointer = take(TK_LPAREN);
         if (!take_binding(array) || (pointer && !take(TK_RPAREN)) || !take(TK_LBRACK)) return false;
         bool group = take(TK_LPAREN);
         bool bit = group && take(TK_LPAREN);
-        return take_binding(first) && (!bit || take(TK_RPAREN)) && take(TK_SLASH) &&
+        if (!take_binding(first)) return false;
+        if (length) {
+            if (!group || !take(TK_PLUS) || !take_binding(length) ||
+                !take(TK_MINUS) || !word_constant(1) || !take(TK_RPAREN)) return false;
+            group = bit;
+            bit = false;
+        }
+        return (!bit || take(TK_RPAREN)) && take(TK_SLASH) &&
                word_width(array->type.base) && (!group || take(TK_RPAREN)) && take(TK_RBRACK);
+    }
+
+    // A field is specified by a word array, first bit and length.
+    __device__ bool field_parameters(const Symbol& fn, Symbol* array) {
+        return fn.arity == 3 && array->role == Value && array->type.pointers == 1 &&
+               array->type.base == Kind::UInt && !array->type.volatile_base &&
+               ts.d_kind[array->name+1] == TK_COMMA &&
+               array[1].role == Value && array[1].type.kind == Kind::UInt &&
+               !array[1].type.volatile_base && ts.d_kind[array[1].name+1] == TK_COMMA &&
+               array[2].role == Value && array[2].type.kind == Kind::UInt &&
+               !array[2].type.volatile_base && ts.d_kind[array[2].name+1] == TK_RPAREN;
+    }
+
+    // A field up to one word wide may straddle two elements. Require
+    // the complementary shift to be guarded by the same bit offset and
+    // the mask shift to be guarded against a full-width field.
+    __device__ bool extract_words(const Symbol& fn, Symbol* array) {
+        Symbol* first = array+1;
+        Symbol* length = array+2;
+        Symbol* offset = array+3;
+        Symbol* low = array+4;
+        Kind word = Kind::UInt;
+        if (!field_parameters(fn, array) || fn.type.kind != word ||
+            offset->type.kind != word || offset->type.volatile_base ||
+            low->type.kind != word || low->type.volatile_base) return false;
+        uint32_t read = pos;
+        pos = offset->name+1;
+        if (!take(TK_ASSIGN) || !take_binding(first) || !take(TK_PERCENT) ||
+            !word_width(word) || !take(TK_SEMI)) return false;
+        pos = read;
+        Scalar t;
+        if (!range_word(array, first) || !take(TK_SHR) || !take_binding(offset) ||
+            !take(TK_SEMI) || !type(t) || t.kind != word || t.volatile_base ||
+            !add(Value, t) || !take(TK_ASSIGN) || !take_binding(offset) ||
+            !take(TK_QUEST) || !range_word(array, first, length) || !take(TK_SHL) ||
+            !take(TK_LPAREN) || !word_width(word) || !take(TK_MINUS) ||
+            !take_binding(offset) || !take(TK_RPAREN) || !take(TK_COLON) ||
+            !word_constant(0) || !take(TK_SEMI)) return false;
+        Symbol* high = low+1;
+        Symbol* combined = high+1;
+        return type(t) && t.kind == word && !t.volatile_base && add(Value, t) &&
+               take(TK_ASSIGN) && take_binding(low) && take(TK_PIPE) && take_binding(high) &&
+               take(TK_SEMI) && take(TK_RETURN) && take_binding(length) && take(TK_NE) &&
+               word_width(word) && take(TK_QUEST) && take_binding(combined) &&
+               take(TK_AMP) && take(TK_LPAREN) && take(TK_LPAREN) && word_constant(1) &&
+               (ts.d_flags[pos-1] & TF_UNSIGNED) && take(TK_SHL) && take_binding(length) &&
+               take(TK_RPAREN) && take(TK_MINUS) && word_constant(1) && take(TK_RPAREN) &&
+               take(TK_COLON) && take_binding(combined) && take(TK_SEMI);
+    }
+
+    // A double-width result starts with a call limited to one word.
+    // Verify the resolved initializer against the guarded second call.
+    // The cast must widen the second result before the shift.
+    __device__ bool wide_extract(unsigned globals, const Symbol& fn, uint32_t guard,
+                                 const Symbol* tested) {
+        if (count != globals+4) return false;
+        Symbol* array = symbols+globals;
+        Symbol* first = array+1;
+        Symbol* length = array+2;
+        Symbol* out = array+3;
+        Kind word = Kind::UInt;
+        Scalar cast;
+        if (!field_parameters(fn, array) ||
+            !unsigned_word(fn.type.kind) || word_bits(fn.type.kind) != 2*word_bits(word) ||
+            out->type.kind != fn.type.kind || out->type.is_const || out->type.volatile_base ||
+            tested != length || !take_binding(out) || !take(TK_OR_ASSIGN) ||
+            !take(TK_LPAREN) || !type(cast) ||
+            cast.kind != fn.type.kind || cast.volatile_base || !take(TK_RPAREN)) return false;
+        uint32_t call = pos;
+        Symbol* target = lookup();
+        if (!target || target->role != Definition || target->arity != 3 ||
+            target->prototype_only || target->alternate || target->variadic ||
+            target->inline_callee[0] || target->inline_callee[1] ||
+            target->type.kind != word || !same_parameter(target->first, array->type) ||
+            target->trailing[0].kind != word || target->trailing[1].kind != word) return false;
+        pos = out->name+1;
+        if (!take(TK_ASSIGN) || !same(pos, target->name) || !take(TK_IDENT) ||
+            !take(TK_LPAREN) || !take_binding(array) || !take(TK_COMMA) ||
+            !take_binding(first) || !take(TK_COMMA)) return false;
+        bool grouped = take(TK_LPAREN);
+        for (unsigned i = 0; i < 2; ++i) {
+            if (i && !take(TK_QUEST)) return false;
+            bool arg = take(TK_LPAREN);
+            if (!take_binding(length) || (arg && !take(TK_RPAREN)) ||
+                !take(i ? TK_COLON : TK_LT)) return false;
+            bool width = take(TK_LPAREN);
+            if (!word_constant(32) || (width && !take(TK_RPAREN))) return false;
+        }
+        if ((grouped && !take(TK_RPAREN)) || !take(TK_RPAREN) || !take(TK_SEMI) || pos != guard)
+            return false;
+        pos = call;
+        if (!take(TK_IDENT) || !take(TK_LPAREN) || !take_binding(array) || !take(TK_COMMA) ||
+            !take_binding(first) || !take(TK_PLUS) || !word_width(word) || !take(TK_COMMA) ||
+            !take_binding(length) || !take(TK_MINUS) || !word_width(word) ||
+            !take(TK_RPAREN) || !take(TK_SHL) || !word_width(word) || !take(TK_SEMI) ||
+            !take(TK_RETURN) || !take_binding(out) || !take(TK_SEMI) ||
+            !mark_called(*target, call)) return false;
+        if (target->cxx) use_name(call, target->name);
+        return true;
     }
 
     // Finite integer expressions with a single indexed read or compound
@@ -2368,12 +2481,19 @@ struct Parser {
 
     // Generated wrappers often pass a constant word table and a short array
     // of input pointers to another C function. Dynamic statics need guards.
-    __device__ bool local() {
+    __device__ bool local(unsigned globals, const Symbol& fn, bool& returned) {
         bool storage = take(TK_STATIC);
         if (storage && kind() != TK_CONST) return false;
         Scalar t;
         if (!type(t) || t.kind == Kind::Void || !add(Value, t)) return false;
-        if (!storage && take(TK_ASSIGN)) return expression(NeedValue, t, false, !t.is_const);
+        if (!storage && take(TK_ASSIGN)) {
+            if (count == globals+5 && pos+2 < ts.total_tokens && kind() == TK_IDENT &&
+                ts.d_kind[pos+1] == TK_LBRACK && ts.d_kind[pos+2] != TK_INT) {
+                returned = extract_words(fn, symbols+globals);
+                return returned;
+            }
+            return expression(NeedValue, t, false, !t.is_const);
+        }
         if (t.kind == Kind::NullPtr || !take(TK_LBRACK) || !integer()) return false;
         uint64_t size = ts.d_val[pos-1];
         if (!size || !take(TK_RBRACK) || !take(TK_ASSIGN) || !take(TK_LBRACE)) return false;
@@ -5047,7 +5167,7 @@ struct Parser {
                     continue;
                 }
                 if (kind() == TK_IF && !returns_void) {
-                    if (no_calls || !word_branches(result.kind)) return false;
+                    if (no_calls || !word_branches(globals, fn)) return false;
                     returned = true;
                     break;
                 }
@@ -5101,7 +5221,8 @@ struct Parser {
                 } else if (s && s->role == ThreadValue) {
                     ++pos;
                     if (!take(TK_ASSIGN) || !expression(NeedValue, s->type)) return false;
-                } else if (!local()) return false;
+                } else if (!local(globals, fn, returned)) return false;
+                else if (returned) break;
             }
             if ((!returns_void && !returned) || (inlined && fn.called) || !take(TK_RBRACE)) return false;
         }

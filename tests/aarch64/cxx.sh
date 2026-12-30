@@ -1981,6 +1981,42 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/range-check.c" "$tmp/range.o" -o "$tmp/range-test"
 timeout 15 qemu-aarch64-static "$tmp/range-test"
 
+cat >"$tmp/extract.cc" <<'SRC'
+extern "C" unsigned sample(const unsigned *p, unsigned bit, unsigned n) {
+    unsigned off = bit % 32;
+    unsigned a = p[bit / 32] >> off;
+    unsigned b = off ? p[(bit + n - 1) / 32] << (32 - off) : 0;
+    unsigned bits = a | b;
+    return n != 32 ? bits & ((1u << n) - 1) : bits;
+}
+extern "C" unsigned long sample_pair(const unsigned *p, unsigned bit, unsigned n) {
+    unsigned long value = sample(p, bit, n < 32 ? n : 32);
+    if (n > 32)
+        value |= (unsigned long)sample(p, bit + 32, n - 32) << 32;
+    return value;
+}
+SRC
+cat >"$tmp/extract-check.c" <<'SRC'
+extern unsigned sample(const unsigned *, unsigned, unsigned);
+extern unsigned long sample_pair(const unsigned *, unsigned, unsigned);
+int main(void) {
+    const unsigned p[] = {0x40ff8800, 0xa80ff8cc, 0x880f1111, 0x9abdc109};
+    for (unsigned bit = 0; bit < 128; ++bit) {
+        unsigned long want = 0;
+        for (unsigned n = 1; n <= 64 && bit + n <= 128; ++n) {
+            unsigned i = bit + n - 1;
+            want |= (unsigned long)((p[i/32] >> (i%32)) & 1) << (n-1);
+            if (n <= 32 && sample(p, bit, n) != want) return 1;
+            if (sample_pair(p, bit, n) != want) return 2;
+        }
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$tmp/extract.cc" -o "$tmp/extract.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/extract-check.c" "$tmp/extract.o" -o "$tmp/extract-test"
+timeout 15 qemu-aarch64-static "$tmp/extract-test"
+
 cat >"$tmp/dispatch.cc" <<'SRC'
 enum Mode { Add = -2, Again = Add, Toggle = 7 };
 extern "C" unsigned bump(unsigned x) { return x + 11; }

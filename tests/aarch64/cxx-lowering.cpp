@@ -1145,6 +1145,39 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
         assert(!lower(invalid));
     }
+    const std::string fields = R"cpp(
+extern "C" unsigned sample(const unsigned *p, unsigned bit, unsigned n) {
+    unsigned off = bit % 32;
+    unsigned a = p[bit / 32] >> off;
+    unsigned b = off ? p[(bit + n - 1) / 32] << (32 - off) : 0;
+    unsigned bits = a | b;
+    return n != 32 ? bits & ((1u << n) - 1) : bits;
+}
+extern "C" unsigned long sample_pair(const unsigned *p, unsigned bit, unsigned n) {
+    unsigned long value = sample(p, bit, n < 32 ? n : 32);
+    if (n > 32)
+        value |= (unsigned long)sample(p, bit + 32, n - 32) << 32;
+    return value;
+}
+)cpp";
+    assert(lower(fields, "sample sample_pair sample sample"));
+    for (auto edit : {std::pair<const char*, const char*>{"unsigned *p", "unsigned long *p"},
+                      {"unsigned bit", "int bit"}, {"unsigned n", "unsigned *n"},
+                      {"bit % 32", "n % 32"}, {"bit % 32", "bit % 64"},
+                      {"bit / 32", "bit / 0"}, {"bit / 32", "n / 32"},
+                      {"off ?", "n ?"}, {"(bit + n - 1) / 32", "(bit + n - 1 / 32)"},
+                      {"bit + n - 1", "bit + n"}, {"32 - off", "32 - n"},
+                      {"n != 32", "n == 32"}, {"1u << n", "1u << off"},
+                      {"1u << n", "1 << n"}, {"n < 32 ? n", "n < 32 ? bit"},
+                      {"n > 32", "n >= 32"}, {"n > 32", "bit > 32"},
+                      {"(unsigned long)sample", "(unsigned)sample"},
+                      {"bit + 32", "bit - 32"}, {"n - 32", "n - 31"},
+                      {"<< 32", "<< 64"}, {"value |=", "value ^="},
+                      {"return value", "return bit"}}) {
+        auto invalid = fields;
+        invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
+        assert(!lower(invalid));
+    }
     std::string walk = "unsigned f(unsigned x) { unsigned out = 0; "
                        "for (unsigned w = x, n; n = __builtin_ffs(w), w; w &= w - 1) "
                        "out ^= n; return out; }";
