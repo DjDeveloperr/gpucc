@@ -634,6 +634,24 @@ __device__ inline bool is_type_start(TokCursor cur, const TuEnv& env, const Loca
 static __device__ __noinline__ int64_t eval_const_expr_lt(
     TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth);
 
+// Complete an array compound literal from its initializer even in an
+// unevaluated operand. Inferring this type must not allocate the object,
+// pool strings, or consume a compound-literal symbol number.
+static __device__ inline uint32_t compound_array_type(TokCursor init, TuEnv& env, uint32_t tid) {
+    if (tid>=env.num_types || env.types[tid].kind!=TY_ARRAY || env.types[tid].is_complete ||
+        init.kind()!=TK_LBRACE) return tid;
+    unsigned base=env.types[tid].base;
+    ensure_type_complete(env,init.ts,base,init.dscr,0);
+    unsigned count=0;
+    if (init.kind(1)==TK_STR && ty_is_int(env.types[base])) {
+        ++init.pos;
+        count=count_init_array_len(init,env);
+    } else if (init.kind(1)!=TK_RBRACE) {
+        count=count_init_array_len(init,env);
+    }
+    return tu_make_array(env,base,count,true);
+}
+
 // Resolve the type of a C expression inside typeof(expr) or sizeof(expr) / alignof(expr)
 static __device__ __noinline__ uint32_t resolve_expr_type_id(
     TokCursor tc, TuEnv& env, const LocalTypedefTable* ltabs, int depth)
@@ -797,6 +815,7 @@ static __device__ __noinline__ uint32_t resolve_expr_type_id(
                 tc.match(TK_RPAREN);
                 // Handle compound literal `(T){ ... }` or cast `(T)expr`
                 if (tc.pos < end_p && tc.kind() == TK_LBRACE) {
+                    res_tid=compound_array_type(tc,env,res_tid);
                     tc.skip_balanced(TK_LBRACE, TK_RBRACE);
                 } else {
                     break;
@@ -4060,12 +4079,7 @@ static __device__ __noinline__ GlobalInitVal emit_compound_address(
     const LocalTypedefTable* ltabs, int parens, bool address_of)
 {
     GlobalInitVal res{};
-    if (env.types[tid].kind == TY_ARRAY && !env.types[tid].is_complete) {
-        uint32_t base = env.types[tid].base;
-        ensure_type_complete(env, cur.ts, base, cur.dscr, 0);
-        uint32_t count = count_init_array_len(cur, env);
-        tid = tu_make_array(env, base, count, true);
-    }
+    tid=compound_array_type(cur,env,tid);
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
     const TypeRec& t = env.types[tid];
     uint32_t off = tu_alloc_data(env, t.size ? t.size : 8, t.align ? t.align : 8);
