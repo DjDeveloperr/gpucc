@@ -11,6 +11,14 @@ sed '/^#include "gpu_a64_data_asm.cuh"/d; /^struct DaemonState {/,$d' src/main.c
 "$tmp/driver" 2>"$tmp/driver.log" || { cat "$tmp/driver.log" >&2; exit 1; }
 echo 'ARM64 COFF driver and predefine checks passed'
 
+sed -n -e '/^__device__ .*bool lex_is_/p' \
+       -e '/^__host__ __device__ constexpr uint64_t lex_kw_hash/,/^\/\/ Pass 1a:/p' \
+       src/gpu_lexer.cuh >"$tmp/lexer-helpers.h"
+"${CXX:-c++}" -std=c++20 -ffunction-sections -Wl,--gc-sections -Isrc -I"$src" -I"$tmp" \
+    "$src/cdecl.cpp" -o "$tmp/cdecl"
+"$tmp/cdecl"
+echo 'ARM64 Windows C calling convention checks passed'
+
 target=--target=aarch64-w64-mingw32
 opts=("$target" -O3 -ffreestanding -fno-addrsig -c)
 clang "${opts[@]}" "$src/fixture.c" -o "$tmp/ref.obj"
@@ -74,6 +82,11 @@ clang "${ms[@]}" -fasync-exceptions -dM -E -x c /dev/null >"$tmp/async.macros"
 cmp "$tmp/default.macros" "$tmp/async.macros"
 clang "${async[@]}" -Werror=unused-command-line-argument "$src/fixture.c" -o "$tmp/async.obj"
 inspect async >"$tmp/async-reference"
+sed -E 's/^(int |extern double |double )([[:alnum:]_]+\()/\1__cdecl \2/' "$src/fixture.c" >"$tmp/marked.c"
+test "$(grep -c __cdecl "$tmp/marked.c")" = 3
+clang "${async[@]}" "$tmp/marked.c" -o "$tmp/marked.obj"
+inspect marked >"$tmp/marked-actual"
+diff -u "$tmp/async-reference" "$tmp/marked-actual"
 diff -u "$tmp/async-reference" "$tmp/actual"
 if clang "${opts[@]}" -Werror=unused-command-line-argument -fasync-exceptions "$src/fixture.c" \
     -o "$tmp/gnu.obj" 2>"$tmp/unused.log"; then exit 1; fi
@@ -200,6 +213,8 @@ if (( $# )); then
     reject --target=arm64ec-pc-windows-msvc -c "$src/fixture.c"
     reject -DTEST -target arm64ec-windows -c "$src/fixture.c"
     "$gpucc" "${async[@]}" "$src/fixture.c" -o "$tmp/async-device.obj"
+    "$gpucc" "${async[@]}" "$tmp/marked.c" -o "$tmp/marked-device.obj"
+    cmp "$tmp/async-device.obj" "$tmp/marked-device.obj"
     inspect async-device >"$tmp/actual"
     diff -u "$tmp/async-reference" "$tmp/actual"
     "$gpucc" "${async[@]}" "$src/nonleaf.c" -o "$tmp/async-frames.obj"
@@ -216,6 +231,7 @@ if (( $# )); then
     reject "${opts[@]}" "$src/fixture.c" -D
     echo 'int CALL answer(void) { return 42; }' >"$tmp/call.c"
     reject "${opts[@]}" -DCALL=__stdcall "$tmp/call.c"
+    reject "${async[@]}" -DCALL=__vectorcall "$tmp/call.c"
     echo 'TYPE value;' >"$tmp/type.c"
     reject "${opts[@]}" -DTYPE=long "$tmp/type.c"
     reject -fPIC "${opts[@]}" "$src/fixture.c"

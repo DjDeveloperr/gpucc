@@ -3829,6 +3829,9 @@ static __device__ __noinline__ uint32_t parse_declarator(
         }
     }
 
+    if ((env.compile_flags & CF_A64_COFF) && !depth && !allow_abstract &&
+        a64_cdecl_before_function(*cur.ts, cur.pos, cur.end)) cur.pos++;
+
     // 2. Direct declarator core: either `( nested_declarator )` or `IDENT` or empty (abstract)
     bool has_grouped = false;
     uint32_t group_start = 0, group_end = 0;
@@ -9386,7 +9389,10 @@ __device__ inline void run_deferred_func_decl_dev(
     };
 
     uint32_t ret_tid = TID_I32;
-    if (parse_simple_type(p, ret_tid) && p + 2u < end && __ldg(kinds + p) == TK_IDENT && __ldg(kinds + p + 1u) == TK_LPAREN) {
+    bool have_return_type = parse_simple_type(p, ret_tid);
+    if (have_return_type && (env.compile_flags & CF_A64_COFF) &&
+        a64_cdecl_before_function(ts, p, end)) p++;
+    if (have_return_type && p + 2u < end && __ldg(kinds + p) == TK_IDENT && __ldg(kinds + p + 1u) == TK_LPAREN) {
         p += 2u; // consume fn_name and '('
         uint32_t np = 0;
         bool variadic = false;

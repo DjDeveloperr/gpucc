@@ -304,6 +304,18 @@ struct TuEnv {
     uint8_t         symbols_exhausted; // warp reservations clamp num_syms at max_syms
 };
 
+// Bare __cdecl uses the ordinary Windows ARM64 C ABI. Recognize only a
+// direct named function declarator, never an identifier in an expression.
+__device__ inline bool a64_cdecl_before_function(const TokenStreamSoA& ts, uint32_t i, uint32_t end) {
+    if (i>=end || end-i<3 || ts.d_kind[i]!=TK_IDENT || ts.d_len[i]!=7 ||
+        ts.d_kind[i+1]!=TK_IDENT || ts.d_kind[i+2]!=TK_LPAREN) return false;
+    uint32_t off=ts.d_off[i];
+    if (off>ts.src_size || ts.src_size-off<7) return false;
+    const char* s=ts.d_src+off;
+    return s[0]=='_' && s[1]=='_' && s[2]=='c' && s[3]=='d' &&
+           s[4]=='e' && s[5]=='c' && s[6]=='l';
+}
+
 // ============================================================
 // Type Pool & C99 Type Rule Helpers (__device__)
 // ============================================================

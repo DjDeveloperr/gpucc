@@ -21,15 +21,43 @@ __device__ inline bool range(unsigned off, unsigned size, unsigned cap) {
     return off <= cap && size <= cap-off;
 }
 
+// The one permitted underscore keyword must belong to a file-scope
+// prototype or definition with an explicit scalar or pointer return type.
+// Keep expressions, parameters and indirect declarators outside this subset.
+__device__ inline bool cdecl_declaration(const TokenStreamSoA& ts, unsigned start, unsigned i) {
+    if (!a64_cdecl_before_function(ts,i,ts.total_tokens)) return false;
+    bool typed=false;
+    for (unsigned j=start; j<i; ++j) {
+        switch (ts.d_kind[j]) {
+        case TK_EXTERN: case TK_STATIC: case TK_CONST: case TK_VOLATILE: break;
+        case TK_VOID: case TK_BOOL: case TK_CHAR_KW: case TK_SHORT: case TK_INT_KW:
+        case TK_SIGNED: case TK_UNSIGNED: case TK_FLOAT_KW: case TK_DOUBLE: typed=true; break;
+        case TK_STAR: if (!typed) return false; break;
+        default: return false;
+        }
+    }
+    if (!typed) return false;
+    for (unsigned j=i+3; j+1<ts.total_tokens; ++j) {
+        unsigned k=ts.d_kind[j];
+        if (k==TK_RPAREN) return ts.d_kind[j+1]==TK_SEMI || ts.d_kind[j+1]==TK_LBRACE;
+        if (k==TK_LPAREN || k==TK_SEMI || k==TK_LBRACE || k==TK_RBRACE) return false;
+    }
+    return false;
+}
+
 // The shared type pool coalesces long and long long. Check the expanded
 // tokens as well as the final ABI, including types used only in sizeof.
 __device__ inline bool supported_tokens(const TokenStreamSoA& ts) {
+    unsigned depth=0, start=0;
     for (unsigned i=0; i<ts.total_tokens; ++i) {
         unsigned k=ts.d_kind[i];
         if (k>=TK_COUNT || k==TK_LONG || k==TK_STRUCT || k==TK_UNION || k==TK_ENUM || k==TK_COMPLEX ||
             k==TK_ELLIPSIS || k==TK_REGISTER || k==TK_INLINE || k==TK_HASH || k==TK_HASHHASH ||
             (k>=TK_ATTRIBUTE && k<TK_LPAREN) || (ts.d_flags[i] & (TF_LONG | TF_LLONG | TF_LDOUBLE | TF_WIDE)))
             return false;
+        if (k==TK_LBRACE) ++depth;
+        if (k==TK_RBRACE && depth) --depth;
+        if (!depth && (k==TK_SEMI || k==TK_RBRACE)) start=i+1;
         if (k==TK_IDENT) {
             if (!ts.d_src || !ts.d_off || !ts.d_len) return false;
             unsigned off=ts.d_off[i], n=ts.d_len[i];
@@ -38,7 +66,7 @@ __device__ inline bool supported_tokens(const TokenStreamSoA& ts) {
             // Reject unclassified extension keywords such as __declspec,
             // __vectorcall, _Atomic and SEH constructs (__try, __except,
             // __finally, __leave), even in unreachable code.
-            if (p[0]=='_') return false;
+            if (p[0]=='_' && (depth || !cdecl_declaration(ts,start,i))) return false;
         }
     }
     return true;
