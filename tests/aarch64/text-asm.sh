@@ -630,6 +630,32 @@ cat >symbol-chain.S <<'SRC'
 2:  b .Lhash4049
     ret
 SRC
+cat >varargs.S <<'SRC'
+.macro foreach op:req, regs:vararg
+    .irp r, \regs
+        \op \r,\r
+    .endr
+.endm
+.macro ignore regs:vararg
+.endm
+.macro inner op
+    foreach \op, x1, x2, x3
+.endm
+.set CHUNK, 128
+inner rev
+ignore x0, x1
+ignore
+.equ BLOCK_SIZE, 3 * CHUNK
+.set MAX_MASK, 0xffffffff00000000
+add x4,x3,#BLOCK_SIZE
+mov x5,#CHUNK / 4
+orr x6,x7,#MAX_MASK
+ret
+.section ".rodata","a"
+.balign 32
+.fill 16380,1,7
+.long 42
+SRC
 cat >resume-text.S <<'SRC'
 .section ".only","ax"
     nop
@@ -765,6 +791,11 @@ movi v12.16b,#0xff
 movi v12.2s,#1
 movi v12.4s,#0xff
 movi v12.8h,#0xff
+movi v4.4h,#8,lsl #8
+movi v6.4s,#72,lsl #24
+orr v1.2s,#1,lsl #16
+orr v10.8h,#33,lsl #8
+orr v0.4h,#42
 umov w0,v1.s[0]
 umov x0,v4.d[1]
 mov v4.d[0],x8
@@ -1258,7 +1289,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S symbol-chain.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S varargs.S symbol-chain.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1445,8 +1476,8 @@ for stmt in '.weak x' '.weak x ; x: ret' '.weak x ; .set x,missing' \
     reject
 done
 
-for stmt in '.rept 2; .byte 0' '.rept 8193; .byte 0; .endr' '.rept 2; invalid; .endr' \
-            '.byte -129' '.short -32769' '.word -2147483649' '.quad missing' '.fill 8193,1,0' '.fill 8192,1,0; .byte 0' '.byte 256' \
+for stmt in '.rept 2; .byte 0' '.rept 16385; .byte 0; .endr' '.rept 2; invalid; .endr' \
+            '.byte -129' '.short -32769' '.word -2147483649' '.quad missing' '.fill 16385,1,0' '.fill 16384,1,0; .byte 0' '.byte 256' \
             '.octa 0x1ffffffffffffffffffffffffffffffff' '.octa 0x' '.align 32' '.short 65536' '.word 0x100000000' '.text; ret' '.Litem: nop' \
             '.Litem: .quad 0; .Litem: .quad 1' '.fill 1,1,256' '.word 1,'; do
     printf 'ret\n.section ".rodata","a"\n%s\n' "$stmt" >bad.S
@@ -1480,6 +1511,8 @@ for stmt in 'add x0,x1,x2,sxtw' 'add x1,x2,w3,uxtw 5' 'add x1,x2,w3,lsl #1' \
             'ld1 {v1.4s,v2.16b}, [x0]' 'st1 {v1.8h}, [xzr]' 'st1 {v2.4s}, [x0], w1' \
             'add v32.4s,v0.4s,v0.4s' 'add v0.1d,v0.1d,v0.1d' 'mov v0.d[2], x0' \
             'mov v1.s[1], x2' 'umov x0,v1.s[1]' 'umov w1,v2.b[16]' 'dup v0.2d,w0' \
+            'movi v2.16b,#7,lsl #8' 'movi v0.4h,#1,lsl #16' 'orr v1.8h,#2,lsl #3' \
+            'orr v2.4s,#0x100' 'orr v3.2d,#2' 'orr v1.2s,#3,lsl #32' \
             'movi v1.4s,#256' 'add v1.8h,v2.8h,v3.4s' 'sri v1.4s,v2.4s,#0' \
             'shl v1.2d,v1.2d,#64' 'ext v1.8b,v2.8b,v3.8b,#8' 'rev32 v1.4s,v2.4s' \
             'aese v0.16b,v1.16b' '.arch armv8-a+crypto; aesmc v1.8b,v2.8b' \
@@ -1533,6 +1566,8 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             'mov x1,#(1 << 64)' 'lsr w1,w2,#32' 'bfi x0,x1,#63,#2' 'tbz w0,#32,1f; 1: nop' 'ret w1' \
             'crc32b w0,w1,w2' '.arch armv8-a+crc; crc32cx w0,w1,w2' \
             '.macro wrap, a,b; nop; .endm; wrap x0,x1,x2' '.macro f; ret' \
+            '.macro f a:vararg,b; nop; .endm' '.macro f a:vararg=1; nop; .endm' \
+            '.set COUNT,unknown' '.set COUNT,1; .equ COUNT,2' '.set A,2; A: nop' \
             '.macro f a:req,b=1; nop; .endm; f ,2' '.macro f a:req; nop; .endm; f' \
             '.macro f a,b; nop; .endm; f c=x0' '.macro f a,b; nop; .endm; f a=x0,x1' \
             '.macro f a,b; nop; .endm; f x0,a=x1' '.macro f a,a; nop; .endm' \

@@ -121,7 +121,7 @@ struct Conditional {
 struct Expansion : Conditional {
     Cursor body;
     Token names[max_params], values[max_params];
-    unsigned count, required;
+    unsigned count, required, variadic;
     // One bit per nested .ifb/.ifnb. A parent's inactive bit stays set
     // across both arms of each of its nested conditions.
     unsigned invocation;
@@ -201,6 +201,7 @@ struct Expansion : Conditional {
     }
     __device__ bool parameters(Cursor params) {
         count=required=0;
+        variadic=max_params;
         if (params.take(',') && params.done()) return false;
         while (!params.done()) {
             Token name=params.token();
@@ -209,8 +210,11 @@ struct Expansion : Conditional {
             names[count]=name;
             values[count]={};
             if (params.take(':')) {
-                if (!params.word("req")) return false;
-                required|=1u<<count;
+                if (params.word("vararg")) {
+                    if (!params.done()) return false;
+                    variadic=count;
+                } else if (params.word("req")) required|=1u<<count;
+                else return false;
             } else if (params.take('=') && !argument(params,values[count])) return false;
             ++count;
             if (params.take(',') && params.done()) return false;
@@ -240,6 +244,13 @@ struct Expansion : Conditional {
             }
             if (i>=count || (assigned&(1u<<i))) return false;
             assigned|=1u<<i;
+            if (i==variadic) {
+                // Capture the entire tail. An .irp inside the macro needs
+                // its original argument separators when it expands.
+                args.spaces();
+                values[i]={args.p,unsigned(args.end-args.p)};
+                break;
+            }
             Token value;
             if (!argument(args,value)) return false;
             // An omitted argument selects its default. A quoted empty
@@ -453,7 +464,7 @@ struct Plan {
     unsigned nalt, nexcept, alt_field, except_field, nsecondary;
     unsigned alt_first, except_first;
     bool secondary, kvm_exceptions, bug_table;
-    uint8_t rodata[8192];
+    uint8_t rodata[16384];
     unsigned rosize, roalign, rofirst, ro_start, ro_mark;
     // LLVM inserts a mapping symbol on every code/data transition.
     // Keep insertion order for consecutive transitions with no labels.
@@ -705,9 +716,10 @@ struct Parser : Cursor {
                     if (!stack.push(c=='-' ? '_' : c=='!' ? 'N' : c,0)) return false;
                     continue;
                 }
-                if (*p=='.') {
-                    auto* s=a.symbol(token(),false);
-                    if (!s) return false;
+                if (*p=='.' || is_ident_start_ch(*p)) {
+                    Token name=token();
+                    auto* s=a.symbol(name,false);
+                    if (!s || (!name.local() && !s->constant)) return false;
                     if (s->constant) v=s->absolute;
                     else {
                         if (!s->defined || s->metadata || s->rodata || !take('-')) return false;
@@ -2030,10 +2042,10 @@ struct Parser : Cursor {
                 if (!assignment(name,handled)) return false;
                 if (handled) return true;
             }
-            auto* s=a.symbol(name,name.local());
+            auto* s=a.symbol(name,true);
             if (!s || !take(',')) return false;
-            if (!name.local()) {
-                if (!op.is(".set") || !s->declared || s->defined) return false;
+            if (!name.local() && s->declared) {
+                if (!op.is(".set") || s->defined) return false;
                 auto* target=a.symbol(token(),false);
                 if (!target || !target->global || !target->defined || !target->function || target->weak)
                     return false;
@@ -2045,7 +2057,11 @@ struct Parser : Cursor {
                 return true;
             }
             uint64_t value;
-            if (word(".")) {
+            if (!name.local()) {
+                if (s->global || s->function || s->object || s->weak ||
+                    !expression(value)) return false;
+                s->named_label=true;
+            } else if (word(".")) {
                 if (a.secondary || s->defined || !take('-')) return false;
                 auto* start=a.symbol(token(),false);
                 if (!start || !start->defined || start->constant || start->section!=a.stream) return false;
@@ -2469,6 +2485,7 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
     unsigned nestedname=a.nested_flags ? names.add(a.nested_name+5) : 0;
     unsigned nestedrela=a.nested_rels ? names.add(a.nested_name) : 0;
     auto section_index=[&](const Symbol& s) -> uint16_t {
+        if (s.constant) return 0xfff1; // SHN_ABS
         return s.rodata ? roidx : s.section==Plan::Nested ? nestedidx : s.section==Plan::Resumed ? 2 : codeidx;
     };
     unsigned roname=a.rosize ? names.add(a.bug_table ? ".rodata.str" : ".rodata") : 0;
@@ -2620,7 +2637,8 @@ __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
             tab[local++]={names.offset[mapping],0,0,2,0,0};
         if (!named) continue;
         auto& s=a.symbols[i];
-        tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,section_index(s),s.value,s.size};
+        tab[local++]={names.offset[first_local++],uint8_t(s.function ? 2 : 0),0,section_index(s),
+                      s.constant ? s.absolute : s.value,s.size};
     }
     if (a.pool_offset) tab[local++]={names.offset[data_mapping],0,0,codeidx,a.pool_offset,0};
     // Relocation offsets are relative to the beginning of each table.

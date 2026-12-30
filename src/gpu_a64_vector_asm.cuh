@@ -194,7 +194,9 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
             !n.same(d) || !take(',') || !m.parse(*this) || !m.same(d)) return false;
         return a.emit((op.is("add") ? 0x5ee08400 : 0x7ee08400)|(m.id<<16)|(n.id<<5)|d.id);
     }
-    if (op.is("movi")) {
+    // Modified immediates use even cmode values for MOVI, odd ones for ORR.
+    bool or_imm=op.is("orr") && (d.size==1 || d.size==2);
+    if (op.is("movi") || or_imm) {
         if (d.size==3) {
             uint64_t mask;
             if (!mask_value(mask,64)) return false;
@@ -208,6 +210,13 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
         }
         if (!immediate(imm,true) || imm>255) return false;
         unsigned cmode=d.size==0 ? 14 : d.size==1 ? 8 : 0;
+        if (take(',')) {
+            unsigned shift;
+            if (!d.size || !word("lsl") || !immediate(shift,true) ||
+                (shift&7) || shift>=(8u<<d.size)) return false;
+            cmode+=shift>>2;
+        }
+        if (or_imm) ++cmode;
         return a.emit(0x0f000400|d.q()|((imm>>5)<<16)|(cmode<<12)|((imm&31)<<5)|d.id);
     }
     if (op.is("dup"))

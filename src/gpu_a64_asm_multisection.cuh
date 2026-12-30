@@ -406,7 +406,8 @@ __device__ inline unsigned layout_sections(Plan& a, uint8_t* dst, unsigned cap) 
         if (!s.global && !s.named_label) continue;
         unsigned name=s.global ? globals+s.index-locals : first++;
         tab[s.global ? s.index : local++]={names.offset[name],uint8_t((s.global ? 16 : 0)|(s.function ? 2 : 0)),
-            0,uint16_t(s.defined ? parts.items[s.section].index : 0),s.value,s.size};
+            0,uint16_t(s.constant ? 0xfff1 : s.defined ? parts.items[s.section].index : 0),
+            s.constant ? s.absolute : s.value,s.size};
     }
     if (local!=locals || event!=parts.nevent) return 0;
     for (unsigned i=0; i<parts.count; ++i) {
