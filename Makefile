@@ -29,6 +29,7 @@ build/gpucc: $(OBJS)
 	$(NVCC) $(NVCC_FLAGS) $(OBJS) -o $@
 
 test: all
+	./tests/lexer-dfa.sh
 	./tests/daemon-cwd.sh
 	./tests/preprocess-stringify.sh
 	./tests/expression-depth.sh

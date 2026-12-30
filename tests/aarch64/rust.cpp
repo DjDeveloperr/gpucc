@@ -6,14 +6,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#include "cuda_runtime.h"
-#define GPUCC_LEXER_DEVICE_ONLY
-#define __shared__
-#define __syncthreads() ((void)0)
-template<class T> T __ldg(const T* p) { return *p; }
-struct Index { unsigned x; };
-static Index blockIdx{}, threadIdx{}, blockDim{1};
-#include "gpu_lexer.cuh"
+#include "../lexer-device.hpp"
 #include "gpu_rust.cuh"
 
 struct Input {

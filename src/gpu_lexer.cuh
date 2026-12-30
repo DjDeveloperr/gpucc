@@ -23,6 +23,45 @@ __device__ __forceinline__ bool lex_is_id_c(unsigned char c)   { return ((uint32
 __device__ __forceinline__ bool lex_is_digit(unsigned char c)  { return (uint32_t)(c - '0') <= 9u; }
 __device__ __forceinline__ bool lex_is_xdigit(unsigned char c) { return ((uint32_t)(c - '0') <= 9u) | ((uint32_t)((c | 32u) - 'a') <= 5u); }
 
+// Only these bytes have non-default transitions in dfa_char_trans.
+__device__ __forceinline__ bool lex_dfa_special(unsigned char c) {
+    constexpr uint32_t low = (1u << '\0') | (1u << '\n');
+    constexpr uint32_t high = (1u << ('/' - 32)) | (1u << ('*' - 32)) |
+                              (1u << ('"' - 32)) | (1u << ('\'' - 32));
+    uint32_t mask = c < 32 ? low : high;
+    return c == '\\' || (c < 64 && ((mask >> (c & 31)) & 1u));
+}
+
+__device__ __forceinline__ uint64_t lex_chunk_transition(const uint32_t* words, uint32_t len) {
+    static_assert(LEX_CHUNK == 32, "one event bit per byte");
+    DfaComposeOp op;
+    uint64_t acc = DFA_IDENTITY;
+    const unsigned char* bytes = (const unsigned char*)words;
+    if (len < LEX_CHUNK) {
+        // Only the last chunk can be short. Never read its padding.
+        for (uint32_t i = 0; i < len; ++i) acc = op(acc, dfa_char_trans(bytes[i]));
+        return acc;
+    }
+
+    uint32_t special = 0;
+    #pragma unroll
+    for (uint32_t w = 0; w < LEX_CHUNK / 4; ++w) {
+        uint32_t v = words[w];
+        #pragma unroll
+        for (uint32_t b = 0; b < 4; ++b)
+            special |= uint32_t(lex_dfa_special(v >> (8 * b))) << (4 * w + b);
+    }
+    // The default transition is idempotent for all nine incoming states.
+    // Keep each special byte and the first byte of every ordinary run.
+    uint32_t events = 1u | special | (special << 1);
+    while (events) {
+        unsigned i = __ffs(events) - 1;
+        acc = op(acc, dfa_char_trans(bytes[i]));
+        events &= events - 1;
+    }
+    return acc;
+}
+
 // Step 1: Bank-conflict-free SMEM-buffered 32B DFA transition reduction (4B word unpack -> 4x fewer SMEM loads!)
 __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uint64_t* __restrict__ chunk_trans, uint32_t num_chunks) {
     __shared__ uint32_t s_src4[LEX_BLOCK * LEX_PAD_W];
@@ -54,26 +93,7 @@ __global__ void k_dfa_chunk_reduce(const char* __restrict__ src, uint32_t n, uin
     if (c_end > block_len) c_end = block_len;
     uint32_t clen = (c_end > c_start) ? (c_end - c_start) : 0;
 
-    DfaComposeOp op;
-    uint64_t acc = DFA_IDENTITY;
-    uint32_t wbase = threadIdx.x * LEX_PAD_W;
-    uint32_t full_w = clen >> 2;
-    #pragma unroll 4
-    for (uint32_t w = 0; w < full_w; w++) {
-        uint32_t v = s_src4[wbase + w];
-        acc = op(acc, dfa_char_trans(v & 0xFFu));
-        acc = op(acc, dfa_char_trans((v >> 8) & 0xFFu));
-        acc = op(acc, dfa_char_trans((v >> 16) & 0xFFu));
-        acc = op(acc, dfa_char_trans(v >> 24));
-    }
-    if (clen & 3u) {
-        const char* s_src = (const char*)s_src4;
-        uint32_t bbase = threadIdx.x * LEX_PAD_B;
-        for (uint32_t i = full_w << 2; i < clen; i++) {
-            acc = op(acc, dfa_char_trans((unsigned char)s_src[bbase + i]));
-        }
-    }
-    chunk_trans[cid] = acc;
+    chunk_trans[cid] = lex_chunk_transition(s_src4 + threadIdx.x * LEX_PAD_W, clen);
 }
 
 // ============================================================
