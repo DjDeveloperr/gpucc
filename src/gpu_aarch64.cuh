@@ -955,6 +955,105 @@ static __device__ inline void a64_order_custom_tables(TuEnv& env) {
     sec.ordered_tables=1;
 }
 
+// A writable descriptor may reference a private table of callbacks and
+// additional constants. LLVM emits direct dependencies, then the descriptor,
+// then constants reached through the callbacks. A non-default union record
+// replaces the callback array after the descriptor has been materialized.
+static __device__ inline void a64_order_nested_tables(TuEnv& env, unsigned shared) {
+    constexpr unsigned root=SEC_FIRST_CUSTOM;
+    unsigned n=env.num_cdata_items;
+    if (shared!=root+1 || env.num_custom_secs!=2 || !env.custom_secs[0].is_write ||
+        n<3 || n>env.max_cdata_items || env.num_compound_literals || env.rodata_size) return;
+    auto* items=env.cdata_items;
+    unsigned end=0;
+    for (unsigned i=0; i<n; ++i) {
+        auto& it=items[i];
+        if (it.sym_id>=env.num_syms || !it.size || it.data_off>env.data_size ||
+            it.size>env.data_size-it.data_off || it.sec_idx!=(i!=0)) return;
+        const auto& s=env.syms[it.sym_id];
+        if (!s.is_defined || s.kind!=SYM_VAR || s.is_weak || s.retain_object ||
+            s.type_id>=env.num_types || s.val!=it.data_off || s.is_tls) return;
+        if (!i) {
+            if (!s.explicit_section || s.linkage!=LINK_GLOBAL || s.read_only ||
+                env.types[s.type_id].kind!=TY_STRUCT) return;
+        } else if (s.linkage!=LINK_STATIC || !s.read_only || s.explicit_section ||
+                   env.types[s.type_id].kind!=TY_ARRAY || it.data_off<end ||
+                   it.data_off+it.size>items[0].data_off) return;
+        if (i) end=it.data_off+it.size;
+        it.sec_off=UINT32_MAX;
+    }
+    // Bound the single-lane scan even for huge dispatch tables.
+    if (uint64_t(n)*env.num_data_relocs>MAX_CDATA_ITEMS_TU*16u) return;
+    unsigned parent=0, direct=0, indirect=0, callbacks=0;
+    for (unsigned i=0; i<env.num_data_relocs; ++i) {
+        const auto& r=env.data_relocs[i];
+        if (r.type_hi || r.type!=R_X86_64_64 || r.addend || r.target_kind!=REL_SYM ||
+            r.target_id>=env.num_syms || (r.src_sec!=root && r.src_sec!=shared)) return;
+        unsigned source=n, target=n;
+        for (unsigned j=0; j<n; ++j) {
+            const auto& it=items[j];
+            if (it.sym_id==r.target_id) target=j;
+            if (it.size>=8 && r.offset>=it.data_off && r.offset-it.data_off<=it.size-8) source=j;
+        }
+        if (source>=n || r.src_sec!=root+items[source].sec_idx || !target) return;
+        if (source) {
+            if (parent && parent!=source) return;
+            parent=source;
+            if (target==n) {
+                const auto& fn=env.syms[r.target_id];
+                if (fn.kind!=SYM_FUNC || fn.is_defined || fn.linkage!=LINK_EXTERN) return;
+                ++callbacks;
+                continue;
+            }
+            ++indirect;
+        } else {
+            if (target==n) return;
+            ++direct;
+        }
+        if (items[target].sec_off!=UINT32_MAX) return;
+        // Separate direct and second-level edges. Staging offsets order
+        // fields independently of the lanes that emitted their relocations.
+        if (target==source) return;
+        items[target].sec_off=(source ? items[0].size+2 : 0)+(r.offset-items[source].data_off);
+    }
+    if (!parent || !callbacks || !direct || !indirect || direct+indirect!=n-1) return;
+    for (unsigned i=1; i<n; ++i)
+        if (i!=parent && env.syms[items[i].sym_id].variant_array) return;
+    items[0].sec_off=items[0].size;
+    if (env.syms[items[parent].sym_id].variant_array) {
+        // In this form, nested padded records also require replacement
+        // after the callback array. Plain scalar tables may precede it.
+        if (direct<2) return;
+        for (unsigned i=1; i<n; ++i) {
+            if (items[i].sec_off<items[0].size) continue;
+            const auto& array=env.types[env.syms[items[i].sym_id].type_id];
+            if (array.base>=env.num_types) return;
+            const auto& row=env.types[array.base];
+            if (row.kind!=TY_STRUCT || row.members_start>env.num_fields ||
+                row.members_count>env.num_fields-row.members_start) return;
+            bool padding=false;
+            for (unsigned k=1; k<row.members_count; ++k) {
+                const auto& prev=env.fields[row.members_start+k-1];
+                if (prev.type_id>=env.num_types) return;
+                if (prev.offset+env.types[prev.type_id].size<env.fields[row.members_start+k].offset)
+                    padding=true;
+            }
+            if (!padding) return;
+        }
+        items[parent].sec_off=items[0].size+1;
+    }
+    for (unsigned i=1; i<n; ++i) {
+        CustomDataItem next=items[i];
+        unsigned j=i;
+        while (j && items[j-1].sec_off>next.sec_off) {
+            items[j]=items[j-1];
+            --j;
+        }
+        items[j]=next;
+    }
+    env.custom_secs[shared-root].nested_tables=1;
+}
+
 // A forward declaration can put a public descriptor before the private
 // integer array it points to in the symbol list. Clang emits this pair in
 // definition order. Move the complete item so the ELF packer still derives
@@ -1190,7 +1289,11 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         }
         tu_upsert_cdata_item(env,id,begin,size,align,sec,true);
     }
-    if (prune && rodata_sec) a64_order_rodata_pair(env,rodata_sec);
+    if (prune && rodata_sec) {
+        a64_order_rodata_pair(env,rodata_sec);
+        if (!live_code && !keep_data && !keep_bss && !(env.compile_flags & CF_A64_DWARF4))
+            a64_order_nested_tables(env,rodata_sec);
+    }
     else if (prune && llvm && !split && !live_code && !keep_data && !keep_bss && !env.rodata_size &&
              (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_PIC | CF_A64_DWARF4)))
         a64_order_custom_tables(env);

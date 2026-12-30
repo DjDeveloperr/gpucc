@@ -4859,6 +4859,33 @@ static __device__ inline void emit_global_field(TokCursor& cur, TuEnv& env, uint
     }
 }
 
+// Clang can use the declared array type for the default union record.
+// Other anonymous record designators require a replacement initializer.
+// Remember this distinction before the fields become byte offsets.
+static __device__ inline bool uses_variant_record(const TuEnv& env, const TypeRec& array,
+                                                  const TokenStreamSoA& ts, unsigned lb, unsigned rb) {
+    if (array.kind!=TY_ARRAY || array.base>=env.num_types || rb==UINT32_MAX) return false;
+    const auto& row=env.types[array.base];
+    if (row.kind!=TY_STRUCT || !row.members_count || row.members_start>=env.num_fields) return false;
+    const auto& field=env.fields[row.members_start];
+    if (!field.is_anon || field.type_id>=env.num_types) return false;
+    const auto& u=env.types[field.type_id];
+    if (u.kind!=TY_UNION || u.members_start>env.num_fields ||
+        u.members_count>env.num_fields-u.members_start) return false;
+    for (unsigned i=1; i<u.members_count; ++i) {
+        const auto& alt=env.fields[u.members_start+i];
+        if (!alt.is_anon || alt.type_id>=env.num_types || env.types[alt.type_id].kind!=TY_STRUCT) continue;
+        for (unsigned j=lb+1; j+2<rb; ++j) {
+            if (ts.d_kind[j]!=TK_DOT || ts.d_kind[j+1]!=TK_IDENT || ts.d_kind[j+2]!=TK_ASSIGN) continue;
+            FieldRec member{};
+            unsigned extra=0;
+            if (tu_find_field(env,ts.d_src,alt.type_id,ts.d_val[j+1],ts.d_src+ts.d_off[j+1],
+                              ts.d_len[j+1],member,extra)) return true;
+        }
+    }
+    return false;
+}
+
 // Compute length of incomplete global array `int a[] = {1, 2, 3};` or `char s[] = "abc";`
 __device__ inline uint32_t count_init_array_len(TokCursor cur, TuEnv& env) {
     if (cur.kind() == TK_STR) {
@@ -10939,6 +10966,10 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 uint16_t vsec = (dattr.sec_len > 0)
                                     ? tu_get_or_add_custom_sec(env, ts.d_src, dattr.sec_off, dattr.sec_len, false, (dflags & SF_CONST) != 0, false, al)
                                     : ((env.syms[sid].is_defined && env.syms[sid].section >= SEC_FIRST_CUSTOM) ? env.syms[sid].section : SEC_DATA);
+
+                                if ((env.compile_flags & CF_KERNEL_MODEL) && link==LINK_STATIC &&
+                                    env.syms[sid].read_only && vt.kind==TY_ARRAY)
+                                    env.syms[sid].variant_array=uses_variant_record(env,vt,ts,lb,rb);
 
                                 // Phase 3B-Init Deferral: offload braced struct/array inits (>64 tokens, or >8 tokens in custom sections!) across ALL 82 SMs!
                                 if (!ordered_literals && deferred_inits && deferred_init_cnt && rb != UINT32_MAX &&

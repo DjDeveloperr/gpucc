@@ -382,12 +382,15 @@ struct Writer {
                 if (in[i].sh_type==1 && in[i].sh_flags==2 &&
                     (named(i,".rodata") || (ordered_tables && i==SEC_FIRST_CUSTOM)) && !module_asm(i))
                     shared=i;
+        unsigned descriptor=shared==SEC_FIRST_CUSTOM+1 && env.num_custom_secs==2 &&
+                            env.max_custom_secs>=2 && env.custom_secs[1].nested_tables ?
+                            SEC_FIRST_CUSTOM : 0;
         // LLVM MC resolves absolute pointers to ordinary local definitions
         // through their section symbol. Keep the original symbol separately
         // for address significance, including nonzero offsets and addends.
         auto local_section = [&](unsigned i, const Rela& r) -> unsigned {
             unsigned j=r.r_info>>32;
-            if (!shared || i!=shared || uint32_t(r.r_info)!=257 || !j || j>=first_nonlocal) return 0;
+            if (!shared || (i!=shared && i!=descriptor) || uint32_t(r.r_info)!=257 || !j || j>=first_nonlocal) return 0;
             const auto& s=syms[j];
             unsigned k=s.st_shndx;
             if (!((s.st_info==1 && (k==shared || j==data_window.object)) ||
@@ -555,6 +558,8 @@ struct Writer {
                 }
             }
         }
+        // Direct constant dependencies precede the public writable descriptor.
+        if (descriptor) append(shared);
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
             if ((i<=4 && deferred[i]) || (i==4 && late_bss)) continue;
@@ -680,16 +685,26 @@ struct Writer {
         // declarations switch back to a previous section. Link subsequent
         // objects after the most recently introduced section's first
         // object. Keep each symbol's own section index.
-        if (ordered_tables) {
-            // Native symbols are partitioned in declaration order. Rebuild
-            // the private chain in the order proven during section packing.
+        if (ordered_tables || descriptor) {
+            // Rebuild the chain in packing order. When a variant record
+            // follows a writable descriptor, its first use is after that
+            // descriptor's mapping symbol.
             if (!shared || env.num_cdata_items>env.max_cdata_items || env.num_cdata_items<2) return 0;
             unsigned head=0;
-            for (unsigned i=env.num_cdata_items-1; i-- > 0;) {
+            for (unsigned i=env.num_cdata_items; i-- > 0;) {
                 unsigned id=env.cdata_items[i].sym_id;
                 if (id>=env.num_syms || id>=env.max_syms) return 0;
                 unsigned j=sym_map[id];
-                if (!j || j>=first_nonlocal || syms[j].st_shndx!=shared || syms[j].st_info!=1) return 0;
+                if (!j || j>=ns) return 0;
+                if (j>=first_nonlocal) {
+                    if (descriptor && i+1<env.num_cdata_items &&
+                        env.syms[env.cdata_items[i+1].sym_id].variant_array) {
+                        first_local[descriptor]=head;
+                        head=0;
+                    }
+                    continue;
+                }
+                if (syms[j].st_shndx!=shared || syms[j].st_info!=1) return 0;
                 next_sym[j]=head;
                 head=j;
             }
@@ -1165,7 +1180,12 @@ struct Writer {
             for (unsigned i=sec[tab].sh_info; i<nsym; ++i) if (!address(i)) return 0;
             // Address significance follows the definitions, independent
             // of the order in which their names were first referenced.
-            if (shared && !ordered_tables) {
+            if (descriptor) {
+                for (unsigned i=0; i<env.num_cdata_items; ++i) {
+                    unsigned j=sym_map[env.cdata_items[i].sym_id];
+                    if (j<first_nonlocal && !address(new_sym[j])) return 0;
+                }
+            } else if (shared && !ordered_tables) {
                 for (unsigned j=1; j<first_nonlocal; ++j)
                     if (syms[j].st_info==2 && !address(new_sym[j])) return 0;
                 for (unsigned j=1; j<first_nonlocal; ++j)

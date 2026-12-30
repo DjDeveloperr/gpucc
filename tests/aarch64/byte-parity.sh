@@ -85,6 +85,30 @@ cat >"$tmp/bit-init.c" <<'SRC'
 struct bits { unsigned char a:1, b:1, :2, c:4; unsigned short d:12; };
 struct bits flags __attribute__((section(".data.flags"))) = {.a=1,.b=1,.c=10,.d=257};
 SRC
+# A writable descriptor references a callback array, which refers to
+# padded records. Selecting a different anonymous record in one element
+# changes when the array is materialized relative to the descriptor.
+for member in first alternate; do
+cat >"$tmp/nested-$member.c" <<SRC
+struct range { unsigned char type, validation; unsigned short len;
+               union { unsigned short code; const int *other; }; };
+typedef int (*fn)(void);
+extern int one(void), two(void), three(void);
+struct row { union { struct { fn first; }; struct { fn alternate; }; };
+             const struct range *table; };
+struct group { unsigned char ready:1, active:1; const struct row *rows; const char *names; };
+extern struct group entry;
+static const struct range left[3] = {[2]={.type=12}};
+static const struct range right[2] = {[1]={.type=8}};
+static const struct row rows[] = {
+    {.first=one,.table=left}, {.$member=two}, {.first=three,.table=right}
+};
+static const char names[] = "names";
+struct group entry __attribute__((section(".data.groups"))) = {
+    .ready=1,.active=1,.rows=rows,.names=names
+};
+SRC
+done
 cat >"$tmp/callback.c" <<'SRC'
 struct hook { int (*check)(void *); };
 static int available(void *data) { return 0; }
@@ -341,6 +365,9 @@ for stem, command in [
                    '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('bit-init', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                   '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    *[(f'nested-{member}', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE',
+                            '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables',
+                            '-fno-unwind-tables']) for member in ('first','alternate')],
     ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                   '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                   '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),

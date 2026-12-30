@@ -147,6 +147,7 @@ struct CustomSecRec {
     uint8_t  is_tls : 1;
     uint8_t  asm_data : 1;
     uint8_t  merge_strings : 1;
+    uint8_t  nested_tables : 1;  // Public descriptor and private tables in separate sections
     uint8_t  ordered_tables : 1; // LLVM local tables packed in initializer use order
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
@@ -187,6 +188,7 @@ struct SymRec {
     uint8_t  is_tls : 1;
     uint8_t  used_object : 1; // explicit used attribute, independent of volatile
     uint8_t  explicit_section : 1; // section(".data") also uses the initializer arena
+    uint8_t  variant_array : 1; // Uses a non-first anonymous union record in an array
     uint16_t object_align;
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
@@ -1013,7 +1015,7 @@ __device__ inline uint16_t tu_get_or_add_custom_sec(
     cs.is_tls    = 0;
     cs.asm_data = asm_data;
     cs.merge_strings = merge_strings;
-    cs.ordered_tables = 0;
+    cs.ordered_tables = cs.nested_tables = 0;
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;
