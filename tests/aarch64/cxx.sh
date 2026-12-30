@@ -795,6 +795,96 @@ test ! -s "$tmp/shifts.undef"
 aarch64-linux-gnu-gcc -O2 -static "$tmp/shifts.o" "$tmp/shifts-main.c" -o "$tmp/shifts"
 timeout 15 qemu-aarch64-static "$tmp/shifts"
 
+cat >"$tmp/bitwise.cc" <<'SRC'
+namespace flags {
+    enum class Bits : unsigned char {};
+    template<class T> struct Allow {};
+    template<> struct Allow<int> { using item = Bits; };
+    template<class T> using Result = typename Allow<T>::item;
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>
+    operator<<(Bits a, T b) noexcept { return (Bits)(unsigned char)((unsigned)a << b); }
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>
+    operator>>(Bits a, T b) noexcept { return (Bits)(unsigned char)((unsigned)a >> b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator|(Bits a, Bits b) noexcept { return (Bits)(unsigned char)((unsigned)a | (unsigned)b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator&(Bits a, Bits b) noexcept { return (Bits)(unsigned char)((unsigned)a & (unsigned)b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator^(Bits a, Bits b) noexcept { return (Bits)(unsigned char)((unsigned)a ^ (unsigned)b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator~(Bits a) noexcept { return (Bits)(unsigned char)~(unsigned)a; }
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>&
+    operator<<=(Bits& a, T b) noexcept { return a = a << b; }
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>&
+    operator>>=(Bits& a, T b) noexcept { return a = a >> b; }
+    [[__gnu__::__always_inline__]] constexpr Bits&
+    operator|=(Bits& a, Bits b) noexcept { return a = a | b; }
+    [[__gnu__::__always_inline__]] constexpr Bits&
+    operator&=(Bits& a, Bits b) noexcept { return a = a & b; }
+    [[__gnu__::__always_inline__]] constexpr Bits&
+    operator^=(Bits& a, Bits b) noexcept { return a = a ^ b; }
+}
+static_assert((unsigned)((flags::Bits)256 | (flags::Bits)7) == 7);
+static_assert((unsigned)((flags::Bits)255 & (flags::Bits)23) == 23);
+static_assert((unsigned)((flags::Bits)127 ^ (flags::Bits)255) == 128);
+static_assert((unsigned)(~(flags::Bits)128) == 127);
+extern "C" unsigned invert(unsigned char x) { return (unsigned)(~(flags::Bits)x); }
+extern "C" unsigned join_bits(unsigned char x, unsigned char y) {
+    return (unsigned)((flags::Bits)x | (flags::Bits)y);
+}
+extern "C" unsigned common_bits(unsigned char x, unsigned char y) {
+    return (unsigned)((flags::Bits)x & (flags::Bits)y);
+}
+extern "C" unsigned differ(unsigned char x, unsigned char y) {
+    return (unsigned)((flags::Bits)x ^ (flags::Bits)y);
+}
+extern "C" unsigned toggle(unsigned char x, unsigned char y) {
+    flags::Bits v = (flags::Bits)x;
+    return (unsigned)(v ^= (flags::Bits)y);
+}
+extern "C" unsigned slide(unsigned char x, int n) {
+    flags::Bits v = (flags::Bits)x;
+    v <<= n;
+    return (unsigned)v;
+}
+extern "C" unsigned sequence(unsigned char x, unsigned char y, int n, int m) {
+    flags::Bits v = (flags::Bits)x;
+    v |= (flags::Bits)y;
+    v ^= (flags::Bits)x;
+    v &= (flags::Bits)y;
+    v <<= n;
+    return (unsigned)(v >>= m);
+}
+SRC
+cat >"$tmp/bitwise-main.c" <<'SRC'
+extern unsigned invert(unsigned char);
+extern unsigned join_bits(unsigned char, unsigned char);
+extern unsigned common_bits(unsigned char, unsigned char);
+extern unsigned differ(unsigned char, unsigned char);
+extern unsigned toggle(unsigned char, unsigned char);
+extern unsigned slide(unsigned char, int);
+extern unsigned sequence(unsigned char, unsigned char, int, int);
+int main(void) {
+    for (unsigned x = 0; x < 256; ++x) {
+        if (invert(x) != (255u ^ x)) return 1;
+        for (int n = 0; n < 32; ++n) if (slide(x,n) != ((x << n) & 255)) return 2;
+        for (unsigned y = 0; y < 256; ++y) {
+            if (join_bits(x,y) != (x | y) || common_bits(x,y) != (x & y)) return 3;
+            if (differ(x,y) != (x ^ y) || toggle(x,y) != (x ^ y)) return 4;
+            for (unsigned n = 0; n < 8; ++n) {
+                unsigned m = y & 7;
+                unsigned expected = (((~x & y) << n) & 255) >> m;
+                if (sequence(x,y,n,m) != expected) return 5;
+            }
+        }
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/bitwise.cc" -o "$tmp/bitwise.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/bitwise.o" "$tmp/bitwise-main.c" -o "$tmp/bitwise"
+timeout 15 qemu-aarch64-static "$tmp/bitwise"
+
 cat >"$tmp/traits.cc" <<'SRC'
 extern "C++" {
 namespace packet {

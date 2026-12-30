@@ -75,6 +75,14 @@ static bool lower(const std::string& source, const std::string& expected = "",
         if (kinds[i] == TK_INT && text == "(") {
             assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] <= 1);
         }
+        if (kinds[i] == TK_ASSIGN && offsets[i] >= 2 && offsets[i] < n &&
+            (!memcmp(bytes.data()+offsets[i]-2, "<<=", 3) || !memcmp(bytes.data()+offsets[i]-2, ">>=", 3))) {
+            assert(i > 0 && i+6 < ts.total_tokens && kinds[i-1] == TK_IDENT);
+            assert(kinds[i+1] == TK_LPAREN && kinds[i+2] == TK_UNSIGNED && kinds[i+3] == TK_RPAREN);
+            assert(kinds[i+4] == TK_IDENT && offsets[i+4] == offsets[i-1] && values[i+4] == values[i-1]);
+            assert(kinds[i+5] == (bytes[offsets[i]-2] == '<' ? TK_SHL : TK_SHR));
+            assert(lengths[i+5] == 2 && offsets[i+5]+2 == offsets[i]);
+        }
         if (expected_shifts && (kinds[i] == TK_SHL || kinds[i] == TK_SHR)) {
             // The outer cast narrows to the private storage typedef.
             // The inner cast promotes to unsigned before the shift.
@@ -1062,6 +1070,109 @@ extern "C" unsigned widen(unsigned short x, int n) { return (unsigned)((words::U
     }) assert(!lower(bad));
     assert(!lower("namespace N { enum class X : unsigned char {}; }"
                   "static_assert((unsigned)((N::X)2 << 1) == 4);"));
+    const std::string bitwise = R"cpp(namespace flags {
+    enum class Bits : unsigned char {};
+    template<class T> struct Allow {};
+    template<> struct Allow<int> { using item = Bits; };
+    template<class T> using Result = typename Allow<T>::item;
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>
+    operator<<(Bits a, T b) noexcept { return (Bits)(unsigned char)((unsigned)a << b); }
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>
+    operator>>(Bits a, T b) noexcept { return (Bits)(unsigned char)((unsigned)a >> b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator|(Bits a, Bits b) noexcept { return (Bits)(unsigned char)((unsigned)a | (unsigned)b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator&(Bits a, Bits b) noexcept { return (Bits)(unsigned char)((unsigned)a & (unsigned)b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator^(Bits a, Bits b) noexcept { return (Bits)(unsigned char)((unsigned)a ^ (unsigned)b); }
+    [[__gnu__::__always_inline__]] constexpr Bits
+    operator~(Bits a) noexcept { return (Bits)(unsigned char)~(unsigned)a; }
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>&
+    operator<<=(Bits& a, T b) noexcept { return a = a << b; }
+    template<class T> [[__gnu__::__always_inline__]] constexpr Result<T>&
+    operator>>=(Bits& a, T b) noexcept { return a = a >> b; }
+    [[__gnu__::__always_inline__]] constexpr Bits&
+    operator|=(Bits& a, Bits b) noexcept { return a = a | b; }
+    [[__gnu__::__always_inline__]] constexpr Bits&
+    operator&=(Bits& a, Bits b) noexcept { return a = a & b; }
+    [[__gnu__::__always_inline__]] constexpr Bits&
+    operator^=(Bits& a, Bits b) noexcept { return a = a ^ b; }
+}
+static_assert((unsigned)((flags::Bits)256 | (flags::Bits)7) == 7);
+static_assert((unsigned)((flags::Bits)255 & (flags::Bits)23) == 23);
+static_assert((unsigned)((flags::Bits)127 ^ (flags::Bits)255) == 128);
+static_assert((unsigned)(~(flags::Bits)128) == 127);
+extern "C" unsigned invert(unsigned char x) { return (unsigned)(~(flags::Bits)x); }
+extern "C" unsigned join_bits(unsigned char x, unsigned char y) {
+    return (unsigned)((flags::Bits)x | (flags::Bits)y);
+}
+extern "C" unsigned common_bits(unsigned char x, unsigned char y) {
+    return (unsigned)((flags::Bits)x & (flags::Bits)y);
+}
+extern "C" unsigned differ(unsigned char x, unsigned char y) {
+    return (unsigned)((flags::Bits)x ^ (flags::Bits)y);
+}
+extern "C" unsigned toggle(unsigned char x, unsigned char y) {
+    flags::Bits v = (flags::Bits)x;
+    return (unsigned)(v ^= (flags::Bits)y);
+}
+extern "C" unsigned slide(unsigned char x, int n) {
+    flags::Bits v = (flags::Bits)x;
+    v <<= n;
+    return (unsigned)v;
+}
+extern "C" unsigned sequence(unsigned char x, unsigned char y, int n, int m) {
+    flags::Bits v = (flags::Bits)x;
+    v |= (flags::Bits)y;
+    v ^= (flags::Bits)x;
+    v &= (flags::Bits)y;
+    v <<= n;
+    return (unsigned)(v >>= m);
+}
+)cpp";
+    const std::string bit_names = "invert join_bits common_bits differ toggle slide sequence";
+    assert(lower(bitwise, bit_names));
+    assert(!lower(bitwise, "", gpu_cxx::source_tail, false, true));
+    assert(lower("int before(char16_t);" + bitwise +
+                 "#pragma GCC visibility push(hidden)\nint after(char16_t);\n#pragma GCC visibility pop\n",
+                 "_Z6beforeDs " + bit_names + " _Z5afterDs", gpu_cxx::source_tail, false, false, "\"hidden\""));
+    auto edit_bitwise = [&](const std::string& from, const std::string& to) {
+        auto program = bitwise;
+        size_t i = program.find(from);
+        assert(i != std::string::npos);
+        return program.replace(i, from.size(), to);
+    };
+    for (const auto& bad : {
+        edit_bitwise("operator&(", "operator|("),
+        edit_bitwise("operator^(", "operator+("),
+        edit_bitwise("(unsigned)a | (unsigned)b", "(unsigned)a & (unsigned)b"),
+        edit_bitwise("(unsigned)a | (unsigned)b", "(unsigned)b | (unsigned)a"),
+        edit_bitwise("~(unsigned)a", "!(unsigned)a"),
+        edit_bitwise("~(unsigned)a", "~(unsigned)b"),
+        edit_bitwise("return a = a << b", "return a = a >> b"),
+        edit_bitwise("return a = a | b", "return b = a | b"),
+        edit_bitwise("return a = a ^ b", "a = a ^ b; return b"),
+        edit_bitwise("operator&=(Bits&", "operator&=(Bits"),
+        edit_bitwise("Bits&\n    operator|=", "Bits\n    operator|="),
+        edit_bitwise("operator<<=", "operator>>="),
+        edit_bitwise("Result<T>&", "Result<T>"),
+        edit_bitwise("== 128", "== 127"),
+        edit_bitwise("(flags::Bits)x | (flags::Bits)y", "(flags::Bits)x | y"),
+        edit_bitwise("v |= (flags::Bits)y", "v |= y"),
+        edit_bitwise("v |= (flags::Bits)y", "v += (flags::Bits)y"),
+        edit_bitwise("v <<= n", "v <<= n++"),
+        edit_bitwise("v <<= n", "v <<= 32"),
+        edit_bitwise("v >>= m", "v >>= (m + 1)"),
+        edit_bitwise("unsigned char y, int n", "unsigned char y, unsigned n"),
+        edit_bitwise("return (unsigned)v;", "return v;"),
+        edit_bitwise("return (unsigned)v;", "return (unsigned)&v;"),
+        edit_bitwise("return (unsigned)v;", "return (unsigned)v; v <<= n;"),
+        edit_bitwise("return (unsigned)(v ^=", "return (unsigned)(y ^=")
+    }) assert(!lower(bad));
+    assert(!lower("namespace other { enum class Bits : unsigned char {}; }" +
+                 edit_bitwise("x | (flags::Bits)y", "x | (other::Bits)y")));
+    assert(!lower("namespace other { enum class Bits : unsigned char {}; }" +
+                 edit_bitwise("v |= (flags::Bits)y", "v |= (other::Bits)y")));
     const std::string traits = R"cpp(extern "C++" {
 namespace packet {
     enum class Code : unsigned short {};
