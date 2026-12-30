@@ -553,6 +553,17 @@ extern "C" {
     void fail() noexcept __attribute__((__noreturn__)) __attribute__((__cold__));
     void *request(Size n) { return resize(allocate(16, n), 2, n); }
 }
+extern "C" {
+    int finish(void (*fn)(void)) noexcept __attribute__((__nonnull__(1)));
+    extern "C++" int finish_fast(void (*fn)(void)) noexcept __asm__("fast_end")
+        __attribute__((__nonnull__(1)));
+    int notify(void (*fn)(int status, void *arg), void *arg) noexcept;
+    typedef int (*Compare)(const void *, const void *);
+    typedef Compare CompareAlias;
+    typedef int (*CompareWith)(const void *, const void *, void *);
+    void arrange(void *, unsigned long, CompareAlias) __attribute__((__nonnull__(1,3)));
+    void arrange_with(void *, unsigned long, CompareWith, void *);
+}
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC

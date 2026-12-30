@@ -675,6 +675,32 @@ int value(volatile int);
         "int f() __attribute__((__noreturn__));",
         "void f() __attribute__((__noreturn__)); void f() { return; }"
     }) assert(!lower(std::string("extern \"C\" {") + bad + "}"));
+    assert(lower(R"cpp(extern "C" {
+    int finish(void (*fn)(void)) noexcept __attribute__((__nonnull__(1)));
+    extern "C++" int finish_fast(void (*fn)(void)) noexcept __asm__("fast_end")
+        __attribute__((__nonnull__(1)));
+    int notify(void (*fn)(int status, void *arg), void *arg) noexcept;
+    typedef int (*Compare)(const void *, const void *);
+    typedef Compare CompareAlias;
+    typedef int (*CompareWith)(const void *, const void *, void *);
+    void arrange(void *, unsigned long, CompareAlias) __attribute__((__nonnull__(1,3)));
+    void arrange_with(void *, unsigned long, CompareWith, void *);
+}
+)cpp", "finish finish_fast notify arrange arrange_with"));
+    assert(lower("extern \"C\" int run(void (*)(int), int (*)(void *));", "run"));
+    for (const char* bad : {
+        "typedef int (*F)(int x, int x);", "typedef int (*F)(void, int);",
+        "typedef int (*F)(int,...);", "typedef int (**F)(int);",
+        "typedef int (*F)(int); int f() { return F; }",
+        "typedef int (*F)(int); int f(F previous) { return previous(2); }",
+        "int f(void (*c)(int), int c);", "int f(void (*c)(int), int (*c)(int));",
+        "int f(void (*c)(int, int (*)(int)));",
+        "int f(void (*c)(int)); int f(int);", "int f(int); int f(void (*c)(int));",
+        "int f(void (*c)(int)); int g() { return f(nullptr); }",
+        "int f(void (*c)(int)) __attribute__((__nonnull__(2)));",
+        "void *f(void (*c)(int)) __attribute__((__alloc_size__(1)));",
+        "extern \"C++\" int f(void (*c)(int));"
+    }) assert(!lower(std::string("extern \"C\" {") + bad + "}"));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";

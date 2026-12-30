@@ -12,7 +12,7 @@ namespace gpu_cxx {
 using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
-    Namespace, InlineNamespace, BlockFunction, ConstantQuery
+    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
@@ -72,7 +72,7 @@ struct Symbol {
     uint8_t arity, tag_id, visibility;
     Role role;
     bool cxx, nothrow, internal;
-    bool records, prototype_only, variadic;
+    bool records, prototype_only, variadic, callback_parameter;
     bool called : 1, takes_pointer : 1, requires_second : 1, array_parameter : 1;
     bool null_forwarded : 1, inner_restrict : 1, must_use : 1, no_return : 1;
 };
@@ -239,7 +239,8 @@ struct Parser {
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false) {
+    __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false,
+                         bool* callback_alias = nullptr) {
         bool prefix = take(TK_CONST);
         bool vol = take(TK_VOLATILE);
         if (vol && !prefix) prefix = take(TK_CONST);
@@ -287,6 +288,11 @@ struct Parser {
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
+            if (sym && sym->role == CallbackType && callback_alias && !prefix && !vol) {
+                *callback_alias = true;
+                ++pos;
+                return true;
+            }
             if (!sym || (sym->role != Alias && sym->role != Opaque &&
                          sym->role != Record && sym->role != VaList)) return false;
             opaque = sym->role == Opaque || ((sym->role == Record || sym->role == VaList) && !allow_record);
@@ -781,8 +787,8 @@ struct Parser {
                         ts.d_kind[pos+2] != TK_RPAREN) s = &symbols[s->nonempty-1];
                     if (!s || s->role == Namespace || s->role == InlineNamespace ||
                         s->role == Alias || s->role == Opaque || s->role == Record ||
-                        s->role == VaList || s->type.by_value() || s->type.kind == Kind::NullPtr ||
-                        s->prototype_only) return false;
+                        s->role == VaList || s->role == CallbackType || s->type.by_value() ||
+                        s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == ConstantQuery) {
                         if (!runtime || !evaluate_query(false)) return false;
@@ -1057,10 +1063,10 @@ struct Parser {
         }
     }
 
-    // A function typedef is an opaque type, usable through pointers only.
-    // Keep its parameters in the stream, with prototype scope for names.
-    __device__ bool function_typedef() {
-        if (!add(Opaque) || !take(TK_LPAREN)) return false;
+    // Keep the full callback signature for backend type indexing and
+    // give names in its parameter list prototype scope.
+    __device__ bool callback_parameters() {
+        if (!take(TK_LPAREN)) return false;
         uint32_t globals = count;
         unsigned arity = 0;
         if (kind() != TK_RPAREN) {
@@ -1076,6 +1082,17 @@ struct Parser {
         }
         count = globals;
         return take(TK_RPAREN);
+    }
+
+    // Callback pointer typedefs and direct pointer declarators are
+    // declaration-only. Never treat their target as an ordinary scalar.
+    __device__ bool callback_pointer(Scalar result, bool alias) {
+        if (result.layout_only() || result.record || result.kind == Kind::NullPtr ||
+            !take(TK_LPAREN) || !take(TK_STAR)) return false;
+        if (alias) {
+            if (!add(CallbackType)) return false;
+        } else if (kind() == TK_IDENT && !add(Value)) return false;
+        return take(TK_RPAREN) && callback_parameters();
     }
 
     // Only definitions with static initialization. Imported C++ thread
@@ -1476,7 +1493,8 @@ struct Parser {
         const uint32_t name = pos;
         Symbol* prior = lookup_in(scope_id);
         if (prior) {
-            if (terminal || prior->nonempty || (prior->role != Function && prior->role != Definition)) return false;
+            if (terminal || prior->nonempty || prior->callback_parameter ||
+                (prior->role != Function && prior->role != Definition)) return false;
             if (prior->cxx && prior->inline_callee[0] && !prior->alternate) return false;
             if (linkage != Inherit && (linkage == Cxx) != prior->cxx) return false;
             if (internal && !prior->internal) return false;
@@ -1523,7 +1541,17 @@ struct Parser {
                 }
                 uint32_t arg = pos;
                 Scalar t;
-                if (!type(t, !fn.cxx, true) || (!fn.cxx && t.bfloat())) return false;
+                bool alias = false;
+                if (!type(t, !fn.cxx, true, &alias) || (!fn.cxx && t.bfloat())) return false;
+                if (alias || kind() == TK_LPAREN) {
+                    if (scope_id || prior || inlined || arity == max_params) return false;
+                    if (alias) {
+                        if (kind() == TK_IDENT && !add(Value)) return false;
+                    } else if (!callback_pointer(t, false)) return false;
+                    fn.callback_parameter = fn.prototype_only = true;
+                    ++arity;
+                    continue;
+                }
                 if (t.layout_only()) layout_only = true;
                 if (t.restricted) {
                     if (ts.d_kind[pos-1] != TK_RESTRICT) fn.inner_restrict = true;
@@ -1575,7 +1603,11 @@ struct Parser {
         if (fn.no_return && kind() != TK_SEMI) return false;
         if (terminal && (!fn.nothrow || fn.label || kind() != TK_SEMI)) return false;
         if (layout_only && ((!fn.cxx && result.bfloat()) || fn.label || inlined)) return false;
-        if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
+        if (fn.callback_parameter) {
+            // Without a function-type mangler a C++ prototype requires an
+            // explicit assembler name. Keep it unavailable to direct calls.
+            if ((fn.cxx && !fn.label) || layout_only || kind() != TK_SEMI) return false;
+        } else if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
         if (layout_only) {
             // Do not generate volatile accesses or unsupported floating-point
             // value ABIs. Only compare two pointers of the same base type.
@@ -1862,7 +1894,8 @@ struct Parser {
                     if (!va_list_alias()) return false;
                 } else {
                     Symbol* source = lookup();
-                    if (source && (source->role == Record || source->role == Opaque || source->role == VaList) &&
+                    if (source && (source->role == Record || source->role == Opaque ||
+                                   source->role == VaList || source->role == CallbackType) &&
                         pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_IDENT) {
                         ++pos;
                         if (scope_id) return false;
@@ -1873,6 +1906,10 @@ struct Parser {
                         Scalar t;
                         uint32_t start = pos;
                         if (!type(t, false, true)) return false;
+                        if (kind() == TK_LPAREN) {
+                            if (scope_id || !callback_pointer(t, true) || !take(TK_SEMI)) return false;
+                            continue;
+                        }
                         if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_ATTRIBUTE &&
                             !integer_mode(start, t)) return false;
                         Symbol* prior = lookup_in(scope_id);
@@ -1882,7 +1919,7 @@ struct Parser {
                             if (scope_id) use_name(pos, prior->name);
                             ++pos;
                         } else if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN) {
-                            if (scope_id || t.layout_only() || !function_typedef()) return false;
+                            if (scope_id || t.layout_only() || !add(Opaque) || !callback_parameters()) return false;
                         } else if (!add(Alias, t)) return false;
                     }
                 }
