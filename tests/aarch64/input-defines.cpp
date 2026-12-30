@@ -3,12 +3,17 @@
 
 int main() {
     for (auto good : {"FEATURE", "_API=", "__BUILD__", "VERSION=0", "A1=2147483647",
-                      "HEX=0x0700", "HEX=0X7fFFffff"})
+                      "HEX=0x0700", "HEX=0X7fFFffff", "X=abc", "API=_API_V2",
+                      "CALL=__stdcall", "ALIAS=ALIAS", "WIDTH=__SIZEOF_INT__"})
         assert(valid_coff_define(good));
     for (auto bad : {"", "=1", "3BAD", "A-B", "FUNC(x)=x", "A=1\n#define B", "X=1\r",
                      "X=\\", "__KERNEL__", "defined", "__LINE__=3", "__FILE__", "__COUNTER__",
                      "X=+1", "X=-1", "X=01", "X=0x", "X=0x-1", "X=1U", "X=2147483648",
-                     "X=0x80000000", "X=4294967296", "X=1+2", "X=abc", "X=\"abc\""})
+                     "X=0x80000000", "X=4294967296", "X=1+2", "X=\"abc\"",
+                     "X=abc=1", "X=abc=", "X=abc def", "X=abc()", "X=abc+1", "X=abc/*x*/",
+                     "X=abc\n#define Y", "X=abc\\", "X=2abc", "X=defined", "X=__KERNEL__",
+                     "X=__LINE__", "X=__FILE__", "X=__COUNTER__", "X=__GPUCC_STEM__",
+                     "X=__has_include", "X=__has_include_next", "X=__has_attribute", "X=__INCLUDE_LEVEL__"})
         assert(!valid_coff_define(bad));
 
     InputDefines local;

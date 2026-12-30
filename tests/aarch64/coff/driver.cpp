@@ -68,13 +68,24 @@ int main() {
     assert(mingw.find("#define NAME 1\n") == std::string::npos);
     assert(mingw.find("#define NAME 7\n") != std::string::npos);
 
+    // The target of an alias can disappear or change without rewriting the alias.
+    const auto aliases = predefs({"gpucc", "-DLEVEL=_LEVEL_2", "-D_LEVEL_2=5", win,
+                                  "-U_LEVEL_2", "-D", "API=__stdcall", "-c", src,
+                                  "-DVALUE=LEVEL", "-DOLD=LEVEL", "-UOLD", "-D_LEVEL_2=7"});
+    assert(aliases.find("#define LEVEL _LEVEL_2\n#define API __stdcall\n"
+                        "#define VALUE LEVEL\n#define _LEVEL_2 7\n") != std::string::npos);
+    assert(aliases.find("#define OLD ") == std::string::npos);
+    assert(aliases.find("#define _LEVEL_2 5\n") == std::string::npos);
+
     for (auto bad : {"-U", "-U=", "-UFOO=", "-UFOO=1", "-U1", "-UA-B", "-UF(x)",
                      "-UX\n#define Y", "-U__KERNEL__", "-Udefined", "-U__FILE__", "-U__LINE__",
                      "-U__COUNTER__", "-U__has_include", "-U__has_attribute", "-fasync-exceptions",
                      "-fexceptions", "-ffp-exception-behavior=maytrap", "-mabi=arm64ec"})
         reject({"gpucc", "-UOTHER", win, "-c", src, bad});
     reject({"gpucc", win, "-c", src, "-U", "-fasync-exceptions"});
-    reject({"gpucc", "-DBAD=abc", "-UBAD", win, "-c", src});
+    reject({"gpucc", "-DBAD=abc()", "-UBAD", win, "-c", src});
+    reject({"gpucc", win, "-D", "BAD=abc=1", "-c", src});
+    reject({"gpucc", "-DLEVEL=_LEVEL_2", win, "-c", src, "-fasync-exceptions"});
     reject({"gpucc", "-UOTHER", "-target", "arm64ec-windows", "-c", src});
     reject({"gpucc", "-UOTHER", "--target=x86_64-windows", "-c", src});
     reject({"gpucc", "-UOTHER", "--target=aarch64-linux-gnu", "-c", src});

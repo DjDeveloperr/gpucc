@@ -20,15 +20,25 @@ inline std::string_view object_define_name(std::string_view def) {
     return name;
 }
 
-// Keep command-line replacements inside the COFF frontend's int subset.
-// In particular, a larger unsuffixed literal can depend on the width of long.
+inline bool valid_coff_identifier(std::string_view name) {
+    return !name.empty() && object_define_name(name) == name &&
+           name != "defined" && name != "__LINE__" && name != "__FILE__" &&
+           name != "__COUNTER__" && name != "__GPUCC_STEM__" &&
+           name != "__has_include" && name != "__has_include_next";
+}
+
 inline bool valid_coff_define(std::string_view def) {
-    const auto name = object_define_name(def);
-    if (name.empty() || name == "defined" || name == "__LINE__" ||
-        name == "__FILE__" || name == "__COUNTER__" || name == "__GPUCC_STEM__" ||
-        name == "__has_include" || name == "__has_include_next") return false;
+    const auto name = def.substr(0, def.find('='));
+    if (!valid_coff_identifier(name)) return false;
     if (def.size() <= name.size() + 1) return true;
     auto value = def.substr(name.size() + 1);
+    // Preserve a single identifier for rescanning at the point of use.
+    // Its definition may come from a later -D or a source header.
+    if (value.front() < '0' || value.front() > '9')
+        return valid_coff_identifier(value) && value != "__has_attribute" &&
+               value != "__INCLUDE_LEVEL__";
+
+    // Larger unsuffixed literals can depend on the width of long.
     int base = 10;
     if (value.size() > 1 && value.front() == '0') {
         if (value[1] != 'x' && value[1] != 'X') return false;

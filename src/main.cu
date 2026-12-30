@@ -603,8 +603,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("-U", 0) == 0) {
             std::string name = a == "-U" && i + 1 < argc ? argv[++i] : a.substr(2);
             // The conditional evaluator recognizes __has_attribute even without a macro.
-            if (name.find('=') != std::string::npos || name == "__has_attribute" ||
-                !valid_coff_define(name)) {
+            if (name == "__has_attribute" || !valid_coff_identifier(name)) {
                 fprintf(stderr, "gpucc: invalid or unsupported macro name '-U%s'\n", name.c_str());
                 return false;
             }

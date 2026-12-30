@@ -16,15 +16,23 @@ opts=("$target" -O3 -ffreestanding -fno-addrsig -c)
 clang "${opts[@]}" "$src/fixture.c" -o "$tmp/ref.obj"
 # Exercise both spellings of -D and -U with options before and after the target.
 defs=(-U_WIN64 -D__BUILD__ -D _API= -DVERSION=3 -U VERSION -DVERSION=0x2a -DVALUE=17 -DOLD -UOLD)
+defs+=(-DLEVEL=_LEVEL_2 -D ENTRY=answer)
+echo '#define _LEVEL_2 VERSION' >"$tmp/levels.h"
 cat >"$tmp/defines.c" <<'SRC'
+#include "levels.h"
 #if defined(_WIN64) || defined(OLD)
 #error command line undefinition failed
 #endif
 #if __BUILD__ != 1 || !defined(_API) || VERSION != 42
 #error missing command line definitions
 #endif
-_API int answer(void) { return VERSION; }
-int initialized = VALUE;
+#if LEVEL != 42
+#error alias must see the header definition
+#endif
+_API int ENTRY(void) { return LEVEL; }
+#undef _LEVEL_2
+#define _LEVEL_2 VALUE
+int initialized = LEVEL;
 SRC
 clang "${opts[@]}" "${defs[@]}" "$tmp/defines.c" -o "$tmp/defines.obj"
 echo 'int foreign_counter; double scale(double x) { return x; } int callee(void) { return 17; }' |
@@ -95,6 +103,10 @@ if (( $# )); then
     reject -DTEST=0x80000000 "${opts[@]}" "$src/fixture.c"
     reject "${opts[@]}" -D 'TEST(x)=x' "$src/fixture.c"
     reject "${opts[@]}" "$src/fixture.c" -D
+    echo 'int CALL answer(void) { return 42; }' >"$tmp/call.c"
+    reject "${opts[@]}" -DCALL=__stdcall "$tmp/call.c"
+    echo 'TYPE value;' >"$tmp/type.c"
+    reject "${opts[@]}" -DTYPE=long "$tmp/type.c"
     reject -fPIC "${opts[@]}" "$src/fixture.c"
     reject "${opts[@]}" --elf-layout=llvm "$src/fixture.c"
     reject "${opts[@]}" -mabi=arm64ec "$src/fixture.c"

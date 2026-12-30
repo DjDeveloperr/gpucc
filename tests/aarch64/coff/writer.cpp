@@ -98,4 +98,13 @@ int main(int argc, char** argv) {
     ts.total_tokens=1; ts.d_kind=&kind; ts.d_flags=&flags;
     assert(run()==abi);
     kind=TK_INT; flags=TF_LONG; assert(run()==abi);
+    // An alias can expand to an ordinary name or an unsupported extension.
+    kind=TK_IDENT; flags=0;
+    uint32_t off=syms[0].name_off, len=syms[0].name_len;
+    ts.d_off=&off; ts.d_len=&len;
+    assert(run()==ok);
+    off=ts.src_size; len=strlen("__stdcall");
+    memcpy(names+off,"__stdcall",len);
+    ts.src_size+=len;
+    assert(run()==abi);
 }
