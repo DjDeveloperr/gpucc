@@ -117,6 +117,7 @@ enum VmdExtraFlags : uint8_t {
     VMDX_FUNC_CONST_INT = 1 << 2, // VMD_FUNC_CONST whose body is a simple integer literal (simple_int_val valid!)
     VMDX_SINGLE_IDENT   = 1 << 3, // object-like macro whose trimmed body is a single identifier (alias candidate!)
     VMDX_PAREN_ARG      = 1 << 4, // VMD_FUNC_NO_RESCAN whose trimmed body is literally `param_k` or `(param_k)`!
+    VMDX_INPUT          = 1 << 7, // private --input-define directive
     VMDX_DATE_TIME      = 1 << 6, // diagnostic on use of a predefined clock macro
     VMDX_SIMPLE_PASTE   = 1 << 5, // 1-param single `PFX##P` or `P##SFX` template with no other macros -> direct emit!
 };
@@ -971,6 +972,7 @@ struct PpExpCtx {
     bool               incomplete = false;
     bool               clock_macro = false;
     bool               invalid_probe = false;
+    bool               private_read = false;
 };
 
 __device__ __noinline__ void pp_put_file_macro(const PpExpCtx& ctx, PpOutBuf& out) {
@@ -1715,6 +1717,7 @@ __device__ __noinline__ void pp_follow_obj_alias(
                     else if (gbloom && bloom_test_ldg(gbloom, PP_GBLOOM_MASK, nh)) deps->record(nh, UINT32_MAX);
                 }
                 if (nmid >= 0 && nmid != mid && !hideset_contains(hop_hs, eff_hs_len, nmid)) {
+                    if (sh.defs[st.macros[nmid].def_id].extra_flags & VMDX_INPUT) ctx.private_read = true;
                     if (sh.defs[st.macros[nmid].def_id].num_params >= 0) {
                         uint32_t pk = j;
                         while (pk < in_len && pp_is_gap(in[pk])) pk++;
@@ -3741,6 +3744,7 @@ __device__ __forceinline__ void pp_expand_iter(
                             if (ctx.ccache) pp_exp_bloom_set(ctx.call_exp_bloom, mid);
                             const VfsMacroDef& m0 = sh.defs[def_id];
                             if (m0.extra_flags & VMDX_DATE_TIME) ctx.clock_macro = true;
+                            if (m0.extra_flags & VMDX_INPUT) ctx.private_read = true;
                             if (m0.num_params < 0 && (m0.flags & (VMD_EMPTY | VMD_SIMPLE_LIT))) {
                                 out.putc(PP_PAD);
                                 if (m0.flags & VMD_SIMPLE_LIT) {
@@ -6225,7 +6229,11 @@ __global__ void k_vfs_predecode_dirs(
             d_text, d_text_used, max_text,
             d_global_macro_bloom);
         d.macro_def_id = did_m;
-        if (did_m != UINT32_MAX) d.arg_hash = d_defs[did_m].name_hash;
+        if (did_m != UINT32_MAX) {
+            d.arg_hash = d_defs[did_m].name_hash;
+            if (vfs.input_defs_base && fid >= (int32_t)vfs.input_defs_base)
+                d_defs[did_m].extra_flags |= VMDX_INPUT;
+        }
     } else if (kw_l == 5 && dev_streq_cstr(data + kw_s, 5, "undef")) {
         d.kind = DIR_UNDEF;
         uint32_t k = rest_s;
@@ -11409,6 +11417,8 @@ __global__ void k_pp_fast_resolve(
     }
 }
 
+#include "pp_checkpoint.cuh"
+
 // Expansions run out of order, but __COUNTER__ is scoped to one TU and
 // consumed in source order. Reuse the gather offsets as temporary counts.
 // Only chunks whose initial value changes need another expansion.
@@ -11417,17 +11427,21 @@ struct PpCounters {
     const uint32_t* bases = nullptr;
     uint32_t* failed = nullptr;
     uint32_t* forced = nullptr;
+    PpExpansion* expansions = nullptr;
 };
 
 __global__ void k_pp_counter_bases(const uint32_t* offsets, uint32_t num_tus,
                                     uint32_t initial, const uint32_t* counts,
-                                    uint32_t* bases, uint32_t* replay, uint32_t* size) {
+                                    uint32_t* bases, uint32_t* replay, uint32_t* size,
+                                    const PpExpansion* expansions) {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
     if (tu >= num_tus) return;
     uint32_t next = initial;
     for (uint32_t i = offsets[tu]; i < offsets[tu + 1]; ++i) {
         if (!counts[i]) continue;
-        if (next) {
+        // A restored result already includes the old ordered replay. A
+        // changed prefix can also move a nonzero base back to zero.
+        if (next != (expansions ? expansions[i].base : 0u)) {
             bases[i] = next;
             replay[atomicAdd(size, 1u)] = i;
         }
@@ -11625,6 +11639,12 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
             }
         }
 
+        if (counters.expansions) {
+            // Both the count at base zero and the final text must be
+            // independent of private values (pasting can change lookups).
+            bool used = ectx.private_read || (counters.bases && counters.expansions[cid].private_read);
+            counters.expansions[cid] = {ectx.counter - first, first, used};
+        }
         if (counters.forced) *counters.forced = ectx.counter;
         if (counters.counts && !counters.bases) counters.counts[cid] = ectx.counter;
         // Pasting a number into another macro name can change how many
@@ -11952,6 +11972,9 @@ struct GpuPpCache {
     uint32_t total_dirs = 0;
     uint32_t num_vfs_gaps = 0;
     uint32_t num_vmd_defs = 0;
+    uint32_t num_vmd_params = 0, vmd_bytes = 0;
+    PpCheckpoint checkpoint{};
+    PpDevBuf checkpoint_slab, expansions, changed_epochs;
     uint32_t tmpl_hash_cap = 0;
     uint32_t tmpl_once_words = 0;
     uint32_t tmpl_pp_len = 0;
@@ -12001,6 +12024,8 @@ struct GpuPpCache {
 
     void release_all() {
         cached_vfs_data = nullptr;
+        checkpoint = {};
+        checkpoint_slab.release(); expansions.release(); changed_epochs.release();
         dirs.release(); fdir_s.release(); fdir_e.release(); fbase_nl.release(); file_pure_guard.release();
         chunk_st.release(); chunk_nl.release();
         gap_sub_cnt.release(); gap_sub_off.release(); vfs_subchunks.release();
@@ -12033,6 +12058,8 @@ struct GpuPpCache {
 static GpuPpCache g_pp_cache;
 
 inline void pp_invalidate_cache() {
+    // The self-contained Pass 2 checkpoint survives VFS replacement.
+    // It has no pointers into the slab or into the working macro pools.
     g_pp_cache.cached_vfs_data = nullptr;
     g_pp_cache.cached_num_files = 0;
     g_pp_cache.cached_predefs_len = 0;
@@ -12158,6 +12185,11 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     CUDA_CHECK(cudaMemcpy(h_cnts, d_cnts, sizeof(uint32_t) * 4, cudaMemcpyDeviceToHost));
     if (tr0) cudaEventRecord(p0e[2]);
     C.num_vmd_defs = h_cnts[0];
+    C.num_vmd_params = h_cnts[1];
+    C.vmd_bytes = h_cnts[2];
+    // Overflowed pools cannot be snapshotted.
+    if (h_cnts[0] > max_defs || h_cnts[1] > max_params || h_cnts[2] > max_text)
+        C.vmd_bytes = 0;
     uint32_t num_predefs = h_cnts[3];
 
     if (C.num_vmd_defs > 0) {
@@ -12483,6 +12515,51 @@ static __global__ void k_pp_trigraphs(GpuVfs vfs, const TuDesc* tus, unsigned co
             return;
         }
     }
+}
+
+// Size first, then make a single bounded allocation. All arrays are
+// device-owned. The default stream orders these copies after gather and
+// before any subsequent wave can overwrite the working buffers.
+inline void pp_save_checkpoint(GpuPpCache& C, const GpuVfs& vfs, const PpVfsShared& sh,
+                               const PpTuState& first, const PpChunk* chunks, uint32_t n,
+                               const PpExpansion* expansions, const uint32_t* offsets, const char* output) {
+    uint32_t bytes = 0;
+    CUDA_CHECK(cudaMemcpy(&bytes, offsets + n, sizeof(bytes), cudaMemcpyDeviceToHost));
+    PpCheckpoint saved{};
+    auto pack = [&](char* slab) {
+        size_t pos = 0;
+        auto copy = [&](auto* src, size_t count) {
+            size_t len = sizeof(*src) * count;
+            auto* dst = slab ? reinterpret_cast<decltype(src)>(slab + pos) : nullptr;
+            if (slab && len) CUDA_CHECK(cudaMemcpyAsync(slab + pos, src, len, cudaMemcpyDeviceToDevice));
+            // Leave padding for the aligned loads in comparison and gather.
+            pos += (len + 31) & ~size_t(15);
+            return dst;
+        };
+        saved.versions = copy(first.macros, first.num_macros);
+        saved.num_versions = first.num_macros;
+        saved.defs = copy(sh.defs, C.num_vmd_defs);
+        saved.params = copy(sh.params, C.num_vmd_params);
+        saved.text = copy(sh.text, C.vmd_bytes);
+        saved.files = copy(vfs.d_files, vfs.num_files);
+        saved.paths = copy(vfs.d_paths, vfs.paths_size);
+        saved.map_off = first.input_map_off;
+        saved.data = copy(vfs.d_data, vfs.data_size);
+        saved.chunks = copy(chunks, n);
+        saved.num_chunks = n;
+        saved.expansions = copy(expansions, n);
+        saved.offsets = copy(offsets, n + 1);
+        saved.output = copy(output, bytes);
+        saved.macro_end_line = vfs.macro_end_line;
+        return pos;
+    };
+    size_t size = pack(nullptr);
+    if (size > 64u * 1024u * 1024u) {
+        C.checkpoint = {};
+        return;
+    }
+    pack(C.checkpoint_slab.ensure<char>(size));
+    C.checkpoint = saved;
 }
 
 // ============================================================
@@ -12859,19 +12936,46 @@ inline bool run_gpu_preprocessor(
     };
     if (tr) CUDA_CHECK(cudaMemset(d_hcb + 2, 0, sizeof(uint32_t) * 14));
 
-    uint32_t num_misses = 0;
+    // Only private strict C waves have both ordered counters and an
+    // unused header cache. Keep the checkpoint and work arrays bounded.
+    bool checkpoint = vfs.strict_pp && vfs.input_defs_base && !vfs.assembly_pp && !vfs.cxx &&
+        !save_as_pchs && !d_tu_pch_id && C.vmd_bytes && num_tus && num_tus <= 16 &&
+        total_chunks >= 256 && total_chunks <= 262144 && h_tu_coff[1] && !getenv("GPUCC_NO_PCH");
+    bool restore = checkpoint && C.checkpoint.num_chunks && C.checkpoint.macro_end_line == vfs.macro_end_line;
+    PpExpansion* expansions = checkpoint ? C.expansions.ensure<PpExpansion>(total_chunks) : nullptr;
+    uint32_t num_misses = 0, candidates = 0, counter_replays = 0;
     uint32_t tr_nh = 0, tr_nu = 0, tr_nd = 0, tr_nr = 0;
     cudaEvent_t et_fr = nullptr, et_exp1 = nullptr;
     if (tr) { cudaEventCreate(&et_fr); cudaEventCreate(&et_exp1); }
     char* d_stage_buf = (char*)C.stage_buf.ptr;
     if (num_tiles > 0) {
+        uint32_t* pending = restore ? C.rem_cids.ensure<uint32_t>(total_chunks) : d_miss_cids;
         k_pp_fast_resolve<<<wblocks, 128>>>(
             sh, hc, d_states, d_flat_chunks, d_tiles, num_tiles, d_cnts + 6,
-            d_cout_len, d_stage_off, d_miss_cids, d_cnts + 7, tr ? (d_hcb + 2) : nullptr);
+            d_cout_len, d_stage_off, pending, d_cnts + 7, tr ? (d_hcb + 2) : nullptr);
+        if (checkpoint) {
+            CUDA_CHECK(cudaMemsetAsync(expansions, 0, sizeof(PpExpansion) * total_chunks));
+            CUDA_CHECK(cudaMemsetAsync(d_cout_off, 0, total_chunks * sizeof(uint32_t)));
+        }
+        if (restore) {
+            uint32_t* changed = C.changed_epochs.ensure<uint32_t>(num_tus);
+            CUDA_CHECK(cudaMemsetAsync(changed, 0xff, num_tus * sizeof(uint32_t)));
+            uint32_t max_versions = C.checkpoint.num_versions;
+            for (const auto& st : h_states) max_versions = std::max(max_versions, st.num_macros);
+            if (max_versions)
+                k_pp_compare_versions<<<dim3((max_versions + 127) / 128, num_tus), 128>>>(
+                    C.checkpoint, sh, d_states, changed);
+            CUDA_CHECK(cudaMemsetAsync(d_cnts + 16, 0, sizeof(uint32_t)));
+            k_pp_restore_expansions<<<(total_chunks + 127) / 128, 128>>>(
+                C.checkpoint, vfs, d_states, changed, d_flat_chunks, d_tu_coff,
+                pending, d_cnts + 7, d_miss_cids, d_cnts + 16, d_cout_len, d_stage_off, d_cout_off, expansions);
+        }
         if (tr) cudaEventRecord(et_fr);
-        CUDA_CHECK(cudaMemcpy(&num_misses, d_cnts + 7, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        if (num_misses > 0) {
-            uint64_t stage_cap = (uint64_t)num_misses * 8192ULL + (64ULL * 1024 * 1024);
+        CUDA_CHECK(cudaMemcpy(&candidates, d_cnts + 7, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        num_misses = candidates;
+        if (restore) CUDA_CHECK(cudaMemcpy(&num_misses, d_cnts + 16, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        if (candidates > 0) {
+            uint64_t stage_cap = (uint64_t)candidates * 8192ULL + (64ULL * 1024 * 1024);
             if (stage_cap < 128ULL * 1024 * 1024) stage_cap = 128ULL * 1024 * 1024;
             if (stage_cap > 512ULL * 1024 * 1024) stage_cap = 512ULL * 1024 * 1024;
             d_stage_buf = C.stage_buf.ensure<char>(stage_cap);
@@ -12882,8 +12986,9 @@ inline bool run_gpu_preprocessor(
             if (vfs.strict_pp) {
                 counters.counts = d_cout_off;
                 counters.failed = d_cnts + 19;
+                counters.expansions = expansions;
                 CUDA_CHECK(cudaMemsetAsync(d_cnts + 17, 0, 3 * sizeof(uint32_t)));
-                CUDA_CHECK(cudaMemsetAsync(d_cout_off, 0, total_chunks * sizeof(uint32_t)));
+                if (!checkpoint) CUDA_CHECK(cudaMemsetAsync(d_cout_off, 0, total_chunks * sizeof(uint32_t)));
             }
             auto launch_expand_tu_sorted = [&](const uint32_t* d_h, uint32_t n_h,
                                                const uint32_t* d_u, uint32_t n_u,
@@ -12980,9 +13085,10 @@ inline bool run_gpu_preprocessor(
             if (vfs.strict_pp) {
                 uint32_t* bases = C.split_cnt.ensure<uint32_t>(total_chunks);
                 k_pp_counter_bases<<<(num_tus+31)/32,32>>>(d_tu_coff, num_tus, C.tmpl_counter,
-                    counters.counts, bases, d_miss_cids, d_cnts + 17);
+                    counters.counts, bases, d_miss_cids, d_cnts + 17, expansions);
                 uint32_t n = 0;
                 CUDA_CHECK(cudaMemcpy(&n, d_cnts + 17, sizeof(n), cudaMemcpyDeviceToHost));
+                counter_replays = n;
                 if (n) {
                     counters.bases = bases;
                     launch_expand_tu_sorted(nullptr, 0, d_miss_cids, n, nullptr, 0, d_cnts + 18);
@@ -13031,8 +13137,13 @@ inline bool run_gpu_preprocessor(
     // Coalesced warp-per-chunk gather into contiguous ts.d_src!
     if (total_chunks > 0) {
         k_pp_gather_chunks<<<sm_cnt * 4u, 128>>>(
-            vfs.d_data, sh.tmpl_pp_buf, hc.buf, d_stage_buf,
+            vfs.d_data, sh.tmpl_pp_buf, restore ? C.checkpoint.output : hc.buf, d_stage_buf,
             d_flat_chunks, d_cout_len, d_cout_off, d_stage_off, total_chunks, ts.d_src);
+    }
+    if (checkpoint) {
+        pp_save_checkpoint(C, vfs, sh, h_states[0], d_flat_chunks, h_tu_coff[1], expansions, d_cout_off, ts.d_src);
+        if (tr) fprintf(stderr, "[TRACE-PP-CHECKPOINT] candidates=%u restored=%u replay=%u saved=%u\n",
+                        candidates, candidates - num_misses, counter_replays, C.checkpoint.num_chunks);
     }
     k_pp_fill_tu_offsets<<<(num_tus + 63) / 64, 64>>>(d_tu_coff, d_tu_ccnt, d_cout_off, num_tus, d_tus);
 

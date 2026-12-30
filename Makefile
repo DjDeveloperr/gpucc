@@ -13,7 +13,7 @@ build:
 build/gpucc-client: src/gpucc_client.c | build
 	$(CC) -O2 -Wall -Wextra $< -o $@
 
-build/frontend.o: src/frontend.cu src/input_macro_maps.hpp src/include_probe.hpp src/common.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh src/gpu_cxx.cuh src/gpu_a64_mangle.cuh src/gpu_rust.cuh src/rust_cfg.hpp | build
+build/frontend.o: src/frontend.cu src/input_macro_maps.hpp src/include_probe.hpp src/common.cuh src/compiler_api.hpp src/gpu_preprocess.cuh src/pp_checkpoint.cuh src/gpu_lexer.cuh src/gpu_struct_index.cuh src/gpu_cxx.cuh src/gpu_a64_mangle.cuh src/gpu_rust.cuh src/rust_cfg.hpp | build
 	$(NVCC) -O3 --ptxas-options=-O3 -arch=$(GPU_ARCH) -std=c++17 -c $< -o $@
 
 build/arch_abc.o: src/arch_abc.cu src/common.cuh src/compiler_api.hpp src/gpu_x86_enc.cuh src/gpu_types.cuh src/gpu_decl_pass.cuh src/gpu_func_codegen.cuh src/gpu_elf.cuh src/gpu_elf_format.cuh src/gpu_a64_dwarf.cuh src/gpu_a64_module_asm.cuh | build

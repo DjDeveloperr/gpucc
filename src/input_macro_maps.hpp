@@ -58,24 +58,34 @@ inline void put_escaped_path(Output& out, const char* path, uint32_t n) {
 
 // Match the original lookup key, including for shared and forced headers.
 // On a miss the caller uses the already escaped shared spelling.
+#ifdef __CUDACC__
+__device__
+#endif
+inline const char* matching_input_map(const char* maps, const char* path, uint32_t n, uint32_t& prefix) {
+    while (maps && *maps) {
+        uint32_t k = 0;
+        while (k < n && maps[k] != '=' && maps[k] == path[k]) ++k;
+        if (maps[k] == '=') {
+            prefix = k;
+            return maps + k + 1;
+        }
+        while (*maps) ++maps;
+        ++maps;
+    }
+    return nullptr;
+}
+
 template<class Output>
 #ifdef __CUDACC__
 __device__
 #endif
 inline bool put_input_macro_path(Output& out, const char* maps, const char* path, uint32_t n) {
-    while (*maps) {
-        uint32_t k = 0;
-        while (k < n && maps[k] != '=' && maps[k] == path[k]) ++k;
-        if (maps[k] == '=') {
-            const char* replacement = maps + k + 1;
-            uint32_t len = 0;
-            while (replacement[len]) ++len;
-            put_escaped_path(out, replacement, len);
-            put_escaped_path(out, path + k, n - k);
-            return true;
-        }
-        while (*maps) ++maps;
-        ++maps;
-    }
-    return false;
+    uint32_t k = 0;
+    const char* replacement = matching_input_map(maps, path, n, k);
+    if (!replacement) return false;
+    uint32_t len = 0;
+    while (replacement[len]) ++len;
+    put_escaped_path(out, replacement, len);
+    put_escaped_path(out, path + k, n - k);
+    return true;
 }

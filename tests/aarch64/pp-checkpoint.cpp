@@ -1,0 +1,234 @@
+#include "cuda_runtime.h"
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <string>
+#define __constant__
+struct uint4 { unsigned x, y, z, w; };
+uint4 make_uint4(unsigned x, unsigned y, unsigned z, unsigned w) { return {x, y, z, w}; }
+struct Index { unsigned x, y; };
+Index blockIdx{}, threadIdx{}, blockDim{1, 1};
+template<class T> T __ldg(const T* p) { return *p; }
+template<class T> T atomicAdd(T* p, T n) { T old = *p; *p += n; return old; }
+void atomicOr(unsigned* p, unsigned n) { *p |= n; }
+void atomicMin(unsigned* p, unsigned n) { *p = std::min(*p, n); }
+unsigned __popcll(uint64_t x) { return __builtin_popcountll(x); }
+unsigned __vcmpeq4(unsigned, unsigned);
+unsigned __funnelshift_r(unsigned lo, unsigned hi, unsigned shift) {
+    return ((uint64_t(hi) << 32) | lo) >> (shift & 31);
+}
+#include "pp-device.hpp"
+
+// Model the owning slab independently of the mutable wave buffers.
+#undef CUDA_CHECK
+#define CUDA_CHECK(expr) (expr)
+enum { cudaMemcpyDeviceToHost, cudaMemcpyDeviceToDevice };
+void cudaMemcpy(void* dest, const void* src, size_t n, int) { memcpy(dest, src, n); }
+void cudaMemcpyAsync(void* dest, const void* src, size_t n, int) { memcpy(dest, src, n); }
+struct GpuPpCache {
+    unsigned num_vmd_defs, num_vmd_params, vmd_bytes;
+    PpCheckpoint checkpoint{};
+    struct {
+        alignas(16) char bytes[4096];
+        template<class T> T* ensure(size_t n) {
+            assert(n <= sizeof(bytes));
+            return reinterpret_cast<T*>(bytes);
+        }
+    } checkpoint_slab;
+};
+#include "pp-save.hpp"
+
+static void private_lookups() {
+    char text[128] = "TAG\0" "73\0" "ALIAS\0" "WRAP\0" "ALIAS + 1";
+    VfsMacroDef defs[3]{};
+    auto define = [&](int i, unsigned name, unsigned body, unsigned flags, unsigned extra) {
+        auto& m = defs[i];
+        m.name_off = name;
+        m.name_len = strlen(text + name);
+        m.name_hash = fnv1a_hash(text + name, m.name_len);
+        m.body_off = body;
+        m.body_len = strlen(text + body);
+        m.num_params = -1;
+        m.flags = flags;
+        m.extra_flags = extra;
+    };
+    define(0, 0, 4, VMD_SIMPLE_LIT, VMDX_INPUT);
+    define(1, 7, 0, 0, VMDX_SINGLE_IDENT);
+    define(2, 13, 18, 0, 0);
+    PpVfsShared sh{defs, nullptr, text};
+    uint16_t heads[16];
+    memset(heads, 0xff, sizeof(heads));
+    alignas(16) PpMacroVer versions[4]{};
+    uint32_t bloom[PP_BLOOM_WORDS]{};
+    PpTuState st{heads, 16, 0, versions, 0, 4, bloom};
+    for (unsigned i = 0; i < 3; ++i) pp_install_macro_def(st, sh, i);
+    pp_undef_macro(st, sh, text, 3, defs[0].name_hash);
+    GpuVfs vfs{};
+    vfs.strict_pp = true;
+    auto check = [&](std::string source, unsigned epoch, bool used, std::string expected) {
+        char buf[256]{};
+        alignas(16) char scratch[65536]{};
+        PpScratch scr{scratch, 0, sizeof(scratch)};
+        PpOutBuf out{buf, sizeof(buf)};
+        PpExpCtx ctx{&st, &sh, &vfs, bloom, &scr};
+        ctx.epoch = epoch;
+        PpIterFrame frames[PP_ITER_MAX_STK]{};
+        pp_expand_iter(ctx, 1, source.data(), source.size(), out, frames);
+        assert(!out.overflow && !ctx.incomplete && ctx.private_read == used);
+        std::string result;
+        for (unsigned i = 0; i < out.len; ++i) if (!pp_is_gap(buf[i])) result += buf[i];
+        assert(result == expected);
+    };
+    check("TAG", 3, true, "73");
+    check("ALIAS", 3, true, "73");
+    check("WRAP", 3, true, "73+1");
+    check("WRAP", 4, false, "TAG+1");
+    check("\"TAG\" __COUNTER__", 3, false, "\"TAG\"0");
+}
+
+static void macro_history() {
+    char text[64] = "TAG\0" "13\0" "FN\0" "a\0" "b\0" "a+1";
+    char next[64];
+    memcpy(next, text, sizeof(text));
+    VfsMacroParam param{0, 10, 1}, other = param;
+    VfsMacroDef defs[2]{};
+    defs[0].num_params = -1;
+    defs[0].extra_flags = VMDX_INPUT;
+    defs[0].name_len = 3;
+    defs[0].body_off = 4;
+    defs[0].body_len = 2;
+    defs[1].num_params = 1;
+    defs[1].name_off = 7;
+    defs[1].name_len = 2;
+    defs[1].body_off = 14;
+    defs[1].body_len = 3;
+    VfsMacroDef reordered[] = {defs[1], defs[0]};
+    PpMacroVer a[] = {{0, 1, UINT32_MAX}, {1, 2, 6}};
+    PpMacroVer b[] = {{1, 1, UINT32_MAX}, {0, 2, 6}, {0, 8, UINT32_MAX}};
+    PpCheckpoint old{a, 2, defs, &param, text};
+    PpVfsShared sh{reordered, &other, next};
+    PpTuState st{};
+    st.macros = b;
+    st.num_macros = 2;
+    auto changed = [&]() {
+        uint32_t cutoff = UINT32_MAX;
+        for (unsigned i = 0; i < 3; ++i) {
+            blockIdx.x = i;
+            k_pp_compare_versions(old, sh, &st, &cutoff);
+        }
+        return cutoff;
+    };
+    next[4] = '9';
+    assert(changed() == UINT32_MAX); // only an unread private value changed
+    next[0] = 'B';
+    assert(changed() == 1); // name change also invalidates negative lookups
+    next[0] = 'T';
+    reordered[1].extra_flags = 0;
+    assert(changed() == 1);
+    reordered[1].extra_flags = VMDX_INPUT;
+    other.off = 12;
+    assert(changed() == 2); // identical replacement tokens, different parameter
+    other = param;
+    next[16] = '2';
+    assert(changed() == 2);
+    next[16] = '1';
+    b[1].undef_epoch = 4;
+    assert(changed() == 4);
+    b[1].undef_epoch = UINT32_MAX;
+    assert(changed() == 6);
+    b[1].undef_epoch = 6;
+    st.num_macros = 1;
+    assert(changed() == 2);
+    st.num_macros = 3;
+    assert(changed() == 8);
+}
+
+static void restore_and_replay() {
+    char paths[128] = "/inc/h\0" "shared\0";
+    std::string packed(paths, 14);
+    auto maps = pack_input_maps({{"/inc/=old/"}, {"/inc/=old/", "/obj/=x/"}, {"/inc/=new/"}}, packed);
+    memcpy(paths, packed.data(), packed.size());
+    VfsFileEntry files[2]{};
+    files[0].path_len = 6;
+    files[0].macro_off = 7;
+    files[0].macro_len = 6;
+    files[1] = files[0];
+    char source[64] = "BODY__BODY";
+    PpChunk chunk{0, 0, 0, 4, 10, 3, 0};
+    PpExpansion saved{2, 8, false};
+    uint32_t offsets[] = {0, 11};
+    GpuVfs vfs{};
+    vfs.d_files = files;
+    vfs.num_files = 2;
+    vfs.d_paths = paths;
+    vfs.paths_size = sizeof(paths);
+    vfs.d_data = source;
+    vfs.data_size = sizeof(source);
+    GpuPpCache cache{};
+    PpTuState first{};
+    first.input_map_off = maps[0];
+    char output[12] = "saved text!";
+    pp_save_checkpoint(cache, vfs, {}, first, &chunk, 1, &saved, offsets, output);
+    auto& old = cache.checkpoint;
+    output[0] = '?';
+    offsets[1] = 1;
+    source[0] = 'X';
+    assert(old.output[0] == 's' && old.offsets[1] == 11 && old.data[0] == 'B');
+    PpChunk now{1, 1, 6, 4, 10, 3, 0};
+    auto valid = [&](unsigned map, unsigned cutoff = 4) {
+        return pp_can_restore(old, 0, vfs, map, now, cutoff);
+    };
+    assert(valid(maps[1]) && !valid(maps[2]) && !valid(0) && !valid(maps[1], 3));
+    old.map_off = 0;
+    assert(valid(0));
+    files[1].macro_off = 0;
+    assert(!valid(0));
+    files[1] = files[0];
+    old.map_off = maps[0];
+    source[7] = 'X';
+    assert(!valid(maps[1]));
+    source[7] = 'O';
+    now.flags = CHK_HAS_CONT;
+    assert(!valid(maps[1]));
+    now.flags = 0;
+    PpExpansion used{2, 8, true};
+    old.expansions = &used;
+    assert(!valid(maps[1]));
+    old.expansions = &saved;
+    now.line_start++;
+    assert(!valid(maps[1]));
+    now.line_start--;
+
+    PpTuState states[2]{};
+    states[0].input_map_off = maps[2];
+    states[1].input_map_off = maps[1];
+    source[0] = 'B';
+    PpChunk chunks[] = {chunk, now};
+    uint32_t cutoffs[] = {4, 4}, starts[] = {0, 1, 2}, ids[] = {1, 0};
+    uint32_t n = 2, misses[2]{}, remaining = 0, lengths[2]{}, counts[2]{};
+    uint64_t stage[2]{};
+    PpExpansion current[2]{};
+    for (blockIdx.x = 0; blockIdx.x < 2; ++blockIdx.x)
+        k_pp_restore_expansions(old, vfs, states, cutoffs, chunks, starts, ids, &n, misses,
+                                &remaining, lengths, stage, counts, current);
+    assert(remaining == 1 && misses[0] == 0 && !counts[0] && !lengths[0]);
+    assert(lengths[1] == 11 && stage[1] == uint64_t(STAGE_TAG_HCACHE) << 32 && counts[1] == 2);
+    uint32_t bases[2]{}, replay[2]{}, size = 0;
+    blockIdx.x = 1;
+    k_pp_counter_bases(starts, 2, 8, counts, bases, replay, &size, current);
+    assert(!size);
+    k_pp_counter_bases(starts, 2, 0, counts, bases, replay, &size, current);
+    assert(size == 1 && replay[0] == 1 && bases[1] == 0);
+    size = 0;
+    k_pp_counter_bases(starts, 2, 9, counts, bases, replay, &size, current);
+    assert(size == 1 && bases[1] == 9);
+    vfs.data_size = 64u << 20;
+    pp_save_checkpoint(cache, vfs, {}, first, &chunk, 1, &saved, offsets, output);
+    assert(cache.checkpoint.num_chunks == 0);
+}
+
+int main() {
+    private_lookups();
+    macro_history();
+    restore_and_replay();
+}
