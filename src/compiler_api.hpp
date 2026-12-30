@@ -119,7 +119,7 @@ struct CompiledObjResult {
     // Optional callbacks: start_bg_pin invoked AFTER ArchDPool cudaMallocs (zero driver-lock contention!),
     // ensure_pinned_ready invoked right before D2H to join & populate pinned_buf/pinned_cap!
     std::function<void()> start_bg_pin;
-    std::function<void(uint8_t*& pinned_buf, size_t& pinned_cap)> ensure_pinned_ready;
+    std::function<void(size_t bytes, uint8_t*& pinned_buf, size_t& pinned_cap)> ensure_pinned_ready;
     // Optional wave-overlapped async finalizer (runs hybrid in-process + Mini-GAS + ELF64 merge + disk/archive write!)
     std::function<bool(const OutputSink&, bool /*append_archive*/)> async_finalize_and_write;
 };

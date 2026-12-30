@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "pinned_transfer.hpp"
 #include "input_defines.hpp"
 #include "input_macro_maps.hpp"
 #include "include_probe.hpp"
@@ -210,27 +211,8 @@ struct DaemonVfsCache {
     std::mutex dir_mtx;
     std::unordered_map<std::string, DaemonDirPreload> preload_dirs;
 
-    // Persistent PINNED pre-faulted host staging buffer for zero-page-fault assembly + 24 GB/s H2D!
-    char*  pinned_upload_ptr = nullptr;
-    size_t pinned_upload_cap = 0;
-
-    char* ensure_pinned_upload(size_t bytes) {
-        if (bytes > pinned_upload_cap) {
-            if (pinned_upload_ptr) cudaFreeHost(pinned_upload_ptr);
-            size_t nc = (bytes < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : ((bytes + (bytes >> 2) + 4095u) & ~size_t(4095u));
-            if (cudaMallocHost(&pinned_upload_ptr, nc) != cudaSuccess) {
-                pinned_upload_ptr = nullptr;
-                pinned_upload_cap = 0;
-                return nullptr;
-            }
-            pinned_upload_cap = nc;
-        }
-        return pinned_upload_ptr;
-    }
-
-    ~DaemonVfsCache() {
-        if (pinned_upload_ptr) { cudaFreeHost(pinned_upload_ptr); pinned_upload_ptr = nullptr; }
-    }
+    // Keep only the largest staging buffer needed by this daemon.
+    PinnedTransfer upload;
 
     static inline size_t shard_of(const std::string& s) {
         return (size_t)(fnv1a_hash(s.data(), (uint32_t)s.size()) & (NUM_SHARDS - 1));
@@ -2116,7 +2098,7 @@ struct HostVfsBuilder {
         off_input_maps = map_offsets.empty() ? 0 : pos;
         pos += al64(sizeof(uint32_t) * map_offsets.size());
 
-        char* up = daemon_cache ? daemon_cache->ensure_pinned_upload(pos) : nullptr;
+        char* up = daemon_cache ? daemon_cache->upload.ensure(pos) : nullptr;
         if (up) {
             upload_ptr = up;
         } else {

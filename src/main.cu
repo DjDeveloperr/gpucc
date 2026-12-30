@@ -1197,8 +1197,8 @@ struct DaemonState {
     size_t            d_tus_cap = 0;
     int8_t*           d_tu_pch_id = nullptr;
     size_t            d_pch_id_cap = 0;
-    uint8_t*          h_pinned[2] = {nullptr, nullptr};
-    size_t            h_pinned_cap = 0;
+    PinnedTransfer    output[2];
+    size_t            output_limit = 0;
     size_t            last_big_tus = 0;
 
     void invalidate_vram_caches() {
@@ -1214,13 +1214,7 @@ struct DaemonState {
     void init_once() {
         cudaFree(0);
         CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
-        (void)gpu_dev_info();
-        bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
-        h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
-        CUDA_CHECK(cudaMallocHost(&h_pinned[0], h_pinned_cap));
-        CUDA_CHECK(cudaMallocHost(&h_pinned[1], h_pinned_cap));
-        // Pre-allocate pinned host upload buffer (64MB) for 24 GB/s VFS H2D!
-        vfs_cache.ensure_pinned_upload(64ULL * 1024 * 1024);
+        output_limit = (gpu_dev_info().vram_bytes >= (20ULL << 30) ? 160ULL : 64ULL) << 20;
         // Pre-warm host VFS thread pool
         global_vfs_pool().parallel_for(16, [](size_t){}, 1);
     }
@@ -1622,7 +1616,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     }
 
     // Fast D2H host buffers:
-    // - In daemon mode: persistent cudaMallocHost buffers stay hot -> 0ms alloc, 24.9 GB/s PCIe Gen4 D2H!
+    // - The daemon grows each output slot on demand once the ELF size is known.
     // - On cold start: allocate mmap + MADV_HUGEPAGE + parallel pre-fault on a pure-CPU background thread!
     //   ZERO CUDA driver calls -> ZERO CUDA mutex contention with PCH/Decl -> 13 GB/s D2H (8-9ms vs 80ms)!
     uint8_t* h_pinned[2] = {nullptr, nullptr};
@@ -1678,11 +1672,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             }
         });
     };
-    if (daemon) {
-        h_pinned[0] = daemon->h_pinned[0];
-        h_pinned[1] = daemon->h_pinned[1];
-        h_pinned_cap = daemon->h_pinned_cap;
-    } else if (total_tus >= 16) {
+    if (!daemon && total_tus >= 16) {
         // Start pure-CPU THP pre-fault immediately (overlaps with PCH + PP -> 0ms critical path!)
         launch_bg_pin();
     }
@@ -1826,11 +1816,16 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         layout.data = vfs.d_data;
         layout.data_size = vfs.data_size;
         if (daemon) {
-            obj_out.pinned_buf = h_pinned[slot];
-            obj_out.pinned_cap = h_pinned_cap;
+            // The preceding writer may still own the other slot. The
+            // writer from two waves ago was joined before that one began.
+            obj_out.ensure_pinned_ready = [daemon, slot](size_t bytes, uint8_t*& pbuf, size_t& pcap) {
+                auto& buf = daemon->output[slot];
+                pbuf = reinterpret_cast<uint8_t*>(buf.ensure(bytes, daemon->output_limit));
+                pcap = pbuf ? buf.capacity() : 0;
+            };
         } else {
             obj_out.start_bg_pin = [&]() { launch_bg_reg(); };
-            obj_out.ensure_pinned_ready = [&, slot](uint8_t*& pbuf, size_t& pcap) {
+            obj_out.ensure_pinned_ready = [&, slot](size_t, uint8_t*& pbuf, size_t& pcap) {
                 join_bg_pin();
                 pbuf = h_pinned[slot];
                 pcap = h_pinned[slot] ? h_pinned_cap : 0;
@@ -1871,6 +1866,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             break;
         }
         if (do_trace) {
+            if (daemon)
+                fprintf(stderr, "[TRACE-PINNED] upload=%zu output0=%zu output1=%zu bytes\n",
+                        daemon->vfs_cache.upload.capacity(), daemon->output[0].capacity(),
+                        daemon->output[1].capacity());
             double h2d_ms = std::chrono::duration<double, std::milli>(tw_s1 - tw_s0).count();
             double fe_w   = std::chrono::duration<double, std::milli>(tw_s2 - tw_s1).count();
             double fe_g   = wp.gpu_preprocess_ms + wp.gpu_lex_dfa_ms + wp.gpu_lex_tok_ms + wp.gpu_struct_idx_ms;

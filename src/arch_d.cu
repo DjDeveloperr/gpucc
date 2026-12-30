@@ -7114,7 +7114,7 @@ static void run_arch_d_pipeline(
 
     // Fast D2H (joins background cudaMallocHost if overlapped with GPU kernels -> 24.9 GB/s PCIe Gen4!)
     auto td0 = std::chrono::high_resolution_clock::now();
-    if (out.ensure_pinned_ready) out.ensure_pinned_ready(out.pinned_buf, out.pinned_cap);
+    if (out.ensure_pinned_ready) out.ensure_pinned_ready(total_elf_bytes, out.pinned_buf, out.pinned_cap);
     std::vector<ElfOutputDesc> h_elf_out(num_tus);
     out.tu_off.resize(num_tus);
     out.tu_size.resize(num_tus);
