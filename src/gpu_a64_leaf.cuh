@@ -7,6 +7,7 @@
 #include "gpu_a64_fields.cuh"
 #include "gpu_a64_zero_return.cuh"
 #include "gpu_a64_sign.cuh"
+#include "gpu_a64_constant_store.cuh"
 
 // Select short, frameless integer expressions after register allocation.
 // Value IDs describe the low 32 bits. Track zero-extension separately:
@@ -16,8 +17,10 @@ struct A64Leaf {
     unsigned count;
     a64_lookup::Plan lookup;
     const IrOp* literal;
+    a64_constant_store::Plan stores;
 
     __device__ void emit(A64Emitter& a) const {
+        if (stores.count) return stores.emit(a);
         if (lookup.table) return lookup.emit(a);
         if (literal) {
             a.reloc(*literal,275);
@@ -220,6 +223,8 @@ struct A64Leaf {
             code[count++]=base | 0x1000 | src<<5; // clz
             return true;
         }
+        if (ft.base==TID_VOID && n<=48 && (env.compile_flags & CF_A64_GNU) &&
+            a64_constant_store::select(env,ft,ops,n,stores)) return true;
         if (n<=64 && !ft.is_variadic && ft.members_count>=1 && ft.members_count<=2 &&
             (env.compile_flags & CF_A64_OPT)) {
             unsigned first=env.types[env.params[ft.members_start].type_id].kind;
