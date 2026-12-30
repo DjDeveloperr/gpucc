@@ -24,6 +24,16 @@ static const struct row rows[] = {
 };
 const struct descriptor registry = {"main", rows, 3};
 SRC
+cat >"$tmp/combined.c" <<'SRC'
+struct row { unsigned id; const char *label; };
+struct point { unsigned x, y; };
+struct descriptor { const struct row *rows; const unsigned *ops; const struct point *points; unsigned count; };
+extern const struct descriptor registry;
+extern const unsigned ops;
+static const struct row values[] = {{4,"a1"},{2,"b3"}};
+static const struct point coords[] = {{3,5}};
+const struct descriptor registry = {values, &ops, coords, 2};
+SRC
 python3 - "$tmp" <<'PY'
 import json, pathlib, subprocess, sys
 root = pathlib.Path(sys.argv[1]).resolve()

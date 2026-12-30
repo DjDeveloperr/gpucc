@@ -3,14 +3,16 @@
 // LLVM replaces a nonzero aggregate initializer when it needs explicit
 // padding. For a private array of such rows, its public descriptor and
 // any row-local constants are then defined before the array itself.
-static __device__ inline bool a64_row_padding(const TuEnv& env, const TypeRec& row, bool& padding) {
+static __device__ inline bool a64_row_padding(const TuEnv& env, const TypeRec& row, bool& padding,
+                                               bool allow_union=false) {
     if (row.kind!=TY_STRUCT || !row.members_count || row.members_start>=env.num_fields ||
         row.members_count>env.num_fields-row.members_start) return false;
     unsigned end=0;
     padding=false;
     for (unsigned i=0; i<row.members_count; ++i) {
         const auto& f=env.fields[row.members_start+i];
-        if (f.type_id>=env.num_types || f.bit_width || f.is_anon || f.offset<end ||
+        if (f.type_id>=env.num_types || f.bit_width || f.offset<end ||
+            (f.is_anon && !(allow_union && env.types[f.type_id].kind==TY_UNION)) ||
             f.offset>=row.size || env.types[f.type_id].size>row.size-f.offset) return false;
         if (end<f.offset) padding=true;
         end=f.offset+env.types[f.type_id].size;
@@ -41,10 +43,78 @@ static __device__ inline void a64_literal_label(TuEnv& env, SymRec& s, unsigned 
     s.name_hash=fnv1a_hash(dst,len);
 }
 
+// With two private arrays, the dense records retain their original
+// initializer position. Only the array needing explicit padding is
+// replaced after its public descriptor. Require one label per padded row
+// and direct descriptor references to both tables.
+static __device__ inline void a64_order_mixed_rows(TuEnv& env) {
+    auto* items=env.cdata_items;
+    unsigned dense=3, padded=3, stride=0, label=UINT32_MAX;
+    for (unsigned i=0; i<3; ++i) {
+        const auto& it=items[i];
+        const auto& s=env.syms[it.sym_id];
+        const auto& t=env.types[s.type_id];
+        if (s.is_alias || s.is_tls || s.used_object || s.explicit_section ||
+            s.compound_literal || t.size!=it.size) return;
+        if (!i) {
+            if (s.linkage!=LINK_GLOBAL || it.size<16) return;
+            continue;
+        }
+        if (t.kind!=TY_ARRAY || t.base>=env.num_types || it.data_off+it.size>items[0].data_off ||
+            (i==2 && items[1].data_off+items[1].size>it.data_off)) return;
+        const auto& row=env.types[t.base];
+        bool pad=false;
+        if (!row.size || it.size%row.size || !a64_row_padding(env,row,pad,true)) return;
+        if (pad) {
+            padded=i;
+            stride=row.size;
+            for (unsigned j=0; j<row.members_count; ++j) {
+                const auto& f=env.fields[row.members_start+j];
+                const auto& type=env.types[f.type_id];
+                if (type.kind!=TY_PTR) continue;
+                if (label!=UINT32_MAX || type.size!=8 || type.base>=env.num_types ||
+                    env.types[type.base].size!=1) return;
+                label=f.offset;
+            }
+        } else {
+            for (unsigned j=0; j<row.members_count; ++j)
+                if (!ty_is_int(env.types[env.fields[row.members_start+j].type_id])) return;
+            if (a64_zero_data(env.data+it.data_off,it.size)) return;
+            dense=i;
+        }
+    }
+    if (dense==3 || padded==3 || label==UINT32_MAX || env.num_data_relocs>256) return;
+    const auto& owner=items[0];
+    const auto& rows=items[padded];
+    unsigned labels=0, row_refs=0, dense_refs=0;
+    for (unsigned i=0; i<env.num_data_relocs; ++i) {
+        const auto& r=env.data_relocs[i];
+        if (r.src_sec!=SEC_FIRST_CUSTOM || r.type_hi || r.type!=R_X86_64_64 || r.addend ||
+            r.offset%8) return;
+        for (unsigned j=0; j<i; ++j) if (env.data_relocs[j].offset==r.offset) return;
+        if (r.target_kind==REL_RODATA) {
+            if (r.target_id>=env.rodata_size || r.offset<rows.data_off ||
+                r.offset-rows.data_off>=rows.size || (r.offset-rows.data_off)%stride!=label) return;
+            ++labels;
+        } else if (r.target_kind!=REL_SYM || r.target_id>=env.num_syms ||
+                   r.offset<owner.data_off || r.offset-owner.data_off>owner.size-8) return;
+        else if (r.target_id==rows.sym_id) ++row_refs;
+        else if (r.target_id==items[dense].sym_id) ++dense_refs;
+        else if (env.syms[r.target_id].is_defined || env.syms[r.target_id].linkage!=LINK_EXTERN) return;
+    }
+    if (labels!=rows.size/stride || row_refs!=1 || dense_refs!=1) return;
+    CustomDataItem pub=owner, table=rows;
+    items[0]=items[dense];
+    items[1]=pub;
+    items[2]=table;
+    env.custom_secs[0].ordered_tables=1;
+}
+
 static __device__ inline void a64_order_constant_rows(TuEnv& env) {
     unsigned n=env.num_cdata_items;
+    bool mixed=n==3 && !env.num_compound_literals;
     if (env.num_custom_secs!=1 || n<2 || n>env.max_cdata_items || !env.rodata_size ||
-        n-2!=env.num_compound_literals || env.num_data_relocs>4096) return;
+        (!mixed && n-2!=env.num_compound_literals) || env.num_data_relocs>4096) return;
     auto& sec=env.custom_secs[0];
     if (sec.is_write || sec.is_exec || sec.is_nobits || sec.is_tls || sec.asm_data || sec.merge_strings) return;
     bool nested=n>2;
@@ -64,7 +134,7 @@ static __device__ inline void a64_order_constant_rows(TuEnv& env) {
             pub=i;
         } else if (s.linkage!=LINK_STATIC) return;
         else if (!s.compound_literal) {
-            if (table!=n) return;
+            if (!mixed && table!=n) return;
             table=i;
         } else {
             // Only generated, TU-private names have spare storage. Reserve
@@ -75,6 +145,7 @@ static __device__ inline void a64_order_constant_rows(TuEnv& env) {
         }
     }
     if (pub==n || table==n) return;
+    if (mixed) return a64_order_mixed_rows(env);
     auto& owner=items[pub];
     auto& rows=items[table];
     const auto& array=env.types[env.syms[rows.sym_id].type_id];
