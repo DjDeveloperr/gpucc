@@ -67,6 +67,7 @@ test-aarch64: all
 	./tests/aarch64/data-asm.sh
 	./tests/aarch64/module-asm.sh
 	./tests/aarch64/fabsl.sh
+	./tests/aarch64/wide-abs.sh
 	./tests/aarch64/intabs.sh
 	./tests/aarch64/cxx.sh
 	./tests/aarch64/rust.sh ./build/gpucc
@@ -76,7 +77,8 @@ test-aarch64: all
 	./tests/aarch64/empty-abi.sh
 	./tests/aarch64/many-args.sh
 	./tests/aarch64/alternatives.sh
-	./tests/aarch64/alt-load.sh
+	./tests/aarch64/alt-load.sh --gpu
+	./tests/aarch64/constant-rows.sh
 	./tests/aarch64/sysreg-asm.sh
 	./tests/aarch64/generic-call.sh
 	./tests/aarch64/maytrap.sh

@@ -7,6 +7,14 @@ trap 'rm -rf "$tmp"' EXIT
 "${CXX:-c++}" -std=c++20 -ffunction-sections -Wl,--gc-sections -Isrc -Itests/aarch64/coff \
     tests/aarch64/alt-load.cpp -o "$tmp/emit"
 "$tmp/emit" >"$tmp/read.o"
+if [[ ${1:-} == --gpu ]]; then
+    for pass in 1 2 3; do
+        "${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu -O2 -mgeneral-regs-only \
+            -c tests/aarch64/alt-load.c -o "$tmp/read-$pass.o"
+        if ((pass > 1)); then cmp "$tmp/read-1.o" "$tmp/read-$pass.o"; fi
+    done
+    mv "$tmp/read-1.o" "$tmp/read.o"
+fi
 cat >"$tmp/expected.s" <<'ASM'
 .section .rodata
 .global expected
