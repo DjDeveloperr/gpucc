@@ -679,6 +679,17 @@ ret
 .align 3
 .quad OFFSET + 8
 SRC
+cat >long-condition.S <<'SRC'
+.macro choose_word value
+    .if ((\value) == 301) && ((\value) < 512)
+        mov x5, #\value
+    .else
+        nop
+    .endif
+.endm
+SRC
+# The substituted condition exceeds 2 KiB even before CPP adds padding.
+printf 'choose_word (1%s)\n' "$(printf ' + 1%.0s' {1..300})" >>long-condition.S
 cat >resume-text.S <<'SRC'
 .section ".only","ax"
     nop
@@ -1332,7 +1343,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S varargs.S symbol-chain.S partial-align.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S varargs.S symbol-chain.S long-condition.S partial-align.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1661,7 +1672,7 @@ reject
 printf '.macro m%s; nop; .endm\n' {1..129} >bad.S
 echo ret >>bad.S
 reject
-printf '.macro f arg; \\arg; .endm\nnop\nf "%2046snop"\n' '' >bad.S
+printf '.macro f arg; \\arg; .endm\nnop\nf "%4094snop"\n' '' >bad.S
 reject
 printf 'nop\n%.0s' {1..4097} >bad.S
 reject

@@ -128,7 +128,9 @@ struct Expansion : Conditional {
     Cursor repeat_args;
     const char* repeat_start;
     unsigned iterations, remaining;
-    char expanded[2048];
+    // A condition can substitute the same CPP-padded expression twice.
+    // Keep each expanded statement bounded in its own device-plan frame.
+    char expanded[4096];
 
     __device__ unsigned find(Token name) const {
         for (unsigned i=0; i<count; ++i)
