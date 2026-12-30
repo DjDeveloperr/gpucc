@@ -12,6 +12,7 @@ namespace gpu_cxx {
 using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
+    ExternalArray, ArrayAlias,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
@@ -272,7 +273,8 @@ struct Parser {
                         member->role != PairImport && member->role != ConstantQuery &&
                         member->role != ScopedEnum && member->role != TraitAlias &&
                         member->role != EnumConversion && member->role != ClassAlias &&
-                        member->role != OffsetAlias && member->role != IncompleteClass)) return nullptr;
+                        member->role != OffsetAlias && member->role != IncompleteClass &&
+                        member->role != ArrayAlias)) return nullptr;
         return member;
     }
 
@@ -434,6 +436,13 @@ struct Parser {
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
+            if ((use == TypeUse::Layout || use == TypeUse::Query) && sym &&
+                sym->role == ArrayAlias && !prefix && !vol) {
+                out = sym->type;
+                use_name(pos++, sym->name);
+                if (use == TypeUse::Query && take(TK_STAR)) out.pointers = 1;
+                return true;
+            }
             if (use == TypeUse::Query && sym && sym->role == OffsetAlias && !prefix && !vol) {
                 out.record = sym->label;
                 use_name(pos++, sym->name);
@@ -1382,6 +1391,60 @@ struct Parser {
         return true;
     }
 
+    // Undo one pointer layer, preserving the const on the pointed-to
+    // object. This also checks the required target of array decay.
+    __device__ bool element_type(Scalar& t) const {
+        if (!t.pointers || t.restricted) return false;
+        --t.pointers;
+        t.is_const = (t.const_mask >> t.pointers) & 1u;
+        t.const_mask &= (1u << t.pointers) - 1;
+        if (!t.pointers) {
+            t.kind = t.base;
+            t.base = Kind::Invalid;
+            if (t.kind == Kind::Void || t.kind == Kind::Invalid) return false;
+        }
+        return true;
+    }
+
+    __device__ bool object_index(unsigned bound) {
+        if (!take(TK_LBRACK)) return false;
+        if (kind() == TK_INT) {
+            if (!integer() || ts.d_len[pos-1] > 16 || (bound && ts.d_val[pos-1] >= bound)) return false;
+        } else {
+            Symbol* index = lookup();
+            if (!index || index->role != Value || index->type.kind < Kind::Bool ||
+                index->type.kind > Kind::ULongLong || ts.d_kind[index->name+1] == TK_LBRACK ||
+                !take(TK_IDENT)) return false;
+        }
+        return take(TK_RBRACK);
+    }
+
+    __device__ bool external_size(const Symbol& obj, unsigned& bytes) {
+        ++pos;
+        Scalar value = obj.type;
+        bool array = obj.role == ExternalArray;
+        unsigned extent = array ? obj.label : 1;
+        if (kind() == TK_LBRACK) {
+            if ((!array && !element_type(value)) || !object_index(array ? obj.label : 0)) return false;
+            extent = 1;
+        }
+        bytes = extent * scalar_layout(value);
+        return bytes != 0;
+    }
+
+    __device__ bool external_read(const Symbol& obj, Scalar target) {
+        Scalar value = obj.type;
+        bool array = obj.role == ExternalArray;
+        if (kind() == TK_LBRACK) {
+            if ((!array && !element_type(value)) || !object_index(array ? obj.label : 0)) return false;
+        } else if (array) {
+            return element_type(target) && value.same_as(target) && take(TK_SEMI);
+        }
+        // Lvalue-to-rvalue conversion removes only top-level qualifiers.
+        value.is_const = target.is_const = false;
+        return value.same_as(target) && take(TK_SEMI);
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false,
                                bool runtime = true) {
         if (kind() == TK_LPAREN && pos+2 < ts.total_tokens && ts.d_kind[pos+1] == TK_UNSIGNED &&
@@ -1457,7 +1520,10 @@ struct Parser {
                     ++pos;
                     if (!take(TK_LPAREN)) return false;
                     Symbol* s = lookup();
-                    if (!alignment && s && (s->role == Value || s->role == ThreadValue)) ++pos;
+                    if (!alignment && s && (s->role == ExternalArray || (s->role == Value && s->start))) {
+                        unsigned bytes;
+                        if (!external_size(*s, bytes)) return false;
+                    } else if (!alignment && s && (s->role == Value || s->role == ThreadValue)) ++pos;
                     else {
                         Scalar measured;
                         if (!layout_type(measured, true) || measured.kind == Kind::Void) return false;
@@ -1482,6 +1548,9 @@ struct Parser {
                         s->role == OffsetClass || s->role == OffsetAlias || s->role == OffsetLocal ||
                         s->type.by_value() || s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
+                    if (s->role == ExternalArray || (s->role == Value && s->start &&
+                        (kind() == TK_LBRACK || (s->type.pointers && qualified_start == start && kind() == TK_SEMI))))
+                        return qualified_start == start && use == NeedValue && external_read(*s, target);
                     if (s->role == EnumConversion)
                         return !no_calls && qualified_start == start && use != ReturnVoid &&
                                enum_conversion(*s, pos-1, use == Discard ? Kind::Void : target.kind,
@@ -2639,10 +2708,45 @@ struct Parser {
         }
     }
 
+    // Keep the C typedef and its declarator intact. A record field or
+    // layout query sees the entire array, never a parameter pointer.
+    __device__ bool array_alias(Scalar element) {
+        if (element.kind == Kind::Void || element.kind == Kind::NullPtr || element.restricted ||
+            element.layout_only() || !scalar_layout(element)) return false;
+        uint32_t name = pos++;
+        unsigned bound;
+        if (!take(TK_LBRACK) || !field_bound(&bound) || !take(TK_SEMI)) return false;
+        // A new name is invisible inside its own declarator.
+        uint32_t end = pos;
+        pos = name;
+        if (Symbol* prior = lookup_in(scope_id)) {
+            if (prior->role != ArrayAlias || !prior->first.same_as(element) ||
+                prior->label != bound) return false;
+            use_name(name, prior->name);
+        } else {
+            if (!add(ArrayAlias)) return false;
+            Symbol& alias = symbols[count-1];
+            alias.first = element;
+            alias.type.record = count;
+            alias.label = bound;
+            if (scope_id && !alias_name(alias)) return false;
+        }
+        pos = end;
+        return true;
+    }
+
+    __device__ unsigned layout_size(Scalar t, bool alignment = false) const {
+        if (!t.pointers && t.record && symbols[t.record-1].role == ArrayAlias) {
+            const Symbol& alias = symbols[t.record-1];
+            return scalar_layout(alias.first) * (alignment ? 1 : alias.label);
+        }
+        return scalar_layout(t);
+    }
+
     // Leave the expression intact for backend layout. Validate parentheses
     // and precedence without recursion. Keeping every intermediate in the
     // range [0,65535] avoids signed overflow and unsigned wraparound.
-    __device__ bool field_bound() {
+    __device__ bool field_bound(unsigned* result = nullptr) {
         struct Frame {
             unsigned total, term;
             bool subtract, divide;
@@ -2664,8 +2768,8 @@ struct Parser {
             if (take(TK_SIZEOF)) {
                 Scalar t;
                 if (!take(TK_LPAREN) || !layout_type(t) || !take(TK_RPAREN)) return false;
-                value = scalar_layout(t);
-                if (!value) return false;
+                value = layout_size(t);
+                if (!value || value > 65535) return false;
             } else {
                 // A longer spelling may already have wrapped in the lexer.
                 if (!integer() || ts.d_len[pos-1] > 16 || ts.d_val[pos-1] > 65535) return false;
@@ -2680,7 +2784,10 @@ struct Parser {
                 if (f.subtract && f.term > f.total) return false;
                 f.total = f.subtract ? f.total - f.term : f.total + f.term;
                 if (f.total > 65535) return false;
-                if (!depth && take(TK_RBRACK)) return f.total != 0;
+                if (!depth && take(TK_RBRACK)) {
+                    if (result) *result = f.total;
+                    return f.total != 0;
+                }
                 if (depth && take(TK_RPAREN)) {
                     value = f.total;
                     f = outer[--depth];
@@ -3653,6 +3760,46 @@ struct Parser {
     }
 
     enum Linkage { Inherit, C, Cxx };
+    // An explicit extern or a single linkage declaration can declare
+    // external storage. A bare object in a C linkage block defines it.
+    // Keep array element types separate from scalar pointers, including
+    // on compatible redeclarations with a different bound expression.
+    __device__ bool object_declaration(Scalar type, uint32_t start, Linkage linkage,
+                                       bool single, bool external) {
+        const bool array = ts.d_kind[pos+1] == TK_LBRACK;
+        const bool declaration = (single || external) && ts.d_kind[pos+1] != TK_ASSIGN;
+        if ((!single && linkage != C && !external) || type.kind == Kind::Void ||
+            type.kind == Kind::NullPtr || type.kind == Kind::Named || type.by_value() ||
+            (!declaration && (type.is_const || array)) || (array && type.restricted) ||
+            spelling("main")) return false;
+        Role role = array ? ExternalArray : Value;
+        Symbol* prior = lookup_in(0);
+        if (prior) {
+            if (!declaration || prior->role != role || !prior->start || !prior->type.same_as(type) ||
+                (linkage != Inherit && prior->cxx != (linkage == Cxx)) ||
+                (prior->visibility && visibility && prior->visibility != visibility)) return false;
+            ++pos;
+        } else if (!add(role, type)) return false;
+        Symbol& obj = prior ? *prior : symbols[count-1];
+        if (!prior) {
+            obj.cxx = linkage != C;
+            obj.start = declaration ? start : 0;
+        }
+        if (visibility) obj.visibility = visibility;
+        mark_visibility(start, obj.visibility);
+        if (array) {
+            unsigned bound;
+            if (!take(TK_LBRACK) || !field_bound(&bound) || (prior && bound != obj.label)) return false;
+            obj.label = bound;
+        }
+        if (declaration) {
+            if (single) ts.d_kind[start-1] = TK_EXTERN;
+        } else if (take(TK_ASSIGN)) {
+            if (!integer() || (type.pointers && (ts.d_len[pos-1] > 16 || ts.d_val[pos-1]))) return false;
+        }
+        return take(TK_SEMI);
+    }
+
     __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal,
                                 bool terminal = false) {
         bool inlined = external && take(TK_INLINE);
@@ -3673,17 +3820,8 @@ struct Parser {
                      !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_RPAREN))) return false;
         if (kind() != TK_IDENT || (terminal && result.kind != Kind::Void)) return false;
         if (pos + 1 < ts.total_tokens && ts.d_kind[pos+1] != TK_LPAREN) {
-            // A single linkage declaration without an initializer declares
-            // an external object. Inside a linkage block it defines storage.
-            // Namespace-scope const can have internal linkage in C++.
-            if (result.kind == Kind::Named || layout_only || scope_id || inlined || internal ||
-                result.by_value() || (!single && linkage != C && !external) || result.kind == Kind::Void || result.kind == Kind::NullPtr ||
-                result.is_const || !add(Value, result)) return false;
-            mark_visibility(start, visibility);
-            if (take(TK_ASSIGN)) {
-                if (!integer()) return false;
-            } else if (single) ts.d_kind[start-1] = TK_EXTERN;
-            return take(TK_SEMI);
+            if (layout_only || scope_id || inlined || internal || terminal) return false;
+            return object_declaration(result, start, linkage, single, external);
         }
         const bool returns_void = result.kind == Kind::Void;
         const bool entry = !scope_id && spelling("main");
@@ -4306,14 +4444,23 @@ struct Parser {
             if (!enum_expression(&result) || !take(TK_EQ) || !shift_literal(expected)) return false;
             value = result == expected;
         } else if (!negate && (kind() == TK_SIZEOF || (kind() == TK_IDENT && spelling("alignof")))) {
+            bool alignment = kind() != TK_SIZEOF;
             ++pos;
-            Scalar measured;
-            uint32_t old_wide = wide, old_narrow = narrow;
-            if (!take(TK_LPAREN) || !layout_type(measured) || !take(TK_RPAREN)) return false;
-            // Evaluated assertions need no downstream token expansion.
-            wide = old_wide;
-            narrow = old_narrow;
-            unsigned size = scalar_layout(measured);
+            if (!take(TK_LPAREN)) return false;
+            unsigned size;
+            Symbol* object = lookup();
+            if (!alignment && object && (object->role == ExternalArray || (object->role == Value && object->start))) {
+                if (!external_size(*object, size)) return false;
+            } else {
+                Scalar measured;
+                uint32_t old_wide = wide, old_narrow = narrow;
+                if (!layout_type(measured)) return false;
+                // Evaluated assertions need no downstream token expansion.
+                wide = old_wide;
+                narrow = old_narrow;
+                size = layout_size(measured, alignment);
+            }
+            if (!take(TK_RPAREN)) return false;
             if (!size || !take(TK_EQ) || !integer()) return false;
             value = size == ts.d_val[pos-1];
         } else if (kind() == TK_INT) {
@@ -4505,6 +4652,10 @@ struct Parser {
                         Scalar t;
                         uint32_t start = pos;
                         if (!type(t, false, true, nullptr, TypeUse::Typedef)) return false;
+                        if (kind() == TK_IDENT && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LBRACK) {
+                            if (!array_alias(t)) return false;
+                            continue;
+                        }
                         if (t.wide_integer() && (kind() == TK_LPAREN ||
                             (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN))) return false;
                         if (kind() == TK_LPAREN) {

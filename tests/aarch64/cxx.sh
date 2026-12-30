@@ -1723,6 +1723,41 @@ grep -Eq ' T _Z5widthDn$' "$tmp/null.nm"
 aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/null-check.cpp" "$tmp/null.o" -o "$tmp/null-test"
 timeout 15 qemu-aarch64-static "$tmp/null-test"
 
+cat >"$tmp/external-check.c" <<'SRC'
+char *labels[3] = { "oak", "pine", "maple" };
+const char *fallback = "cedar";
+int counter = -7;
+long storage[3] = { 5, -99, 0x100000002L };
+long *entries = storage;
+const int codes[4] = { 9, 12, 14, -18 };
+unsigned short samples[2] = { 65535, 11 };
+char **catalog = labels + 2;
+char *middle(void), *choose(unsigned), **all_labels(void), *first_entry(void);
+const char *default_label(void);
+int last_code(void), read_counter(void);
+const int *all_codes(void);
+unsigned short sample(void);
+long read_entry(unsigned);
+unsigned long label_bytes(void), item_bytes(void), slot_bytes(void), snapshot_bytes(void);
+int main(void) {
+    if (middle() != labels[1] || all_labels() != labels || default_label() != fallback) return 1;
+    if (first_entry() != catalog[0] || last_code() != codes[3] || all_codes() != codes) return 2;
+    if (sample() != samples[0] || read_counter() != counter) return 3;
+    if (label_bytes() != sizeof(labels) || item_bytes() != sizeof(labels[0])) return 4;
+    if (slot_bytes() != 176 || snapshot_bytes() != 184) return 5;
+    for (unsigned i = 0; i < 3; ++i)
+        if (choose(i) != labels[i] || read_entry(i) != entries[i]) return 6;
+    labels[1] = "ash";
+    counter = 44;
+    if (middle() != labels[1] || read_counter() != 44) return 7;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$(dirname "$0")/cxx-external.cc" -o "$tmp/external.o"
+aarch64-linux-gnu-nm -u "$tmp/external.o" | awk '{print $NF}' | LC_ALL=C sort >"$tmp/external.names"
+diff -u <(printf '%s\n' catalog codes counter entries fallback labels samples) "$tmp/external.names"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/external-check.c" "$tmp/external.o" -o "$tmp/external-test"
+timeout 15 qemu-aarch64-static "$tmp/external-test"
+
 cat >"$tmp/layout-check.c" <<'SRC'
 unsigned long frame_size(void), frame_alignment(void), count_size(void), wide_alignment(void);
 unsigned long pad_size(void), flags_size(void), hole_alignment(void);
@@ -1792,6 +1827,8 @@ reject 'extern "C" { void drop(struct First *); struct Other *make() __attribute
 reject 'extern "C" { typedef struct X A; typedef struct X B; void drop(A *); B *make() __attribute__((__malloc__(drop,1))); void bad(char *p) { drop(p); } }'
 reject 'int f(); namespace A { using A::f; }'
 reject 'namespace A { int f(); } namespace B { typedef int A; using A::f; }'
+reject 'extern const char *labels[2]; char *bad() { return labels[0]; }'
+reject 'extern int slots[2]; extern int slots[3];'
 reject 'typedef unsigned __int128 Word __attribute__((aligned(8)));'
 reject 'struct Invalid { int :33; };'
 reject 'namespace A { class Item; } int bad() { return sizeof(A::Item); }'

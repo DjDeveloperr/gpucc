@@ -136,6 +136,8 @@ AArch64 ELF also accepts a signed `__int128` overload with the body `return x >=
 
 Empty scoped enums and their opaque declarations support `enum class` or `enum struct`, with the default `int` base or an explicit integer type from `char` through `unsigned long long`. The frontend checks the underlying type on every redeclaration and rejects duplicate definitions. Scoped enums retain their identity for lookup and use the underlying layout in record fields, array bounds, `sizeof` and `alignof`. Scoped enumerators and general value conversions remain unsupported.
 
+Global `extern` arrays require a fixed positive bound. Repeated declarations must agree on element type, bound and language linkage. Direct reads can select an element with a checked literal or named integer index, or return a pointer to the first element. The frontend preserves pointee const and checks `sizeof` on arrays and their elements. Fixed-array typedefs retain their full layout in record fields, `sizeof` and `alignof` queries.
+
 Signed and unsigned `__int128` typedefs support layout queries and record fields, including fixed arrays. An explicit GNU `aligned` attribute must preserve the natural 16-byte alignment. These typedefs are unavailable to general expression and function signature lowering. Header records also accept unnamed `int` and `unsigned int` bit-fields of width 1 through 32.
 
 Named namespaces and reopened inline namespaces can forward-declare a class with `class` or `struct`. Repeated declarations must belong to the same namespace. Until the type is complete, the frontend accepts queries such as `sizeof(space::Item*)` and rejects queries on the object itself.

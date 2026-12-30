@@ -1662,6 +1662,45 @@ extern "C" int invoke(int x) { return stale(x); }
         edit_conversion("return K(v)", "return K(v); return K(v)"),
         edit_conversion("noexcept", "noexcept(false)")
     }) assert(!lower(bad));
+    std::ifstream external_file("tests/aarch64/cxx-external.cc");
+    assert(external_file);
+    const std::string external_fixture((std::istreambuf_iterator<char>(external_file)), {});
+    assert(lower(external_fixture, "middle choose all_labels default_label first_entry last_code all_codes sample "
+                 "read_entry read_counter label_bytes item_bytes slot_bytes snapshot_bytes", 0, false, true));
+    assert(lower("extern \"C\" char *names[2]; extern char *names[1+1]; extern char *msg; extern char *msg;"));
+    assert(lower("extern char * const names[2]; extern \"C\" char * const *take() { return names; }", "take"));
+    assert(lower("typedef int Row[2]; typedef int Row[1+1]; static_assert(sizeof(Row)==8);"
+                 "namespace mem { typedef char Bytes[sizeof(Row)]; } static_assert(alignof(mem::Bytes)==1);"
+                 "typedef struct { mem::Bytes data; } Header;"));
+    assert(lower("extern int x[4]; static_assert(sizeof(x[1])==4); extern \"C\" int get(int i){ return x[i]; }", "get"));
+    for (const char* bad : {
+        "extern int bad[];", "extern int bad[0];", "extern int bad[-1];",
+        "extern char *bad[1 / 0];", "extern char *bad[2][3];", "extern void bad[4];",
+        "extern int bad[2] = {1,2};", "extern \"C\" { int bad[2]; }",
+        "extern int main[2];", "extern int x[2]; extern int x[3];",
+        "extern int *x; extern const int *x;", "extern int x; extern int x[1];",
+        "extern int *x[2]; extern int **x;", "extern int x[2]; int x();",
+        "extern int *x[2]; extern const int *x[2];",
+        "extern char *x[2]; extern \"C\" char *x[2];",
+        "extern int *x = 1;", "extern int x; int get() { return x[0]; }",
+        "extern int x[2]; int get() { return x[2]; }",
+        "extern int x[2]; int get() { return x[-1]; }",
+        "extern int x[2]; int get() { return x[missing]; }",
+        "extern int x[2]; int get(float n) { return x[n]; }",
+        "extern int x[2]; int get() { return x; }",
+        "extern int x[2]; int get() { return x(); }",
+        "extern const int x[2]; int *get() { return x; }",
+        "extern char * const x[2]; char **get() { return x; }",
+        "extern const char *x[2]; char *get() { return x[1]; }",
+        "extern const char *x; char *get() { return x; }",
+        "extern void *p; int get() { return p[0]; }",
+        "extern int x[2]; static_assert(sizeof(x)==4);",
+        "typedef unsigned long Big[16384]; struct Bad { int x[sizeof(Big) / 4]; };",
+        "typedef int A[0];", "typedef int A[sizeof(A*)];", "typedef int A[2]; typedef int A[3];",
+        "typedef int A[2]; typedef unsigned A[2];", "typedef void A[3];",
+        "typedef int A[3]; static_assert(alignof(A)==12);", "typedef int A[3]; int get(A);"
+    }) assert(!lower(bad));
+
     std::ifstream layout_file("tests/aarch64/cxx-layout.cc");
     assert(layout_file);
     const std::string layout_fixture((std::istreambuf_iterator<char>(layout_file)), {});
