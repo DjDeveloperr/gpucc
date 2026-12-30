@@ -17,7 +17,7 @@ enum Role : uint8_t {
     EnumDispatch,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
-    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass
+    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -205,7 +205,7 @@ struct Parser {
     unsigned tag_count = 0, last_tag = 0;
     uint64_t complete_tags = 0;
     uint32_t enum_heads = 0, enum_count = 0;
-    uint16_t va_list_id = 0, scope_id = 0;
+    uint16_t va_list_id = 0, scope_id = 0, returns_twice = 0;
 
     __device__ TokKind kind() const {
         return pos < ts.total_tokens ? TokKind(ts.d_kind[pos]) : TK_EOF;
@@ -393,9 +393,14 @@ struct Parser {
         return true;
     }
 
+    __device__ bool starts_array_parameter() const {
+        return kind() == TK_LBRACK ||
+               (kind() == TK_IDENT && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LBRACK);
+    }
+
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    enum class TypeUse : uint8_t { Ordinary, Layout, Query, TraitKey, Typedef };
+    enum class TypeUse : uint8_t { Ordinary, Parameter, Layout, Query, TraitKey, Typedef };
     __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false,
                          Symbol** callback_alias = nullptr, TypeUse use = TypeUse::Ordinary) {
         bool prefix = take(TK_CONST);
@@ -537,13 +542,18 @@ struct Parser {
         }
         // Keep wide integers out of generic scalar expressions and ABIs,
         // including indirect use via a typedef.
-        if (out.wide_integer() && (use == TypeUse::Ordinary || use == TypeUse::TraitKey ||
+        bool ordinary = use == TypeUse::Ordinary || use == TypeUse::Parameter;
+        if (out.wide_integer() && (ordinary || use == TypeUse::TraitKey ||
             (use != TypeUse::Query && kind() == TK_STAR))) return false;
         if (!allow_layout_only && out.layout_only()) return false;
         if (out.kind == Kind::NullPtr && (prefix || suffix || kind() == TK_STAR)) return false;
         out.is_const = out.is_const || prefix || suffix;
-        if ((opaque || (use == TypeUse::Ordinary && record_alignment(out))) && kind() != TK_STAR)
-            return false;
+        if ((opaque || (ordinary && record_alignment(out))) && kind() != TK_STAR) {
+            // Only a complete tagged element can form an array. The
+            // enclosing parameter parser adjusts its outer bound to a pointer.
+            if (use != TypeUse::Parameter || !out.direct_tag ||
+                !(complete_tags & (1ull << out.tag_index)) || !starts_array_parameter()) return false;
+        }
         while (take(TK_STAR)) {
             if (!out.pointer_to()) return false;
             out.is_const = take(TK_CONST);
@@ -3615,6 +3625,7 @@ struct Parser {
             if (!fn.label && needs_label) return false;
             fn.label = label;
         } else if (needs_label) return false;
+        const uint32_t attributes_start = pos;
         while (take(TK_ATTRIBUTE)) {
             if (!take(TK_LPAREN) || !take(TK_LPAREN)) return false;
             if (spelling("__pure__") || spelling("__const__") || spelling("__cold__")) ++pos;
@@ -3636,6 +3647,18 @@ struct Parser {
                 if (fn.type.kind == Kind::Void) return false;
                 fn.must_use = true;
                 ++pos;
+            } else if (spelling("__returns_twice__") || spelling("returns_twice")) {
+                // The AArch64 call path cannot yet preserve live state
+                // across a second return. Admit only unused C declarations,
+                // retaining the attribute and reserving their linker names.
+                if (prior || fn.cxx || fn.internal || fn.role != Function || fn.type.kind != Kind::Int ||
+                    fn.variadic || fn.callback_parameter || fn.records || pos != attributes_start+3 ||
+                    !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_RPAREN) || kind() != TK_SEMI) return false;
+                fn.role = ReturnsTwice;
+                fn.prototype_only = true;
+                fn.start = returns_twice;
+                returns_twice = uint16_t(&fn - symbols + 1);
+                return true;
             } else if (spelling("__noreturn__")) {
                 if (fn.type.kind != Kind::Void || fn.role == Definition) return false;
                 fn.no_return = true;
@@ -4458,7 +4481,8 @@ struct Parser {
                 Symbol* alias = nullptr;
                 if (wide_integer) {
                     if (arity || !signed128(t) || kind() != TK_IDENT) return false;
-                } else if (!type(t, !fn.cxx, true, &alias) || (!fn.cxx && t.bfloat())) return false;
+                } else if (!type(t, !fn.cxx, true, &alias, TypeUse::Parameter) ||
+                           (!fn.cxx && t.bfloat())) return false;
                 if (alias || kind() == TK_LPAREN) {
                     if (scope_id || arity == max_params) return false;
                     if (inlined || prior) {
@@ -4489,8 +4513,7 @@ struct Parser {
                 // Adjust only the outer array parameter. Leave its tokens
                 // intact for the C declaration pass, which also performs
                 // array decay. The ABI and attributes see the pointer type.
-                bool array = kind() == TK_LBRACK ||
-                             (kind() == TK_IDENT && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LBRACK);
+                bool array = starts_array_parameter();
                 if (array && ((!fn.cxx && prior) || t.restricted || t.kind == Kind::NullPtr ||
                               !t.pointer_to())) return false;
                 if (t.pointers == 1 && t.base == Kind::Char) strings |= 1ull << arity;
@@ -4520,7 +4543,8 @@ struct Parser {
                     ++pos;
                     bool unsized = take(TK_RBRACK);
                     if (!unsized && !field_bound()) return false;
-                    if (!fn.cxx && (unsized || t.pointers > 1 || t.record)) fn.prototype_only = true;
+                    if (!fn.cxx && (unsized || t.pointers > 1 || t.record || t.direct_tag))
+                        fn.prototype_only = true;
                     fn.array_parameter = array_parameter = true;
                 } else if (t.kind >= Kind::Bool && t.kind <= Kind::ULongLong) {
                     integral |= 1ull << arity;
@@ -5086,6 +5110,26 @@ struct Parser {
         return true;
     }
 
+    // A second spelling of the same assembly symbol must not make a
+    // returns_twice function callable through an ordinary prototype.
+    __device__ bool distinct_return_targets() const {
+        for (unsigned id = returns_twice; id; id = symbols[id-1].start) {
+            const Symbol& target = symbols[id-1];
+            uint32_t name = target.label ? target.label : target.name;
+            unsigned quote = target.label ? 1 : 0;
+            for (unsigned i = 0; i < count; ++i) {
+                const Symbol& other = symbols[i];
+                if (i+1 == id || (other.role != Function && other.role != Definition &&
+                    other.role != BlockFunction && other.role != ReturnsTwice)) continue;
+                uint32_t token = other.label ? other.label : other.name;
+                unsigned strip = other.label ? 1 : 0;
+                if (dev_streq(ts.d_src + ts.d_off[name] + quote, ts.d_len[name] - 2*quote,
+                              ts.d_src + ts.d_off[token] + strip, ts.d_len[token] - 2*strip)) return false;
+            }
+        }
+        return true;
+    }
+
     __device__ bool lower() {
         // The top two bits of backend name offsets identify PCH/synthetic strings.
         if (ts.src_size > 0x40000000u - source_tail) return false;
@@ -5318,7 +5362,8 @@ struct Parser {
             if (internal) take(TK_INLINE);
             if (!declaration(single, linkage, external && !single, internal)) return false;
         }
-        return !blocks && !scope_id && !visibility_depth && pos + 1 == ts.total_tokens && expand_types();
+        return !blocks && !scope_id && !visibility_depth && pos + 1 == ts.total_tokens &&
+               distinct_return_targets() && expand_types();
     }
 };
 } // namespace gpu_cxx

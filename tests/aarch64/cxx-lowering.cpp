@@ -471,6 +471,32 @@ extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
         "extern \"C\" int f(char *const x[], ...) __attribute__((__format__(__printf__,1,2)));",
         "extern \"C\" void *f(int v[]) __attribute__((__alloc_size__(1)));"
     }) assert(!lower(bad));
+    const std::string packets = "struct Packet { long words[3]; }; union Flag { int bits; }; extern \"C\" { ";
+    const std::string redirect = "int checkpoint(struct Packet records[2], int option) noexcept(true) "
+                                 "asm(\"\" \"save_state\") __attribute__((__returns_twice__));";
+    assert(lower(packets + redirect +
+                 "int read_flags(const union Flag [1+2]); int inspect(struct Packet[]);"
+                 "int alternate(void*) __attribute__((returns_twice)); }",
+                 "checkpoint read_flags inspect alternate", 0, false, true));
+    for (const char* decl : {
+        "int f(struct Packet x);", "int f(struct Pending x[1]);", "int f(union Packet x[1]);",
+        "int f(struct Packet a[0]);", "int f(struct Packet a[2][1]);", "int f(struct Packet a[bad]);",
+        "int f(struct Packet x[2]) { return 0; }", "int f(struct Packet x[2]); int g() { return f(0); }",
+        "int f() __attribute__((returns_twice(1)));", "void f() __attribute__((returns_twice));",
+        "int f() __attribute__((returns_twice)) {}", "int f() __attribute__((returns_twice, pure));",
+        "int f(); int f() __attribute__((returns_twice));",
+        "int f() __attribute__((returns_twice)); int f();",
+        "int f() __attribute__((returns_twice)); int g() { return f(); }",
+        "int f() __attribute__((returns_twice)); int g() asm(\"f\");",
+        "int f() asm(\"save\"); int g() asm(\"save\") __attribute__((returns_twice));"
+    }) assert(!lower(packets + decl + "}"));
+    for (const char* use : {
+        "int f() { return checkpoint(0, 1); }", "void f() { checkpoint(0, 1); }",
+        "int save_state(void *, int);", "int another(void *, int) asm(\"save_state\");",
+        "int checkpoint(struct Packet *, int) noexcept;", "int save_state() { return 1; }"
+    }) assert(!lower(packets + redirect + use + "}"));
+    assert(!lower("int f() __attribute__((returns_twice));"));
+    assert(!lower(packets + redirect + "} namespace N { using ::checkpoint; }"));
     const std::string floating_conversion =
         "float f(const char *) noexcept; extern inline __attribute__((__gnu_inline__)) "
         "float f(const char *s) noexcept { return decimal(s,(char **)nullptr); } }";

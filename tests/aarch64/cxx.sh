@@ -1581,6 +1581,9 @@ test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 6
 cmp "$tmp/deprecated.o" "$tmp/warn.o"
 
 cat >"$tmp/array.cc" <<'SRC'
+struct Packet { long words[3]; };
+extern "C" int checkpoint(struct Packet records[2], int option)
+    noexcept(true) asm("" "save_state") __attribute__((__returns_twice__));
 extern "C" int schedule(int, const char *, char *const argv[], char *const envp[], int)
     noexcept(true) __attribute__((__nonnull__(2,3)));
 int choose(char *const argv[], char *const envp[]);
@@ -2044,6 +2047,8 @@ reject 'enum E { A = 2147483647, B = A + 1 };'
 reject 'enum E { A = 1 << 30, B = A << 1 };'
 reject 'int f(char *const v[]); int f(char **);'
 reject 'extern "C" int f(char *const v[][]);'
+reject 'extern "C" int f(int) __attribute__((returns_twice)); int g() { return f(1); }'
+reject 'struct Tag { int value; }; extern "C" int f(struct Tag items[0]);'
 reject 'int f(int); int g() { return f(); }'
 reject 'int f(int); int g() { return f(1, 2); }'
 reject 'extern "Rust" int other();'
