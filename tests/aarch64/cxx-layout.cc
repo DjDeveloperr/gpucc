@@ -30,3 +30,19 @@ extern "C" unsigned long wide_alignment() { return alignof(Wide); }
 extern "C" unsigned long pad_size() { return sizeof(Pad); }
 extern "C" unsigned long flags_size() { return sizeof(Flags); }
 extern "C" unsigned long hole_alignment() { return alignof(Hole); }
+
+typedef struct chain {
+    void (*release)(void *);
+    void *context;
+    int status;
+    struct chain *next;
+} Chain;
+typedef struct {
+    int (*read)(const char *, unsigned);
+    void *(*make)(int);
+    int (*ready)(void);
+} Api;
+extern "C" unsigned long chain_bytes() { return sizeof(Chain); }
+extern "C" unsigned long api_bytes() { return sizeof(Api); }
+extern "C" unsigned long chain_alignment() { return alignof(Chain); }
+extern "C" unsigned long api_alignment() { return alignof(Api); }

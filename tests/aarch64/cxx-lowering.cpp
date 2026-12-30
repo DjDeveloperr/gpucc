@@ -1704,8 +1704,9 @@ extern "C" int invoke(int x) { return stale(x); }
     std::ifstream layout_file("tests/aarch64/cxx-layout.cc");
     assert(layout_file);
     const std::string layout_fixture((std::istreambuf_iterator<char>(layout_file)), {});
-    assert(lower(layout_fixture, "frame_size frame_alignment count_size wide_alignment pad_size flags_size hole_alignment",
-                 0, false, true));
+    assert(lower(layout_fixture, "frame_size frame_alignment count_size wide_alignment pad_size flags_size hole_alignment "
+                 "chain_bytes api_bytes chain_alignment api_alignment", 0, false, true));
+    assert(lower("struct Hook { int (*first)(int arg); int (*second)(int arg); int arg; };"));
     assert(lower("typedef __int128 Wide; typedef signed __int128 Wide; static_assert(sizeof(Wide*) == 8);"));
     assert(lower("namespace memory { typedef unsigned __int128 Counter __attribute__((aligned(16))); }"
                  "typedef struct { memory::Counter slots[2]; } Memory; static_assert(alignof(memory::Counter) == 16);"));
@@ -1728,7 +1729,16 @@ extern "C" int invoke(int x) { return stale(x); }
         "struct Broken { const int :3; };", "struct Broken { double :6; };",
         "struct Broken { int :-1; };", "struct Broken { int :4 x; };",
         "struct Broken { int :2; int n; int n; };",
-        "struct Broken { __int128 :32; };", "struct Broken {};"
+        "struct Broken { __int128 :32; };", "struct Broken {};",
+        "struct Broken { void bad; };", "struct Broken { void (*)(int); };",
+        "struct Broken { int (*call)(int n, int n); };", "struct Broken { int (*call)(void, int); };",
+        "struct Broken { void (*drop)(void *); int drop; };",
+        "struct Broken { int (*run)(Unknown *); };",
+        "struct Broken { void (*drop)(int) = nullptr; };",
+        "struct Broken { void (*drop)(int) noexcept; };",
+        "struct Broken { void (*drop)(int) : 4; };",
+        "struct Broken { __int128 (*query)(int); };",
+        "struct Broken { int (*method)(int); }; int bad() { return method(1); }"
     }) assert(!lower(bad));
 
     std::ifstream cursor_file("tests/aarch64/cxx-cursor.cc");

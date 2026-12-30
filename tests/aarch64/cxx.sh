@@ -1761,10 +1761,12 @@ timeout 15 qemu-aarch64-static "$tmp/external-test"
 cat >"$tmp/layout-check.c" <<'SRC'
 unsigned long frame_size(void), frame_alignment(void), count_size(void), wide_alignment(void);
 unsigned long pad_size(void), flags_size(void), hole_alignment(void);
+unsigned long chain_bytes(void), api_bytes(void), chain_alignment(void), api_alignment(void);
 int main(void) {
     if (frame_size() != 80 || frame_alignment() != 16) return 1;
     if (count_size() != 16 || wide_alignment() != 16) return 2;
     if (pad_size() != 16 || flags_size() != 4 || hole_alignment() != 4) return 3;
+    if (chain_bytes() != 32 || api_bytes() != 24 || chain_alignment() != 8 || api_alignment() != 8) return 4;
 }
 SRC
 "${cc[@]}" -std=c++17 -O2 -c "$(dirname "$0")/cxx-layout.cc" -o "$tmp/layout.o"
@@ -1831,6 +1833,8 @@ reject 'extern const char *labels[2]; char *bad() { return labels[0]; }'
 reject 'extern int slots[2]; extern int slots[3];'
 reject 'typedef unsigned __int128 Word __attribute__((aligned(8)));'
 reject 'struct Invalid { int :33; };'
+reject 'struct Invalid { void (*reset)(void *); int reset; };'
+reject 'struct Invalid { void (*reset)(void, int); };'
 reject 'namespace A { class Item; } int bad() { return sizeof(A::Item); }'
 reject 'namespace A { class Item; template<class> class Item; }'
 reject 'namespace A { template<typename> class Pool; template<class, class> class Pool; }'

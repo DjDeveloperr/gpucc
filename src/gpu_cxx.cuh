@@ -2873,8 +2873,16 @@ struct Parser {
                     bases[depth++] = count;
                     continue;
                 }
-            } else if (!layout_type(field, true, TypeUse::Layout) || field.kind == Kind::Void ||
+            } else if (!layout_type(field, true, TypeUse::Layout) ||
                        (field.layout_only() && field.kind != Kind::LongDouble)) return false;
+            // A named function pointer occupies one field. The declaration
+            // pass needs the complete declarator and its argument types.
+            bool callback = take(TK_LPAREN);
+            if (callback) {
+                if (field.layout_only() || field.wide_integer() || field.record || field.kind == Kind::NullPtr ||
+                    (field.kind == Kind::Invalid && !field.pointers) ||
+                    !take(TK_STAR) || kind() != TK_IDENT) return false;
+            } else if (field.kind == Kind::Void) return false;
             const uint32_t field_end = pos;
             if (kind() == TK_COLON) {
                 if (field.is_const) return false;
@@ -2889,7 +2897,7 @@ struct Parser {
                 // GCC's max_align_t repeats each field type in its natural
                 // alignment attribute. Require the exact type and preserve
                 // the expression for the declaration pass.
-                if (ts.d_kind[field_start] == TK_RBRACE || !take(TK_LPAREN) || !take(TK_LPAREN) ||
+                if (callback || ts.d_kind[field_start] == TK_RBRACE || !take(TK_LPAREN) || !take(TK_LPAREN) ||
                     !spelling("__aligned__") || !take(TK_IDENT) || !take(TK_LPAREN) ||
                     !take(TK_ALIGNOF) || !take(TK_LPAREN)) return false;
                 for (uint32_t i = field_start; i < field_end; ++i) {
@@ -2900,7 +2908,9 @@ struct Parser {
                 for (unsigned i = 0; i < 4; ++i)
                     if (!take(TK_RPAREN)) return false;
             }
-            if (take(TK_COLON)) {
+            if (callback) {
+                if (!take(TK_RPAREN) || !callback_parameters()) return false;
+            } else if (take(TK_COLON)) {
                 if ((field.kind != Kind::Int && field.kind != Kind::UInt) || !integer() ||
                     ts.d_len[pos-1] > 16 || !ts.d_val[pos-1] || ts.d_val[pos-1] > 32) return false;
             } else if (take(TK_LBRACK) && !field_bound()) return false;
