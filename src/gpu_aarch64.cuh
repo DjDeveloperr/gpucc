@@ -1730,8 +1730,7 @@ struct A64SiblingCall {
             a.emit(0x91000000 | page<<5); // add x0,xPage,:lo12:literal
             a.imm(1,1);
         }
-        for (unsigned j=0; j<moves.count; ++j)
-            a.emit(0xaa0003e0 | (moves.first+j)<<16 | j); // mov xj, x(first+j)
+        moves.emit(a);
         if (null_second) a.emit(0xd2800001); // movz x1,#0
         if (has_integer) a.emit(0x52800000 | value<<5); // movz w0,#imm16
         a.reloc(*call,282); // R_AARCH64_JUMP26
@@ -1936,7 +1935,7 @@ static __global__ void k_arch_d_lower_a64(
             if (simple && leaf.stores.count && !a64_constant_store::plain_slots(
                     env,ts,tus[job.tu_id],job,ft)) simple=false;
             if (sibling && tail.moves.count && !a64_forward::plain_wrapper(
-                    env,ts,tus[job.tu_id],job,ft,tail.moves.count)) sibling=false;
+                    env,ts,tus[job.tu_id],job,ft,tail.moves)) sibling=false;
             if (!tail.scalar && kinds[job.body_start+1] != TK_RETURN) sibling=false;
             unsigned start = job.body_start;
             while (start && kinds[start-1] != TK_SEMI && kinds[start-1] != TK_RBRACE) --start;
