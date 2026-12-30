@@ -199,10 +199,16 @@ namespace versioned {
 inline namespace revision __attribute__((__abi_tag__("r1"))) {}
 __attribute__((__always_inline__))
 constexpr inline bool querying() noexcept { return __builtin_is_constant_evaluated(); }
+__attribute__((__always_inline__)) constexpr inline bool off() noexcept { return false; }
+__attribute__((__always_inline__)) constexpr inline bool on() noexcept { return true; }
 }
 #ifdef static_assert
 #error static_assert must not be predefined as a macro in C++
 #endif
+static_assert(!versioned::off());
+static_assert(versioned::on());
+extern "C" bool read_on() { return versioned::on(); }
+extern "C" bool read_off() { return versioned::off(); }
 static_assert(versioned::querying(), "constant query required");
 static_assert(__builtin_is_constant_evaluated());
 extern "C" bool runtime() { return versioned::querying(); }
@@ -211,7 +217,9 @@ SRC
 cat >"$tmp/query-main.c" <<'SRC'
 _Bool runtime(void);
 _Bool direct(void);
-int main(void) { return runtime() || direct(); }
+_Bool read_on(void);
+_Bool read_off(void);
+int main(void) { return runtime() || direct() || !read_on() || read_off(); }
 SRC
 "${cc[@]}" -std=c++17 -c "$tmp/query.cc" -o "$tmp/query.o"
 aarch64-linux-gnu-nm "$tmp/query.o" >"$tmp/query.nm"

@@ -752,12 +752,12 @@ struct Parser {
     // Materialize the query result in parentheses to preserve precedence.
     // A const initializer may receive trial constant evaluation, so reject
     // it unless the context is known to require a constant expression.
-    __device__ bool evaluate_query(bool constant) {
+    __device__ bool evaluate_query(bool constant, const Symbol* helper = nullptr) {
         uint32_t name = pos - 1;
         if (!take(TK_LPAREN) || !take(TK_RPAREN)) return false;
         ts.d_kind[name] = TK_LPAREN;
         ts.d_kind[name+1] = TK_INT;
-        ts.d_val[name+1] = constant;
+        ts.d_val[name+1] = helper && helper->start ? ts.d_val[helper->start] : constant;
         return true;
     }
 
@@ -855,7 +855,7 @@ struct Parser {
                         s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == ConstantQuery) {
-                        if (!runtime || !evaluate_query(false)) return false;
+                        if ((!runtime && !s->start) || !evaluate_query(false, s)) return false;
                     } else if (s->role == Value || s->role == ThreadValue) {
                         if (take(TK_LBRACK) && (!integer() || !take(TK_RBRACK))) return false;
                     } else {
@@ -2299,9 +2299,16 @@ struct Parser {
         ts.d_kind[pos-1] = TK_EXTENSION;
         Symbol& fn = symbols[count-1];
         fn.cxx = fn.internal = fn.nothrow = true;
-        return mangle(fn, fn.name, fn.name, nullptr) && take(TK_LBRACE) && take(TK_RETURN) &&
-               spelling("__builtin_is_constant_evaluated") && take(TK_IDENT) && evaluate_query(false) &&
-               take(TK_SEMI) && take(TK_RBRACE);
+        if (!mangle(fn, fn.name, fn.name, nullptr) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        if (kind() == TK_IDENT && (spelling("true") || spelling("false"))) {
+            // A literal result has the same value in both contexts. Keep
+            // its lowered token to distinguish it from a contextual query.
+            fn.start = pos;
+            ts.d_val[pos] = spelling("true");
+            ts.d_kind[pos++] = TK_INT;
+        } else if (!spelling("__builtin_is_constant_evaluated") || !take(TK_IDENT) ||
+                   !evaluate_query(false)) return false;
+        return take(TK_SEMI) && take(TK_RBRACE);
     }
 
     // This subset can decide boolean literals, integers and constant
@@ -2328,11 +2335,12 @@ struct Parser {
             value = spelling("true");
             ++pos;
         } else {
+            Symbol* helper = nullptr;
             if (!spelling("__builtin_is_constant_evaluated")) {
-                Symbol* s = resolve();
-                if (!s || s->role != ConstantQuery) return false;
+                helper = resolve();
+                if (!helper || helper->role != ConstantQuery) return false;
             }
-            if (!take(TK_IDENT) || !evaluate_query(true)) return false;
+            if (!take(TK_IDENT) || !evaluate_query(true, helper)) return false;
             value = ts.d_val[pos-2] != 0;
         }
         if (value == negate) { pos = start; return false; }

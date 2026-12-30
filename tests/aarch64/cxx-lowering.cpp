@@ -62,7 +62,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
             visibility += value;
         }
         if (kinds[i] == TK_INT && text == "(") {
-            assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] == 0);
+            assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] <= 1);
         }
         if (text == "using" && kinds[i] != TK_SEMI) {
             assert(i+4 < ts.total_tokens && kinds[i] == TK_TYPEDEF && kinds[i+1] == TK_EXTENSION);
@@ -290,6 +290,25 @@ extern "C" bool direct() { return __builtin_is_constant_evaluated(); }
         inline namespace revision __attribute__((__abi_tag__("r1"))) {}
         static_assert(querying());
     })cpp", query_names));
+    const std::string literals = R"cpp(namespace bits {
+    __attribute__((__always_inline__)) constexpr inline bool off() noexcept { return false; }
+    constexpr inline bool on() noexcept { return true; }
+    static_assert(!off());
+    static_assert(on());
+}
+static_assert(!bits::off());
+static_assert(bits::on());
+extern "C" bool read_off() { return bits::off(); }
+extern "C" bool read_on() { const bool b = bits::on(); return b; }
+)cpp";
+    assert(lower(literals, "_ZN4bitsL3offEv _ZN4bitsL2onEv read_off read_on"));
+    for (const char* bad : {
+        "static_assert(bits::off());", "static_assert(!bits::on());",
+        "static_assert(bits::on(1));", "int f() { return bits::off(1); }",
+        "constexpr inline bool q() noexcept { return false || true; }",
+        "constexpr inline bool q() noexcept { return missing; }",
+        "constexpr inline bool q() noexcept { return 1; }"
+    }) assert(!lower(literals + bad));
     assert(lower("static_assert(true); static_assert(1); static_assert(!false); static_assert(!0);"));
     assert(lower("namespace report { extern \"C++\" __attribute__((__noreturn__)) "
                  "__attribute__((__cold__)) void fail(const char *, int) noexcept; }",
@@ -301,7 +320,7 @@ extern "C" bool direct() { return __builtin_is_constant_evaluated(); }
         "bool test() { const bool c = versioned::querying(); return c; }",
         "bool test() { const int c = __builtin_is_constant_evaluated(); return c; }",
         "bool test() { return versioned::querying(1); }", "bool __builtin_is_constant_evaluated();",
-        "constexpr inline bool q() noexcept { return false; }",
+        "constexpr inline bool q() noexcept { return true; return false; }",
         "constexpr inline bool q() noexcept { return __builtin_is_constant_evaluated(1); }",
         "constexpr inline bool q() { return __builtin_is_constant_evaluated(); }",
         "namespace versioned { inline namespace revision __attribute__((__abi_tag__(\"r2\"))) {} }",
