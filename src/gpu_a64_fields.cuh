@@ -1,6 +1,7 @@
 #pragma once
+#include "gpu_a64_logical.cuh"
 
-// Select straight-line, read-only field expressions after register allocation.
+// Select straight-line field expressions after register allocation.
 // A pointer is an argument or the result of a full-width load, plus a byte
 // displacement. Keep each memory access distinct, even at equal addresses.
 namespace a64_fields {
@@ -19,6 +20,76 @@ struct Load {
         return 0x39400000u | unsigned(scale)<<30 | unsigned(offset>>scale)<<10 | src<<5 | dst;
     }
 };
+
+// A void compound assignment saves the address and reloads it from the
+// expression stack. Follow just one pointer chain, then require the complete
+// balanced update. Each dereference remains a distinct access in IR order.
+__device__ __noinline__ unsigned update(const IrOp* ops, unsigned n, uint32_t* code) {
+    unsigned i=0, count=0, base=0, offset=0, ptr=RDI;
+    while (i<n && ops[i].op!=IR_PUSH) {
+        const IrOp& o=ops[i++];
+        if (o.op==IR_NOP) continue;
+        if (o.r1>=16 || o.r1==RSP || o.r1==RBP) return 0;
+        if (o.op==IR_MOV_RR64 && o.r2==ptr) ptr=o.r1;
+        else if (o.op==IR_ADD_RI64 && o.r1==ptr && o.imm<=32760-offset)
+            offset+=o.imm;
+        else if (o.op==IR_MOV_RM64 && o.r2==ptr && o.imm<=32760-offset && count<4) {
+            offset+=o.imm;
+            if (offset&7) return 0;
+            code[count++]=Load{0,3,(uint16_t)offset}.encode(8,base);
+            ptr=o.r1;
+            base=8;
+            offset=0;
+        } else return 0;
+    }
+    if (ptr!=RAX || offset>16380 || (offset&3)) return 0;
+
+    auto skip = [&]() { while (i<n && ops[i].op==IR_NOP) ++i; };
+    auto take = [&](unsigned op, unsigned a, unsigned b=0) {
+        if (i==n || ops[i].op!=op || ops[i].r1!=a || ops[i].r2!=b || ops[i].imm) return false;
+        ++i;
+        skip();
+        return true;
+    };
+    if (!take(IR_PUSH,RAX) || !take(IR_MOV_RM64,RAX,RSP) ||
+        !take(IR_MOV_RM32,RAX,RAX) || i==n) return 0;
+
+    // The IR peephole can fuse a constant RHS into the ALU operation.
+    // Only the low word reaches memory, even for a promoted 64-bit RHS.
+    unsigned mask, opc;
+    if (take(IR_PUSH,RAX)) {
+        if (i==n || (ops[i].op!=IR_MOV_RI64 && ops[i].op!=IR_MOV_RI32) ||
+            ops[i].r1!=RAX) return 0;
+        mask=uint32_t(ops[i++].imm);
+        skip();
+        if (take(IR_NOT64,RAX) || take(IR_NOT32,RAX)) mask=~mask;
+        if (!take(IR_POP,RCX)) return 0;
+        if (take(IR_AND_RR64,RAX,RCX) || take(IR_AND_RR32,RAX,RCX)) opc=0;
+        else if (take(IR_OR_RR64,RAX,RCX) || take(IR_OR_RR32,RAX,RCX)) opc=1;
+        else if (take(IR_XOR_RR64,RAX,RCX) || take(IR_XOR_RR32,RAX,RCX)) opc=2;
+        else return 0;
+    } else {
+        const IrOp& o=ops[i++];
+        if (o.r1!=RAX) return 0;
+        mask=uint32_t(o.imm);
+        if (o.op==IR_AND_RI64 || o.op==IR_AND_RI32) opc=0;
+        else if (o.op==IR_OR_RI64 || o.op==IR_OR_RI32) opc=1;
+        else if (o.op==IR_XOR_RI64 || o.op==IR_XOR_RI32) opc=2;
+        else return 0;
+        skip();
+    }
+    take(IR_MOV_RR32,RAX,RAX);
+    if (!take(IR_POP,RCX) || !take(IR_MOV_MR32,RCX,RAX) || i!=n) return 0;
+
+    unsigned reg=base ? 9 : 8;
+    unsigned alu=a64_logical::encode(mask,false,opc,reg,reg);
+    if (!alu) return 0;
+    unsigned load=Load{0,2,(uint16_t)offset}.encode(reg,base);
+    code[count++]=load;
+    code[count++]=alu;
+    code[count++]=load & ~(1u<<22); // str with the same base, offset and width
+    return count;
+}
 
 struct Expression {
     // Bases 0 and 1 are x0 and x1. Further bases refer to loads by index+2.
@@ -87,11 +158,19 @@ __device__ __noinline__ unsigned select(const TuEnv& env, const TypeRec& ft,
     if (n<6 || n>64 || ft.is_variadic || !ft.members_count || ft.members_count>2 ||
         (env.compile_flags & CF_STRICT_ALIGN)) return 0;
     unsigned ret=env.types[ft.base].kind;
-    if (ret!=TY_BOOL && ret!=TY_I32 && ret!=TY_U32) return 0;
+    if (ret!=TY_VOID && ret!=TY_BOOL && ret!=TY_I32 && ret!=TY_U32) return 0;
     if (ops[0].op!=IR_PUSH || ops[0].r1!=RBP || ops[1].op!=IR_MOV_RR64 ||
         ops[1].r1!=RBP || ops[1].r2!=RSP || ops[2].op!=IR_PROLOGUE_SUB_RSP ||
         ops[n-2].op!=IR_LEAVE || ops[n-1].op!=IR_RET) return 0;
     for (unsigned j=0; j<n; ++j) if (ops[j].flags & 0x30) return 0;
+
+    if (ret==TY_VOID) {
+        if (ft.kind!=TY_FUNC || ft.members_count!=1 || ft.members_start>=env.num_params) return 0;
+        unsigned tid=env.params[ft.members_start].type_id;
+        if (tid>=env.num_types || env.types[tid].kind!=TY_PTR || env.types[tid].is_atomic ||
+            env.types[tid].addr_space) return 0;
+        return update(ops+3,n-5,code);
+    }
 
     Value regs[16]{}, stack[4]{};
     Expression expr{};
