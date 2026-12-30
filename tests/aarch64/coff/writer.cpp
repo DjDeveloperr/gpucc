@@ -61,7 +61,7 @@ int main(int argc, char** argv) {
     uint8_t out[capacity];
     Result res{};
     auto run=[&]() {
-        emit(&e,ts,jobs,2,code,sizeof(code),&branch,1,out,&res);
+        emit(&e,ts,jobs,2,code,sizeof(code),&branch,1,out,&res,{});
         assert((res.error==ok)==(res.bytes!=0));
         return res.error;
     };

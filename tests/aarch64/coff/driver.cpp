@@ -123,6 +123,17 @@ int main() {
         assert(!(plain.compile_flags & CF_FUNC_SECTIONS));
         assert(plain.compile_flags==reset.compile_flags);
         assert(split.compile_flags==(plain.compile_flags | CF_FUNC_SECTIONS));
+        CliOpts debug, pair, reverse, off, restored;
+        assert(parse({"gpucc", target, "-gdwarf-4", "-c", src}, debug));
+        assert(debug.compile_flags==(plain.compile_flags | CF_A64_DWARF4));
+        assert(parse({"gpucc", "-gdwarf-4", target, "-g", "-c", src}, pair));
+        assert(parse({"gpucc", "-g", target, "-gdwarf-4", "-c", src}, reverse));
+        assert(parse({"gpucc", target, "-gdwarf-4", "-g", "-g0", "-c", src}, off));
+        assert(parse({"gpucc", target, "-gdwarf-4", "-g0", "-g", "-c", src}, restored));
+        assert(pair.compile_flags==debug.compile_flags && reverse.compile_flags==debug.compile_flags);
+        assert(off.compile_flags==plain.compile_flags && restored.compile_flags==debug.compile_flags);
+        for (auto bad : {"-g", "-gdwarf-5", "-gcodeview", "-gline-tables-only"})
+            reject({"gpucc", bad, target, "-c", src});
         bool gnu=std::string(target).find("mingw")!=std::string::npos ||
                  std::string(target).find("-gnu")!=std::string::npos;
         assert(bool(split.compile_flags & CF_A64_COFF_MINGW)==gnu);

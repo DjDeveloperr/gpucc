@@ -213,6 +213,8 @@ struct A64LayoutOptions {
     char ident[128] = "gpucc";
     const VfsFileEntry* files = nullptr;
     const char* paths = nullptr;
+    const char* data = nullptr;
+    unsigned num_files = 0, paths_size = 0, data_size = 0;
 };
 
 void gpu_run_backend_arch_d(

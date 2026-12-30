@@ -6977,8 +6977,10 @@ static void run_arch_d_pipeline(
         auto* bytes=P.elf_buf.ensure<uint8_t>(a64_coff::capacity);
         auto* result=P.elf_out.ensure<a64_coff::Result>(1);
         CUDA_CHECK(cudaEventRecord(P.ev0));
+        a64_coff::DebugInput debug{d_tus,layout.files,layout.paths,layout.data,
+                                   layout.num_files,layout.paths_size,layout.data_size};
         a64_coff::emit<<<1,1>>>(d_envs,ts,d_jobs,total_funcs,d_code_arena,CODE_ARENA_CAP,
-                                d_reloc_arena,RELOC_ARENA_CAP,bytes,result);
+                                d_reloc_arena,RELOC_ARENA_CAP,bytes,result,debug);
         CUDA_CHECK(cudaEventRecord(P.ev1));
         a64_coff::Result info{};
         CUDA_CHECK(cudaMemcpy(&info,result,sizeof(info),cudaMemcpyDeviceToHost));
@@ -6986,6 +6988,7 @@ static void run_arch_d_pipeline(
         prof.gpu_elf_build_ms=fms;
         if (info.error || !info.bytes || info.bytes>a64_coff::capacity) {
             const char* reason=info.error==a64_coff::abi ? "unsupported C type, attribute or ABI" :
+                               info.error==a64_coff::debug_source ? "DWARF 4 requires one plain int f(void) returning a decimal constant (0..65535)" :
                                info.error==a64_coff::fp_sequence ? "unverified instructions for -ffp-exception-behavior=maytrap" :
                                info.error==a64_coff::split_frame ? "-ffunction-sections requires verified frameless functions" :
                                info.error==a64_coff::async_frame ? "cannot verify frameless code for -fasync-exceptions" :

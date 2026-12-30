@@ -486,7 +486,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                        ignored_option=1ull<<61, ignored_optimization=1ull<<60;
     constexpr uint64_t driver_errors=unknown_warning | unused_argument | ignored_option | ignored_optimization;
     std::string unknown_warn, unused_arg, ignored_opt, ignored_optimize;
-    bool tune_x3 = false, dwarf = false;
+    bool tune_x3 = false, dwarf = false, explicit_dwarf4 = false;
     std::string language = "none";
     bool cxx_std = false, lifetime_dse = false;
     bool unused_result = true, unused_result_error = false;
@@ -540,7 +540,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         // The Linux driver accepts some options as no-ops. COFF must opt in.
         if (!warning && unsupported_coff.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" && a!="-pipe" &&
-            a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" && a!="-g0" &&
+            a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" && a!="-g0" && a!="-gdwarf-4" && a!="-g" &&
             a!="-ffunction-sections" && a!="-fno-function-sections" &&
             a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" && a!="-fasync-exceptions" &&
             a!="-nostdinc" && a.rfind("-U",0)!=0 && a!="-fshort-wchar" && a!="-fsigned-char" &&
@@ -677,7 +677,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mcmodel=tiny") opt.compile_flags |= CF_A64_TINY;
         else if (a == "-mcmodel=small") opt.compile_flags &= ~CF_A64_TINY;
         else if (a.rfind("-mcmodel=", 0) == 0) unsupported_arm = a;
-        else if (a == "-g" || a == "-gdwarf-4" || a == "-g0") dwarf = a != "-g0";
+        else if (a == "-g" || a == "-gdwarf-4" || a == "-g0") {
+            dwarf = a != "-g0";
+            if (a == "-gdwarf-4") explicit_dwarf4 = true;
+        }
         else if (a=="-fdiagnostics-color=always" || a=="-fdiagnostics-color")
             opt.warnings.color = true;
         else if (a=="-fdiagnostics-color=never" || a=="-fno-diagnostics-color")
@@ -945,6 +948,10 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             !has_suffix(opt.inputs[0], ".c") || !opt.link_inputs.empty()) {
             fprintf(stderr, "gpucc: ARM64 COFF requires one target and -c with one .c input%s%s\n",
                     unsupported_coff.empty() ? "" : ", unsupported argument ", unsupported_coff.c_str());
+            return false;
+        }
+        if (dwarf && !explicit_dwarf4) {
+            fprintf(stderr, "gpucc: ARM64 COFF debug output requires explicit -gdwarf-4 (no CodeView)\n");
             return false;
         }
         // Leave space for the target builtins in the 2048-entry predefine table.
@@ -1778,6 +1785,10 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         auto layout = opt.layout;
         layout.files = vfs.d_files;
         layout.paths = vfs.d_paths;
+        layout.num_files = vfs.num_files;
+        layout.paths_size = vfs.paths_size;
+        layout.data = vfs.d_data;
+        layout.data_size = vfs.data_size;
         if (daemon) {
             obj_out.pinned_buf = h_pinned[slot];
             obj_out.pinned_cap = h_pinned_cap;

@@ -9,12 +9,12 @@ namespace a64_coff {
 constexpr unsigned capacity = 128 * 1024, section_limit = 32768;
 constexpr unsigned max_symbols = 256, max_functions = 64, max_tokens = 8192;
 constexpr uint64_t required = CF_AARCH64 | CF_A64_COFF | CF_SHORT_WCHAR;
-constexpr uint64_t allowed = required | CF_FUNC_SECTIONS | CF_A64_COFF_MINGW |
+constexpr uint64_t allowed = required | CF_A64_DWARF4 | CF_FUNC_SECTIONS | CF_A64_COFF_MINGW |
                              CF_A64_COFF_ASYNC | CF_A64_COFF_MAYTRAP | CF_A64_OPT | CF_A64_OPT3 | CF_FREESTANDING |
                              CF_NO_BUILTIN | CF_C17 | CF_STRICT_ANSI |
                              CF_ERR_VLA | CF_ERR_POINTER_ARITH;
 
-enum Error : unsigned { ok, limit, abi, frame, symbol, relocation, async_frame, fp_sequence, split_frame };
+enum Error : unsigned { ok, limit, abi, frame, symbol, relocation, async_frame, fp_sequence, split_frame, debug_source };
 struct Result { Error error; unsigned bytes=0, text=0; };
 
 __device__ inline bool range(unsigned off, unsigned size, unsigned cap) {
@@ -116,6 +116,10 @@ struct Section {
 __device__ inline unsigned instruction(const uint8_t* p) {
     return p[0] | (unsigned(p[1])<<8) | (unsigned(p[2])<<16) | (unsigned(p[3])<<24);
 }
+
+} // namespace a64_coff
+#include "gpu_a64_coff_dwarf.cuh"
+namespace a64_coff {
 
 // Without a runtime function record Windows unwinds by returning through
 // LR. Prove that SP, LR and all nonvolatile registers still hold their
@@ -250,7 +254,8 @@ __device__ inline void unwind(uint8_t* out, const Section* sec, unsigned n,
 
 __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
                                const FuncJob* jobs, unsigned nf, const uint8_t* code, unsigned code_cap,
-                               const RelocRec* relocs, unsigned reloc_cap, uint8_t* out, unsigned cap) {
+                               const RelocRec* relocs, unsigned reloc_cap, uint8_t* out, unsigned cap,
+                               DebugInput input={}) {
     if (nf>max_functions || ts.total_tokens>max_tokens || e.num_syms>max_symbols ||
         (ts.src_cap && ts.src_size>ts.src_cap) || (ts.cap_tokens && ts.total_tokens>ts.cap_tokens) ||
         e.expression_exhausted || e.num_fields>e.max_fields ||
@@ -259,6 +264,7 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         e.rodata_size>e.rodata_cap || e.data_size>e.data_cap || e.data_size>section_limit ||
         e.rodata_size>section_limit || e.bss_size>section_limit || e.storage_exhausted ||
         e.symbols_exhausted || e.field_scratch_exhausted || e.param_scratch_exhausted) return {limit};
+    const bool debug=e.compile_flags & CF_A64_DWARF4;
     const bool split=e.compile_flags & CF_FUNC_SECTIONS;
     const bool mingw=e.compile_flags & CF_A64_COFF_MINGW;
     if (!out || (nf && !jobs) || (e.num_syms && (!e.syms || !ts.d_src)) ||
@@ -273,7 +279,7 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
 
     // Preserve the fixed data section numbers. With function sections
     // .text stays empty and each live job gets its own section number.
-    Section sec[SEC_FIRST_CUSTOM+max_functions]{};
+    Section sec[SEC_FIRST_CUSTOM+max_functions+DebugPlan::count]{};
     uint8_t function_section[max_symbols]{};
     unsigned sections=SEC_FIRST_CUSTOM-1, text_bytes=0;
     sec[SEC_TEXT].align=4;
@@ -351,6 +357,15 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         sec[pdata].count=2*frames;
     }
     unsigned ns=split ? comdat_symbol(sections+1) : 2*sections, strings=4;
+    DebugPlan plan{};
+    if (debug) {
+        if (nf!=1 || (jobs[0].func_flags & 16u)) return {debug_source};
+        plan.first=sections+1;
+        plan.symbol_base=ns;
+        plan.text_symbol=split ? comdat_symbol(SEC_FIRST_CUSTOM) : 2*(SEC_TEXT-1);
+        sections+=DebugPlan::count;
+        ns+=2*DebugPlan::count;
+    }
     for (unsigned i=0; i<e.num_syms; ++i) {
         const SymRec& s=e.syms[i];
         if (s.kind==SYM_TYPEDEF || (s.linkage==LINK_LOCAL && !s.is_defined)) continue;
@@ -383,7 +398,7 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
             value[i]=unsigned(s.val);
             if (s.section==SEC_DATA && value[i]+t.size>dest.size) dest.size=value[i]+t.size;
         }
-        if (split && !valid_split_symbol(e,ts,index,i)) return {symbol};
+        if ((split || debug) && !valid_split_symbol(e,ts,index,i)) return {symbol};
         if (split && function_section[i]) {
             index[i]=comdat_symbol(function_section[i])+2;
             if (mingw && 6+s.name_len>8) strings+=6+s.name_len+1;
@@ -391,6 +406,17 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         if (s.name_len>8) strings+=s.name_len+1;
     }
     if (ns==2*sections) return {symbol};
+
+    if (debug) {
+        if (!plan.match(input,e,ts,jobs[0],code+jobs[0].code_off)) return {debug_source};
+        plan.emit(sec,nullptr);
+        for (unsigned i=plan.first; i<=sections; ++i) {
+            if (sec[i].size>section_limit) return {limit};
+            const char* name=plan.section_name(i-plan.first);
+            for (unsigned k=0; name[k]; ++k) ++strings;
+            ++strings;
+        }
+    }
 
     // All terms are bounded above, including the string and relocation tables.
     unsigned end=20+sections*40;
@@ -411,22 +437,29 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
     unsigned name_off=4;
     for (unsigned i=1; i<=sections; ++i) {
         const Section& s=sec[i];
-        bool comdat=split && i>=SEC_FIRST_CUSTOM;
+        bool dwarf=debug && i>=plan.first;
+        bool comdat=split && !dwarf && i>=SEC_FIRST_CUSTOM;
         bool executable=comdat || i==SEC_TEXT;
-        const char* name=executable ? ".text" : i==SEC_RODATA ? ".rdata" : i==SEC_DATA ? ".data" :
-                         i==SEC_BSS ? ".bss" : i==xdata ? ".xdata" : ".pdata";
-        unsigned flags=executable ? 0x60000020 : i==SEC_DATA ? 0xc0000040 :
+        const char* name=dwarf ? plan.section_name(i-plan.first) : executable ? ".text" :
+                         i==SEC_RODATA ? ".rdata" : i==SEC_DATA ? ".data" : i==SEC_BSS ? ".bss" :
+                         i==xdata ? ".xdata" : ".pdata";
+        unsigned flags=dwarf ? 0x42000040 : executable ? 0x60000020 : i==SEC_DATA ? 0xc0000040 :
                        i==SEC_BSS ? 0xc0000080 : 0x40000040;
         unsigned al=s.align==8 ? 4 : s.align==4 ? 3 : s.align==2 ? 2 : 1;
         uint8_t* h=out+20+40*(i-1);
-        unsigned sym=comdat ? comdat_symbol(i) : 2*(i-1);
+        unsigned sym=dwarf ? plan.symbol_base+2*(i-plan.first) : comdat ? comdat_symbol(i) : 2*(i-1);
         uint8_t* p=out+symtab+18*sym;
-        if (comdat && mingw) {
-            const SymRec& fn=e.syms[s.owner];
-            unsigned len=6+fn.name_len;
-            uint8_t* dest=len<=8 ? h : out+strtab+name_off;
-            copy(dest,".text$",6);
-            copy(dest+6,ts.d_src+fn.name_off,fn.name_len);
+        if (dwarf || (comdat && mingw)) {
+            unsigned len=0;
+            if (dwarf) {
+                while (name[len]) { out[strtab+name_off+len]=name[len]; ++len; }
+            } else {
+                const SymRec& fn=e.syms[s.owner];
+                len=6+fn.name_len;
+                uint8_t* dest=len<=8 ? h : out+strtab+name_off;
+                copy(dest,".text$",6);
+                copy(dest+6,ts.d_src+fn.name_off,fn.name_len);
+            }
             if (len>8) {
                 // Long section headers use /decimal. The section symbol
                 // uses a binary offset into the same COFF string table.
@@ -527,12 +560,13 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         } else return {relocation};
         fixup(out+sec[SEC_DATA].rel+10*i,r.offset,target,14); // IMAGE_REL_ARM64_ADDR64
     }
+    if (debug) plan.emit(sec,out);
     return {ok,end,text_bytes};
 }
 
 static __global__ void emit(const TuEnv* envs, TokenStreamSoA ts, const FuncJob* jobs, unsigned nf,
                             const uint8_t* code, unsigned code_cap, const RelocRec* relocs,
-                            unsigned reloc_cap, uint8_t* out, Result* result) {
-    *result=write(*envs,ts,jobs,nf,code,code_cap,relocs,reloc_cap,out,capacity);
+                            unsigned reloc_cap, uint8_t* out, Result* result, DebugInput input) {
+    *result=write(*envs,ts,jobs,nf,code,code_cap,relocs,reloc_cap,out,capacity,input);
 }
 } // namespace a64_coff
