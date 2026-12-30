@@ -62,4 +62,38 @@ int main() {
     assert(!plan().object);
     sym[5].st_value=24;
     valid();
+
+    // Three definitions previously declared in a different order.
+    Elf64_Sym_Dev globals[8]{};
+    globals[3]=sym[3];
+    globals[5]={1,17,0,3,40,24};
+    globals[6]={3,17,0,3,12,16};
+    globals[7]={5,17,0,3,28,12};
+    unsigned order[3]{}, tmp[3]{};
+    auto tables=[&](unsigned align=4) {
+        return a64_layout::DataWindow::tables(sec,7,globals,8,5,align,order,tmp);
+    };
+    assert(!tables()); // relocations still live
+    sec[5].sh_size=sec[6].sh_size=0;
+    assert(tables() && order[0]==6 && order[1]==7 && order[2]==5);
+    assert(!tables(8)); // shifting breaks alignment
+    globals[7].st_value=27;
+    assert(!tables()); // overlap
+    globals[7].st_value=29;
+    assert(!tables()); // hole
+    globals[7].st_value=28;
+    globals[5].st_size=25;
+    assert(!tables()); // out of bounds
+    globals[5].st_size=24;
+    globals[4]={7,1,0,3,0,12};
+    assert(!tables()); // local reference to prefix
+    globals[4]={};
+    globals[7].st_info=33;
+    assert(!tables()); // weak object
+    globals[7].st_info=17;
+    sec[1].sh_flags=6;
+    sec[1].sh_size=4;
+    assert(!tables()); // executable code
+    sec[1].sh_size=0;
+    assert(tables());
 }

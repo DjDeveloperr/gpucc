@@ -26,6 +26,15 @@ static unsigned entries[] = {9, 17, 25, 33};
 struct range { unsigned *begin; unsigned *end; };
 const struct range selection = { entries, entries + 3 };
 SRC
+# Declaration order differs from the definitions. A dead private
+# initializer at the front of the data arena must not shift the tables.
+cat >"$tmp/data-order.c" <<'SRC'
+extern unsigned char third[], first[], second[];
+static const char dead[] __attribute__((unused)) = "unreferenced";
+unsigned char first[] = {1, 2, 3};
+unsigned char second[] = {4, 5, 6, 7};
+unsigned char third[] = {8, 9};
+SRC
 cat >"$tmp/ro-forward.c" <<'SRC'
 struct row { const char *key; unsigned code; };
 struct group { const char *key; const struct row *rows; };
@@ -267,6 +276,8 @@ for stem, command in [
                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('ro-split', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                   '-fdata-sections', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('data-order', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                    '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('staged', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                 '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('writable-ref', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',

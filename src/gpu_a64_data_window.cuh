@@ -10,6 +10,52 @@ struct DataWindow {
     unsigned object;
     uint64_t begin, size;
 
+    // Extern declarations can reserve symbol IDs long before definitions.
+    // In a data-only unit, recover definition order from the staging offsets
+    // when every object is global and together they fill one unbroken range.
+    // Reuse the name table's merge scratch before string serialization.
+    __device__ static bool tables(const Elf64_Shdr_Dev* in, unsigned n, const Elf64_Sym_Dev* syms,
+                                  unsigned ns, unsigned first, unsigned align,
+                                  unsigned* order, unsigned* tmp) {
+        constexpr unsigned data=3;
+        if (n<=data || first<=data || first>=ns || !align || !in[data].sh_size ||
+            in[data].sh_type!=1 || in[data].sh_flags!=3 || syms[data].st_info!=3 ||
+            syms[data].st_shndx!=data) return false;
+        for (unsigned i=1; i<n; ++i) {
+            if (i==data || !in[i].sh_size) continue;
+            if (in[i].sh_type==4 || in[i].sh_type==9 ||
+                ((in[i].sh_flags&2) && in[i].sh_type!=7)) return false;
+        }
+        for (unsigned j=1; j<first; ++j)
+            if (j!=data && syms[j].st_shndx==data) return false;
+        unsigned count=ns-first;
+        for (unsigned i=0; i<count; ++i) {
+            const auto& s=syms[first+i];
+            if (s.st_shndx!=data || s.st_info!=17 || !s.st_name || !s.st_size ||
+                s.st_size>in[data].sh_size || s.st_value>in[data].sh_size-s.st_size) return false;
+            order[i]=first+i;
+        }
+        for (unsigned w=1; w<count; w*=2) {
+            for (unsigned lo=0; lo<count; lo+=2*w) {
+                unsigned mid=lo+w<count ? lo+w : count;
+                unsigned hi=mid+w<count ? mid+w : count;
+                unsigned a=lo,b=mid;
+                for (unsigned k=lo; k<hi; ++k)
+                    tmp[k]=b==hi || (a<mid && syms[order[a]].st_value<syms[order[b]].st_value)
+                           ? order[a++] : order[b++];
+            }
+            for (unsigned i=0; i<count; ++i) order[i]=tmp[i];
+        }
+        uint64_t end=syms[order[0]].st_value;
+        if (end%align) return false;
+        for (unsigned i=0; i<count; ++i) {
+            const auto& s=syms[order[i]];
+            if (s.st_value!=end) return false;
+            end+=s.st_size;
+        }
+        return end==in[data].sh_size;
+    }
+
     __device__ static DataWindow plan(const uint8_t* src, const Elf64_Shdr_Dev* in, unsigned n,
                                       const Elf64_Sym_Dev* syms, unsigned ns) {
         constexpr unsigned data=3;

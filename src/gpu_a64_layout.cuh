@@ -894,6 +894,17 @@ struct Writer {
             if (code_section && !in[1].sh_size)
                 for (unsigned j=first_global[code_section]; j; j=next_sym[j])
                     if (!intern(j)) return 0;
+            if (data_only && !env.num_cdata_items && new_sec[3] && (env.compile_flags & CF_KERNEL_MODEL) &&
+                !(env.compile_flags & (CF_A64_PIC | CF_DATA_SECTIONS | CF_A64_DWARF4)) && named(3,".data") &&
+                DataWindow::tables(in,h.e_shnum,syms,ns,first_nonlocal,align[3],names.temp,names.offset)) {
+                data_window.begin=syms[names.temp[0]].st_value;
+                sec[new_sec[3]].sh_size-=data_window.begin;
+                for (unsigned i=0; i<ns-first_nonlocal; ++i) {
+                    unsigned j=names.temp[i];
+                    if (!intern(j)) return 0;
+                    sym[new_sym[j]].st_value-=data_window.begin;
+                }
+            }
             if (data_only) {
                 // Track the next initializer relocation in each section
                 // even when the source switches back and forth.
