@@ -65,7 +65,8 @@ struct Symbol {
     uint32_t name, start;
     uint32_t off, len; // original spelling, even after rewriting token 'name'
     uint32_t label, alternate; // assembler string and second overload's name token
-    // C uses slot zero for a private inline definition. C++ uses both
+    // C uses slot zero for a private inline definition and slot one for
+    // the optional bounds of a checked constant query. C++ uses both
     // slots for forwarding targets, indexed by pointee const. Scoped
     // enums use them for the left and right shift trait indices instead.
     // Class templates store defaults for the second and third parameters.
@@ -134,7 +135,7 @@ struct Parser {
     Symbol* symbols;
     uint32_t pos = 0, count = 0;
     uint32_t next_name = ts.src_size;
-    bool short_wchar = false, warn_unused_result = true;
+    bool short_wchar = false, warn_unused_result = true, optimize = false;
     uint32_t unused_results = 0;
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
@@ -1103,6 +1104,66 @@ struct Parser {
         return (!named || take(TK_RPAREN)) && take(TK_SEMI);
     }
 
+    // GNU extern inline wrappers can select a cast for known input
+    // characters and call the external symbol otherwise. Validate the
+    // literal spelling in addition to the lexer's decoded value.
+    __device__ bool ascii_character() {
+        if (kind() != TK_CHAR || ts.d_val[pos] > 127) return false;
+        const char* text = ts.d_src + ts.d_off[pos];
+        uint32_t n = ts.d_len[pos];
+        if (ts.d_flags[pos] & TF_WIDE) {
+            if (!n || *text++ != 'L') return false;
+            --n;
+        }
+        if (n < 3 || text[0] != '\'' || text[n-1] != '\'') return false;
+        if (n == 3) {
+            if (text[1] == '\\' || text[1] < 32 || text[1] > 126) return false;
+        } else if (text[1] != '\\') return false;
+        else if (n == 4) {
+            if (text[2] != '0') return false;
+        } else if (n > 6 || text[2] != 'x' || !is_xdigit_ch(text[3]) ||
+                   (n == 6 && !is_xdigit_ch(text[4]))) return false;
+        ++pos;
+        return true;
+    }
+
+    static constexpr uint32_t guard_may_throw = 1u << 16;
+
+    // The caller has consumed the opening parenthesis. Only direct
+    // nonnegative literals and unmodified input parameters are supported.
+    // GCC leaves even literal arguments external without optimization.
+    __device__ bool guarded_call(const Symbol& fn, uint32_t callee, Scalar target, Use use) {
+        if (use == ReturnVoid || (use == NeedValue && !target.same_as(fn.type))) return false;
+        uint32_t at = pos, bounds = fn.inline_callee[1]-1;
+        bool folded = false;
+        if (kind() == TK_IDENT) {
+            Symbol* arg = lookup();
+            if (!arg || arg->role != Value || !arg->type.same_as(fn.first) ||
+                (ts.d_kind[arg->name+1] != TK_COMMA && ts.d_kind[arg->name+1] != TK_RPAREN))
+                return false;
+            ++pos;
+        } else {
+            uint32_t value;
+            if (kind() == TK_CHAR) {
+                if (!ascii_character()) return false;
+                value = uint32_t(ts.d_val[at]);
+            } else if (!shift_literal(value)) return false;
+            if (optimize && value >= ((bounds >> 8) & 255u) && value <= (bounds & 255u)) {
+                folded = true;
+                // Both result types represent the entire checked range.
+                // Keep the parentheses and the exact result signedness.
+                ts.d_kind[callee] = TK_EXTENSION;
+                ts.d_kind[at] = TK_INT;
+                ts.d_flags[at] = fn.type.kind == Kind::UInt ? TF_UNSIGNED : 0;
+            }
+        }
+        // An optimized call through a potentially throwing redirect
+        // inside noexcept needs a terminate landing pad. Never replace
+        // it with an ordinary call. At -O0 the outer prototype is called.
+        if (optimize && !folded && (bounds & guard_may_throw)) return false;
+        return take(TK_RPAREN) && take(TK_SEMI);
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false,
                                bool runtime = true) {
         if (kind() == TK_LPAREN && pos+2 < ts.total_tokens && ts.d_kind[pos+1] == TK_UNSIGNED &&
@@ -1226,6 +1287,8 @@ struct Parser {
                         if (s->role == UnaryOverload)
                             return qualified_start == start && use == NeedValue && unary_call(s, callee, target);
                         s->called = true;
+                        if (!s->cxx && s->inline_callee[1])
+                            return qualified_start == start && guarded_call(*s, callee, target, use);
                         if (!s->cxx && s->inline_callee[0]) use_name(callee, s->inline_callee[0]);
                         if (s->first.kind == Kind::Named)
                             return qualified_start == start && enum_call(*s, use, target);
@@ -2471,6 +2534,42 @@ struct Parser {
         return take(TK_RETURN) && null_pointer() && take(TK_SEMI) && take(TK_RBRACE);
     }
 
+    // Keep the complete inline body and bind its external arm to the
+    // matching asm redirect. Every operand must read the same parameter.
+    __device__ bool guarded_conversion(Symbol& fn, uint32_t globals) {
+        if (fn.cxx || fn.internal || !fn.nothrow || fn.arity != 1 || count != globals+1 ||
+            fn.first.is_const || fn.type.is_const ||
+            !((fn.first.kind == Kind::Int && fn.type.kind == Kind::UInt) ||
+              (fn.first.kind == Kind::UInt && fn.type.kind == Kind::Int))) return false;
+        Symbol* arg = symbols+globals;
+        if (!take(TK_LPAREN) || !take(TK_BUILTIN_CONSTANT_P) || !take(TK_LPAREN) ||
+            lookup() != arg || !take(TK_IDENT) || !take(TK_RPAREN) ||
+            !take(TK_LAND) || lookup() != arg || !take(TK_IDENT) || !take(TK_GE) ||
+            !ascii_character()) return false;
+        uint32_t low = pos-1;
+        if (!take(TK_LAND) || lookup() != arg || !take(TK_IDENT) || !take(TK_LE) ||
+            !ascii_character()) return false;
+        uint32_t high = pos-1;
+        if (ts.d_flags[low] != ts.d_flags[high] || ts.d_val[low] > ts.d_val[high]) return false;
+        Scalar result;
+        if (!take(TK_QUEST) || !take(TK_LPAREN) || !type(result) || !result.same_as(fn.type) ||
+            !take(TK_RPAREN) || lookup() != arg || !take(TK_IDENT) || !take(TK_COLON)) return false;
+        Symbol* external = lookup();
+        if (!external || external->role != Function || external->internal || external->cxx ||
+            !external->label || external->arity != 1 || external->variadic || external->prototype_only ||
+            external->array_parameter || external->no_return || !external->type.same_as(fn.type) ||
+            !external->first.same_as(fn.first) ||
+            !dev_streq(ts.d_src + ts.d_off[external->label]+1, ts.d_len[external->label]-2,
+                       ts.d_src + fn.off, fn.len) || !take(TK_IDENT) || !take(TK_LPAREN) ||
+            lookup() != arg || !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_RPAREN) ||
+            !take(TK_SEMI)) return false;
+        external->called = true;
+        uint32_t bounds = (uint32_t(ts.d_val[low]) << 8) | uint32_t(ts.d_val[high]);
+        if (!external->nothrow) bounds |= guard_may_throw;
+        fn.inline_callee[1] = 1 + bounds;
+        return true;
+    }
+
     // Nonthrowing conversions forward the original input pointer and
     // a typed null output pointer. Integer conversions also pass a radix.
     // Keep the call, casts and any assembly redirect for the backend.
@@ -2898,6 +2997,9 @@ struct Parser {
                 if (take(TK_RETURN)) {
                     if (returns_void) {
                         if (!take(TK_SEMI) && !expression(ReturnVoid, {}, no_calls)) return false;
+                    } else if (no_calls && leaf && kind() == TK_LPAREN && pos+1 < ts.total_tokens &&
+                               ts.d_kind[pos+1] == TK_BUILTIN_CONSTANT_P) {
+                        if (!guarded_conversion(fn, globals)) return false;
                     } else if (no_calls && pos+1 < ts.total_tokens &&
                                ((kind() == TK_IDENT && ts.d_kind[pos+1] == TK_LPAREN && lookup()) ||
                                 (kind() == TK_LPAREN && ts.d_kind[pos+1] == TK_INT_KW))) {

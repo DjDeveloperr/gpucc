@@ -954,6 +954,70 @@ test "$(grep -Fc '[-Wunused-result]' "$tmp/unused.log")" = 2
 cmp "$tmp/unused.o" "$tmp/muted.o"
 cmp "$tmp/unused.o" "$tmp/demoted.o"
 
+cat >"$tmp/guarded.cc" <<'SRC'
+typedef unsigned int Point;
+extern "C" {
+extern Point expand(int c) noexcept(true);
+extern int reduce(Point c) noexcept(true);
+extern Point expand_external(int c) noexcept(true) asm("expand");
+extern inline __attribute__((__gnu_inline__)) Point
+__attribute__((__leaf__)) expand(int b) noexcept(true) {
+    return (__builtin_constant_p(b) && b >= '\x20' && b <= '\x7f'
+            ? (Point)b : expand_external(b));
+}
+extern int reduce_external(Point c) noexcept(true) asm("reduce");
+extern inline __attribute__((__gnu_inline__)) int
+__attribute__((__leaf__)) reduce(Point w) noexcept(true) {
+    return (__builtin_constant_p(w) && w >= L'\0' && w <= L'\x7f'
+            ? (int)w : reduce_external(w));
+}
+}
+namespace codec { using ::expand; using ::reduce; }
+extern "C" Point dynamic_up(int x) { return codec::expand(x); }
+extern "C" int dynamic_down(Point x) { return reduce(x); }
+extern "C" Point literal_up() { return expand(65); }
+extern "C" int literal_down() { return codec::reduce(127); }
+extern "C" Point boundary_up() { return expand(128); }
+extern "C" int boundary_down() { return reduce(128); }
+extern "C" Point below() { return expand(31); }
+extern "C" Point edge() { return expand(' '); }
+extern "C" int zero() { return reduce(L'\0'); }
+SRC
+cat >"$tmp/guarded-main.c" <<'SRC'
+extern unsigned dynamic_up(int);
+extern int dynamic_down(unsigned);
+extern unsigned literal_up(void), boundary_up(void), below(void), edge(void);
+extern int literal_down(void), boundary_down(void), zero(void);
+unsigned expand(int x) { return 1000u + x; }
+int reduce(unsigned x) { return 2000 + (int)x; }
+int main(void) {
+    for (int i = 0; i < 256; ++i)
+        if (dynamic_up(i) != expand(i) || dynamic_down(i) != reduce(i)) return 1;
+    if (dynamic_up(-1) != expand(-1) || boundary_up() != expand(128) ||
+        boundary_down() != reduce(128) || below() != expand(31)) return 2;
+    return literal_up() != (FOLD ? 65u : expand(65)) ||
+           literal_down() != (FOLD ? 127 : reduce(127)) ||
+           edge() != (FOLD ? 32u : expand(32)) || zero() != (FOLD ? 0 : reduce(0));
+}
+SRC
+for level in 0 2 0; do
+    "${cc[@]}" -std=gnu++17 -O"$level" -c "$tmp/guarded.cc" -o "$tmp/guarded.o"
+    aarch64-linux-gnu-nm -u "$tmp/guarded.o" >"$tmp/guarded.refs"
+    grep -Eq ' U expand$' "$tmp/guarded.refs"
+    grep -Eq ' U reduce$' "$tmp/guarded.refs"
+    if grep -Eq '_external|_Z_gnu_inline_' "$tmp/guarded.refs"; then exit 1; fi
+    aarch64-linux-gnu-gcc -O2 -static -DFOLD="$level" "$tmp/guarded.o" "$tmp/guarded-main.c" -o "$tmp/guarded"
+    timeout 15 qemu-aarch64-static "$tmp/guarded"
+done
+
+# A throwing redirect inside the optimized noexcept body requires
+# a terminate landing pad. The unoptimized call uses the public prototype.
+sed 's/expand_external(int c) noexcept(true)/expand_external(int c)/' "$tmp/guarded.cc" >"$tmp/throwing.cc"
+"${cc[@]}" -std=gnu++17 -O0 -c "$tmp/throwing.cc" -o "$tmp/external.o"
+if "${cc[@]}" -std=gnu++17 -O2 -c "$tmp/throwing.cc" -o "$tmp/throwing.o" 2>"$tmp/throwing.err"; then exit 1; fi
+test ! -e "$tmp/throwing.o"
+grep -q 'unsupported C++' "$tmp/throwing.err"
+
 cat >"$tmp/forwards.cc" <<'SRC'
 namespace storage {
     template<typename> class Pool;

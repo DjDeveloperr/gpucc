@@ -1729,6 +1729,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         vfs.assembly_pp = opt.data_asm;
         vfs.diagnostic_color = opt.warnings.color;
         vfs.unused_result_severity = opt.unused_result_severity;
+        vfs.cxx_optimize = (opt.compile_flags & CF_A64_OPT) != 0;
         vfs.undef_severity = vfs.strict_pp && (opt.warnings.enabled & AW_UNDEF)
             ? ((opt.warnings.errors & AW_UNDEF) ? 2 : 1) : 0;
         vfs.trigraph_severity = vfs.strict_pp && (opt.warnings.enabled & AW_TRIGRAPHS)

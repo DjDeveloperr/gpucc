@@ -11,11 +11,13 @@ static __global__ void k_expression_limits(const uint8_t* kinds, uint32_t n, uin
     if (i<n && excessive_expression_run(kinds,i,n)) atomicExch(failed,1u);
 }
 
-static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wchar, bool warn_unused) {
+static __global__ void k_cxx_lower(TokenStreamSoA ts, TuDesc* tu, bool short_wchar, bool warn_unused,
+                                   bool optimize) {
     __shared__ gpu_cxx::Symbol symbols[gpu_cxx::max_symbols];
     gpu_cxx::Parser parser{ts, symbols};
     parser.short_wchar = short_wchar;
     parser.warn_unused_result = warn_unused;
+    parser.optimize = optimize;
     if (parser.lower()) {
         tu->tok_count = ts.total_tokens;
         tu->unused_result_count = parser.unused_results;
@@ -89,7 +91,7 @@ bool gpu_run_frontend(
         ts.total_tokens = result.tok_count;
     } else if (language == FrontendLanguage::Cxx) {
         if (num_tus != 1) return false;
-        k_cxx_lower<<<1,1>>>(ts, d_tus, short_wchar, vfs.unused_result_severity != 0);
+        k_cxx_lower<<<1,1>>>(ts, d_tus, short_wchar, vfs.unused_result_severity != 0, vfs.cxx_optimize);
         TuDesc result;
         CUDA_CHECK(cudaMemcpy(&result, d_tus, sizeof(result), cudaMemcpyDeviceToHost));
         if (result.error_code) {

@@ -436,6 +436,7 @@ struct GpuVfs {
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     bool           cxx; // retain visibility pragmas for C++ lowering, including -E
     uint8_t        unused_result_severity; // per-request C++ [[nodiscard]] setting
+    bool           cxx_optimize; // GNU inline constant queries at direct calls
     char*          d_paths;         // all file paths
     uint32_t       paths_size;
     VfsFileEntry*  d_files;

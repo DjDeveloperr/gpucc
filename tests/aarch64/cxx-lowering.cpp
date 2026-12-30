@@ -17,7 +17,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
                   unsigned tail = gpu_cxx::source_tail, bool short_wchar = false,
                   bool no_spare_tokens = false, const std::string& expected_visibility = "",
                   unsigned expected_shifts = 0, uint8_t severity = 1,
-                  const std::string& diagnostics = "") {
+                  const std::string& diagnostics = "", bool optimize = false) {
     const unsigned n = source.size() + 1;
     std::vector<char> bytes(n + tail);
     memcpy(bytes.data(), source.c_str(), n);
@@ -43,6 +43,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
     ts.cap_tokens = no_spare_tokens ? ts.total_tokens : n;
     gpu_cxx::Parser parser{ts, symbols};
     parser.short_wchar = short_wchar;
+    parser.optimize = optimize;
     parser.warn_unused_result = severity != 0;
     bool ok = parser.lower();
     assert(!memcmp(ts.d_src, source.c_str(), n));
@@ -1845,6 +1846,85 @@ void *route(const void *key, const void *start, Size n, Size step, Compare test)
                  "static int part(const void *p, const void *q) { return p == q; }"
                  "extern \"C\" int wrapper(void *p) { return part(p,p); }",
                  "_Z7consumePvPKvS_ use _Z7consumePvPKvS_ _ZL4partPKvS0_ wrapper _ZL4partPKvS0_"));
+    const std::string guarded = R"cpp(typedef unsigned int Point;
+extern "C" {
+extern Point expand(int c) noexcept(true);
+extern int reduce(Point c) noexcept(true);
+extern Point expand_external(int c) noexcept(true) asm("expand");
+extern inline __attribute__((__gnu_inline__)) Point
+__attribute__((__leaf__)) expand(int b) noexcept(true) {
+    return (__builtin_constant_p(b) && b >= '\x20' && b <= '\x7f'
+            ? (Point)b : expand_external(b));
+}
+extern int reduce_external(Point c) noexcept(true) asm("reduce");
+extern inline __attribute__((__gnu_inline__)) int
+__attribute__((__leaf__)) reduce(Point w) noexcept(true) {
+    return (__builtin_constant_p(w) && w >= L'\0' && w <= L'\x7f'
+            ? (int)w : reduce_external(w));
+}
+}
+namespace codec { using ::expand; using ::reduce; }
+extern "C" Point dynamic_up(int x) { return codec::expand(x); }
+extern "C" int dynamic_down(Point x) { return reduce(x); }
+extern "C" Point literal_up() { return expand(65); }
+extern "C" int literal_down() { return codec::reduce(127); }
+extern "C" Point boundary_up() { return expand(128); }
+extern "C" int boundary_down() { return reduce(128); }
+extern "C" Point below() { return expand(31); }
+extern "C" Point edge() { return expand(' '); }
+extern "C" int zero() { return reduce(L'\0'); }
+)cpp";
+    const std::string guard_names =
+        "expand reduce expand_external _Z_gnu_inline_expand expand_external "
+        "reduce_external _Z_gnu_inline_reduce reduce_external dynamic_up expand dynamic_down reduce ";
+    const std::string constant_names =
+        "literal_up literal_down boundary_up expand boundary_down reduce below expand edge zero";
+    const std::string external_names =
+        "literal_up expand literal_down reduce boundary_up expand boundary_down reduce below expand edge expand zero reduce";
+    for (bool narrow : {false, true}) {
+        for (bool optimize : {false, true, false})
+            assert(lower(guarded, guard_names + (optimize ? constant_names : external_names),
+                         gpu_cxx::source_tail, narrow, true, "", 0, 1, "", optimize));
+    }
+    auto edit_guard = [&](const std::string& from, const std::string& to) {
+        auto program = guarded;
+        size_t at = program.find(from);
+        assert(at != std::string::npos);
+        return program.replace(at, from.size(), to);
+    };
+    for (const auto& bad : {
+        edit_guard("asm(\"expand\")", "asm(\"different\")"),
+        edit_guard("extern Point expand_external", "extern int expand_external"),
+        edit_guard("expand_external(int c)", "expand_external(Point c)"),
+        edit_guard("expand_external(int c)", "expand_external(int c, ...)"),
+        edit_guard("__builtin_constant_p(b)", "__builtin_constant_p(1)"),
+        edit_guard("b >=", "b >"),
+        edit_guard("b <=", "c <="),
+        edit_guard("b <=", "b++ <="),
+        edit_guard("'\\x20'", "'\\x80'"),
+        edit_guard("b <= '\\x7f'", "b <= '\\x1f'"),
+        edit_guard("L'\\x7f'", "'\\x7f'"),
+        edit_guard("L'\\0'", "L'AB'"),
+        edit_guard("(Point)b", "(int)b"),
+        edit_guard("(Point)b", "(Point)1"),
+        edit_guard("expand_external(b)", "expand(b)"),
+        edit_guard("expand_external(b)", "expand_external(b + 1)"),
+        edit_guard("expand(65)", "expand(65 + 1)"),
+        edit_guard("expand(65)", "expand(65_suffix)"),
+        edit_guard("codec::expand(x)", "codec::expand(x++)"),
+        edit_guard("dynamic_down(Point x)", "dynamic_down(int x)")
+    }) assert(!lower(bad));
+    const std::string throwing = edit_guard("expand_external(int c) noexcept(true)", "expand_external(int c)");
+    assert(lower(throwing, guard_names + external_names));
+    assert(!lower(throwing, "", gpu_cxx::source_tail, false, true, "", 0, 1, "", true));
+    const auto header_end = throwing.find("extern \"C\" Point dynamic_up");
+    assert(header_end != std::string::npos);
+    const std::string guard_header = throwing.substr(0, header_end);
+    assert(lower(guard_header + "extern \"C\" Point ok() { return expand(65); }",
+                 guard_names.substr(0, guard_names.find("dynamic_up")) + "ok",
+                 gpu_cxx::source_tail, false, true, "", 0, 1, "", true));
+    assert(!lower(guard_header + "extern \"C\" Point bad() { return expand(150); }",
+                  "", gpu_cxx::source_tail, false, true, "", 0, 1, "", true));
     // Retain private GNU inline bodies and verify direct calls use their
     // forwarded target rather than the original external assembly label.
     assert(lower(R"cpp(extern "C++" {
