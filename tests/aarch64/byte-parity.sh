@@ -329,6 +329,23 @@ unsigned combine(int a, unsigned b, long c, void *p, unsigned long d, unsigned e
 extern void draw(int, unsigned, long, void *, unsigned long, unsigned);
 void paint(int a, unsigned b, long c, void *p, unsigned long d, unsigned e) { draw(a,b,c,p,d,e); }
 SRC
+cat >"$tmp/projection.c" <<'SRC'
+typedef unsigned long length;
+typedef enum scope { one, two } scope;
+extern void *reserve(length);
+void *request(void *state, length n, length stride, scope s) {
+    ((void)(0));
+    return reserve(n);
+}
+extern void *resize(void *, length);
+void *grow(void *state, void *p, length n, length stride, scope s) {
+    return resize(p,n);
+}
+extern void drop(void *);
+void dispose(void *state, void *p) { drop(p); }
+extern long triple(long, long, long);
+long skip(int a, int b, long x, long y, long z, unsigned tag) { return triple(x,y,z); }
+SRC
 cat >"$tmp/sibling.c" <<'SRC'
 extern float convert(double, _Bool);
 float normal(double d) { return convert(d, 0); }
@@ -422,6 +439,7 @@ for stem, command in [
     ('strings', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('mixed', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('wrappers', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden']),
+    ('projection', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden']),
     ('ro-pair', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                  '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),

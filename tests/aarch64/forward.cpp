@@ -5,7 +5,7 @@ template<class T> T atomicOr(T* p, T v) { return std::atomic_ref(*p).fetch_or(v)
 int main() {
     TuEnv e{};
     TypeRec types[24]{};
-    FuncParamRec params[4]{};
+    FuncParamRec params[8]{};
     SymRec syms[2]{};
     SymRec& symbol=syms[0];
     e.types=types;
@@ -95,7 +95,8 @@ int main() {
         {IR_MOV_RM64,RSP,RSP}, {IR_MOVSXD_RR,RAX,RAX}, {IR_JMP,0,0,0,0,18},
         {IR_LEAVE}, {IR_RET}
     };
-    auto forward=[&](unsigned n=20) { return a64_forward::unchanged(e,wrapper,pair,n); };
+    a64_forward::Projection moves{};
+    auto forward=[&](unsigned n=20) { return a64_forward::scalar(e,wrapper,pair,n,moves); };
     assert(forward()==pair+14);
     for (unsigned i=0; i<20; ++i) assert(!forward(i));
     auto invalid=[&](unsigned i, IrOp bad) {
@@ -151,12 +152,13 @@ int main() {
     ts.total_tokens=5;
     TuDesc tu{};
     e.compile_flags=CF_AARCH64 | CF_A64_OPT | CF_A64_OPT3 | CF_A64_GNU | CF_A64_UNWIND;
-    auto check=[&](bool branch) {
+    unsigned body=1;
+    auto check=[&](bool branch, bool shifted=false) {
         FuncJob job{};
         job.sym_id=1;
         job.type_id=21;
-        job.body_start=1;
-        job.body_end=4;
+        job.body_start=body;
+        job.body_end=ts.total_tokens-1;
         IrFuncMeta fm{0,19};
         uint32_t offsets[19]{}, bumps[48]{}, code[256]{};
         RelocRec relocation{};
@@ -166,7 +168,10 @@ int main() {
         assert(relocation.target_kind==REL_SYM && !relocation.target_id && !relocation.addend);
         assert((relocation.type | (relocation.type_hi<<8))==(branch ? 282 : 283));
         assert(relocation.offset<job.code_len && code[relocation.offset/4]==(branch ? 0x14000000 : 0x94000000));
-        if (branch) assert(job.code_len==4 && !relocation.offset);
+        if (shifted) {
+            assert(branch && job.code_len==12 && relocation.offset==8);
+            assert(code[0]==0xaa0103e0 && code[1]==0xaa0203e1);
+        } else if (branch) assert(job.code_len==4 && !relocation.offset);
     };
     check(true);
     kinds[0]=TK_VOLATILE; check(false); kinds[0]=TK_INT_KW;
@@ -176,4 +181,53 @@ int main() {
         check(false);
         e.compile_flags^=flag;
     }
+
+    // Drop the leading and trailing long. Both copies must run before B,
+    // and x1 must be consumed before the second copy overwrites it.
+    e.num_params=8;
+    for (auto& p:params) p.type_id=TID_I64;
+    wrapper.members_count=callee.members_start=4;
+    callee.base=TID_VOID;
+    pair[3].r2=RSI;
+    pair[4]={IR_MOV_MR64,RBP,RDX,0,0,word};
+    pair[6]={IR_MOV_RM64,RAX,RBP,0,0,word};
+    pair[16]={IR_JMP,0,0,0,0,17};
+    auto projected=[&]() { return forward(19); };
+    assert(projected()==pair+14 && moves.first==1 && moves.count==2);
+    uint8_t tokens[]={
+        TK_VOID,TK_IDENT,TK_LPAREN,TK_LONG,TK_IDENT,TK_COMMA,TK_LONG,TK_IDENT,TK_COMMA,
+        TK_LONG,TK_IDENT,TK_COMMA,TK_LONG,TK_IDENT,TK_RPAREN,
+        TK_LBRACE,TK_IDENT,TK_LPAREN,TK_IDENT,TK_COMMA,TK_IDENT,TK_RPAREN,TK_SEMI,TK_RBRACE
+    };
+    ts.d_kind=tokens;
+    ts.total_tokens=sizeof(tokens);
+    body=15;
+    check(true,true);
+    tokens[6]=TK_VOLATILE; check(false); tokens[6]=TK_LONG;
+    tokens[3]=TK_IDENT; check(false); tokens[3]=TK_LONG; // opaque typedef
+    tokens[16]=TK_ASM; check(false); tokens[16]=TK_IDENT;
+    e.compile_flags|=CF_A64_NO_TAIL; check(false); e.compile_flags&=~CF_A64_NO_TAIL;
+    auto refuses=[&](unsigned i, IrOp bad) {
+        auto saved=pair[i];
+        pair[i]=bad;
+        assert(!projected());
+        pair[i]=saved;
+    };
+    refuses(3,{IR_MOV_MR64,RBP,RDI,0,0,slot}); // gap
+    refuses(4,{IR_MOV_MR64,RBP,RSI,0,0,word}); // duplicate
+    refuses(4,{IR_MOV_MR64,RBP,RCX,0,0,word}); // gap after first input
+    refuses(5,{IR_MOV_RM64,R12,RBP,0,0,16}); // stack parameter
+    refuses(6,{IR_MOV_RM32,RAX,RBP,0,0,word}); // truncation
+    refuses(7,{IR_MOV_MR64,RDI,RAX}); // external store
+    refuses(11,{IR_MOV_MR64,RSP,R11,0,0,8}); // outgoing stack argument
+    refuses(16,{IR_MOV_RI32,RAX,0,0,0,1}); // post-call work
+    std::swap(pair[12].r2,pair[13].r2);
+    assert(!projected());
+    std::swap(pair[12].r2,pair[13].r2);
+    params[4].type_id=TID_U64; assert(!projected()); params[4].type_id=TID_I64;
+    params[1].type_id=params[4].type_id=TID_I32; assert(!projected());
+    params[1].type_id=params[4].type_id=TID_I64;
+    callee.base=TID_I64; assert(!projected()); callee.base=TID_VOID;
+    wrapper.members_count=7; assert(!projected()); wrapper.members_count=4;
+    assert(projected());
 }

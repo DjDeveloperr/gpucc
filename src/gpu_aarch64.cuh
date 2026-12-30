@@ -1423,13 +1423,14 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
 struct A64SiblingCall {
     const IrOp* call;
     unsigned value;
-    bool has_integer, null_second, unchanged;
+    a64_forward::Projection moves;
+    bool has_integer, null_second, scalar;
 
     __device__ __noinline__ bool match(const TuEnv& env, const TypeRec& ft,
                                       const IrOp* ops, unsigned n) {
         if ((env.compile_flags & CF_A64_GNU) && !(env.compile_flags & CF_A64_COFF)) {
-            call=a64_forward::unchanged(env,ft,ops,n);
-            if (call) { unchanged=true; return true; }
+            call=a64_forward::scalar(env,ft,ops,n,moves);
+            if (call) { scalar=true; return true; }
         }
         if (n > 64 || ft.is_variadic || ft.members_count != 1 || ft.members_start >= env.num_params)
             return false;
@@ -1516,6 +1517,8 @@ struct A64SiblingCall {
     }
 
     __device__ void emit(A64Emitter& a) const {
+        for (unsigned j=0; j<moves.count; ++j)
+            a.emit(0xaa0003e0 | (moves.first+j)<<16 | j); // mov xj, x(first+j)
         if (null_second) a.emit(0xd2800001); // movz x1,#0
         if (has_integer) a.emit(0x52800000 | value<<5); // movz w0,#imm16
         a.reloc(*call,282); // R_AARCH64_JUMP26
@@ -1711,7 +1714,9 @@ static __global__ void k_arch_d_lower_a64(
     if (sibling || (simple && !quad_abs && ops[0].op!=IR_A64_SUB_COUNT)) {
         if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
         else {
-            if (!tail.unchanged && kinds[job.body_start+1] != TK_RETURN) sibling=false;
+            if (sibling && tail.moves.count && !a64_forward::plain_wrapper(
+                    env,ts,tus[job.tu_id],job,ft,tail.moves.count)) sibling=false;
+            if (!tail.scalar && kinds[job.body_start+1] != TK_RETURN) sibling=false;
             unsigned start = job.body_start;
             while (start && kinds[start-1] != TK_SEMI && kinds[start-1] != TK_RBRACE) --start;
             for (unsigned i=start; i<job.body_end; ++i)

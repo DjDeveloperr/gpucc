@@ -37,8 +37,14 @@ __device__ inline bool fixed_signature(const TuEnv& env, const TypeRec& f) {
            (f.base==TID_VOID || scalar_width(env,f.base));
 }
 
-__device__ __noinline__ const IrOp* unchanged(const TuEnv& env, const TypeRec& ft,
-                                             const IrOp* ops, unsigned n) {
+// Only shift a contiguous range of intact X registers toward x0. Copying
+// in ascending order then never overwrites an input before its last use.
+struct Projection {
+    unsigned first, count;
+};
+
+__device__ __noinline__ const IrOp* scalar(const TuEnv& env, const TypeRec& ft,
+                                          const IrOp* ops, unsigned n, Projection& moves) {
     if (n<11 || n>64 || !fixed_signature(env,ft) ||
         ops[0].op!=IR_PUSH || ops[0].r1!=RBP || ops[1].op!=IR_MOV_RR64 ||
         ops[1].r1!=RBP || ops[1].r2!=RSP || ops[2].op!=IR_PROLOGUE_SUB_RSP ||
@@ -70,12 +76,22 @@ __device__ __noinline__ const IrOp* unchanged(const TuEnv& env, const TypeRec& f
             const SymRec& sym=env.syms[op.imm];
             if (sym.kind!=SYM_FUNC || sym.no_return || sym.type_id>=env.num_types) return nullptr;
             const TypeRec& to=env.types[sym.type_id];
-            if (!fixed_signature(env,to) || to.members_count!=ft.members_count ||
+            if (!fixed_signature(env,to) || to.members_count>ft.members_count ||
                 (ft.base!=TID_VOID && ft.base!=to.base)) return nullptr;
+            unsigned first=0;
+            if (to.members_count<ft.members_count) {
+                unsigned source=regs.get(RDI)&7;
+                if (!to.members_count || source<2 || source-1>ft.members_count-to.members_count ||
+                    ft.base!=to.base) return nullptr;
+                first=source-1;
+            }
             for (unsigned j=0; j<to.members_count; ++j) {
-                unsigned width=scalar_width(env,env.params[to.members_start+j].type_id);
-                unsigned id=inputs.get(args[j]);
+                unsigned type=env.params[to.members_start+j].type_id;
+                unsigned width=scalar_width(env,type);
+                unsigned id=inputs.get(args[first+j]);
                 if (width!=((id&8) ? 8u : 4u) || regs.get(args[j])!=id) return nullptr;
+                if (first && (width!=8 || type!=env.params[ft.members_start+first+j].type_id))
+                    return nullptr;
             }
             const IrOp& restore=ops[++i];
             if (restore.op!=IR_MOV_RM64 || restore.r1!=RSP || restore.r2!=RSP ||
@@ -84,8 +100,10 @@ __device__ __noinline__ const IrOp* unchanged(const TuEnv& env, const TypeRec& f
             // A 32-bit result may be normalized before return or discard.
             if (scalar_width(env,to.base)==4 && ops[i].r1==RAX && ops[i].r2==RAX &&
                 (ops[i].op==IR_MOVSXD_RR || ops[i].op==IR_MOV_RR32)) ++i;
-            if (i==n-2 && ft.base==TID_VOID) return &op;
-            return i==n-3 && ops[i].op==IR_JMP && ops[i].imm==n-2 ? &op : nullptr;
+            if (!(i==n-2 && ft.base==TID_VOID) &&
+                !(i==n-3 && ops[i].op==IR_JMP && ops[i].imm==n-2)) return nullptr;
+            moves={first,first ? to.members_count : 0};
+            return &op;
         }
         if (ir_is_store_local(op.op) || ir_is_load_local(op.op)) {
             bool store=ir_is_store_local(op.op);
@@ -108,6 +126,84 @@ __device__ __noinline__ const IrOp* unchanged(const TuEnv& env, const TypeRec& f
         } else return nullptr;
     }
     return nullptr;
+}
+
+// A typedef can hide a volatile spill or a different ABI class. For a
+// projected signature, accept only direct integer and enum aliases whose
+// declaration is available in this token stream.
+__device__ inline bool integer_spec(unsigned k) {
+    return k==TK_INT_KW || k==TK_LONG || k==TK_SIGNED || k==TK_UNSIGNED;
+}
+
+__device__ inline bool plain_alias(const TuEnv& env, const TokenStreamSoA& ts,
+                                   unsigned start, unsigned use) {
+    if (!env.sym_hash || !ts.d_src || !ts.d_val || !ts.d_off || !ts.d_len) return false;
+    int id=tu_find_sym_ro(env,ts.d_src,env.sym_hash,ts.d_val[use],
+                          ts.d_src+ts.d_off[use],ts.d_len[use]);
+    if (id<0 || env.syms[id].kind!=SYM_TYPEDEF) return false;
+    unsigned off=env.syms[id].name_off, lo=start, hi=use;
+    while (lo<hi) {
+        unsigned mid=lo+(hi-lo)/2;
+        if (ts.d_off[mid]<off) lo=mid+1;
+        else hi=mid;
+    }
+    const auto* k=ts.d_kind;
+    if (lo==use || lo<=start || ts.d_off[lo]!=off || k[lo]!=TK_IDENT || k[lo+1]!=TK_SEMI)
+        return false;
+    if (k[lo-1]==TK_RBRACE) {
+        if (!ts.d_match) return false;
+        unsigned open=ts.d_match[lo-1];
+        if (open<=start || open>=lo-1 || k[open]!=TK_LBRACE) return false;
+        lo=open;
+        if (k[lo-1]==TK_IDENT) --lo;
+        if (lo<=start || k[--lo]!=TK_ENUM) return false;
+    } else {
+        if (!integer_spec(k[lo-1])) return false;
+        while (lo>start && integer_spec(k[lo-1])) --lo;
+    }
+    return lo>start && k[lo-1]==TK_TYPEDEF &&
+           (lo-1==start || k[lo-2]==TK_SEMI || k[lo-2]==TK_RBRACE);
+}
+
+// The recorder loses top-level qualifiers on private slots. Require named
+// parameters, no local declarations and a single call with bare arguments.
+// A preceding discarded constant (e.g. a disabled assertion) is harmless.
+__device__ __noinline__ bool plain_wrapper(const TuEnv& env, const TokenStreamSoA& ts,
+                                          const TuDesc& tu, const FuncJob& job,
+                                          const TypeRec& ft, unsigned count) {
+    unsigned pos=job.body_start;
+    const auto* k=ts.d_kind;
+    if (env.pch_src || pos<=tu.tok_start || pos>=job.body_end || job.body_end>=ts.total_tokens ||
+        k[--pos]!=TK_RPAREN) return false;
+    auto plain_type=[&]() {
+        unsigned end=pos;
+        while (pos>tu.tok_start) {
+            unsigned token=k[pos-1];
+            if (!integer_spec(token) && token!=TK_VOID && token!=TK_STAR && token!=TK_CONST &&
+                !(token==TK_IDENT && plain_alias(env,ts,tu.tok_start,pos-1))) break;
+            --pos;
+        }
+        return pos<end;
+    };
+    for (unsigned a=0; a<ft.members_count; ++a) {
+        if (pos<=tu.tok_start || k[--pos]!=TK_IDENT || !plain_type() || pos<=tu.tok_start ||
+            k[--pos]!=(a+1==ft.members_count ? TK_LPAREN : TK_COMMA)) return false;
+    }
+    if (pos<=tu.tok_start || k[--pos]!=TK_IDENT || !plain_type()) return false;
+    while (pos>tu.tok_start && (k[pos-1]==TK_STATIC || k[pos-1]==TK_INLINE || k[pos-1]==TK_EXTERN)) --pos;
+    if (pos>tu.tok_start && k[pos-1]!=TK_SEMI && k[pos-1]!=TK_RBRACE) return false;
+    pos=job.body_start+1;
+    auto take=[&](unsigned token) {
+        if (pos>=job.body_end || k[pos]!=token) return false;
+        ++pos;
+        return true;
+    };
+    while (take(TK_LPAREN) || take(TK_RPAREN) || take(TK_VOID) || take(TK_INT) || take(TK_SEMI)) {}
+    if (ft.base!=TID_VOID && !take(TK_RETURN)) return false;
+    if (!take(TK_IDENT) || !take(TK_LPAREN)) return false;
+    for (unsigned i=0; i<count; ++i)
+        if ((i && !take(TK_COMMA)) || !take(TK_IDENT)) return false;
+    return take(TK_RPAREN) && take(TK_SEMI) && pos==job.body_end;
 }
 
 // The unary pointer path also permits a first-field address and an extra null.
