@@ -588,16 +588,21 @@ struct Writer {
                 previous=j;
             }
         }
-        // LLVM MC interns a local constant at its first instruction use,
-        // but relocates ADRP/ADD against the containing section plus offset.
-        // Exclude mergeable sections, TLS and interposable symbols.
+        // Both assemblers intern a local object at first instruction use
+        // and resolve ADRP/ADD through its section. On GNU targets limit
+        // this to whole split objects, excluding TLS and mergeable pools.
         auto page_section = [&](const Rela& r) -> unsigned {
             unsigned j=r.r_info>>32, type=r.r_info;
-            if (!llvm || (type!=275 && type!=277) || j>=first_nonlocal || syms[j].st_info!=1)
+            if ((type!=275 && type!=277) || j>=first_nonlocal || syms[j].st_info!=1)
                 return 0;
             unsigned k=syms[j].st_shndx;
-            if (!k || k>=table || k>=ns || in[k].sh_type!=1 || in[k].sh_flags!=2 ||
-                syms[k].st_info!=3 || syms[k].st_shndx!=k || !new_sec[k]) return 0;
+            if (!k || k>=table || k>=ns || syms[k].st_info!=3 ||
+                syms[k].st_shndx!=k || !new_sec[k]) return 0;
+            if (llvm) return in[k].sh_type==1 && in[k].sh_flags==2 ? k : 0;
+            if (!reverse_data || k<SEC_FIRST_CUSTOM || module_asm(k) ||
+                (in[k].sh_type!=1 && in[k].sh_type!=8) || (in[k].sh_flags & ~1ull)!=2 ||
+                first_local[k]!=j || next_sym[j] || first_global[k] ||
+                syms[j].st_value || syms[j].st_size!=in[k].sh_size) return 0;
             return k;
         };
         unsigned section_names = names.count;
@@ -619,7 +624,7 @@ struct Writer {
             // entry for its function (or at the end of unpatched text).
             unsigned ri=first_rela[old], cursor=0;
             auto code_constants = [&](uint64_t end) {
-                if (!llvm || !(sec[i].sh_flags & 4)) return;
+                if ((!llvm && !reverse_data) || !(sec[i].sh_flags & 4)) return;
                 while (ri) {
                     const auto* refs=(const Rela*)(src+in[ri].sh_offset);
                     while (cursor<in[ri].sh_size/sizeof(Rela)) {
