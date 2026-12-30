@@ -865,6 +865,34 @@ ldr s2,[x0,:lo12:.Lsecond]
 str d1,[x0,:lo12:.Lsecond]
 ret
 SRC
+cat >literal-vectors.S <<'SRC'
+.text
+.align 4
+table: .octa 0x112233445566778899aabbccddeeff00
+ldr q16, table
+ldr d2, table
+ldr s9, table
+ldr q30, external
+ldr q7,[sp,#-112]!
+str q7,[x3],#16
+ldr q12,[sp,#-16]
+ldr s4,[x5,#3]
+str d3,[x2,#8]!
+cmtst v1.16b,v2.16b,v3.16b
+cmtst v30.2d,v31.2d,v0.2d
+not v7.8b,v5.8b
+bsl v0.16b,v4.16b,v3.16b
+bit v8.8b,v7.8b,v3.8b
+adc x7,x7,xzr
+adcs w1,w2,w3
+sbc w2,wzr,w4
+sbcs x23,x0,x19
+.macro choose a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x:req
+    mov \a,\x
+.endm
+choose x0,x=x1
+ret
+SRC
 cat >inline-data.S <<'SRC'
 .text
 .extern unused
@@ -1129,7 +1157,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1325,7 +1353,7 @@ for stmt in 'add x0,x1,x2,sxtw' 'add x1,x2,w3,uxtw 5' 'add x1,x2,w3,lsl #1' \
             'ld1r {v0.2d}, [x1], #16' 'ld1r {v0.2d,v1.2d}, [sp]' 'ld1r {v2.4s}, [xzr]' \
             'b .Ldata; .section ".rodata","a"; .Ldata: .word 7' 'scratch .req v0; add x1,scratch,x2' 'tmp .req v0; tmp .req v1' \
             'tmp .req x0; add tmp.4s,v2.4s,v3.4s' 'tmp .req s0; mov tmp.16b,v1.16b' \
-            'ldr s4,[x5, #3]' 'ldr s3,[x4, #16384]' 'ldr q1,[xzr]' 'str d3,[x2,#8]!' \
+            'ldr s4,[x5, #257]' 'ldr s3,[x4, #16384]' 'ldr q1,[xzr]' 'str d3,[x2,#256]!' \
             'sha256h q1,q2,v3.4s' '.arch armv8-a+crypto; sha512h q1,q2,v3.2d' \
             '.arch armv8-a+sha3; sha512h q1,q2,v3.4s' '.arch armv8-a+sha3; sha256su0 v0.2s,v1.2s' \
             'ld2r {v2.8b},[x0]' 'ld3r {v0.4s-v2.4s},[x0],#16' 'ld4r {v0.4s-v4.4s},[x0]' \
@@ -1403,14 +1431,17 @@ for stmt in 'stg x1,[x0]' 'dc gzva, x0' 'movz x1,:abs_g1_s:0x80000000' 'movk x0,
             '.macro f a; mov x0,\ab; .endm; f x1' '.macro f a; nop; .endm; f (1' \
             '.macro f a; nop; .endm; f x0,' '.macro f; nop; .endm; .word missing; f' \
             '.macro f; nop; .word 0x100000000; .endm; f' '.macro f; nop; .endm; f; bad' \
-            '.macro f a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q; nop; .endm' \
+            '.macro f a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q,r,s,t,u,v,w,x,y; nop; .endm' \
             '.macro f; g; .endm; .macro g; f; .endm; f' \
             '.macro f; f; .endm; f' '.irp x,1,2; nop' 'pmull v0.1q,v1.1d,v2.1d' \
             '.section .data' '.word 7,' '.balign 3' '.p2align 13' '.size missing,.-missing'; do
     printf '.text\nnop\n%s\n' "$stmt" >bad.S
     reject
 done
-for stmt in '.extern' '.extern 1' '.extern a,b' '.type .Lbad, %unknown' \
+for stmt in 'ldr q1,[x2],#-257' 'str q1,table' 'ldr d1,[x2,#4],#8' \
+            'cmtst v1.2d,v2.4s,v3.2d' 'bsl v0.2d,v1.2d,v2.2d' 'not v0.4s,v1.4s' \
+            'adc w1,w2,x3' 'adcs sp,x2,x3' 'sbc x0,x1,#4' 'sbcs x1,x2,x3,lsl #1' \
+            '.extern' '.extern 1' '.extern a,b' '.type .Lbad, %unknown' \
             '.quad 0x10000000000000000' '.long -2147483649' '.asciz "bad\\n"' \
             'mov d3,v4.s[1]' 'mov s2,v1.s[4]' 'mov q0,v1.d[1]'; do
     printf '.text\nnop\n%s\n' "$stmt" >bad.S

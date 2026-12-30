@@ -135,18 +135,30 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
                       ((unsigned(offset/scale)&127)<<15)|(n.id<<10)|(r.id<<5)|d.id);
     }
     if (d.scalar && (op.is("ldr") || op.is("str"))) {
-        if (!take('[') || !reg(r,64,true) || r.zero()) return false;
+        if (!take('['))
+            return op.is("ldr") && branch(0x1c000000|((d.size-2)<<30)|d.id,19);
+        if (!reg(r,64,true) || r.zero()) return false;
         unsigned code=d.size==4 ? 0x3d800000 : d.size==3 ? 0xfd000000 : 0xbd000000;
         code|=(unsigned(op.is("ldr"))<<22)|(r.id<<5)|d.id;
         int offset=0;
-        if (take(',')) {
+        bool inner=take(',');
+        if (inner) {
             if (take(':'))
                 return word("lo12") && take(':') &&
                        relocated(code,d.size==4 ? 299 : d.size==3 ? 286 : 285) && take(']');
             if (!memory_offset(offset)) return false;
         }
-        if (!take(']') || offset<0 || unsigned(offset)%d.bytes() || (offset>>d.size)>=4096) return false;
-        return a.emit(code|((unsigned(offset)>>d.size)<<10));
+        if (!take(']')) return false;
+        unsigned mode=0;
+        if (take('!')) mode=3;
+        else if (!inner && take(',')) {
+            if (!memory_offset(offset)) return false;
+            mode=1;
+        }
+        if (mode || offset<0 || unsigned(offset)%d.bytes())
+            return offset>=-256 && offset<256 &&
+                   a.emit((code&~(1u<<24))|((unsigned(offset)&511)<<12)|(mode<<10));
+        return (offset>>d.size)<4096 && a.emit(code|((unsigned(offset)>>d.size)<<10));
     }
     if (op.is("mov") && d.scalar && d.size<=3)
         return n.parse(*this) && n.size==d.size && n.lane(*this,imm) &&
@@ -228,7 +240,7 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
         return d.size==3 && d.lanes==2 && a.emit(0xcec08000|bits);
     if (a.sha2 && op.is("sha1su1"))
         return d.size==2 && d.lanes==4 && a.emit(0x1e281800|bits);
-    if (op.is("mvn")) return !d.size && a.emit(0x2e205800|bits);
+    if (op.is("mvn") || op.is("not")) return !d.size && a.emit(0x2e205800|bits);
     if (op.is("mov")) return !d.size && a.emit(0x0ea01c00|bits|(n.id<<16));
     if (op.is("rev32") || op.is("rev64"))
         return d.size<(op.is("rev32") ? 2u : 3u) &&
@@ -262,8 +274,11 @@ __device__ __noinline__ bool Parser::vector_instruction(Token op) {
     if (op.is("and")) return !d.size && a.emit(0x0e201c00|bits);
     if (op.is("orr")) return !d.size && a.emit(0x0ea01c00|bits);
     if (op.is("pmul")) return !d.size && a.emit(0x2e209c00|bits);
+    if (op.is("bsl")) return !d.size && a.emit(0x2e601c00|bits);
+    if (op.is("bit")) return !d.size && a.emit(0x2ea01c00|bits);
     if (op.is("bif")) return !d.size && a.emit(0x2ee01c00|bits);
     bits|=d.size<<22;
+    if (op.is("cmtst")) return a.emit(0x0e208c00|bits);
     if (op.is("cmeq")) return a.emit(0x2e208c00|bits);
     if (op.is("add") || op.is("sub"))
         return a.emit((op.is("add") ? 0x0e208400 : 0x2e208400)|bits);

@@ -10,7 +10,7 @@ constexpr unsigned max_words=4096, max_symbols=640, max_fixups=512, max_macros=1
 constexpr unsigned max_exports=64, max_alternatives=160, max_exceptions=128;
 constexpr unsigned max_literals=64, max_literal_loads=128;
 constexpr unsigned capacity=128*1024;
-constexpr unsigned max_params=16, max_depth=8, max_expanded_statements=16384;
+constexpr unsigned max_params=24, max_depth=8, max_expanded_statements=16384;
 
 struct Token {
     const char* s;
@@ -747,6 +747,7 @@ struct Parser : Cursor {
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         // CALL26/JUMP26, CONDBR19, or TSTBR14 for global targets.
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : width==19 ? 280 : 279;
+        if ((op&0x3f000000)==0x1c000000) type=273; // LD_PREL_LO19
         if ((op&~31u)==0x10000000) type=274; // ADR_PREL_LO21, word-aligned local targets
         a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
                          width,a.line,type,int(offset),a.secondary,a.stream};
@@ -1321,6 +1322,9 @@ struct Parser : Cursor {
         if (op.is("rev")) return a.emit(bits|(d.bits==64 ? 0x5ac00c00 : 0x5ac00800));
         if (op.is("clz")) return a.emit(bits|0x5ac01000);
         if (!take(',')) return false;
+        if (op.is("adc") || op.is("adcs") || op.is("sbc") || op.is("sbcs"))
+            return reg(m,d.bits) && a.emit(bits|0x1a000000|(unsigned(*op.s=='s')<<30)|
+                                           (unsigned(op.n==4)<<29)|(m.id<<16));
         if (op.is("ror"))
             return immediate(imm,true) && imm<d.bits &&
                    a.emit(bits|0x13800000|(d.bits==64 ? 1<<22 : 0)|(n.id<<16)|(imm<<10));
