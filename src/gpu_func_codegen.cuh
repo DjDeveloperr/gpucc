@@ -8545,6 +8545,31 @@ struct FuncCompilerT {
             A64SysInsn sys{};
             if (!is_goto && first<tpl_len && (tpl[first]=='m' || tpl[first]=='.'))
                 sys=A64SysReg{tpl+first,tpl_len-first,0}.parse();
+            if (sys.operand==A64SysInsn::OutputViaX0) {
+                int id=sys.x0_output(cur,decode_strs,[&]() {
+                    return find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
+                });
+                bool ok=false;
+                if (id>=0) {
+                    auto& lv=sc->locals[id];
+                    const auto& t=env->types[lv.type_id];
+                    // A fixed register variable can conflict with the
+                    // mandatory scratch clobber or the result register.
+                    ok=!lv.kind && lv.known_kind<=1 && ty_is_int(t) && t.size==8 &&
+                       !t.is_atomic && !t.addr_space;
+                    if (ok) {
+                        a.asm_barrier();
+                        sys.read_via_x0(a);
+                        a.asm_barrier();
+                        emit_store(lv.type_id,RBP,lv.rbp_off);
+                        lv.known_kind=0;
+                        ++const_memo_epoch;
+                    }
+                }
+                if (!ok) err_code=-102;
+                cur=saved_cur;
+                return;
+            }
             if (sys.word && sys.operand!=A64SysInsn::None) {
                 bool read=sys.operand==A64SysInsn::Output;
                 bool ok=cur.match(TK_COLON) && (read || cur.match(TK_COLON));

@@ -1,10 +1,32 @@
 #pragma once
 
-// One system instruction. A C input or output uses the integer accumulator
+// A system register transfer. A C input or output uses the integer accumulator
 // x8. Literal xzr and immediate writes have no C operand.
 struct A64SysInsn {
     unsigned word;
-    enum Operand { None, Input, Output } operand;
+    enum Operand { None, Input, Output, OutputViaX0 } operand;
+
+    // The MRS/MOV pair fixes x0 as scratch. Require one register output,
+    // no inputs, and exactly that clobber. Leave other forms unsupported.
+    template<class Cursor, class Decoder, class Find>
+    __device__ static int x0_output(Cursor& cur, Decoder& decode, Find find) {
+        char buf[8];
+        if (!cur.match(TK_COLON) || decode(buf,sizeof(buf))!=2 ||
+            !dev_streq_cstr(buf,2,"=r") || !cur.match(TK_LPAREN) ||
+            cur.kind()!=TK_IDENT) return -1;
+        int id=find();
+        ++cur.pos;
+        if (!cur.match(TK_RPAREN) || !cur.match(TK_COLON) || !cur.match(TK_COLON) ||
+            decode(buf,sizeof(buf))!=2 || !dev_streq_cstr(buf,2,"x0") ||
+            cur.pos!=cur.end) return -1;
+        return id;
+    }
+
+    template<class Recorder>
+    __device__ void read_via_x0(Recorder& out) const {
+        out.a64_system(word);
+        out.a64_system(0xaa0003e8u); // mov x8,x0
+    }
 
     __device__ static A64SysInsn transfer(unsigned code, bool write, bool zero) {
         if (zero) return {code | 31u, None};
@@ -36,6 +58,30 @@ struct A64SysReg {
             if (v>=32) return 32;
         }
         return v;
+    }
+
+    // Parse an MRS with Rt=x0 and a shifted register field. The leading
+    // bit of op0 may be in the opcode or in the field, never both.
+    __device__ A64SysInsn mrs_via_x0() {
+        bool high=take("0xd5300000");
+        if ((!high && !take("0xd5200000")) || !take("|")) return {};
+        bool hex=take("0x") || take("0X");
+        unsigned field=0, start=pos;
+        while (pos<n) {
+            char c=text[pos];
+            unsigned digit;
+            if (c>='0' && c<='9') digit=c-'0';
+            else if (hex && c>='a' && c<='f') digit=c-'a'+10;
+            else if (hex && c>='A' && c<='F') digit=c-'A'+10;
+            else break;
+            if (pos-start>=(hex ? 4u : 5u) || (!hex && pos>start && !field)) return {};
+            field=field*(hex ? 16u : 10u)+digit;
+            ++pos;
+        }
+        if (pos==start || field>0xffffu || high!=(field<0x8000u) ||
+            !take("<<") || number()!=5 || !take("\n") || !take("mov ") ||
+            (!take("%0") && !take("%x0")) || !take(",") || !take("x0") || pos!=n) return {};
+        return {0xd5300000u | field<<5, A64SysInsn::OutputViaX0};
     }
 
     // Check the entire register-number macro, instruction base, argument
@@ -214,7 +260,10 @@ struct A64SysReg {
     }
 
     __device__ __noinline__ A64SysInsn parse() {
-        if (n>100 && text[0]=='.') return encoded();
+        if (n && text[0]=='.') {
+            if (take(".inst ")) return mrs_via_x0();
+            if (n>100) return encoded();
+        }
         bool write=take("msr ");
         if (write) {
             if (take("daifset,")) return daif(true);

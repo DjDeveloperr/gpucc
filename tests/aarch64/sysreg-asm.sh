@@ -1,7 +1,13 @@
 #!/bin/bash
 set -euo pipefail
+cd "$(dirname "$0")"/../..
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+"${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror -Wno-unknown-pragmas -Isrc -Itests/aarch64/coff \
+    tests/aarch64/encoded-mrs.cpp -o "$tmp/encoded-mrs"
+"$tmp/encoded-mrs"
+if [[ ${1:-} == --cpu ]]; then exit 0; fi
+
 target=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu -O2 -mgeneral-regs-only -c)
 cat >"$tmp/sys.c" <<'SRC'
 typedef unsigned long word;
@@ -24,6 +30,9 @@ void privileged(word value, word *out) {
     asm volatile("isb sy" ::: "memory");
     asm volatile("hint #6" ::: "memory");
     asm volatile("wfi" ::: "memory");
+    word id;
+    asm volatile(".inst " "0xd5300000 | 0x4020 << 5" "\n\t" "mov %0, x0" : "=r"(id) :: "x0");
+    out[2]=id;
 }
 
 #define WRITE_STATUS(rt) \
@@ -47,9 +56,11 @@ word round_trip(word *values, word *out) {
     asm volatile("mrs %0, fpsr" : "=r"(out[j++]) : : "memory");
     asm volatile(WRITE_STATUS("%x0") : : "r"(values[i++]));
     asm volatile("mrs %0, fpsr" : "=r"(out[j++]));
+    word snapshot;
+    asm volatile(".inst 0xd5200000 | 0xda21 << 5\nmov %x0,x0" : "=r"(snapshot) :: "x0");
     asm volatile(WRITE_STATUS("xzr"));
     asm volatile("mrs %0, fpsr" : "=r"(out[j++]));
-    return i*10+j;
+    return snapshot==values[1] ? i*10+j : 0;
 }
 SRC
 cat >"$tmp/check.c" <<'SRC'
@@ -64,7 +75,8 @@ SRC
 # Compare the ordered system instruction words, including Rt. Ignore padding.
 for function in privileged round_trip; do
     aarch64-linux-gnu-objdump -d --disassemble="$function" "$tmp/sys.o" |
-        awk '$2 ~ /^d5/ && $2 != "d503201f" {print $2}'
+        awk 'next_move { print $2; next_move=0; next }
+             $2 ~ /^d5/ && $2 != "d503201f" { print $2; next_move=($2=="d5380400" || $2=="d53b4420") }'
 done >"$tmp/words"
 diff -u - "$tmp/words" <<'WORDS'
 d5390028
@@ -83,10 +95,14 @@ d50332bf
 d5033fdf
 d50320df
 d503207f
+d5380400
+aa0003e8
 d51b4428
 d53b4428
 d51b4428
 d53b4428
+d53b4420
+aa0003e8
 d51b443f
 d53b4428
 WORDS
@@ -99,6 +115,12 @@ for change in 's/CPACR_EL1/midr_el1/' 's/pmevcntr30/pmevcntr31/' 's/S3_0_C2/S3_0
               's/"=r"(out\[0\])/"+r"(out[0])/' 's/"r"(value) : "memory"/"r"(value) : "cc"/' \
               's/0xd5000000/0xd5200000/' 's/(4) << 8/(16) << 8/' \
               's/<< 19/<< 18/' 's/WRITE_STATUS("xzr")/WRITE_STATUS("%x0")/' \
+              's/0xd5300000/0xd5100000/' 's/0x4020/0x8000/' 's/0xda21/0x10000/' \
+              's/mov %0, x0/mov %0, x1/' 's/mov %0, x0/mov %0, x0; nop/' \
+              's/"=r"(id)/"+r"(id)/' 's/word id;/unsigned id;/' 's/word id;/double id;/' \
+              's/word id;/register word id asm("x0");/' 's/(id) :: "x0"/(id)/' \
+              's/(id) :: "x0"/(id) :: "x1"/' 's/(id) :: "x0"/(id) :: "x0", "memory"/' \
+              's/(id) :: "x0"/(id) : "r"(value) : "x0"/' \
               's/\.purgem msr_s/.purgem msr_s; nop/'; do
     sed "$change" "$tmp/sys.c" >"$tmp/bad.c"
     if cmp -s "$tmp/sys.c" "$tmp/bad.c" || "${target[@]}" "$tmp/bad.c" -o "$tmp/bad.o" 2>"$tmp/err"; then
