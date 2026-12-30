@@ -1398,6 +1398,59 @@ namespace storage {
     }) assert(!lower(forwards + "namespace storage { " + bad + " }"));
     assert(!lower(forwards + "namespace second { template<> class Pool<void>; }"));
     assert(!lower(forwards + "static_assert(sizeof(storage::Codec<char>) == 1);"));
+    const std::string nested = forwards + R"cpp(namespace storage {
+    inline namespace version __attribute__((__abi_tag__("v1"))) {}
+    namespace version {
+        template<class T, class Traits = Codec<T>, typename Alloc = Pool<T> >
+        class Buffer;
+    }
+    typedef Buffer<char> Text;
+    typedef Buffer<wchar_t> Wide;
+    typedef Buffer<char16_t> Units;
+    typedef Buffer<char32_t> Points;
+}
+namespace storage {
+    namespace version {
+        template<class, typename, class> class Buffer;
+        template<class T, class Policy = Codec<T>> struct Stream;
+    }
+    typedef Buffer<char> Text;
+    typedef Stream<char> Channel;
+}
+static_assert(sizeof(storage::Text*) == 8);
+static_assert(alignof(storage::Units*) == 8);
+extern "C" unsigned long pointer_size() { return sizeof(storage::Channel*); }
+)cpp";
+    for (bool narrow : {false, true}) assert(lower(nested, "pointer_size", 0, narrow, true));
+    for (const char* bad : {
+        "typedef Buffer<wchar_t> Text;",
+        "typedef Stream<char> Text;",
+        "typedef Linked<int> Pair;",
+        "typedef Buffer<Unknown> Other;",
+        "typedef Buffer<int, double> Other;",
+        "typedef Buffer<char> Codec;",
+        "template<class, class, class> class Buffer;",
+        "namespace version { template<class, class> class Buffer; }",
+        "namespace version { template<class T, class A = Codec<T>> struct Stream; }",
+        "namespace version { template<class T, class A = Missing<T>> struct X; }",
+        "namespace version { template<class T, class A = Linked<T>> struct X; }",
+        "namespace version { template<class T, class A = Codec<U>> struct X; }",
+        "namespace version { template<class T, class A = Codec<T>, class B> struct X; }",
+        "namespace version { template<class Codec, class A = Codec<Codec>> struct X; }",
+        "namespace version { template<class T, class A = Text<T>> struct X; }",
+        "namespace version { template<class T> class Named {}; }",
+        "namespace version { int unavailable(); }",
+        "namespace fresh { template<class T> class Named; }",
+        "static_assert(sizeof(Text) == 8);",
+        "static_assert(sizeof(Text*) == 4);",
+        "int bad() { return Text(); }"
+    }) assert(!lower(nested + "namespace storage { " + bad + " }"));
+    assert(!lower(nested + "struct Invalid { storage::Text *field; };"));
+    assert(!lower(nested + "int bad(storage::Text *p);"));
+    assert(!lower(nested + "static_assert(sizeof(storage::Text) == 8);"));
+    assert(!lower(nested + "namespace other { typedef Buffer<char> Text; }"));
+    assert(!lower(nested + "namespace storage { inline namespace v2 __attribute__((__abi_tag__(\"v2\"))) {}"
+                           "namespace v2 { template<class, class, class> class Buffer; } }"));
     const std::string traits = R"cpp(extern "C++" {
 namespace packet {
     enum class Code : unsigned short {};

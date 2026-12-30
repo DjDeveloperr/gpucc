@@ -13,7 +13,7 @@ using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
-    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion, ClassTemplate
+    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion, ClassTemplate, ClassAlias
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -68,6 +68,7 @@ struct Symbol {
     // C uses slot zero for a private inline definition. C++ uses both
     // slots for forwarding targets, indexed by pointee const. Scoped
     // enums use them for the left and right shift trait indices instead.
+    // Class templates store defaults for the second and third parameters.
     uint32_t inline_callee[2];
     Scalar type, first, trailing[2];
     uint32_t scope_id : 10; // one-based index of the namespace, zero for global
@@ -208,7 +209,7 @@ struct Parser {
                         member->role != Function && member->role != Definition &&
                         member->role != UnaryOverload && member->role != ConstantQuery &&
                         member->role != ScopedEnum && member->role != TraitAlias &&
-                        member->role != EnumConversion)) return nullptr;
+                        member->role != EnumConversion && member->role != ClassAlias)) return nullptr;
         return member;
     }
 
@@ -312,7 +313,7 @@ struct Parser {
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    enum class TypeUse : uint8_t { Ordinary, Layout, TraitKey };
+    enum class TypeUse : uint8_t { Ordinary, Layout, Query, TraitKey };
     __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false,
                          Symbol** callback_alias = nullptr, TypeUse use = TypeUse::Ordinary) {
         bool prefix = take(TK_CONST);
@@ -362,7 +363,17 @@ struct Parser {
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
-            if (use == TypeUse::Layout && sym && sym->role == ScopedEnum && !prefix && !vol) {
+            if (use == TypeUse::Query && sym && sym->role == ClassAlias && !prefix && !vol) {
+                // Only the pointer layout is observable. Never expose the
+                // representation as a field, a load or a function argument.
+                ts.d_kind[pos++] = TK_VOID;
+                if (!take(TK_STAR)) return false;
+                out.pointers = 1;
+                out.base = Kind::Void;
+                return true;
+            }
+            if ((use == TypeUse::Layout || use == TypeUse::Query) && sym &&
+                sym->role == ScopedEnum && !prefix && !vol) {
                 out = sym->type;
                 use_name(pos++, sym->name);
                 return true;
@@ -1188,7 +1199,7 @@ struct Parser {
                         s->role == Alias || s->role == Opaque || s->role == Record ||
                         s->role == VaList || s->role == CallbackType || s->role == EnumType ||
                         s->role == ScopedEnum || s->role == TypeTrait || s->role == TraitAlias ||
-                        s->role == ClassTemplate ||
+                        s->role == ClassTemplate || s->role == ClassAlias ||
                         s->type.by_value() || s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == EnumConversion)
@@ -1597,17 +1608,27 @@ struct Parser {
     // Forward declarations introduce an incomplete class template. Keep
     // its arity and explicit specialization set distinct from a defined
     // trait. Neither a type layout nor a callable symbol exists yet.
-    __device__ bool class_forward(unsigned arity, const uint32_t* params) {
+    __device__ bool class_forward(unsigned arity, const uint32_t* params,
+                                  const uint32_t* defaults, uint32_t owner) {
         for (unsigned i = 0; i < arity; ++i)
             if (params[i] && trait_name(params[i])) return false;
         Symbol* primary = lookup_in(scope_id);
         if (!primary) {
             if (!arity || !add(ClassTemplate)) return false;
-            symbols[count-1].arity = arity;
+            primary = &symbols[count-1];
+            primary->arity = arity;
+            primary->start = owner;
+        } else if (primary->role != ClassTemplate || primary->start != owner || !take(TK_IDENT))
+            return false;
+        if (arity) {
+            if (arity != primary->arity) return false;
+            for (unsigned i = 1; i < arity; ++i) {
+                if (!defaults[i-1]) continue;
+                if (primary->inline_callee[i-1]) return false;
+                primary->inline_callee[i-1] = defaults[i-1];
+            }
             return true;
         }
-        if (primary->role != ClassTemplate || !take(TK_IDENT)) return false;
-        if (arity) return primary->arity == arity;
         Scalar arg;
         if (primary->arity != 1 || !take(TK_LT) || !type(arg) || arg.is_const || !take(TK_GT))
             return false;
@@ -1617,9 +1638,10 @@ struct Parser {
         return true;
     }
 
-    __device__ bool template_declaration() {
-        uint32_t start = pos++, params[3] = {};
+    __device__ bool template_declaration(uint32_t owner = 0) {
+        uint32_t start = pos++, params[3] = {}, defaults[2] = {};
         unsigned arity = 0;
+        bool closed = false;
         if (!take(TK_LT)) return false;
         if (!take(TK_GT)) {
             do {
@@ -1631,9 +1653,23 @@ struct Parser {
                         if (params[i] && trait_name(params[i])) return false;
                     params[arity] = pos++;
                 }
+                // A trailing type parameter may default to a visible
+                // unary class template applied to the first parameter.
+                if (take(TK_ASSIGN)) {
+                    if (!arity || !params[0]) return false;
+                    for (unsigned i = 0; i <= arity; ++i)
+                        if (params[i] && trait_name(params[i])) return false;
+                    Symbol* base = lookup_in(scope_id);
+                    if (!base || base->role != ClassTemplate || base->arity != 1 ||
+                        !take(TK_IDENT) || !take(TK_LT) || !trait_name(params[0]) || !take(TK_IDENT))
+                        return false;
+                    defaults[arity-1] = uint32_t(base - symbols + 1);
+                    closed = take(TK_SHR);
+                    if (!closed && !take(TK_GT)) return false;
+                } else if (arity == 2 && defaults[0]) return false;
                 ++arity;
-            } while (take(TK_COMMA));
-            if (!take(TK_GT)) return false;
+            } while (!closed && take(TK_COMMA));
+            if (!closed && !take(TK_GT)) return false;
         }
         uint32_t param = params[0], old_wide = wide, old_narrow = narrow;
         bool is_struct = take(TK_STRUCT);
@@ -1643,8 +1679,8 @@ struct Parser {
                        (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_SEMI)));
         bool function = !is_struct && !is_class && param && kind() == TK_LBRACK;
         if (forward) {
-            if (!class_forward(arity, params)) return false;
-        } else if (arity > 1 || (arity && !param)) return false;
+            if (!class_forward(arity, params, defaults, owner)) return false;
+        } else if (owner || arity > 1 || (arity && !param)) return false;
         else if (function) {
             if (!attributed_enum_function(param)) return false;
         } else if (is_struct) {
@@ -1671,6 +1707,35 @@ struct Parser {
         if (!function && !take(TK_SEMI)) return false;
         // Template definitions require no separate emitted storage.
         // Character types here require no backend token expansion.
+        wide = old_wide;
+        narrow = old_narrow;
+        for (uint32_t i = start; i < pos; ++i) {
+            ts.d_kind[i] = TK_SEMI;
+            ts.d_flags[i] = 0;
+        }
+        return true;
+    }
+
+    // Bind one explicit argument, requiring defaults for every other
+    // parameter. The primary and canonical argument identify the incomplete
+    // type since a default can never change after its declaration.
+    __device__ bool class_alias(Symbol& primary) {
+        uint32_t start = pos-1, old_wide = wide, old_narrow = narrow;
+        for (unsigned i = 1; i < primary.arity; ++i)
+            if (!primary.inline_callee[i-1]) return false;
+        Scalar arg;
+        if (!take(TK_IDENT) || !take(TK_LT) || !type(arg) || arg.is_const ||
+            (!trait_argument(arg) && arg.kind != Kind::Void) || !take(TK_GT)) return false;
+        uint32_t id = uint32_t(&primary - symbols + 1);
+        if (Symbol* prior = lookup_in(scope_id)) {
+            if (prior->role != ClassAlias || prior->start != id ||
+                prior->label != unsigned(arg.kind) || !take(TK_IDENT)) return false;
+        } else {
+            if (!add(ClassAlias)) return false;
+            symbols[count-1].start = id;
+            symbols[count-1].label = unsigned(arg.kind);
+        }
+        if (!take(TK_SEMI)) return false;
         wide = old_wide;
         narrow = old_narrow;
         for (uint32_t i = start; i < pos; ++i) {
@@ -1712,7 +1777,7 @@ struct Parser {
 
     // Only a typedef introduces a bare enum spelling in the downstream
     // C grammar. Preserve the explicit enum keyword on all other uses.
-    __device__ bool layout_type(Scalar& t, bool allow_record = false) {
+    __device__ bool layout_type(Scalar& t, bool allow_record = false, TypeUse use = TypeUse::Query) {
         if (kind() == TK_ENUM) return enum_type(t);
         if (kind() == TK_IDENT && pos+1 < ts.total_tokens && (ts.d_kind[pos+1] == TK_LT ||
             (ts.d_kind[pos+1] == TK_COLON && pos+4 < ts.total_tokens && ts.d_kind[pos+4] == TK_LT)))
@@ -1725,7 +1790,7 @@ struct Parser {
             ++pos;
             return true;
         }
-        return type(t, allow_record, true, nullptr, TypeUse::Layout);
+        return type(t, allow_record, true, nullptr, use);
     }
 
     __device__ bool enum_value(const Scalar& t) {
@@ -1976,7 +2041,7 @@ struct Parser {
                     bases[depth++] = count;
                     continue;
                 }
-            } else if (!layout_type(field, true) || field.kind == Kind::Void ||
+            } else if (!layout_type(field, true, TypeUse::Layout) || field.kind == Kind::Void ||
                        (field.layout_only() && field.kind != Kind::LongDouble)) return false;
             const uint32_t field_end = pos;
             if (!add(Value)) return false;
@@ -3030,9 +3095,23 @@ struct Parser {
         return take(TK_SEMI) && take(TK_RBRACE);
     }
 
-    // Inline namespaces may acquire members on reopening. Register the
-    // name and its ABI tag, but reject any member until nested lookup and
-    // tagged mangling are implemented.
+    // The initial declaration registers the inline namespace and ABI tag.
+    // Reopening can add incomplete class templates visible in the parent.
+    // Preserve ownership and reject collisions instead of admitting
+    // ambiguous lookup. No tagged storage or function is emitted.
+    __device__ bool inline_forwards() {
+        uint32_t start = pos++;
+        Symbol* space = lookup_in(scope_id);
+        if (!space || space->role != InlineNamespace || !take(TK_IDENT) || !take(TK_LBRACE))
+            return false;
+        for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+        while (kind() == TK_IDENT && spelling("template"))
+            if (!template_declaration(uint32_t(space - symbols + 1))) return false;
+        if (!take(TK_RBRACE)) return false;
+        ts.d_kind[pos-1] = TK_SEMI;
+        return true;
+    }
+
     __device__ bool inline_namespace() {
         const uint32_t start = pos++;
         if (!spelling("namespace") || !take(TK_IDENT)) return false;
@@ -3241,7 +3320,11 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("namespace")) {
-                if (scope_id || (blocks && scopes[blocks-1] != Cxx)) return false;
+                if (scope_id) {
+                    if (blocks != namespace_blocks || !inline_forwards()) return false;
+                    continue;
+                }
+                if (blocks && scopes[blocks-1] != Cxx) return false;
                 uint32_t start = pos++;
                 Symbol* space = lookup_in(0);
                 if (space) {
@@ -3296,6 +3379,10 @@ struct Parser {
                     if (!va_list_alias()) return false;
                 } else {
                     Symbol* source = lookup();
+                    if (source && source->role == ClassTemplate) {
+                        if (!class_alias(*source)) return false;
+                        continue;
+                    }
                     if (source && (source->role == Record || source->role == Opaque ||
                                    source->role == VaList || source->role == CallbackType) &&
                         pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_IDENT) {

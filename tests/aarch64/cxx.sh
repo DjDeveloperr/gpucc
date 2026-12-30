@@ -970,10 +970,34 @@ namespace storage {
     template<> class Pool<void>;
     template<typename A, class B> struct Linked;
 }
-extern "C" int probe(int x) { return x + 1; }
+namespace storage {
+    inline namespace version __attribute__((__abi_tag__("v1"))) {}
+    namespace version {
+        template<class T, class Traits = Codec<T>, typename Alloc = Pool<T> >
+        class Buffer;
+    }
+    typedef Buffer<char> Text;
+    typedef Buffer<wchar_t> Wide;
+    typedef Buffer<char16_t> Units;
+    typedef Buffer<char32_t> Points;
+}
+namespace storage {
+    namespace version {
+        template<class, typename, class> class Buffer;
+        template<class T, class Policy = Codec<T>> struct Stream;
+    }
+    typedef Buffer<char> Text;
+    typedef Stream<char> Channel;
+}
+static_assert(sizeof(storage::Text*) == 8);
+static_assert(alignof(storage::Units*) == 8);
+extern "C" unsigned long pointer_size() { return sizeof(storage::Channel*); }
 SRC
 "${cc[@]}" -std=c++17 -O2 -c "$tmp/forwards.cc" -o "$tmp/forwards.o"
-test "$(aarch64-linux-gnu-nm -g --defined-only "$tmp/forwards.o" | awk '{print $3}')" = probe
+test "$(aarch64-linux-gnu-nm -g --defined-only "$tmp/forwards.o" | awk '{print $3}')" = pointer_size
+echo 'extern unsigned long pointer_size(void); int main(void) { return pointer_size() != 8; }' >"$tmp/forwards-main.c"
+aarch64-linux-gnu-gcc -static "$tmp/forwards.o" "$tmp/forwards-main.c" -o "$tmp/forwards"
+timeout 15 qemu-aarch64-static "$tmp/forwards"
 
 cat >"$tmp/traits.cc" <<'SRC'
 extern "C++" {
@@ -1392,6 +1416,8 @@ reject 'char *f(char *) asm("a"); const char *f(const char *) asm("b");'
 reject 'extern "C" { int f(); static int f() { return 1; } }'
 reject 'namespace A { template<typename> class Pool; template<class, class> class Pool; }'
 reject 'namespace A { template<> class Missing<void>; }'
+reject 'namespace A { template<class T, class U = Missing<T>> class X; }'
+reject 'namespace A { template<class T> class X; typedef X<int> Y; static_assert(sizeof(Y)==8); }'
 reject 'namespace A { template<class T, class T> class Pair; }'
 reject 'int f() asm("bad-label");'
 reject $'#pragma GCC visibility push(default)\nint missing_pop();'
