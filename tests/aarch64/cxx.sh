@@ -620,8 +620,10 @@ timeout 15 qemu-aarch64-static "$tmp/stream"
 cat >"$tmp/null.cc" <<'SRC'
 typedef decltype(nullptr) Null;
 unsigned width(Null n) { return sizeof(n); }
+extern "C" {
 static __inline unsigned short flip16(unsigned short x) {
     return __builtin_bswap16(x);
+}
 }
 static inline unsigned flip32(unsigned x) {
     (static_cast<void>(0));
@@ -677,6 +679,7 @@ reject() {
     test ! -e "$tmp/bad.o"
 }
 reject 'char *f(char *) asm("a"); const char *f(const char *) asm("b");'
+reject 'extern "C" { int f(); static int f() { return 1; } }'
 reject 'int f() asm("bad-label");'
 reject $'#pragma GCC visibility push(default)\nint missing_pop();'
 reject $'#pragma GCC visibility pop\nint missing_push();'

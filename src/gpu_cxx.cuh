@@ -1829,7 +1829,9 @@ struct Parser {
                     return false;
                 continue;
             }
-            bool internal = !external && linkage != C && take(TK_STATIC);
+            // A linkage block permits static functions. GCC keeps their
+            // local C names. A single linkage declaration implies extern.
+            bool internal = !external && take(TK_STATIC);
             if (internal) take(TK_INLINE);
             if (!declaration(single, linkage, external && !single, internal)) return false;
         }

@@ -565,6 +565,20 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
     assert(lower("static inline unsigned swap(unsigned x) { (static_cast<void>(0));"
                  "return __builtin_bswap32(x); } unsigned trigger() { return swap(3); }",
                  "_ZL4swapj _Z7triggerv _ZL4swapj"));
+    assert(lower(R"cpp(extern "C" {
+        static __inline unsigned short flip(unsigned short x) { return __builtin_bswap16(x); }
+        __extension__ static inline int copy(int x) { return x; }
+        extern "C++" { static int run(int x) { return copy(x); } }
+        int entry(unsigned short x) { return run(flip(x)); }
+    })cpp", "flip copy _ZL3runi copy entry _ZL3runi flip"));
+    for (const char* bad : {
+        "extern \"C\" static int f() { return 1; }",
+        "extern \"C\" { extern static int f(); }",
+        "extern \"C\" { int f(); static int f() { return 1; } }",
+        "extern \"C\" { static inline int f() { return missing(); } }",
+        "extern \"C\" { static int f(int); static int f(float x) { return x; } }",
+        "extern \"C\" { static int f() { return 1; } static int f() { return 2; } }"
+    }) assert(!lower(bad));
     for (const char* bad : {
         "typedef decltype(0) Nil;", "typedef decltype(nullptr + 1) Nil;", "typedef decltype() Nil;",
         "int f(decltype(nullptr)); int f(void *);", "int f(decltype(nullptr)); int y(){ return f(1); }",
