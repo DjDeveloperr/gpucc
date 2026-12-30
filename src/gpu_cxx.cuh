@@ -17,7 +17,7 @@ enum Role : uint8_t {
     EnumDispatch,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
-    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice, InlineInteger
+    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice, InlineInteger, InlineWorker
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -197,7 +197,7 @@ struct Parser {
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
     uint32_t attributes = 0, integer_abs = 0, enum_updates = 0, state_calls = 0;
-    uint32_t offset_text = 0, offset_records = 0, offset_fields = 0;
+    uint32_t offset_text = 0, offset_records = 0, offset_fields = 0, null_arguments = 0;
     uint32_t visibility_off[4] = {};
     // Retain explicit tag spellings for the C declaration pass. A tag may
     // appear in several forward declarations but have only one definition.
@@ -703,6 +703,7 @@ struct Parser {
         }
     }
 
+    static constexpr unsigned null_argument_marker = 65;
     static constexpr unsigned offset_record_marker = 16, offset_field_marker = 32;
     __device__ bool record_text() {
         if (!offset_text) {
@@ -749,7 +750,7 @@ struct Parser {
     // so the lexer spans stay valid and all token arrays move together.
     __device__ bool expand_types() {
         if (!wide && !attributes && !integer_abs && !enum_updates && !state_calls &&
-            !offset_records && !offset_fields) return true;
+            !offset_records && !offset_fields && !null_arguments) return true;
         if (ts.total_tokens > ts.cap_tokens || narrow > ts.cap_tokens - ts.total_tokens ||
             attributes > (ts.cap_tokens - ts.total_tokens - narrow) / 9) return false;
         uint32_t dst = ts.total_tokens + narrow + attributes * 9;
@@ -761,6 +762,8 @@ struct Parser {
         dst += offset_records * 5;
         if (offset_fields > (ts.cap_tokens - dst) / 2) return false;
         dst += offset_fields * 2;
+        if (null_arguments > (ts.cap_tokens - dst) / 2) return false;
+        dst += null_arguments * 2;
         uint32_t punctuation = next_name;
         if (integer_abs) {
             if (integer_abs > (ts.cap_tokens - dst) / 4 ||
@@ -771,6 +774,18 @@ struct Parser {
         for (uint32_t src = ts.total_tokens; src;) {
             --src;
             unsigned vis = ts.d_flags[src] >> 8;
+            if (vis == null_argument_marker) {
+                if (!null_arguments || dst < 3 || ts.d_kind[src] != TK_COMMA || ts.d_val[src] >= src)
+                    return false;
+                --null_arguments;
+                dst -= 3;
+                offset_token(dst+2, TK_COMMA, src);
+                offset_token(dst+1, TK_INT, uint32_t(ts.d_val[src]));
+                ts.d_flags[dst+1] = TF_LONG;
+                offset_token(dst, TK_COMMA, src);
+                ts.total_tokens += 2;
+                continue;
+            }
             if (vis == offset_record_marker) {
                 if (!offset_records || src < 6 || dst < 12 || ts.d_kind[src] != TK_SEMI ||
                     !ts.d_val[src] || ts.d_val[src] > count) return false;
@@ -861,7 +876,7 @@ struct Parser {
         }
         pos = ts.total_tokens - 1;
         return !dst && !wide && !narrow && !attributes && !integer_abs && !enum_updates &&
-               !state_calls && !offset_records && !offset_fields;
+               !state_calls && !offset_records && !offset_fields && !null_arguments;
     }
 
     __device__ void use_name(uint32_t token, uint32_t canonical) {
@@ -4796,7 +4811,9 @@ struct Parser {
             if (kind() != TK_SEMI) {
                 if (fn.cxx || fn.label || fn.variadic || fn.nothrow || leaf || fn.records ||
                     fn.array_parameter || fn.role == Definition || !take(TK_LBRACE) ||
-                    (inlined && !c_inline_body(fn, name)) || !comparison_body(fn, globals)) return false;
+                    (inlined && !c_inline_body(fn, name))) return false;
+                if (fn.arity == 3 ? inlined || !worker_body(fn, globals) : !comparison_body(fn, globals))
+                    return false;
                 fn.role = Definition;
                 pop_symbols(globals);
                 return true;
@@ -5224,6 +5241,93 @@ struct Parser {
         return mangle(fn, fn.name, fn.name, nullptr);
     }
 
+    // Parse the callback and context together. For a forced inline
+    // definition these are named parameters. For an already indexed C
+    // declaration check the exact signature, including the return pointer.
+    __device__ bool worker_parameters(bool bind) {
+        if (!take(TK_VOID) || !take(TK_STAR) || !take(TK_LPAREN) || !take(TK_STAR)) return false;
+        if (bind) {
+            if (!add(Callback)) return false;
+        } else take(TK_IDENT);
+        if (!take(TK_RPAREN) || !take(TK_LPAREN) || !take(TK_VOID) || !take(TK_STAR) ||
+            !take(TK_RPAREN) || !take(TK_COMMA) || !take(TK_VOID) || !take(TK_STAR)) return false;
+        if (bind) {
+            if (!add(Value)) return false;
+        } else {
+            take(TK_RESTRICT);
+            take(TK_IDENT);
+        }
+        return take(TK_RPAREN);
+    }
+
+    // The first one or two parameters have already been checked by the
+    // declaration parser. Function pointer parameters are not encoded in
+    // Scalar, so verify the trailing declarators against the original tokens.
+    __device__ bool worker_signature(const Symbol& fn, unsigned arity, Scalar output) {
+        Scalar first = fn.first;
+        first.restricted = false;
+        if (fn.cxx || fn.arity != arity || fn.type.kind != Kind::Int || fn.variadic ||
+            fn.array_parameter || !fn.callback_parameter || !first.same_as(output)) return false;
+        uint32_t saved = pos;
+        pos = fn.name+2;
+        for (unsigned i = 2; i < arity; ++i) {
+            while (kind() != TK_COMMA) {
+                if (kind() == TK_EOF || kind() == TK_LPAREN || kind() == TK_RPAREN) return false;
+                ++pos;
+            }
+            ++pos;
+        }
+        if (!worker_parameters(false)) return false;
+        pos = saved;
+        return true;
+    }
+
+    // A three-argument C++ wrapper can insert a GNU null object pointer
+    // before a worker callback and its context. Only identity conversions
+    // are admitted for the three arguments forwarded by the caller.
+    __device__ bool forced_worker(Symbol& fn) {
+        unsigned globals = count;
+        if (!type(fn.first) || fn.first.pointers != 1 || fn.first.is_const || fn.first.const_mask ||
+            fn.first.restricted || fn.first.base < Kind::Int || fn.first.base > Kind::ULongLong ||
+            !add(Value, fn.first) || !take(TK_COMMA) || !worker_parameters(true) ||
+            !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        Symbol* dest = lookup();
+        if (!dest || dest->role != Function || dest->internal || dest->requires_second ||
+            dest->no_return || dest->deprecated || dest->trailing[0].pointers != 1 ||
+            !worker_signature(*dest, 4, fn.first) || !take(TK_IDENT) || !take(TK_LPAREN) ||
+            lookup() != symbols+globals || !take(TK_IDENT) || !take(TK_COMMA)) return false;
+        fn.label = pos;
+        if (!identifier("__null") || !take(TK_COMMA) || lookup() != symbols+globals+1 ||
+            !take(TK_IDENT) || !take(TK_COMMA) || lookup() != symbols+globals+2 ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        dest->null_forwarded = true;
+        fn.role = InlineWorker;
+        fn.prototype_only = true;
+        fn.start = uint32_t(dest - symbols);
+        pop_symbols(globals);
+        return true;
+    }
+
+    __device__ bool worker_body(const Symbol& fn, unsigned globals) {
+        if (count != globals+3 || !take(TK_RETURN)) return false;
+        Symbol* wrapper = lookup();
+        uint32_t call = pos;
+        if (!wrapper || wrapper->role != InlineWorker || !worker_signature(fn, 3, wrapper->first) ||
+            !take(TK_IDENT) || !take(TK_LPAREN)) return false;
+        uint32_t comma = pos+1;
+        for (unsigned i = 0; i < 3; ++i) {
+            if ((i && !take(TK_COMMA)) || lookup() != symbols+globals+i || !take(TK_IDENT)) return false;
+        }
+        if (!take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        Symbol& dest = symbols[wrapper->start];
+        if (!mark_called(dest, call)) return false;
+        use_name(call, dest.name);
+        ts.d_flags[comma] = null_argument_marker << 8;
+        ts.d_val[comma] = wrapper->label;
+        ++null_arguments;
+        return true;
+    }
+
     // A direct use of an always_inline definition needs no out-of-line
     // C++ symbol. Keep it distinct from a constexpr query: the call is
     // not a valid constant expression merely because its result is known.
@@ -5236,12 +5340,16 @@ struct Parser {
             !take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_INT_KW) || spelling("main") ||
             !add(InlineInteger, result) || !take(TK_LPAREN)) return false;
         Symbol& fn = symbols[count-1];
-        take(TK_VOID);
-        if (!take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
-        fn.start = pos;
-        if (!integer() || ts.d_len[fn.start] > 10 || ts.d_val[fn.start] > 0x7fffffffu ||
-            ts.d_flags[fn.start] & (TF_LONG | TF_UNSIGNED) ||
-            !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        if (kind() != TK_VOID && kind() != TK_RPAREN) {
+            if (!forced_worker(fn)) return false;
+        } else {
+            take(TK_VOID);
+            if (!take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+            fn.start = pos;
+            if (!integer() || ts.d_len[fn.start] > 10 || ts.d_val[fn.start] > 0x7fffffffu ||
+                ts.d_flags[fn.start] & (TF_LONG | TF_UNSIGNED) ||
+                !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        }
         for (uint32_t i = start; i < pos; ++i) {
             ts.d_kind[i] = TK_SEMI;
             ts.d_flags[i] = 0;

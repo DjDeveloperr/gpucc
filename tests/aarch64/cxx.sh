@@ -1593,6 +1593,35 @@ if grep -Eq 'lane_count|origin' "$tmp/forced.nm"; then exit 1; fi
 aarch64-linux-gnu-gcc -static "$tmp/forced-check.c" "$tmp/forced.o" -o "$tmp/forced-test"
 timeout 15 qemu-aarch64-static "$tmp/forced-test"
 
+cat >"$tmp/worker-check.c" <<'SRC'
+typedef unsigned long Ticket;
+struct Options { int priority; };
+int schedule_task(Ticket *, void *(*)(void *), void *);
+int schedule_more(Ticket *, void *(*)(void *), void *);
+static int counter;
+static void *increment(void *data) {
+    if (data != &counter) return 0;
+    ++counter;
+    return data;
+}
+int dispatch(Ticket *out, const struct Options *options, void *(*work)(void *), void *data) {
+    if (!out || options || work != increment || data != &counter || work(data) != &counter) return -1;
+    *out += counter;
+    return 31;
+}
+int main(void) {
+    Ticket id = 50;
+    if (schedule_task(&id, increment, &counter) != 31 || id != 51 || counter != 1) return 1;
+    if (schedule_more(&id, increment, &counter) != 31 || id != 53 || counter != 2) return 2;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$(dirname "$0")/cxx-worker.cc" -o "$tmp/worker.o"
+aarch64-linux-gnu-nm "$tmp/worker.o" >"$tmp/worker.nm"
+if grep -q 'submit' "$tmp/worker.nm"; then exit 1; fi
+grep -Eq ' U dispatch$' "$tmp/worker.nm"
+aarch64-linux-gnu-gcc -static "$tmp/worker-check.c" "$tmp/worker.o" -o "$tmp/worker-test"
+timeout 15 qemu-aarch64-static "$tmp/worker-test"
+
 cat >"$tmp/array.cc" <<'SRC'
 struct Packet { long words[3]; };
 extern "C" int checkpoint(struct Packet records[2], int option)

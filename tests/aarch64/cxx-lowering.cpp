@@ -144,7 +144,8 @@ static bool lower(const std::string& source, const std::string& expected = "",
             assert((j == i+2 ? offsets[j] < n : offsets[j] >= n) && offsets[j+1] >= n);
             assert(offsets[j] != offsets[j+1]);
         }
-        if (text == "__null") assert(kinds[i] == TK_INT && values[i] == 0 && flags[i] == TF_LONG);
+        if (text == "__null" && kinds[i] != TK_SEMI)
+            assert(kinds[i] == TK_INT && values[i] == 0 && flags[i] == TF_LONG);
         if (text == "thread_local") assert(kinds[i] == TK_THREAD);
         if (kinds[i] != TK_SEMI && kinds[i] != TK_EXTENSION && (text == "char16_t" || text == "wchar_t" || text == "char32_t")) {
             assert(kinds[i] == TK_UNSIGNED);
@@ -489,6 +490,38 @@ extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
         "return 7U;", "return 2147483648;", "return 18446744073709551617;", "return 1_suffix;",
         "return false;", "return fixed();", "return 1; return 0;", "throw 0;", ""
     }) assert(!lower(std::string("inline __attribute__((always_inline)) int fixed() { ") + body + " }"));
+
+    std::ifstream worker_file("tests/aarch64/cxx-worker.cc");
+    assert(worker_file);
+    const std::string worker_fixture((std::istreambuf_iterator<char>(worker_file)), {});
+    assert(lower(worker_fixture, "dispatch schedule_task dispatch schedule_more dispatch", 0));
+    assert(!lower(worker_fixture, "", 0, false, true));
+    auto worker_edit = [&](const std::string& original, const std::string& replacement) {
+        std::string altered = worker_fixture;
+        auto at = altered.find(original);
+        assert(at != std::string::npos);
+        return altered.replace(at, original.size(), replacement);
+    };
+    for (const auto& bad : {
+        worker_edit("Ticket *__restrict result", "int *result"),
+        worker_edit("const struct Options *options", "int options"),
+        worker_edit("(*action)(void *)", "(*action)(int *)"),
+        worker_edit("void *(*action)", "void (*action)"),
+        worker_edit("void *__restrict data", "int *data"),
+        worker_edit("1,3", "1,2,3"), worker_edit("noexcept", "__attribute__((__returns_twice__))"),
+        worker_edit("(*work)(void *)", "(*work)(int *)"),
+        worker_edit("Ticket *out", "Ticket *work"),
+        worker_edit("void *input", "const void *input"),
+        worker_edit("out, __null", "__null, out"), worker_edit("__null", "input"),
+        worker_edit("work, input", "input, work"), worker_edit("work, input", "work, work"),
+        worker_edit("dispatch(out", "missing(out"), worker_edit("dispatch(out", "submit(out"),
+        worker_edit("Ticket *slot", "long *slot"), worker_edit("void *(*task)", "int (*task)"),
+        worker_edit("(*task)(void *)", "(*task)(char *)"),
+        worker_edit("slot, task, payload", "slot, payload, task"),
+        worker_edit("slot, task, payload", "slot, task, 0"),
+        worker_edit("slot, task, payload", "slot, task, payload + 1")
+    }) assert(!lower(bad));
+    assert(!lower(worker_fixture + "int bad() { return submit(0, 0, 0); }"));
 
     const std::string packets = "struct Packet { long words[3]; }; union Flag { int bits; }; extern \"C\" { ";
     const std::string redirect = "int checkpoint(struct Packet records[2], int option) noexcept(true) "
