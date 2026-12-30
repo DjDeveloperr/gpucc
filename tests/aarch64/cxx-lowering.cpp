@@ -1846,6 +1846,70 @@ void *route(const void *key, const void *start, Size n, Size step, Compare test)
                  "static int part(const void *p, const void *q) { return p == q; }"
                  "extern \"C\" int wrapper(void *p) { return part(p,p); }",
                  "_Z7consumePvPKvS_ use _Z7consumePvPKvS_ _ZL4partPKvS0_ wrapper _ZL4partPKvS0_"));
+    assert(lower(R"cpp(extern "C" {
+        int sum(int a, int b, int c) noexcept;
+        extern inline __attribute__((__gnu_inline__)) int
+        __attribute__((__leaf__)) sum(int a, int b, int c) noexcept { return (a+b+c); }
+    })cpp", "sum _Z_gnu_inline_sum"));
+    const std::string state_wrapper = R"cpp(typedef unsigned long Count;
+typedef struct { unsigned code; } State;
+extern "C" {
+extern Count translate(wchar_t *__restrict dest, const char *__restrict p, Count len, State *__restrict st) noexcept(true);
+extern Count initial(const char *__restrict p, Count len, State *__restrict st) noexcept(true);
+extern Count length(const char *__restrict p, Count len, State *__restrict st) noexcept(true);
+extern inline __attribute__((__gnu_inline__)) Count
+__attribute__((__leaf__)) length(const char *__restrict p, Count len, State *__restrict st) noexcept(true) {
+    return (st != __null ? translate(__null, p, len, st) : initial(p, len, __null));
+}
+}
+namespace text { using ::length; }
+extern "C" Count direct(const char *x, Count size, State *context) { return length(x, size, context); }
+extern "C" Count imported(const char *data, Count n, State *active) { return text::length(data, n, active); }
+)cpp";
+    const std::string state_symbols = "translate initial length _Z_gnu_inline_length translate initial ";
+    const std::string optimized_calls = "direct translate initial imported translate initial";
+    assert(lower(state_wrapper, state_symbols + "direct length imported length",
+                 gpu_cxx::source_tail, false, true));
+    assert(lower(state_wrapper, state_symbols + optimized_calls,
+                 gpu_cxx::source_tail, false, false, "", 0, 1, "", true));
+    assert(!lower(state_wrapper, "", gpu_cxx::source_tail, false, true, "", 0, 1, "", true));
+    auto edit_state = [&](const std::string& from, const std::string& to) {
+        auto program = state_wrapper;
+        size_t at = program.find(from);
+        assert(at != std::string::npos);
+        return program.replace(at, from.size(), to);
+    };
+    for (const auto& bad : {
+        edit_state("wchar_t *__restrict dest", "const wchar_t *__restrict dest"),
+        edit_state("wchar_t *__restrict dest", "unsigned *__restrict dest"),
+        edit_state("State *__restrict st", "const State *__restrict st"),
+        edit_state("State *__restrict st", "void *__restrict st"),
+        edit_state("st != __null", "st == __null"),
+        edit_state("st != __null", "p != __null"),
+        edit_state("translate(__null, p", "translate(st, p"),
+        edit_state("translate(__null, p", "translate(__null, __null"),
+        edit_state("len, st)", "len, __null)"),
+        edit_state("initial(p, len, __null)", "initial(p, len, st)"),
+        edit_state("initial(p, len, __null)", "length(p, len, __null)"),
+        edit_state("noexcept(true);", ";"),
+        edit_state("noexcept(true);", "noexcept(true) __attribute__((__nonnull__(1)));"),
+        edit_state("noexcept(true);\nextern Count length", "noexcept(true) __attribute__((__nonnull__(3)));\nextern Count length"),
+        edit_state("length(x, size, context)", "length(x++, size, context)"),
+        edit_state("length(x, size, context)", "length(x, context, context)"),
+        edit_state("State *context", "void *context"),
+        edit_state("Count direct", "int direct")
+    }) assert(!lower(bad));
+    assert(!lower("typedef struct { unsigned code; } Other;" +
+                  edit_state("State *__restrict st", "Other *__restrict st")));
+    assert(!lower(state_wrapper + R"cpp(
+extern "C" Count translate(wchar_t *, const char *, Count, State *) noexcept __attribute__((__nonnull__(1)));
+)cpp"));
+    assert(!lower(state_wrapper + R"cpp(
+extern "C" Count length(const char *, Count, State *) noexcept __attribute__((__nonnull__(3)));
+)cpp"));
+    assert(!lower(state_wrapper + R"cpp(
+extern "C" Count initial(const char *, Count, State *) noexcept __attribute__((__nonnull__(3)));
+)cpp"));
     const std::string guarded = R"cpp(typedef unsigned int Point;
 extern "C" {
 extern Point expand(int c) noexcept(true);

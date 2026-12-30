@@ -954,6 +954,70 @@ test "$(grep -Fc '[-Wunused-result]' "$tmp/unused.log")" = 2
 cmp "$tmp/unused.o" "$tmp/muted.o"
 cmp "$tmp/unused.o" "$tmp/demoted.o"
 
+cat >"$tmp/state.cc" <<'SRC'
+typedef unsigned long Count;
+typedef struct { unsigned code; } State;
+extern "C" {
+extern Count translate(wchar_t *__restrict dest, const char *__restrict p, Count len, State *__restrict st) noexcept(true);
+extern Count initial(const char *__restrict p, Count len, State *__restrict st) noexcept(true);
+extern Count length(const char *__restrict p, Count len, State *__restrict st) noexcept(true);
+extern inline __attribute__((__gnu_inline__)) Count
+__attribute__((__leaf__)) length(const char *__restrict p, Count len, State *__restrict st) noexcept(true) {
+    return (st != __null ? translate(__null, p, len, st) : initial(p, len, __null));
+}
+}
+namespace text { using ::length; }
+extern "C" Count direct(const char *x, Count size, State *context) { return length(x, size, context); }
+extern "C" Count imported(const char *data, Count n, State *active) { return text::length(data, n, active); }
+SRC
+cat >"$tmp/state-main.c" <<'SRC'
+typedef unsigned long Count;
+typedef struct { unsigned code; } State;
+extern Count direct(const char *, Count, State *);
+extern Count imported(const char *, Count, State *);
+static int calls;
+Count translate(unsigned *dest, const char *p, Count n, State *state) {
+    ++calls;
+    if (dest || !p || *p != 37 || !state || state->code != 42) return 0;
+    ++state->code;
+    return 100 + n;
+}
+Count initial(const char *p, Count n, State *state) {
+    ++calls;
+    if (!p || *p != 37 || state) return 0;
+    return 200 + n;
+}
+Count length(const char *p, Count n, State *state) {
+    ++calls;
+    if (!p || *p != 37 || (state && state->code != 42)) return 0;
+    return (state ? 300 : 400) + n;
+}
+int main(void) {
+    const char t = 37;
+    for (Count i=0; i<256; ++i) {
+        State a = {42}, b = {42};
+        if (direct(&t, i, &a) != (FOLD ? 100 : 300) + i || direct(&t, i, 0) != (FOLD ? 200 : 400) + i ||
+            imported(&t, i, &b) != (FOLD ? 100 : 300) + i || imported(&t, i, 0) != (FOLD ? 200 : 400) + i ||
+            a.code != (FOLD ? 43 : 42) || b.code != a.code) return 1;
+    }
+    return calls != 1024;
+}
+SRC
+for level in 0 2; do
+    "${cc[@]}" -std=gnu++17 -O"$level" -c "$tmp/state.cc" -o "$tmp/state.o"
+    aarch64-linux-gnu-nm -u "$tmp/state.o" >"$tmp/state.refs"
+    if ((level)); then
+        grep -Eq ' U translate$' "$tmp/state.refs"
+        grep -Eq ' U initial$' "$tmp/state.refs"
+        if grep -Eq ' U length$' "$tmp/state.refs"; then exit 1; fi
+    else
+        grep -Eq ' U length$' "$tmp/state.refs"
+        if grep -Eq ' U (translate|initial)$' "$tmp/state.refs"; then exit 1; fi
+    fi
+    aarch64-linux-gnu-gcc -O2 -static -DFOLD="$level" "$tmp/state.o" "$tmp/state-main.c" -o "$tmp/state"
+    timeout 15 qemu-aarch64-static "$tmp/state"
+done
+
 cat >"$tmp/guarded.cc" <<'SRC'
 typedef unsigned int Point;
 extern "C" {

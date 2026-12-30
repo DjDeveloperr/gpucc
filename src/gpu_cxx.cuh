@@ -66,7 +66,8 @@ struct Symbol {
     uint32_t off, len; // original spelling, even after rewriting token 'name'
     uint32_t label, alternate; // assembler string and second overload's name token
     // C uses slot zero for a private inline definition and slot one for
-    // the optional bounds of a checked constant query. C++ uses both
+    // a unary constant query, a three-argument conditional body or the
+    // record identity of a fourth pointer parameter. C++ uses both
     // slots for forwarding targets, indexed by pointee const. Scoped
     // enums use them for the left and right shift trait indices instead.
     // Class templates store defaults for the second and third parameters.
@@ -75,7 +76,7 @@ struct Symbol {
     uint32_t scope_id : 10; // one-based index of the namespace, zero for global
     uint32_t nonempty : 10; // one-based index of the overload taking arguments
     uint32_t arity : 7, visibility : 2;
-    uint8_t tag_id;
+    uint8_t tag_id; // C functions reuse this byte for pointer contracts
     Role role;
     bool cxx : 1, nothrow : 1, internal : 1;
     bool records : 1, prototype_only : 1, variadic : 1, callback_parameter : 1;
@@ -139,7 +140,7 @@ struct Parser {
     uint32_t unused_results = 0;
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
-    uint32_t attributes = 0, integer_abs = 0, enum_updates = 0;
+    uint32_t attributes = 0, integer_abs = 0, enum_updates = 0, state_calls = 0;
     uint32_t visibility_off[4] = {};
     // Retain explicit tag spellings for the C declaration pass. A tag may
     // appear in several forward declarations but have only one definition.
@@ -568,16 +569,40 @@ struct Parser {
         }
     }
 
+    // Replace a direct three-argument call with its checked conditional.
+    // Copy backwards: the first state read can reuse the copy at offset
+    // 13 after the destination has overlapped the original arguments.
+    static constexpr unsigned state_marker = 8, state_tokens = 25;
+    static constexpr unsigned state_extra = state_tokens - 8;
+    __device__ void emit_state_call(uint32_t dst, uint32_t src, uint32_t body) {
+        for (unsigned i = state_tokens; i;) {
+            --i;
+            uint32_t from = body+i;
+            if (i == 1) from = dst+13;
+            if (i == 9 || i == 18) from = src+2;
+            if (i == 11 || i == 20) from = src+4;
+            if (i == 13) from = src+6;
+            uint8_t k = ts.d_kind[from];
+            ts.d_kind[dst+i] = k;
+            ts.d_flags[dst+i] = ts.d_flags[from];
+            ts.d_off[dst+i] = ts.d_off[from];
+            ts.d_len[dst+i] = ts.d_len[from];
+            ts.d_val[dst+i] = (k == TK_IDENT || k == TK_INT) ? ts.d_val[from] : 0;
+        }
+    }
+
     // AAPCS64 wchar_t and char32_t are unsigned int. The short-wchar ABI
     // and char16_t need two C specifiers. Expand backwards before indexing
     // so the lexer spans stay valid and all token arrays move together.
     __device__ bool expand_types() {
-        if (!wide && !attributes && !integer_abs && !enum_updates) return true;
+        if (!wide && !attributes && !integer_abs && !enum_updates && !state_calls) return true;
         if (ts.total_tokens > ts.cap_tokens || narrow > ts.cap_tokens - ts.total_tokens ||
             attributes > (ts.cap_tokens - ts.total_tokens - narrow) / 9) return false;
         uint32_t dst = ts.total_tokens + narrow + attributes * 9;
         if (enum_updates > (ts.cap_tokens - dst) / 5) return false;
         dst += enum_updates * 5;
+        if (state_calls > (ts.cap_tokens - dst) / state_extra) return false;
+        dst += state_calls * state_extra;
         uint32_t punctuation = next_name;
         if (integer_abs) {
             if (integer_abs > (ts.cap_tokens - dst) / 4 ||
@@ -588,6 +613,16 @@ struct Parser {
         for (uint32_t src = ts.total_tokens; src;) {
             --src;
             unsigned vis = ts.d_flags[src] >> 8;
+            if (vis == state_marker) {
+                if (!state_calls || src < state_tokens+7 || dst < state_tokens ||
+                    ts.d_kind[src] != TK_RPAREN || ts.d_val[src] > src-7-state_tokens) return false;
+                --state_calls;
+                dst -= state_tokens;
+                emit_state_call(dst, src-7, uint32_t(ts.d_val[src]));
+                src -= 7;
+                ts.total_tokens += state_extra;
+                continue;
+            }
             if (vis == update_marker) {
                 if (!enum_updates || src < 3 || dst < 6 || ts.d_val[src] >= src-2 ||
                     (ts.d_kind[src] != TK_SHL_ASSIGN && ts.d_kind[src] != TK_SHR_ASSIGN)) return false;
@@ -644,7 +679,7 @@ struct Parser {
             }
         }
         pos = ts.total_tokens - 1;
-        return !dst && !wide && !narrow && !attributes && !integer_abs && !enum_updates;
+        return !dst && !wide && !narrow && !attributes && !integer_abs && !enum_updates && !state_calls;
     }
 
     __device__ void use_name(uint32_t token, uint32_t canonical) {
@@ -1164,6 +1199,36 @@ struct Parser {
         return take(TK_RPAREN) && take(TK_SEMI);
     }
 
+    __device__ bool same_parameter(Scalar a, Scalar b) const {
+        a.restricted = b.restricted = false;
+        return a.same_as(b);
+    }
+
+    // Only nonvolatile parameter reads can be repeated in the substituted
+    // conditional. The two branch functions must remain visible here.
+    __device__ bool state_call(const Symbol& fn, Scalar target, Use use) {
+        if (use == ReturnVoid || (use == NeedValue && !target.same_as(fn.type))) return false;
+        for (unsigned i = 0; i < 3; ++i) {
+            if (i && !take(TK_COMMA)) return false;
+            Symbol* arg = lookup();
+            if (!arg || arg->role != Value || !same_parameter(arg->type, i ? fn.trailing[i-1] : fn.first) ||
+                (ts.d_kind[arg->name+1] != TK_COMMA && ts.d_kind[arg->name+1] != TK_RPAREN) ||
+                !take(TK_IDENT)) return false;
+        }
+        if (!take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        if (!optimize) return true;
+        uint32_t end = pos, body = fn.inline_callee[1];
+        pos = body+5;
+        if (lookup() != lookup_in(0)) return false;
+        pos = body+16;
+        if (lookup() != lookup_in(0)) return false;
+        pos = end;
+        ts.d_flags[end-2] = state_marker << 8;
+        ts.d_val[end-2] = body;
+        ++state_calls;
+        return true;
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false,
                                bool runtime = true) {
         if (kind() == TK_LPAREN && pos+2 < ts.total_tokens && ts.d_kind[pos+1] == TK_UNSIGNED &&
@@ -1287,8 +1352,10 @@ struct Parser {
                         if (s->role == UnaryOverload)
                             return qualified_start == start && use == NeedValue && unary_call(s, callee, target);
                         s->called = true;
-                        if (!s->cxx && s->inline_callee[1])
+                        if (!s->cxx && s->inline_callee[1] && s->arity == 1)
                             return qualified_start == start && guarded_call(*s, callee, target, use);
+                        if (!s->cxx && s->inline_callee[1] && s->arity == 3)
+                            return qualified_start == start && state_call(*s, target, use);
                         if (!s->cxx && s->inline_callee[0]) use_name(callee, s->inline_callee[0]);
                         if (s->first.kind == Kind::Named)
                             return qualified_start == start && enum_call(*s, use, target);
@@ -2308,6 +2375,12 @@ struct Parser {
                     if (!integer() || !ts.d_val[pos-1] || ts.d_val[pos-1] > fn.arity) return false;
                     // Preserve non-null and buffer access requirements across
                     // subsequent declarations, including asm redirects.
+                    if (!fn.cxx && (fn.arity == 3 || fn.arity == 4) && (!access || !n) &&
+                        (ts.d_val[pos-1] == 1 || ts.d_val[pos-1] == 3)) {
+                        unsigned bit = 1u << (ts.d_val[pos-1]-1);
+                        if (fn.tag_id & (bit << 4)) return false;
+                        fn.tag_id |= bit;
+                    }
                     if (ts.d_val[pos-1] == 2) {
                         if (fn.null_forwarded) return false;
                         fn.requires_second = true;
@@ -2567,6 +2640,53 @@ struct Parser {
         uint32_t bounds = (uint32_t(ts.d_val[low]) << 8) | uint32_t(ts.d_val[high]);
         if (!external->nothrow) bounds |= guard_may_throw;
         fn.inline_callee[1] = 1 + bounds;
+        return true;
+    }
+
+    // Match a nonthrowing decoder with an optional record-state pointer.
+    // Both calls forward input and length. The stateful path passes null
+    // for its output pointer, the other passes null for the state itself.
+    __device__ bool state_conversion(Symbol& fn, uint32_t globals) {
+        if (fn.cxx || fn.internal || !fn.nothrow || fn.arity != 3 || count != globals+3 ||
+            fn.type.kind != Kind::ULong || fn.type.is_const || fn.inner_restrict ||
+            fn.first.base != Kind::Char || fn.first.pointers != 1 || fn.first.const_mask != 1 ||
+            fn.first.is_const || !fn.trailing[0].same_as(fn.type) || (fn.tag_id & 4)) return false;
+        Scalar state = fn.trailing[1];
+        if (!state.record || state.pointers != 1 || state.const_mask || state.is_const ||
+            symbols[state.record-1].role != Record) return false;
+        Symbol* args = symbols+globals;
+        uint32_t body = pos;
+        if (!take(TK_LPAREN) || lookup() != args+2 || !take(TK_IDENT) || !take(TK_NE) ||
+            !spelling("__null") || !null_pointer() || !take(TK_QUEST)) return false;
+        for (unsigned arm = 0; arm < 2; ++arm) {
+            Symbol* callee = lookup();
+            unsigned bit = arm ? 4 : 1;
+            if (!callee || callee->role != Function || callee->cxx || callee->internal ||
+                callee->arity != 4-arm || !callee->nothrow || callee->prototype_only ||
+                callee->array_parameter || callee->inner_restrict || callee->label ||
+                (callee->tag_id & bit) || !callee->type.same_as(fn.type)) return false;
+            if (!arm) {
+                Scalar out = callee->first;
+                if (out.pointers != 1 || out.base != Kind::WChar || out.const_mask || out.is_const ||
+                    !same_parameter(callee->trailing[0], fn.first) ||
+                    !callee->trailing[1].same_as(fn.type) || callee->inline_callee[1] != state.record)
+                    return false;
+            } else if (!same_parameter(callee->first, fn.first) ||
+                       !callee->trailing[0].same_as(fn.type) ||
+                       !same_parameter(callee->trailing[1], state)) return false;
+            if (!take(TK_IDENT) || !take(TK_LPAREN)) return false;
+            if (!arm && (!spelling("__null") || !null_pointer() || !take(TK_COMMA))) return false;
+            if (lookup() != args || !take(TK_IDENT) || !take(TK_COMMA) ||
+                lookup() != args+1 || !take(TK_IDENT) || !take(TK_COMMA)) return false;
+            if (arm ? (!spelling("__null") || !null_pointer()) :
+                      (lookup() != args+2 || !take(TK_IDENT))) return false;
+            if (!take(TK_RPAREN) || (!arm && !take(TK_COLON))) return false;
+            callee->called = true;
+            callee->tag_id |= bit << 4;
+        }
+        if (!take(TK_RPAREN) || pos != body+state_tokens || !take(TK_SEMI)) return false;
+        fn.inline_callee[1] = body;
+        fn.tag_id |= 4u << 4; // the wrapper explicitly handles a null state
         return true;
     }
 
@@ -2909,6 +3029,8 @@ struct Parser {
                     fn.takes_pointer = t.pointers != 0;
                     fn.first = first = t;
                 } else if (!prior && arity <= 2) fn.trailing[arity-1] = t;
+                else if (!fn.cxx && arity == 3 && t.pointers == 1 && t.record &&
+                         !t.const_mask && !t.is_const) fn.inline_callee[1] = t.record;
                 if (t.by_value()) fn.records = true;
                 if (fn.cxx) {
                     if (!t.signature(params[arity])) return false;
@@ -2997,6 +3119,11 @@ struct Parser {
                 if (take(TK_RETURN)) {
                     if (returns_void) {
                         if (!take(TK_SEMI) && !expression(ReturnVoid, {}, no_calls)) return false;
+                    } else if (no_calls && leaf && fn.arity == 3 && kind() == TK_LPAREN &&
+                               pos+3 < ts.total_tokens && ts.d_kind[pos+2] == TK_NE &&
+                               ts.d_kind[pos+3] == TK_IDENT &&
+                               dev_streq_cstr(ts.d_src + ts.d_off[pos+3], ts.d_len[pos+3], "__null")) {
+                        if (!state_conversion(fn, globals)) return false;
                     } else if (no_calls && leaf && kind() == TK_LPAREN && pos+1 < ts.total_tokens &&
                                ts.d_kind[pos+1] == TK_BUILTIN_CONSTANT_P) {
                         if (!guarded_conversion(fn, globals)) return false;
