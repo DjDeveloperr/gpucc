@@ -18,6 +18,12 @@ static int *a __attribute__((used,section(".anchors"))) = &first;
 static int *b __attribute__((used,section(".anchors"))) = &second;
 static int *c __attribute__((used,section(".anchors"))) = &third;
 SRC
+cat >"$tmp/late.c" <<'SRC'
+struct item { struct item *next; int value; };
+struct item root __attribute__((section(".roots"),aligned(64))) = {&root, 7};
+static struct item *hold __attribute__((used, section(".anchors"))) = &root;
+int scratch[11] __attribute__((aligned(64)));
+SRC
 # Ordinary non-PIC readonly objects share a section and relocation
 # list. Keep a separate control with the same alignment and split data.
 cat >"$tmp/ro-pair.c" <<'SRC'
@@ -296,6 +302,8 @@ for stem, command in [
                         '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('retained-pairs', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
                   '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('late', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+              '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('dense', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden',

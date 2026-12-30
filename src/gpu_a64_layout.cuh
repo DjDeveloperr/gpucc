@@ -534,9 +534,30 @@ struct Writer {
                 }
             }
         }
+        // LLVM materializes an unreferenced tentative definition at
+        // end of file. Keep a referenced BSS object at its first use,
+        // including references through the section symbol.
+        unsigned zero=first_global[4];
+        bool late_bss=llvm && (env.compile_flags & CF_KERNEL_MODEL) &&
+            !in[1].sh_size && in[4].sh_type==8 && in[4].sh_size && zero &&
+            !first_local[4] && !next_sym[zero] && !first_rela[4] &&
+            !significant[zero] && !needed[zero] && !needed[4] &&
+            syms[zero].st_info==17 && !syms[zero].st_value &&
+            syms[zero].st_size==in[4].sh_size;
+        if (late_bss) {
+            for (unsigned i=SEC_FIRST_CUSTOM; i<h.e_shnum && late_bss; ++i) {
+                if (in[i].sh_flags & 4) late_bss=false;
+                if (in[i].sh_type!=4) continue;
+                const auto* refs=(const Rela*)(src+in[i].sh_offset);
+                for (unsigned j=0; j<in[i].sh_size/sizeof(Rela); ++j) {
+                    unsigned target=refs[j].r_info>>32;
+                    if (target==zero || target==4) { late_bss=false; break; }
+                }
+            }
+        }
         unsigned unwind = 0;
         for (unsigned i = 2; i < h.e_shnum; ++i) {
-            if (i<=4 && deferred[i]) continue;
+            if ((i<=4 && deferred[i]) || (i==4 && late_bss)) continue;
             if (have_deferred && i>=SEC_FIRST_CUSTOM) {
                 for (;;) {
                     unsigned next=0;
@@ -552,6 +573,7 @@ struct Writer {
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i)) append(i);
         }
+        if (late_bss) append(4);
         if (reverse_data) {
             // An extern declaration reserves a symbol before its actual
             // definition. Staging offsets preserve the definition order.
