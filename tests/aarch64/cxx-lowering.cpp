@@ -7,6 +7,7 @@ struct RelocRec;
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <utility>
 #include <vector>
 
 template<class T> T __ldg(const T* p) { return *p; }
@@ -843,6 +844,37 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         "unsigned f(int n) { if (n >= 0) return 1; return 0; return 2; }",
         "unsigned f(unsigned n) { if (n == 32) return ~0; return 1u << 32; }"
     }) assert(!lower(std::string("extern \"C\" unsigned g(unsigned); ") + bad));
+    assert(lower(R"cpp(extern "C" {
+        typedef unsigned Word;
+        Word spread(Word bits, unsigned step) {
+            Word out = 0;
+            for (Word left = (bits), index; ((index) = __builtin_ffs(left) - 1, left); left &= left - 1)
+                out |= 1u << (index * step);
+            Word index = out;
+            return index;
+        }
+        unsigned long checksum(unsigned long x) {
+            unsigned long y = 0;
+            for (unsigned long w = x, n; n = __builtin_ffsll(w), w; w &= w - 1u) { y ^= n; }
+            return y;
+        }
+    })cpp", "spread checksum"));
+    std::string walk = "unsigned f(unsigned x) { unsigned out = 0; "
+                       "for (unsigned w = x, n; n = __builtin_ffs(w), w; w &= w - 1) "
+                       "out ^= n; return out; }";
+    assert(lower(walk, "_Z1fj"));
+    for (auto change : {std::pair<const char*, const char*>{"w = x", "w = w"},
+                        {"w = x", "w = missing"}, {"w = x, n", "w = x, x"},
+                        {"unsigned w", "const unsigned w"}, {"n = __", "x = __"},
+                        {"ffs(w)", "ffs(n)"}, {"ffs(w)", "ffsll(w)"},
+                        {"ffs(w), w", "ffs(w), n"}, {"w &= w", "x &= w"},
+                        {"w &= w", "w |= w"}, {"w &= w", "w &= x"},
+                        {"w - 1", "w - 2"}, {"out ^=", "w ^="}, {"out ^=", "n ^="},
+                        {"out ^=", "out +="}, {"return out", "return n"}}) {
+        auto invalid = walk;
+        invalid.replace(invalid.find(change.first), strlen(change.first), change.second);
+        assert(!lower(invalid));
+    }
     assert(lower("static inline unsigned swap(unsigned x) { (static_cast<void>(0));"
                  "return __builtin_bswap32(x); } unsigned trigger() { return swap(3); }",
                  "_ZL4swapj _Z7triggerv _ZL4swapj"));

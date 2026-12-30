@@ -1533,6 +1533,9 @@ struct Parser {
                 if (take(TK_SHL) || take(TK_SHR)) {
                     if (kind() == TK_INT) {
                         if (!word_literal(32) || ts.d_val[pos-1] >= bits) return false;
+                    } else if (take(TK_LPAREN)) {
+                        if (word_operand() != Kind::UInt || !take(TK_STAR) ||
+                            word_operand() != Kind::UInt || !take(TK_RPAREN)) return false;
                     } else if (word_bits(word_operand()) != 32) return false;
                     if (kind() != TK_RPAREN && kind() != TK_SEMI) return false;
                 }
@@ -1626,6 +1629,42 @@ struct Parser {
         if (!shift_literal(n) || !take(TK_RPAREN) || !word_return(result)) return false;
         take(TK_ELSE);
         return word_return(result);
+    }
+
+    // An unsigned word and its bit index live only in the for scope.
+    // The comma condition assigns the index before testing the word.
+    // Clearing its lowest set bit bounds the number of iterations.
+    __device__ bool bit_loop(uint32_t globals) {
+        unsigned before = count;
+        Scalar t;
+        if (!take(TK_FOR) || !take(TK_LPAREN) || !type(t) || !unsigned_word(t.kind) ||
+            t.is_const || t.volatile_base || !add(Value, t) || !take(TK_ASSIGN)) return false;
+        Symbol* word = symbols + before;
+        bool parens = take(TK_LPAREN);
+        if (lookup() == word || word_operand() != t.kind || (parens && !take(TK_RPAREN)) ||
+            !take(TK_COMMA) || !add(Value, t) || !take(TK_SEMI)) return false;
+        Symbol* index_var = word + 1;
+        bool grouped = take(TK_LPAREN);
+        bool wrapped = grouped && take(TK_LPAREN);
+        if (lookup() != index_var || !take(TK_IDENT) || (wrapped && !take(TK_RPAREN)) ||
+            !take(TK_ASSIGN) || !take(t.kind == Kind::UInt ? TK_BUILTIN_FFS : TK_BUILTIN_FFSLL) ||
+            !take(TK_LPAREN) || lookup() != word || !take(TK_IDENT) || !take(TK_RPAREN)) return false;
+        uint32_t n;
+        if (take(TK_MINUS) && (!shift_literal(n) || n != 1)) return false;
+        if (!take(TK_COMMA) || lookup() != word || !take(TK_IDENT) ||
+            (grouped && !take(TK_RPAREN)) || !take(TK_SEMI) ||
+            lookup() != word || !take(TK_IDENT) || !take(TK_AND_ASSIGN) ||
+            lookup() != word || !take(TK_IDENT) || !take(TK_MINUS) || !word_literal(word_bits(t.kind)) ||
+            ts.d_val[pos-1] != 1 || !take(TK_RPAREN)) return false;
+        bool block = take(TK_LBRACE);
+        Symbol* out = lookup();
+        if (!out || out < symbols+globals || out >= word || out->type.is_const ||
+            word_operand() != t.kind ||
+            (!take(TK_OR_ASSIGN) && !take(TK_AND_ASSIGN) && !take(TK_XOR_ASSIGN)) ||
+            !mask_expression(word_bits(t.kind), false) || !take(TK_SEMI) ||
+            (block && !take(TK_RBRACE))) return false;
+        pop_symbols(before);
+        return true;
     }
 
     __device__ bool same_parameter(Scalar a, Scalar b) const {
@@ -4323,6 +4362,10 @@ struct Parser {
                     } else if (!expression(NeedValue, result, no_calls)) return false;
                     returned = true;
                     break;
+                }
+                if (kind() == TK_FOR) {
+                    if (no_calls || !bit_loop(globals)) return false;
+                    continue;
                 }
                 if (kind() == TK_IF && !returns_void) {
                     if (no_calls || !word_branches(result.kind)) return false;

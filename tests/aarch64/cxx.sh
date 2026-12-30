@@ -1740,6 +1740,17 @@ Word field(unsigned start, unsigned length) {
     if (length == 64) return ~(Word)0;
     return (((Word)1 << length) - 1) << start;
 }
+unsigned spread(unsigned x, unsigned step) {
+    unsigned out = 0;
+    for (unsigned left = (x), index; ((index) = __builtin_ffs(left) - 1, left); left &= left - 1)
+        out |= 1u << (index * step);
+    return out;
+}
+Word checksum(Word x) {
+    Word y = 0;
+    for (Word w = x, n; n = __builtin_ffsl(w), w; w &= w - 1u) { y ^= n; }
+    return y;
+}
 int low(unsigned x) { return x ? __builtin_ctz(x) : -1; }
 int low64(unsigned long x) { return x ? __builtin_ctzl(x) : -1; }
 int weight(unsigned x) { return __builtin_popcount(x); }
@@ -1754,6 +1765,8 @@ extern int low(unsigned), weight(unsigned);
 extern int high64(unsigned long), low64(unsigned long), weight64(unsigned long);
 extern unsigned signed_width(int);
 extern unsigned long field(unsigned, unsigned);
+extern unsigned spread(unsigned, unsigned);
+extern unsigned long checksum(unsigned long);
 int main(void) {
     unsigned long x = 0;
     for (unsigned i = 0; i < 1024; ++i) {
@@ -1763,6 +1776,14 @@ int main(void) {
         unsigned u = x, p = u;
         unsigned magnitude = (int)u < 0 ? ~u : u;
         if (signed_width((int)u) != (magnitude ? 32 - __builtin_clz(magnitude) : 0)) return 6;
+        unsigned spaced = 0, sum = 0;
+        for (unsigned bit = 0; bit < 64; ++bit) {
+            if ((x >> bit) & 1) {
+                sum ^= bit + 1;
+                if (bit < 16) spaced |= 1u << (2 * bit);
+            }
+        }
+        if (spread(u & 65535, 2) != spaced || checksum(x) != sum) return 8;
         if (take_first(&p) != __builtin_ffs(u) - 1 || p != (u & (u - 1))) return 1;
         if (low(u) != __builtin_ffs(u) - 1 || low64(x) != __builtin_ffsl(x) - 1) return 2;
         if (high(u) != (u ? 32 - __builtin_clz(u) : 0) ||
