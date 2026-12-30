@@ -1939,6 +1939,7 @@ static __global__ void k_arch_d_lower_a64(
     if ((sibling && !tail.literal) || (simple && !quad_abs && ops[0].op!=IR_A64_SUB_COUNT)) {
         if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
         else {
+            if (simple && leaf.copy.load && !a64_alt_copy::plain(env,ts,tus[job.tu_id],job)) simple=false;
             if (simple && leaf.stores.count && !a64_constant_store::plain_slots(
                     env,ts,tus[job.tu_id],job,ft)) simple=false;
             if (sibling && tail.moves.count && !a64_forward::plain_wrapper(
@@ -2027,7 +2028,7 @@ static __global__ void k_arch_d_lower_a64(
             if (panic) a64_rust::emit(a,ops);
             else if (sequence) a64_call_sequence::emit(a,ops,fm.ir_len);
             else if (sibling) tail.emit(a);
-            else if (simple) leaf.emit(a);
+            else if (simple) leaf.emit(a,next_jump);
             else if (guarded) ratio.emit(a,saves_lr);
             else for (unsigned i=0; i<fm.ir_len && !a.error; ++i) {
                 if (ops[i].op==IR_A64_JUMP_LABEL || ops[i].op==IR_A64_ALTERNATIVE) {

@@ -708,6 +708,26 @@ struct Writer {
             if (!group(primary,patch,sites)) return 0;
             if (!code_section && !group(custom,custom_patch,custom_sites)) return 0;
         }
+        // Inline alternatives switch sections while emitting the function,
+        // before C data. Both PREL32 references use the primary text section
+        // symbol, which MC creates when it opens .text at file start.
+        bool text_alternatives=false;
+        if (llvm && !custom_code && in[1].sh_size) {
+            for (unsigned i=table+1; i<h.e_shnum; ++i) {
+                unsigned ri=first_rela[i];
+                if (new_sec[i] || !ri || next_rela[ri] || in[i].sh_type!=1 || in[i].sh_flags!=2 ||
+                    !named(i,".altinstructions") || in[i].sh_size%12 ||
+                    in[ri].sh_size!=in[i].sh_size/12*2*sizeof(Rela)) continue;
+                const auto* refs=(const Rela*)(src+in[ri].sh_offset);
+                bool primary=true;
+                for (unsigned j=0; j<in[ri].sh_size/sizeof(Rela); ++j)
+                    if (refs[j].r_info!=((1ull<<32)|261)) primary=false;
+                if (primary) {
+                    append(i);
+                    text_alternatives=true;
+                }
+            }
+        }
         if (code_section && !new_sec[code_section]) append(code_section);
         auto patch_group = [&](unsigned i) {
             if (patch && i>=patch && i<patch+2*sites) return patch;
@@ -1153,7 +1173,7 @@ struct Writer {
         };
         unsigned section_names = names.count;
         symbol(file, {0, 4, 0, 0xfff1, 0, 0});
-        if (patch) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
+        if (patch || text_alternatives) symbol(nullptr,{0,3,0,(uint16_t)new_sec[1],0,0},1);
         // LLVM emits module assembly and its mapping symbols before
         // function bodies. Section numbering still starts with .text.
         for (unsigned pass = 0; pass < (llvm ? 3u : 1u); ++pass)

@@ -237,6 +237,37 @@ __device__ inline bool plain_alias(const TuEnv& env, const TokenStreamSoA& ts,
            (lo-1==start || k[lo-2]==TK_SEMI || k[lo-2]==TK_RBRACE);
 }
 
+// IR omits volatile qualifiers. Check the parameter declarations and
+// body, including typedefs of pointers and their pointees.
+__device__ inline bool plain_slots(const TuEnv& env, const TokenStreamSoA& ts,
+                                    const TuDesc& tu, const FuncJob& job) {
+    const auto* k=ts.d_kind;
+    unsigned first=tu.tok_start, start=job.body_start;
+    if (env.pch_src || !env.sym_hash || start<=first || start>=job.body_end ||
+        job.body_end>=ts.total_tokens || k[start-1]!=TK_RPAREN) return false;
+    while (start>first && k[start-1]!=TK_SEMI && k[start-1]!=TK_RBRACE) --start;
+    for (unsigned i=start;i<job.body_end;++i) {
+        if (k[i]==TK_VOLATILE || k[i]==TK_ASM || k[i]==TK_TYPEDEF || k[i]==TK_TYPEOF ||
+            k[i]==TK_ATTRIBUTE) return false;
+        if (k[i]!=TK_IDENT) continue;
+        if (ts.d_val[i]==decl_fnv1a_cstr("_Atomic")) return false;
+        int id=tu_find_sym_ro(env,ts.d_src,env.sym_hash,ts.d_val[i],ts.d_src+ts.d_off[i],ts.d_len[i]);
+        if (id<0 || env.syms[id].kind!=SYM_TYPEDEF) continue;
+        if (a64_forward::plain_alias(env,ts,first,i,8)) continue;
+        unsigned p=a64_forward::alias_declaration(env,ts,first,i);
+        if (p==UINT32_MAX || p<=first+2 || k[--p]!=TK_STAR) return false;
+        if (k[p-1]==TK_IDENT) {
+            if (!a64_forward::plain_alias(env,ts,first,--p,8)) return false;
+        } else {
+            if (!a64_forward::integer_spec(k[p-1])) return false;
+            while (p>first && a64_forward::integer_spec(k[p-1])) --p;
+        }
+        if (p<=first || k[p-1]!=TK_TYPEDEF ||
+            (p>first+1 && k[p-2]!=TK_SEMI && k[p-2]!=TK_RBRACE)) return false;
+    }
+    return true;
+}
+
 // The recorder loses top-level qualifiers on private slots. Require named
 // parameters, no local declarations and a single call with bare arguments.
 // A preceding discarded constant (e.g. a disabled assertion) is harmless.
