@@ -1,6 +1,7 @@
 #pragma once
 #include "common.cuh"
 #include "input_defines.hpp"
+#include "input_macro_maps.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -442,7 +443,7 @@ struct HostVfsBuilder {
     char*  upload_ptr = nullptr;
     size_t upload_total_bytes = 0;
     uint32_t raw_data_size = 0;
-    size_t off_paths = 0, off_files = 0, off_hash = 0, off_inc_off = 0, off_inc_len = 0, off_predefs = 0;
+    size_t off_paths = 0, off_files = 0, off_hash = 0, off_inc_off = 0, off_inc_len = 0, off_predefs = 0, off_input_maps = 0;
 
     DaemonVfsCache* daemon_cache = nullptr;
 
@@ -1720,7 +1721,8 @@ struct HostVfsBuilder {
         const std::vector<std::string>& macro_maps = {},
         bool cxx = false,
         const InputDefines& input_defines = {},
-        const CoffUndefines& coff_undefines = {})
+        const CoffUndefines& coff_undefines = {},
+        const InputMacroMaps& input_maps = {})
     {
         daemon_cache = raw_source_limit ? nullptr : dcache; // cached C files have normalized bytes
         close_inc_dir_fds();
@@ -2011,7 +2013,8 @@ struct HostVfsBuilder {
             for (size_t i = 0; i < tu_file_ids.size(); ++i) {
                 // Unique roots are loaded in input order before any header.
                 if (tu_file_ids[i] != (int32_t)i) {
-                    fprintf(stderr, "gpucc: --input-define requires distinct input paths\n");
+                    fprintf(stderr, "gpucc: %s requires distinct input paths\n",
+                            input_maps.empty() ? "--input-define" : "--input-macro-prefix-map");
                     return {};
                 }
                 std::string text;
@@ -2020,6 +2023,9 @@ struct HostVfsBuilder {
                 add_virtual_file("<input-define-" + std::to_string(i) + ">", text);
             }
         }
+
+        if (!input_maps.empty() && (!input_defs_base || input_maps.size() != tu_file_ids.size())) return {};
+        const auto map_offsets = pack_input_maps(input_maps, paths_buf);
 
         // Remap only the macro spelling. Includes, dependency tracking, and
         // daemon validation must continue to use the real filesystem paths.
@@ -2089,6 +2095,9 @@ struct HostVfsBuilder {
         off_inc_len = pos; pos += al64(sizeof(uint32_t) * inc_dirs.size());
         off_predefs = pos; pos += al64(predefs.size() + 16);
 
+        off_input_maps = map_offsets.empty() ? 0 : pos;
+        pos += al64(sizeof(uint32_t) * map_offsets.size());
+
         char* up = daemon_cache ? daemon_cache->ensure_pinned_upload(pos) : nullptr;
         if (up) {
             upload_ptr = up;
@@ -2108,6 +2117,8 @@ struct HostVfsBuilder {
             }
         }, 16);
         memset(upload_ptr + raw_data_size, 0, off_paths - raw_data_size);
+        if (off_input_maps)
+            memcpy(upload_ptr + off_input_maps, map_offsets.data(), sizeof(uint32_t) * map_offsets.size());
         memcpy(upload_ptr + off_paths,   paths_buf.data(),     paths_buf.size());
         memset(upload_ptr + off_paths + paths_buf.size(), 0, 16);
         memcpy(upload_ptr + off_files,   files.data(),         sizeof(VfsFileEntry) * files.size());
@@ -2145,6 +2156,7 @@ struct HostVfsBuilder {
 
         out_vfs.d_data    = d_slab;
         out_vfs.d_paths   = d_slab + off_paths;
+        if (off_input_maps) out_vfs.d_input_map_off = (const uint32_t*)(d_slab + off_input_maps);
         out_vfs.d_files   = (VfsFileEntry*)(d_slab + off_files);
         out_vfs.d_hash    = (VfsLookupSlot*)(d_slab + off_hash);
         out_vfs.d_inc_off = (uint32_t*)(d_slab + off_inc_off);

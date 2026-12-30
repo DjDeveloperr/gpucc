@@ -534,3 +534,12 @@ for distinct Linux ARM64 C input paths. Indices start at zero in the
 original input order. Definitions apply before forced includes, even when
 a definition changes which header gets included. Use a shared `-D` for
 `__KERNEL__` and function-like macros.
+
+When ccache rewrites absolute inputs, the checker shares the common prefix
+of the generated file maps and passes each remaining map with
+`--input-macro-prefix-map=INDEX:OLD=NEW`. This lets sources from different
+directories share a request. Explicit compiler maps must still match.
+The driver checks private maps in reverse order before shared maps for
+each `__FILE__` expansion, including in forced and shared headers. The
+index follows the same rules as `--input-define`. Include lookup and
+dependency output use the original paths.

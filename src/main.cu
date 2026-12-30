@@ -57,6 +57,7 @@ struct CliOpts {
     std::vector<std::string> inc_dirs;
     std::vector<std::string> defines;
     InputDefines input_defines;
+    InputMacroMaps input_maps;
     CoffUndefines coff_undefines;
     std::vector<std::string> force_includes;
     std::vector<std::string> macro_maps;
@@ -137,6 +138,7 @@ static void print_usage(FILE* fp) {
         "  -I<dir>, -isystem <d>  Add header search path\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
         "  -U<name>               Undefine preprocessor macro (ARM64 COFF)\n"
+        "  --input-macro-prefix-map=N:OLD=NEW  Override shared file macro maps for ARM64 Linux C input N\n"
         "  --input-define=N:NAME[=VALUE]  Define an object macro for ARM64 Linux C input N (zero-based)\n"
         "  -include <header>      Force-include header before compilation\n"
         "  -l<lib>, -L<dir>       Pass library / search path to linker\n"
@@ -461,6 +463,7 @@ static bool parse_a64_warning(const std::string& arg, A64Warnings& opts,
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     PendingInputDefines pending_defines;
+    std::vector<std::string> pending_maps;
     gpu_rust::CfgOptions rust_cfg;
     bool char_set = false, unsupported_blanket_error = false;
     bool freestanding = false, no_trapping_math = false, no_builtin = false;
@@ -591,6 +594,13 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a.rfind("-I", 0) == 0) { opt.inc_dirs.push_back(a.substr(2)); }
         else if (a == "-isystem" && i + 1 < argc) { opt.system_dirs.push_back(argv[++i]); }
         else if (a.rfind("-isystem",0) == 0 && a.size() > 8) opt.system_dirs.push_back(a.substr(8));
+        else if (a.rfind("--input-macro-prefix-map", 0) == 0) {
+            if (a.rfind("--input-macro-prefix-map=", 0) != 0) {
+                fprintf(stderr,"gpucc: expected --input-macro-prefix-map=N:OLD=NEW\n");
+                return false;
+            }
+            pending_maps.push_back(a.substr(sizeof("--input-macro-prefix-map=")-1));
+        }
         else if (a.rfind("--input-define", 0) == 0) {
             if (a.rfind("--input-define=", 0) != 0) {
                 fprintf(stderr,"gpucc: expected --input-define=N:NAME[=VALUE]\n");
@@ -1064,15 +1074,23 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         opt.compile_only = true;
     }
-    if (!pending_defines.empty()) {
+    if (!pending_defines.empty() || !pending_maps.empty()) {
         if (!(opt.compile_flags & CF_AARCH64) || windows || opt.cxx || opt.rust || opt.data_asm) {
-            fprintf(stderr,"gpucc: --input-define requires ARM64 Linux C inputs\n");
+            fprintf(stderr,"gpucc: %s requires ARM64 Linux C inputs\n",
+                    pending_maps.empty() ? "--input-define" : "--input-macro-prefix-map");
             return false;
         }
         if (!resolve_input_defines(opt.inputs.size(), opt.defines, pending_defines, opt.input_defines)) {
             fprintf(stderr,"gpucc: invalid --input-define=N:NAME[=VALUE] for %zu inputs\n",opt.inputs.size());
             return false;
         }
+        if (!resolve_input_maps(opt.inputs.size(), pending_maps, opt.input_maps)) {
+            fprintf(stderr,"gpucc: invalid --input-macro-prefix-map=N:OLD=NEW for %zu inputs\n",opt.inputs.size());
+            return false;
+        }
+        // Private file names also require per-input forced includes and
+        // isolation from header caches, even without any private -D.
+        if (!opt.input_maps.empty()) opt.input_defines.resize(opt.inputs.size());
     }
     if (opt.force_includes.size() > 8) {
         fprintf(stderr, "gpucc: at most eight forced includes are supported\n");
@@ -1334,6 +1352,9 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             env_key.append("T:").append(std::to_string(i)).push_back('\0');
             for (const auto& def : opt.input_defines[i]) env_key.append("TD:").append(def).push_back('\0');
         }
+        for (size_t i = 0; i < opt.input_maps.size(); ++i)
+            for (const auto& map : opt.input_maps[i])
+                env_key.append("TM:").append(std::to_string(i)).append(":").append(map).push_back('\0');
         for (const auto& s : opt.macro_maps) { env_key.append("M:"); env_key.append(s); env_key.push_back('\0'); }
         for (const auto& s : opt.force_includes) { env_key.append("F:"); env_key.append(s); env_key.push_back('\0'); }
 
@@ -1374,7 +1395,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags, opt.is_c11,
             enable_pch ? &pch_plan : nullptr, max_pchs,
-            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps, opt.cxx, opt.input_defines, opt.coff_undefines);
+            daemon ? &daemon->vfs_cache : nullptr, opt.macro_maps, opt.cxx, opt.input_defines, opt.coff_undefines, opt.input_maps);
         if (all_tu_fids.empty() && !opt.inputs.empty()) {
             if (cuda_init_thr.joinable()) cuda_init_thr.join();
             if (out_dir_fd >= 0) ::close(out_dir_fd);

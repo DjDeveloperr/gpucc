@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "input_macro_maps.hpp"
 #include <cub/cub.cuh>
 #include <vector>
 #include <algorithm>
@@ -280,6 +281,7 @@ __device__ __forceinline__ void st_release_u32(uint32_t* p, uint32_t v) {
 struct PpTuState {
     uint16_t*   hash_head;
     uint32_t    hash_cap;
+    uint32_t    input_map_off; // root's private __FILE__ maps in d_paths
     PpMacroVer* macros;
     uint32_t    num_macros;
     uint32_t    max_macros;
@@ -968,6 +970,15 @@ struct PpExpCtx {
     bool               incomplete = false;
     bool               clock_macro = false;
 };
+
+__device__ __noinline__ void pp_put_file_macro(const PpExpCtx& ctx, PpOutBuf& out) {
+    const GpuVfs& vfs = *ctx.vfs;
+    if (ctx.file_id < 0 || ctx.file_id >= (int32_t)vfs.num_files) return;
+    const VfsFileEntry& f = vfs.d_files[ctx.file_id];
+    uint32_t off = ctx.st->input_map_off;
+    if (off && put_input_macro_path(out, vfs.d_paths + off, vfs.d_paths + f.path_off, f.path_len)) return;
+    out.puts(vfs.d_paths + f.macro_off, f.macro_len);
+}
 
 // Forward declaration
 template <bool TRACK_MUT = false>
@@ -1851,11 +1862,7 @@ __device__ __noinline__ void pp_expand_buffer(
                 if (ilen == 8 && dev_streq_cstr(id, 8, "__FILE__")) {
                     ctx.used_dynamic_builtin = true;
                     out.putc('"');
-                    const GpuVfs& vfs = *ctx.vfs;
-                    if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
-                        const VfsFileEntry& f = vfs.d_files[ctx.file_id];
-                        out.puts(vfs.d_paths + f.macro_off, f.macro_len);
-                    }
+                    pp_put_file_macro(ctx, out);
                     out.putc('"'); i = j; continue;
                 }
                 if (ilen == 14 && dev_streq_cstr(id, 14, "__GPUCC_STEM__")) {
@@ -2489,11 +2496,7 @@ __device__ __noinline__ bool pp_emit_special_builtin_ni(
     if (ilen == 8 && dev_streq_cstr(id, 8, "__FILE__")) {
         ctx.used_dynamic_builtin = true;
         out.putc('"');
-        const GpuVfs& vfs = *ctx.vfs;
-        if (ctx.file_id >= 0 && ctx.file_id < (int32_t)vfs.num_files) {
-            const VfsFileEntry& f = vfs.d_files[ctx.file_id];
-            out.puts(vfs.d_paths + f.macro_off, f.macro_len);
-        }
+        pp_put_file_macro(ctx, out);
         out.putc('"');
         return true;
     }
@@ -8565,7 +8568,9 @@ __global__ void k_pp_clone_template(
     uint32_t once_words,
     const uint32_t* __restrict__ d_tu_list = nullptr,
     const uint32_t* __restrict__ tmpl_fids = nullptr,
-    uint32_t* __restrict__ included = nullptr)
+    uint32_t* __restrict__ included = nullptr,
+    const TuDesc* __restrict__ tus = nullptr,
+    const uint32_t* __restrict__ input_map_off = nullptr)
 {
     uint32_t idx = blockIdx.x;
     if (idx >= num_tus) return;
@@ -8600,6 +8605,8 @@ __global__ void k_pp_clone_template(
     }
 
     if (threadIdx.x == 0) {
+        // Retries retain the initial root mapping just like the include bits.
+        if (input_map_off) dst.input_map_off = input_map_off[tus[tu].vfs_file_id];
         dst.num_macros = src.num_macros;
         dst.epoch      = src.epoch;
         dst.err_code   = src.err_code;
@@ -12536,7 +12543,8 @@ inline bool run_gpu_preprocessor(
         ? C.dep_fids.ensure<uint32_t>((size_t)num_tus * once_words) : nullptr;
     k_pp_clone_template<<<num_tus, 256>>>(
         (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
-        d_states, num_tus, once_words, nullptr, (const uint32_t*)C.tmpl_fids.ptr, included);
+        d_states, num_tus, once_words, nullptr, (const uint32_t*)C.tmpl_fids.ptr, included,
+        d_tus, vfs.d_input_map_off);
 
     PpVfsShared sh{
         (const VfsMacroDef*)C.vmd_defs.ptr,

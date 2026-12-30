@@ -5,6 +5,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "${CXX:-c++}" -std=c++17 -Isrc tests/aarch64/input-defines.cpp -o "$tmp/check"
 "$tmp/check"
+"${CXX:-c++}" -std=c++17 -Isrc tests/aarch64/input-macro-maps.cpp -o "$tmp/maps"
+"$tmp/maps"
 if [[ ${1:-} == --host-only ]]; then exit 0; fi
 
 cc=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu -O2 --elf-layout=llvm -c)

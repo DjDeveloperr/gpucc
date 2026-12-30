@@ -456,6 +456,7 @@ struct GpuVfs {
     // CLI -include forced header file IDs (processed before every TU)
     int32_t        force_inc_fids[8];
     uint32_t       num_force_inc;
+    const uint32_t* d_input_map_off; // private macro map offsets by root file ID
     uint32_t       input_defs_base; // 0 or first private file, indexed by root file ID
 };
 

@@ -26,7 +26,7 @@ class BatchTest(TestCase):
         self.add('alpha')
         self.add('beta')
 
-    def add(self, name, extra=(), directory='src', opt='-O2'):
+    def add(self, name, extra=(), directory='src', opt='-O2', relative=False):
         i = len(self.db)
         file = f'{directory}/{name}.mod.c'
         path = self.cwd / file
@@ -39,11 +39,14 @@ class BatchTest(TestCase):
         args = ['clang', opt, '-I', 'headers', '-include', 'force.h', '-D__KERNEL__',
                 '-D', 'MODULE', '-DCOUNT=0', '-DCOUNT=0', f'-DKBUILD_MODNAME="{name}"',
                 '-D', f'COUNT={i + 1}', *extra, '-MF', 'untouched.d', '-c', file, '-o', output]
-        entry = dict(directory=str(self.cwd), file=file, arguments=args)
+        if relative:
+            args[args.index(file)] = str(path)
+        entry = dict(directory=str(self.cwd), file=str(path) if relative else file, arguments=args)
         with mock.patch.object(subprocess, 'run', return_value=subprocess.CompletedProcess(
                 [], 0, b'preprocessed')), mock.patch.object(parity, 'reference_control',
                 return_value={'status': 'same', 'hashes': [parity.digest(self.refs[file])] * 2}):
-            row = parity.capture_one((i, entry), self.opt.root, {'clang': 'clang version test'}, verify=True)
+            row = parity.capture_one((i, entry), self.opt.root, {'clang': 'clang version test'},
+                                     base=self.cwd if relative else None, verify=True)
         self.assertEqual(row['status'], 'ready')
         self.db.append(entry)
         self.rows.append(row)
@@ -156,6 +159,44 @@ class BatchTest(TestCase):
         self.check(0)
         self.assertEqual(len(self.commands), 5)
         self.assertEqual(sum('--outdir' in cmd for cmd in self.commands), 1)
+
+    def test_generated_macro_maps_across_directories(self):
+        common = self.cwd / 'inc'
+        common.mkdir()
+        nested = self.cwd / 'longer-include'
+        nested.mkdir()
+        for i in range(6):
+            self.add(f'unit{i}', ['-I' + str(common), '-I' + str(nested)], directory=f'dir{i}', relative=True)
+        self.opt.source_batch_size = 6
+        self.opt.source_wave_size = 2
+        rows = self.check(0)
+        self.assertEqual(len(self.commands), 6)  # Two batches, three repeats each.
+        commands = [c for c in self.commands if '-Iinc' in c]
+        self.assertEqual(len(commands), 3)
+        for cmd in commands:
+            self.assertEqual([a for a in cmd if a.startswith('-fmacro-prefix-map=')],
+                             [f'-fmacro-prefix-map={common}/=inc/'])
+            inputs = cmd[cmd.index('-c') + 1:cmd.index('--outdir')]
+            self.assertEqual(len(inputs), 6)
+            for index, src in enumerate(inputs):
+                directory = Path(src).parent
+                prefix = f'--input-macro-prefix-map={index}:'
+                # A common later map still takes precedence over a private map.
+                self.assertEqual([a for a in cmd if a.startswith(prefix)],
+                                 [f'{prefix}{self.cwd}/{directory}/={directory}/',
+                                  f'{prefix}{nested}/=longer-include/'])
+        self.assertTrue(all(r['batch_wave_size'] == 2 for r in rows[2:]))
+
+    def test_generated_map_survives_singleton_after_capture_change(self):
+        self.add('gamma', ['-fno-PIE'], directory='first', relative=True)
+        self.add('delta', ['-fno-PIE'], directory='second', relative=True)
+        (self.opt.root / '2/reference.o').write_bytes(b'bad')
+        rows = self.check(1)
+        self.assertEqual(rows[2]['status'], 'capture-changed')
+        self.assertEqual(rows[3]['status'], 'exact')
+        cmd = next(c for c in self.commands if 'second/delta.mod.c' in c)
+        self.assertIn(f'-fmacro-prefix-map={self.cwd}/second/=second/', cmd)
+        self.assertFalse(any(a.startswith('--input-macro-prefix-map=') for a in cmd))
 
     def test_limit_and_selection(self):
         self.add('gamma')
