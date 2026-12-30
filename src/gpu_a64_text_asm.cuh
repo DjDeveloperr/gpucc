@@ -148,13 +148,20 @@ struct Expansion : Conditional {
             return args.p==args.end || *args.p==',' || *args.p==' ' || *args.p=='\t' || *args.p=='\r';
         }
         const char* start=args.p;
+        // CPP pads substituted tokens. Keep the immediate introducer with
+        // its operand even when expansion inserts blanks after '#'.
+        if (*start=='#') {
+            ++args.p;
+            if (args.done() || *args.p==',') return false;
+        }
+        const char* operand=args.p;
         unsigned depth=0;
         while (args.p<args.end) {
             char c=*args.p;
             if (!depth && c==',') break;
             if (!depth && (c==' ' || c=='\t' || c=='\r')) {
                 Cursor probe=args;
-                if (*start!='(' || (args.p[-1]!='|' && !probe.take('|')) || probe.done()) break;
+                if (*operand!='(' || (args.p[-1]!='|' && !probe.take('|')) || probe.done()) break;
                 args=probe;
                 continue;
             }
@@ -167,7 +174,7 @@ struct Expansion : Conditional {
         }
         // Parenthesized differences are often scaled by a divisor,
         // with whitespace on either side of the division operator.
-        if (*start=='(' && !depth) {
+        if (*operand=='(' && !depth) {
             Cursor probe=args;
             if (probe.take('/')) {
                 unsigned divisor;

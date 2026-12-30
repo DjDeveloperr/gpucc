@@ -760,6 +760,23 @@ mov dest.b[15], scratch.b[14]
 movi dest.2d, #0xff00ff00ff00ff00
 pmull2 dest.8h, scratch.16b, block.16b
 SRC
+cat >padded-immediate.S <<'SRC'
+#define LEVEL ((0b0101))
+#define STEPS 7
+.macro compare_to label, limit, reg
+    cmp \reg, \limit
+    b.lo \label
+.endm
+compare_to 1f, #LEVEL, x2
+compare_to 1f, #STEPS, x3
+1: ret
+SRC
+if [[ -z ${GPUCC:-} ]]; then
+    # Reproduce spacing inserted by the GPU preprocessor around replacements.
+    clang "${flags[@]}" -c padded-immediate.S -o expected.o
+    clang "${flags[@]}" -E -P padded-immediate.S | sed 's/#/#   /g' | ./test >actual.o
+    cmp expected.o actual.o
+fi
 cat >vector-more.S <<'SRC'
 .text
 .arch armv8-a+crypto+sha3
@@ -1058,7 +1075,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S vector-more.S vector-constants.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
