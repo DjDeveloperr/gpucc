@@ -17,7 +17,9 @@
 #include "gpu_a64_exports_elf.cuh"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
+#include "ir_capacity.cuh"
 #include <cub/cub.cuh>
+#include <thrust/iterator/transform_iterator.h>
 #include <chrono>
 #include <memory>
 #include <unordered_set>
@@ -4175,8 +4177,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         FuncJob& fj = d_jobs[jid];
 
         fj.inline_trace.depth = 0;
-        uint32_t est_ir = fj.tok_len * 6u + 1536u;
-        if (est_ir > 512 * 1024u) est_ir = 512 * 1024u;
+        uint32_t est_ir = ir_capacity::function(fj.tok_len);
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
             fj.error_code = -99;
@@ -6100,21 +6101,25 @@ static void run_arch_d_pipeline(
     // Kernel D1: Zero-Divergence 1-Warp-Per-Function Parser -> Compact GPU IR Arena
     // ========================================================
     uint32_t job_alloc = total_funcs ? total_funcs : 1;
-    uint64_t exact_ir_need = 0;
+    uint64_t sum_toks = 0;
     uint64_t exact_rel_need = 0;
     if (total_funcs > 0) {
-        uint32_t* d_sum_toks = d_bumps + 10;
+        // The classification counters in words 10 and 11 are dead here.
+        // Widen before summing so duplicated header bodies cannot wrap.
+        auto* d_sum_toks = reinterpret_cast<uint64_t*>(d_bumps + 10);
+        auto lengths = thrust::make_transform_iterator(d_keys_in, ir_capacity::WideCount{});
         size_t tb_r = 0;
-        CUDA_CHECK(cub::DeviceReduce::Sum(nullptr, tb_r, d_keys_in, d_sum_toks, total_funcs));
+        CUDA_CHECK(cub::DeviceReduce::Sum(nullptr, tb_r, lengths, d_sum_toks, total_funcs));
         d_tmp = P.cub_tmp.ensure<uint8_t>(tb_r + 16);
-        CUDA_CHECK(cub::DeviceReduce::Sum(d_tmp, tb_r, d_keys_in, d_sum_toks, total_funcs));
-        uint32_t sum_toks = 0;
-        CUDA_CHECK(cudaMemcpy(&sum_toks, d_sum_toks, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
+        CUDA_CHECK(cub::DeviceReduce::Sum(d_tmp, tb_r, lengths, d_sum_toks, total_funcs));
+        CUDA_CHECK(cudaMemcpy(&sum_toks, d_sum_toks, sizeof(sum_toks), cudaMemcpyDeviceToHost));
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)total_funcs * 64ULL  + 4096ULL;
     }
     uint64_t max_ir_cap      = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (256ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
-    uint32_t IR_ARENA_CAP    = (exact_ir_need  < 4ULL * 1024 * 1024) ? (4u * 1024u * 1024u) :
+    // Only the split parser needs extra room for chunks and stitching.
+    uint64_t exact_ir_need = total_funcs ? ir_capacity::requested(sum_toks, total_funcs) + 8ULL * 1024 * 1024 : 0;
+    uint32_t IR_ARENA_CAP    = arm64 ? ir_capacity::ordered(sum_toks, total_funcs, uint32_t(max_ir_cap)) :
+                               (exact_ir_need  < 4ULL * 1024 * 1024) ? (4u * 1024u * 1024u) :
                                ((exact_ir_need  > max_ir_cap) ? (uint32_t)max_ir_cap : (uint32_t)exact_ir_need);
     uint64_t est_code_cap    = (uint64_t)total_funcs * 4096ULL + 16ULL * 1024 * 1024;
     uint32_t CODE_ARENA_CAP  = (est_code_cap < 64ULL * 1024 * 1024) ? (64u * 1024u * 1024u) :
@@ -6123,6 +6128,8 @@ static void run_arch_d_pipeline(
                                ((exact_rel_need > 16ULL * 1024 * 1024) ? (16u * 1024u * 1024u) : (uint32_t)exact_rel_need);
 
     IrOp*       d_ir_arena = P.ir_arena.ensure<IrOp>(IR_ARENA_CAP);
+    if (tr) fprintf(stderr, "[TRACE-IR] tokens=%llu jobs=%u capacity=%u retained_bytes=%zu\n",
+                    (unsigned long long)sum_toks, total_funcs, IR_ARENA_CAP, P.ir_arena.cap);
     IrFuncMeta* d_meta     = P.meta.ensure<IrFuncMeta>(job_alloc);
     CUDA_CHECK(cudaMemsetAsync(d_bumps, 0, sizeof(uint32_t) * 6));
     CUDA_CHECK(cudaMemsetAsync(d_bumps + 9, 0, sizeof(uint32_t)));
