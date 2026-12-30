@@ -1597,15 +1597,21 @@ struct Parser {
         return take(TK_SEMI);
     }
 
-    // A guarded return can handle a sentinel word before the normal
-    // path. Every statement in the branch must be a checked store.
-    __device__ bool mask_guard() {
+    // A sentinel branch contains checked stores or guards a word
+    // shift that must avoid using the entire word width as a count.
+    __device__ bool mask_guard(unsigned globals) {
         if (!take(TK_IF) || !take(TK_LPAREN)) return false;
+        Symbol* tested = lookup();
         Kind t = word_operand();
         if (!unsigned_word(t) || !take(TK_EQ)) return false;
         bool grouped = take(TK_LPAREN);
-        if (!word_literal(word_bits(t)) || (grouped && !take(TK_RPAREN)) ||
-            !take(TK_RPAREN) || !take(TK_LBRACE) || kind() != TK_STAR) return false;
+        if (!word_literal(word_bits(t))) return false;
+        bool zero = !ts.d_val[pos-1];
+        if ((grouped && !take(TK_RPAREN)) || !take(TK_RPAREN)) return false;
+        if (take(TK_RETURN))
+            return zero && tested && tested >= symbols+globals && t == Kind::UInt &&
+                   take(TK_SEMI) && word_shift_loop(globals, tested);
+        if (!take(TK_LBRACE) || kind() != TK_STAR) return false;
         do { if (!mask_update()) return false; } while (kind() == TK_STAR);
         return take(TK_RETURN) && take(TK_SEMI) && take(TK_RBRACE);
     }
@@ -1665,6 +1671,68 @@ struct Parser {
             !take(TK_LBRACK) || lookup() != counter || !take(TK_IDENT) ||
             !take(TK_RBRACK)) return Kind::Invalid;
         return array->type.base;
+    }
+
+    __device__ bool word_constant(unsigned value) {
+        return word_literal(32) && ts.d_val[pos-1] == value;
+    }
+
+    // A null index denotes the first element. Otherwise the subscript
+    // may select the current word, its neighbor, or the final word.
+    __device__ bool word_access(Symbol* array, Symbol* index_var, TokKind offset = TK_EOF) {
+        if (lookup() != array || !take(TK_IDENT) || !take(TK_LBRACK)) return false;
+        if (index_var ? lookup() != index_var || !take(TK_IDENT) : !word_constant(0)) return false;
+        if (offset != TK_EOF && (!take(offset) || !word_constant(1))) return false;
+        return take(TK_RBRACK);
+    }
+
+    __device__ bool word_width(Kind element) {
+        if (kind() == TK_INT) return word_constant(word_bits(element));
+        Scalar measured;
+        return take(TK_LPAREN) && take(TK_SIZEOF) && take(TK_LPAREN) && type(measured) &&
+               measured.kind == element && take(TK_RPAREN) && take(TK_STAR) &&
+               word_constant(8) && take(TK_RPAREN);
+    }
+
+    // Shift an array in place. Ascending loops read the next word
+    // before overwriting the current one. Descending loops read the
+    // previous word. The final edge store has no adjacent input.
+    __device__ bool word_shift_loop(unsigned globals, Symbol* amount) {
+        unsigned before = count;
+        Scalar t;
+        if (!take(TK_FOR) || !take(TK_LPAREN) || !type(t) || t.is_const || t.volatile_base ||
+            (t.kind != Kind::UInt && t.kind != Kind::Int) || !add(Value, t) || !take(TK_ASSIGN))
+            return false;
+        bool reverse = t.kind == Kind::Int;
+        Symbol* counter = symbols + before;
+        if (!reverse && (!word_constant(0) || !take(TK_SEMI) || lookup() != counter ||
+                         !take(TK_IDENT) || !take(TK_LT))) return false;
+        Symbol* limit = lookup();
+        if (!limit || limit < symbols+globals || limit == counter || limit == amount ||
+            word_operand() != Kind::UInt || !take(TK_MINUS) || !word_constant(1) ||
+            !take(TK_SEMI)) return false;
+        if (reverse && (lookup() != counter || !take(TK_IDENT) || !take(TK_GT) ||
+                        !word_constant(0) || !take(TK_SEMI))) return false;
+        if (lookup() != counter || !take(TK_IDENT) || !take(reverse ? TK_DEC : TK_INC) ||
+            !take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+
+        Symbol* array = lookup();
+        Kind element = indexed_word(globals, counter, true);
+        TokKind shift = reverse ? TK_SHL : TK_SHR;
+        if (element == Kind::Invalid || !take(TK_ASSIGN) || !take(TK_LPAREN) ||
+            !word_access(array, counter) || !take(shift) || lookup() != amount ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_PIPE) || !take(TK_LPAREN) ||
+            !word_access(array, counter, reverse ? TK_MINUS : TK_PLUS) ||
+            !take(reverse ? TK_SHR : TK_SHL) || !take(TK_LPAREN) || !word_width(element) ||
+            !take(TK_MINUS) || lookup() != amount || !take(TK_IDENT) ||
+            !take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE))
+            return false;
+        pop_symbols(before);
+        Symbol* edge = reverse ? nullptr : limit;
+        TokKind offset = reverse ? TK_EOF : TK_MINUS;
+        return word_access(array, edge, offset) && take(TK_ASSIGN) &&
+               word_access(array, edge, offset) && take(shift) && lookup() == amount &&
+               take(TK_IDENT) && take(TK_SEMI);
     }
 
     __device__ bool counted_mask_loop(unsigned globals, Symbol* counter) {
@@ -4691,7 +4759,7 @@ struct Parser {
                     break;
                 }
                 if (kind() == TK_IF && returns_void) {
-                    if (no_calls || !mask_guard()) return false;
+                    if (no_calls || !mask_guard(globals)) return false;
                     continue;
                 }
                 if (kind() == TK_STAR) {

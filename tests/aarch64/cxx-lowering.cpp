@@ -930,6 +930,36 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
         assert(!lower(invalid));
     }
+    const std::string shift_words = R"cpp(typedef unsigned long Word;
+        extern "C" void down(Word *p, unsigned n, unsigned k) {
+            if (k == 0) return;
+            for (unsigned j = 0; j < n - 1; j++) {
+                p[j] = (p[j] >> k) | (p[j+1] << (64 - k));
+            }
+            p[n-1] = p[n-1] >> k;
+        }
+        extern "C" void up(Word *p, unsigned n, unsigned k) {
+            if (k == 0) return;
+            for (int j = n - 1; j > 0; j--) {
+                p[j] = (p[j] << k) | (p[j-1] >> ((sizeof(Word)*8) - k));
+            }
+            p[0] = p[0] << k;
+        }
+    )cpp";
+    assert(lower(shift_words, "down up"));
+    for (auto edit : {std::pair<const char*, const char*>{"Word *p", "const Word *p"},
+                      {"k == 0", "k == 1"}, {"k == 0", "n == 0"},
+                      {"j < n - 1", "j <= n - 1"}, {"j < n - 1", "j < n"},
+                      {"p[j+1]", "p[j-1]"}, {"p[j-1]", "p[j+1]"},
+                      {"64 - k", "32 - k"}, {"64 - k", "64 - n"},
+                      {"sizeof(Word)", "sizeof(unsigned)"}, {"sizeof(Word)*8", "sizeof(Word)*4"},
+                      {"p[n-1]", "p[n]"}, {"p[0]", "p[j]"}, {"p[0]", "p[1]"},
+                      {"int j = n", "unsigned j = n"}, {"j > 0", "j >= 0"},
+                      {"j--", "j++"}, {"p[0] << k", "p[0] >> k"}}) {
+        auto invalid = shift_words;
+        invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
+        assert(!lower(invalid));
+    }
     std::string walk = "unsigned f(unsigned x) { unsigned out = 0; "
                        "for (unsigned w = x, n; n = __builtin_ffs(w), w; w &= w - 1) "
                        "out ^= n; return out; }";
