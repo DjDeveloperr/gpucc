@@ -340,6 +340,58 @@ static void constant_arithmetic_tests() {
     check(pre + "const X:u32=(((((((((1)))))))));" + id);
 }
 
+static void constant_cast_tests() {
+    const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
+    // Kernel-style table bounds, masks and sizes cross the usize/u32/u64
+    // boundary. A cast binds more tightly than multiplication and addition.
+    check(pre + "type Size=usize; type Word=u32;"
+          "const END:Word=COUNT as Word+1; const MASK:u64=(COUNT-1) as u64;"
+          "const TOTAL:u64=(COUNT * STRIDE) as u64; const COUNT:Size=512;"
+          "const STRIDE:usize=8; const OFFSET:Size=4+END as usize*8;"
+          + api + "end()->u32{END}" + api + "mask()->u64{MASK}"
+          + api + "bytes()->u64{TOTAL}" + api + "offset()->Size{OFFSET}",
+          "unsigned int end(void){return 513U;}"
+          "unsigned long mask(void){return 511UL;}"
+          "unsigned long bytes(void){return 4096UL;}"
+          "unsigned long offset(void){return 4108UL;}");
+    check(pre + "const N:i32=-2; const W:u64=N as u64; const Z:u64=N as u32 as u64;"
+          "const T:u32=0x1_0000_0005u64 as u32; const S:isize=0x80000000u32 as i32 as isize;"
+          "const R:i64=-1isize as usize as i64; const B:u64=(T as u64)<<40;"
+          + api + "wide()->u64{W}" + api + "zero()->u64{Z}" + api + "low()->u32{T}"
+          + api + "signed_min()->isize{S}" + api + "bits()->i64{R}" + api + "high()->u64{B}",
+          "unsigned long wide(void){return 18446744073709551614UL;}"
+          "unsigned long zero(void){return 4294967294UL;}"
+          "unsigned int low(void){return 5U;}"
+          "unsigned long signed_min(void){return 18446744071562067968UL;}"
+          "unsigned long bits(void){return 18446744073709551615UL;}"
+          "unsigned long high(void){return 5497558138880UL;}");
+    // Before a cast, unconstrained integer expressions fall back to i32.
+    // A later typed operand can instead determine the whole source width.
+    check(pre + "const A:u64=(!0) as u64; const B:u64=!0u32 as u64;"
+          "const C:u32=((1<<40)+3usize) as u32; const D:u64=(1<<31) as u64;"
+          "const E:u64=((1+2u32) as usize+4) as u64; const F:i64=-2147483648 as i64;"
+          + api + "a()->u64{A+B+D+E}" + api + "b()->u32{C}" + api + "c()->i64{F}",
+          "unsigned long a(void){return 18446744073709551615UL+4294967295UL+18446744071562067968UL+7UL;}"
+          "unsigned int b(void){return 3U;}"
+          "unsigned long c(void){return 18446744071562067968UL;}");
+
+    std::string chain = pre + "const X:u64=-1";
+    for (unsigned i = 2; i < gpu_rust::max_expr; i += 2) chain += " as u64";
+    check(chain + ";" + api + "f()->u64{X}",
+          "unsigned long f(void){return 18446744073709551615UL;}");
+    const std::string id = api + "id(x:u32)->u32{x}";
+    check(chain + " as u64;" + id);
+    for (auto bad : {"u32=1 as", "u32=as u32", "u32=1 as Unknown", "u32=1 as u8",
+                     "u32=1 as u64", "usize=1 as u64", "u32=1 as u32 as", "u32=X as u32",
+                     "u32=MISSING as u32", "u32=1u64+2 as u32", "u32=(1u64+2usize) as u32",
+                     "u32=(1u32 as u64+2u32) as u32", "u32=1.0 as u32", "u32=1Word as u32",
+                     "u32=-1u32 as u32", "u64=4294967296u32 as u64", "u64=2147483648 as u64",
+                     "u64=(2147483647+1) as u64", "u64=(4294967295u32+1) as u64",
+                     "u32=(1<<32) as u32", "u32=1 as u32 << 3", "u32=1<<2 as u32",
+                     "u32=(0x1_ffff_ffffu64 as u32)+1", "i64=-N as i64; const N:i32=-2147483648"})
+        check(pre + "type Word=u32; const X:" + bad + ";" + id);
+}
+
 static void local_tests() {
     const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
     const std::string decls = pre + "type Word=usize; const MASK:Word=3; const OTHER:u64=2;";
@@ -393,6 +445,7 @@ int main() {
     alias_tests();
     constant_tests();
     constant_arithmetic_tests();
+    constant_cast_tests();
     local_tests();
     const std::string pre = "#![no_std]\n", api = "#[no_mangle]\npub extern \"C\" fn ";
     const std::string f = api + "f(x:i32)->i32{x}", body = pre + api + "f(x:i32)->i32{";

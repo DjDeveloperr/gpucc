@@ -7,7 +7,7 @@
 namespace gpu_rust {
 constexpr unsigned max_functions = 32, max_params = 8, max_depth = 8, max_expr = 64;
 constexpr unsigned max_aliases = 32, max_constants = 64, max_locals = 16;
-enum Scalar { Invalid, I32, U32, I64, U64, ISize, USize };
+enum Scalar : uint8_t { Invalid, I32, U32, I64, U64, ISize, USize };
 
 struct Parser {
     TokenStreamSoA& ts;
@@ -172,15 +172,17 @@ struct Parser {
         emit(TK_UNSIGNED, at);
         emit(wide() ? TK_LONG : TK_INT_KW, at);
     }
-    __device__ bool literal(uint64_t& value, bool negative, bool allow_suffix = true,
-                            Constraint* group = nullptr) const {
+    __device__ bool in_range(uint64_t value, bool negative) const {
+        uint64_t limit = wide() ? UINT64_MAX : UINT32_MAX;
+        if (signed_type()) limit = (limit >> 1) + negative;
+        return value <= limit;
+    }
+    __device__ bool literal(uint64_t& value, Scalar& suffix) const {
         if (kind() != TK_INT && kind() != TK_FLOAT) return false;
         const char* s = ts.d_src + ts.d_off[pos];
         unsigned len = ts.d_len[pos];
         bool hex = len > 2 && s[0] == '0' && s[1] == 'x';
         unsigned base = hex ? 16 : 10, i = hex ? 2 : 0;
-        uint64_t limit = wide() ? UINT64_MAX : UINT32_MAX;
-        if (signed_type()) limit = (limit >> 1) + negative;
         value = 0; // Rust leading zeroes are decimal.
         bool digits = false;
         while (i < len) {
@@ -188,14 +190,12 @@ struct Parser {
             if (!(hex ? is_xdigit_ch(s[i]) : is_digit_ch(s[i]))) break;
             digits = true;
             unsigned c = s[i++], digit = c <= '9' ? c-'0' : (c|32u)-'a'+10;
-            if (value > (limit-digit)/base) return false;
+            if (value > (UINT64_MAX-digit)/base) return false;
             value = value*base + digit;
         }
         if (!digits) return false;
-        if (i == len) return true;
-        if (!allow_suffix || primitive(s+i, len-i) != type) return false;
-        if (group) group->fixed = true;
-        return true;
+        suffix = i == len ? Invalid : primitive(s+i, len-i);
+        return i == len || suffix;
     }
 
     __device__ const Constant* lookup_constant() const {
@@ -275,59 +275,128 @@ struct Parser {
         }
     }
 
-    // A pending operator stores its left operand. Reduce ties left to
-    // right, stopping at parentheses. Leave init set on forward references
-    // so that no partial result can escape into another constant.
+    // Store operands before their users. Casts separate type constraints:
+    // (N - 1) as u64 must check the subtraction in N's type, even when
+    // the literal precedes N. Each node consumes at least one input token.
+    struct Term {
+        enum Kind : uint8_t { Literal, Reference, Cast, Binary } kind;
+        Scalar type;
+        TokKind op;
+        uint8_t lhs, rhs, offset;
+    };
+    static_assert(max_expr <= 255, "initializer indices must fit in a byte");
+
+    __device__ bool evaluate(Constant& c, Term* terms, uint64_t* values, unsigned n) {
+        Term& root = terms[n-1];
+        if (root.type && root.type != c.type) return false;
+        root.type = c.type;
+        // Propagate the contextual type into unsuffixed operands. Shift
+        // counts and cast inputs have independent types, defaulting to i32.
+        for (unsigned i = n; i-- > 0;) {
+            Term& t = terms[i];
+            if (!t.type) t.type = I32;
+            if (t.kind == Term::Binary) {
+                terms[t.lhs].type = t.type;
+                if (t.op != TK_SHL) terms[t.rhs].type = t.type;
+            }
+        }
+        for (unsigned i = 0; i < n; ++i) {
+            const Term& t = terms[i];
+            pos = c.init + t.offset;
+            type = t.type;
+            uint64_t mask = wide() ? UINT64_MAX : UINT32_MAX;
+            uint64_t& value = values[i];
+            if (t.kind == Term::Binary) {
+                value = values[t.rhs];
+                if (!fold(t.op, values[t.lhs], value, mask)) return false;
+            } else if (t.kind == Term::Cast) {
+                value = values[t.lhs];
+                // Only i32 needs sign extension. All other sources are
+                // already zero-extended or occupy the full LP64 width.
+                if (terms[t.lhs].type == I32 && (value & (1ull << 31)))
+                    value |= UINT64_MAX << 32;
+                value &= mask;
+            } else {
+                bool negative = t.op == TK_MINUS;
+                if (negative && !signed_type()) return false;
+                if (t.kind == Term::Literal) {
+                    if (!in_range(value, negative)) return false;
+                } else if (negative && value == (mask >> 1) + 1) return false;
+                if (negative) value = (0-value) & mask;
+                if (t.op == TK_BANG) value = ~value & mask;
+            }
+        }
+        c.value = values[n-1];
+        c.init = 0;
+        return true;
+    }
+
+    // Reduce ties left to right, stopping at parentheses. Leave init set
+    // on forward references so no partial result can escape.
     __device__ bool initializer(Constant& c) {
         pos = c.init;
-        type = c.type;
-        uint64_t mask = wide() ? UINT64_MAX : UINT32_MAX;
-        struct Frame { TokKind op; uint64_t lhs; };
+        Term terms[max_expr];
+        uint64_t values[max_expr];
+        struct Frame { TokKind op; uint8_t lhs, offset; };
         Frame stack[max_expr/2];
-        unsigned count = 0, depth = 0;
+        unsigned n = 0, count = 0, depth = 0;
         for (;;) {
             bool shift = count && stack[count-1].op == TK_SHL;
             while (!shift && take(TK_LPAREN)) {
                 if (++depth > max_depth || count == max_expr/2) return false;
-                stack[count++] = {TK_LPAREN, 0};
+                stack[count++] = {TK_LPAREN, 0, 0};
             }
-            bool negative = !shift && take(TK_MINUS);
-            if (negative && !signed_type()) return false;
-            bool invert = !shift && !negative && take(TK_BANG);
-            uint64_t value;
+            TokKind prefix = TK_EOF;
+            if (!shift && (kind() == TK_MINUS || kind() == TK_BANG)) {
+                prefix = kind();
+                ++pos;
+            }
+            Term& atom = terms[n];
+            atom = {Term::Literal, Invalid, prefix, 0, 0, uint8_t(pos-c.init)};
             if (kind() == TK_IDENT) {
                 const Constant* ref = lookup_constant();
-                if (!ref || (!shift && ref->type != type)) return false;
+                if (!ref) return false;
                 if (ref->init) return true;
-                value = ref->value;
-                if (negative && value == (mask >> 1) + 1) return false;
-            } else if (!literal(value, negative, !shift)) return false;
+                atom.kind = Term::Reference;
+                atom.type = ref->type;
+                values[n] = ref->value;
+            } else if (!literal(values[n], atom.type) || (shift && atom.type)) return false;
+            ++n;
             ++pos;
-            if (negative) value = (0-value) & mask;
-            if (invert) value = ~value & mask;
-            // A shift count is one independently typed atom. Do not
-            // misread x << n + 1 as (x << n) + 1.
-            if (shift && precedence(kind()) > precedence(TK_SHL)) return false;
+            // Only a single independent atom is supported as a shift count.
+            if (shift && (spelling("as") || precedence(kind()) > precedence(TK_SHL))) return false;
 
             for (;;) {
+                // Casts bind above all supported binary operations. Rust
+                // requires parentheses before << following a cast type.
+                while (word("as")) {
+                    Scalar dest = scalar();
+                    if (!dest || kind() == TK_SHL) return false;
+                    terms[n] = {Term::Cast, dest, TK_EOF, uint8_t(n-1), 0, uint8_t(pos-2-c.init)};
+                    ++n;
+                }
                 unsigned rank = precedence(kind());
                 while (count && stack[count-1].op != TK_LPAREN &&
                        precedence(stack[count-1].op) >= rank) {
                     Frame frame = stack[--count];
-                    if (!fold(frame.op, frame.lhs, value, mask)) return false;
+                    Scalar result = terms[frame.lhs].type;
+                    Scalar rhs = terms[n-1].type;
+                    if (frame.op != TK_SHL) {
+                        if (result && rhs && result != rhs) return false;
+                        if (!result) result = rhs;
+                    }
+                    terms[n] = {Term::Binary, result, frame.op, frame.lhs, uint8_t(n-1), frame.offset};
+                    ++n;
                 }
                 if (take(TK_RPAREN)) {
                     if (!depth) return false;
                     --depth;
                     --count;
-                } else if (take(TK_SEMI)) {
-                    if (depth) return false;
-                    c.value = value;
-                    c.init = 0;
-                    return true;
+                } else if (kind() == TK_SEMI) {
+                    return !depth && evaluate(c, terms, values, n);
                 } else {
                     if (!rank || count == max_expr/2) return false;
-                    stack[count++] = {kind(), value};
+                    stack[count++] = {kind(), uint8_t(n-1), uint8_t(pos-c.init)};
                     ++pos;
                     break;
                 }
@@ -373,7 +442,10 @@ struct Parser {
                     // usize/isize literals as an exponent. Reparse the
                     // entire spelling and emit only verified integers.
                     if (k == TK_INT || k == TK_FLOAT) {
-                        if (!literal(ts.d_val[pos], negative, true, &group)) return false;
+                        Scalar suffix;
+                        if (!literal(ts.d_val[pos], suffix) || (suffix && suffix != type) ||
+                            !in_range(ts.d_val[pos], negative)) return false;
+                        if (suffix) group.fixed = true;
                         k = TK_INT;
                     } else if (k != TK_IDENT) return false;
                     else if (contains(params, nargs)) group.fixed = true;
