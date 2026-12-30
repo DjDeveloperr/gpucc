@@ -67,23 +67,37 @@ static void check(const std::string& dir, const std::string& label, std::string 
     assert(!tu.error_code && tu.func_count==1);
     TypeRec& ft=types[j.type_id];
 
-    // Post-allocation IR. The incoming signed int spill and reload have
-    // been promoted to RBX. The leaf selector must eliminate both moves.
-    IrOp ir[]={{IR_PUSH,RBP},{IR_MOV_RR64,RBP,RSP},{IR_PROLOGUE_SUB_RSP},
-               {IR_MOV_RI32,RAX,0,0,0,42},{IR_NOP},{IR_LEAVE},{IR_RET}};
+    IrOp ir[32]{};
     IrFuncMeta meta{};
-    meta.ir_len=7;
     if (identity) {
-        ir[2].imm=16;
+        // Post-allocation IR. The signed int spill and reload have been
+        // promoted to RBX. The leaf selector must eliminate both moves.
+        meta.ir_len=7;
+        ir[0]={IR_PUSH,RBP};
+        ir[1]={IR_MOV_RR64,RBP,RSP};
+        ir[2]={IR_PROLOGUE_SUB_RSP,RSP,0,0,0,16};
         ir_reserve_callee_saves(ir,meta,1);
         ir[3]={IR_MOVSXD_RR,RBX,RDI};
         ir[4]={IR_MOVSXD_RR,RAX,RBX};
-    } else if (ft.members_count) {
-        ir[2].imm=16;
-        ir[4]=ir[3];
-        ir[3]={IR_MOV_MR32,RBP,RDI,0,0,uint64_t(-8)};
+        ir[5]={IR_LEAVE};
+        ir[6]={IR_RET};
+    } else {
+        // A constant return never reloads its incoming spill, so it cannot
+        // meet the allocator's two-use threshold. Lower the recorded IR.
+        scratch.dscr.init();
+        std::fill_n(scratch.local_hash,256,-1);
+        FuncCompilerT<X64IrRec,false,false> fc{};
+        fc.cur={&ts,j.body_start,j.body_end+1,&scratch.dscr};
+        fc.env=&e;
+        fc.sc=&scratch;
+        fc.a={ir,0,32};
+        fc.func_sym_id=j.sym_id;
+        fc.func_type_id=j.type_id;
+        fc.compile_function();
+        assert(!fc.err_code && !fc.a.overflow && fc.cur.pos==j.body_end+1);
+        meta.ir_len=fc.a.pos;
     }
-    unsigned bumps[48]{}, positions[7]{};
+    unsigned bumps[48]{}, positions[32]{};
     alignas(16) uint8_t code[16]{};
     RelocRec reloc{};
     blockDim.x=1;
@@ -109,7 +123,7 @@ static void check(const std::string& dir, const std::string& label, std::string 
         assert(run(r.bytes).error==ok && out[r.bytes]==0x55);
         assert(run(r.bytes-1).error==limit);
     }
-    if (identity) {
+    if (ft.members_count) {
         auto& p=params[ft.members_start];
         auto saved=p;
         tu.error_code=1; reject(); tu.error_code=0;
@@ -122,6 +136,22 @@ static void check(const std::string& dir, const std::string& label, std::string 
         p.name_len=0; reject(); p=saved;
         p.name_hash^=1; reject(); p=saved;
         ts.d_val=nullptr; reject(); ts.d_val=values;
+        if (!identity) {
+            // The location change needs a verified W0 write, even if a
+            // different prefix would also pass the leaf unwind checks.
+            unsigned op=instruction(code);
+            put(code,0x52800020); reject(); // mov w0,#1
+            put(code,0x1e60c000); reject();
+            put(code,0xd65f03c0); j.code_len=4; reject();
+            put(code,op); j.code_len=8;
+            kinds[8]=TK_IDENT; reject(); kinds[8]=TK_INT;
+            values[8]^=1; reject(); values[8]^=1;
+            auto raw=source.rfind(pp.substr(offsets[8],lengths[8]));
+            assert(raw!=std::string::npos);
+            source[raw]^=1; reject(); source[raw]^=1;
+            assert(run().error==ok);
+            return;
+        }
         values[8]^=1; reject(); values[8]^=1;
         unsigned use=offsets[8];
         offsets[8]=offsets[4]; reject(); offsets[8]=use;
@@ -169,6 +199,7 @@ static void check(const std::string& dir, const std::string& label, std::string 
         ts.d_src=raw.data();
         ts.src_size=raw.size()+1;
         lengths[7]=n;
+        values[7]=value;
         for (unsigned i=8; i<=10; ++i) offsets[i]=30+n+i-8;
         put(code,value ? (0x52800000 | ((value & 65535)<<5)) : 0x2a1f03e0);
         if (value>65535 || (n>1 && digits[0]=='0')) reject();
@@ -183,11 +214,17 @@ int main(int argc, char** argv) {
     check(argv[1],"identity",std::string(254,'\n')+
           "int\nforward_int(\n    int\n    input_7)\n{\n\treturn\n    input_7;\n}\n",
           "int forward_int(int input_7){return input_7;}",true);
-    // Valid C, but different types, expression, or parameter lifetime.
+    check(argv[1],"ignore","int ignore(\n int original)\n{\n   return 42;\n}\n",
+          "int ignore(int original){return 42;}",false);
+    check(argv[1],"zero","int clear_value(int arg) { return 0; }",
+          "int clear_value(int arg){return 0;}",false);
+    check(argv[1],"high","int maximum(int in_9) { return 65535; }",
+          "int maximum(int in_9){return 65535;}",false);
+    // Valid C, but different types or expressions.
     std::string u="int convert(unsigned x) { return x; }";
     std::string plus="int positive(int x) { return +x; }";
-    std::string unused="int ignore(int x) { return 42; }";
+    std::string octal="int octal(int x) { return 052; }";
     check(argv[1],"convert",u,u,true,false);
     check(argv[1],"positive",plus,plus,true,false);
-    check(argv[1],"ignore",unused,unused,false,false);
+    check(argv[1],"octal",octal,octal,false,false);
 }

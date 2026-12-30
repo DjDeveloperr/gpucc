@@ -279,7 +279,7 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
 
     // Preserve the fixed data section numbers. With function sections
     // .text stays empty and each live job gets its own section number.
-    Section sec[SEC_FIRST_CUSTOM+max_functions+DebugPlan::count]{};
+    Section sec[SEC_FIRST_CUSTOM+max_functions+DebugPlan::max_sections]{};
     uint8_t function_section[max_symbols]{};
     unsigned sections=SEC_FIRST_CUSTOM-1, text_bytes=0;
     sec[SEC_TEXT].align=4;
@@ -357,15 +357,7 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         sec[pdata].count=2*frames;
     }
     unsigned ns=split ? comdat_symbol(sections+1) : 2*sections, strings=4;
-    DebugPlan plan{};
-    if (debug) {
-        if (nf!=1 || (jobs[0].func_flags & 16u)) return {debug_source};
-        plan.first=sections+1;
-        plan.symbol_base=ns;
-        plan.text_symbol=split ? comdat_symbol(SEC_FIRST_CUSTOM) : 2*(SEC_TEXT-1);
-        sections+=DebugPlan::count;
-        ns+=2*DebugPlan::count;
-    }
+    if (debug && (nf!=1 || (jobs[0].func_flags & 16u))) return {debug_source};
     for (unsigned i=0; i<e.num_syms; ++i) {
         const SymRec& s=e.syms[i];
         if (s.kind==SYM_TYPEDEF || (s.linkage==LINK_LOCAL && !s.is_defined)) continue;
@@ -407,8 +399,16 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
     }
     if (ns==2*sections) return {symbol};
 
+    DebugPlan plan{};
     if (debug) {
         if (!plan.match(input,e,ts,jobs[0],code+jobs[0].code_off)) return {debug_source};
+        // Append debug symbols after validating the function and determining
+        // whether the parameter needs a separate location list.
+        plan.first=sections+1;
+        plan.symbol_base=ns;
+        plan.text_symbol=split ? comdat_symbol(SEC_FIRST_CUSTOM) : 2*(SEC_TEXT-1);
+        sections+=plan.section_count();
+        ns+=2*plan.section_count();
         plan.emit(sec,nullptr);
         for (unsigned i=plan.first; i<=sections; ++i) {
             if (sec[i].size>section_limit) return {limit};

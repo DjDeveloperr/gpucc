@@ -12,16 +12,18 @@ struct DebugInput {
 };
 
 struct DebugPlan {
-    static constexpr unsigned count=3;
+    static constexpr unsigned max_sections=4;
     const char* path;
     const char* name;
     const char* param;
-    unsigned param_len, param_line, code_len;
+    unsigned param_len, param_line, code_len, clobber_pc;
     unsigned path_len, name_len, decl_line, stmt_line, column;
     unsigned first, symbol_base, text_symbol;
 
+    __device__ unsigned section_count() const { return clobber_pc ? 4 : 3; }
+
     __device__ static const char* section_name(unsigned n) {
-        return n==0 ? ".debug_abbrev" : n==1 ? ".debug_info" : ".debug_line";
+        return n==0 ? ".debug_abbrev" : n==1 ? ".debug_info" : n==2 ? ".debug_line" : ".debug_loc";
     }
 
     // The ordinary symbol and frame checks have already passed. Require
@@ -40,7 +42,7 @@ struct DebugPlan {
             in.tu->func_start || in.tu->func_count!=1 || e.num_syms!=1 ||
             e.data_size || e.rodata_size || e.bss_size || e.num_data_relocs ||
             j.body_start!=5+args || j.body_end!=9+args || (j.func_flags & (16u|256u)) ||
-            j.reloc_count || j.code_len!=(args ? 4 : 8) || j.frame.frameless!=1 || (j.code_off & 3) ||
+            j.reloc_count || (j.code_len!=4 && j.code_len!=8) || j.frame.frameless!=1 || (j.code_off & 3) ||
             j.frame.pac || j.frame.save_base || j.frame.leave_pc ||
             j.debug_file!=unsigned(in.tu->vfs_file_id) || !j.debug_line) return false;
         for (unsigned pc : j.frame.save_pc) if (pc) return false;
@@ -48,6 +50,7 @@ struct DebugPlan {
         if (s.linkage!=LINK_GLOBAL || s.name_off!=ts.d_off[1] || s.name_len!=ts.d_len[1])
             return false;
         code_len=j.code_len;
+        clobber_pc=0;
         if (instruction(code+code_len-4)!=0xd65f03c0) return false; // ret x30
         const VfsFileEntry& f=in.files[in.tu->vfs_file_id];
         if (!f.path_len || f.path_len>4096 || !range(f.path_off,f.path_len,in.paths_size) ||
@@ -106,13 +109,13 @@ struct DebugPlan {
         } else if (!take(TK_VOID,"void")) return false;
         if (!take(TK_RPAREN,")") || !take(TK_LBRACE,"{") || !take(TK_RETURN,"return"))
             return false;
-        if (args) {
+        if (args && code_len==4) {
             // With RET as the only instruction, the incoming W0 still
             // holds this parameter everywhere in the subprogram.
             if (!take(TK_IDENT,nullptr,true) || ts.d_val[t-1]!=e.params[ft.members_start].name_hash ||
                 !dev_streq(param,param_len,ts.d_src+ts.d_off[t-1],ts.d_len[t-1])) return false;
         } else {
-            if (!take(TK_INT,nullptr,true)) return false;
+            if (code_len!=8 || !take(TK_INT,nullptr,true)) return false;
             unsigned len=ts.d_len[t-1], value=0;
             const char* digits=src+at-len;
             if (len>5 || (len>1 && digits[0]=='0')) return false;
@@ -120,8 +123,9 @@ struct DebugPlan {
                 if (digits[i]<'0' || digits[i]>'9') return false;
                 value=value*10+unsigned(digits[i]-'0');
             }
-            if (value>65535 ||
+            if (value>65535 || !ts.d_val || ts.d_val[t-1]!=value ||
                 instruction(code)!=(value ? 0x52800000u | (value<<5) : 0x2a1f03e0u)) return false;
+            if (args) clobber_pc=4; // W0 holds the result starting at RET.
         }
         return take(TK_SEMI,";") && take(TK_RBRACE,"}") && take(TK_EOF,nullptr);
     }
@@ -133,12 +137,14 @@ struct DebugPlan {
         Section& abbrev=sec[first];
         Section& info=sec[first+1];
         Section& line=sec[first+2];
+        // DW_AT_location is a section offset for a list, otherwise an expression.
+        const uint8_t location_form=clobber_pc ? 0x17 : 0x18;
         const uint8_t forms[]={
             1,0x11,1, 0x25,8, 0x13,5, 3,8, 0x10,0x17, 0x11,1, 0x12,6, 0,0, // CU
             2,0x2e,uint8_t(param_len!=0), 0x11,1, 0x12,6, 0x40,0x18, 3,8, 0x3a,0x0b, 0x3b,0x0f,
             0x27,0x19, 0x49,0x13, 0x3f,0x19, 0,0, // prototyped external subprogram
             3,0x24,0, 3,8, 0x3e,0x0b, 0x0b,0x0b, 0,0, // base type
-            4,0x05,0, 2,0x18, 3,8, 0x3a,0x0b, 0x3b,0x0f, 0x49,0x13, 0,0, // parameter
+            4,0x05,0, 2,location_form, 3,8, 0x3a,0x0b, 0x3b,0x0f, 0x49,0x13, 0,0, // parameter
             0
         };
         abbrev.size=sizeof(forms);
@@ -164,7 +170,8 @@ struct DebugPlan {
         d.word(0);
         if (param_len) {
             d.byte(4);
-            d.byte(1); d.byte(0x50); // DW_OP_reg0
+            if (clobber_pc) ref(symbol_base+6,8); // DW_FORM_sec_offset into .debug_loc
+            else { d.byte(1); d.byte(0x50); } // DW_FORM_exprloc, DW_OP_reg0
             d.string(param,param_len); d.byte(1); d.leb(param_line);
             param_type=d.pos;
             d.word(0);
@@ -195,6 +202,24 @@ struct DebugPlan {
         l.byte(0); l.byte(1); l.byte(1); // end_sequence
         l.length(0);
         line.size=l.pos;
+
+        if (clobber_pc) {
+            // DWARF 4 ranges are relative to the CU low_pc. Only the DIE's
+            // section offset is relocated. At RET the live W0 is the result,
+            // so recover the original argument from the entry value of W0.
+            Section& loc=sec[first+3];
+            A64DwarfBytes v{out ? out+loc.raw : nullptr,0};
+            auto offset=[&](unsigned pc) { v.word(pc); v.word(0); };
+            offset(0); offset(clobber_pc);
+            v.byte(1); v.byte(0); // two-byte expression length
+            v.byte(0x50); // DW_OP_reg0
+            offset(clobber_pc); offset(code_len);
+            v.byte(4); v.byte(0);
+            v.byte(0xf3); v.byte(1); v.byte(0x50); // DW_OP_GNU_entry_value(DW_OP_reg0)
+            v.byte(0x9f); // DW_OP_stack_value
+            offset(0); offset(0); // end of list
+            loc.size=v.pos;
+        }
     }
 };
 } // namespace a64_coff

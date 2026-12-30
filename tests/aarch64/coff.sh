@@ -184,9 +184,13 @@ sed -n -e '/^__device__ .*bool lex_is_/p' \
 "${CXX:-c++}" -std=c++20 -ffunction-sections -Wl,--gc-sections -Isrc -I"$src" -I"$tmp" \
     "$src/dwarf.cpp" -o "$tmp/dwarf"
 "$tmp/dwarf" "$(realpath "$tmp")"
-echo 'int before(void) { return 13; }' >"$tmp/before.c"
+# A different register and expression length make a stray reference to
+# the first location list distinguishable from a relocated W0 list.
+echo 'double before(double x) { return -x; }' >"$tmp/before.c"
 debug=(-O2 -gdwarf-4 -g -ffp-exception-behavior=maytrap -c)
 clang --target=aarch64-windows "${debug[@]}" "$tmp/before.c" -o "$tmp/before.obj"
+debug_cases=(leaf identity ignore zero high)
+declare -A debug_entry=([leaf]=debug_answer [identity]=forward_int [ignore]=ignore [zero]=clear_value [high]=maximum)
 inspect_debug() {
     local obj=$tmp/$1.obj exe=$tmp/$1.exe entry=$2 addr
     llvm-dwarfdump --verify "$obj" >"$tmp/$1.verify"
@@ -196,10 +200,11 @@ inspect_debug() {
         /debug:dwarf /opt:noref /opt:noicf "/out:$exe" "$tmp/before.obj" "$obj"
     llvm-dwarfdump --verify "$exe" >>"$tmp/$1.verify"
     # Keep DIE indentation and child terminators to compare scope. Ignore
-    # CU-relative offsets, the producer, build directory and GNU extension.
+    # DIE offsets, the producer, build directory and GNU call-site attribute.
     llvm-dwarfdump --debug-info "$exe" | sed -n '/DW_AT_producer\|DW_AT_comp_dir\|DW_AT_GNU_all_call_sites/d
         /^0x[0-9a-f]*: .*\(DW_TAG_\|NULL\)/s/^0x[0-9a-f]*://p
-        /DW_AT_type/s/0x[0-9a-f]* //; /DW_AT_/p'
+        /DW_AT_type/s/0x[0-9a-f]* //; /DW_AT_/p
+        /\[0x.*DW_OP_/p'
     llvm-dwarfdump --debug-line "$exe" | grep '^0x'
     addr=$(llvm-nm "$exe" | awk -v entry="$entry" '$3==entry {print "0x"$1}')
     test -n "$addr"
@@ -209,10 +214,9 @@ for mode in plain ms gnu; do
     flags=(--target=aarch64-windows -fasync-exceptions)
     if [[ $mode == gnu ]]; then flags=("$target"); fi
     if [[ $mode != plain ]]; then flags+=(-ffunction-sections); fi
-    for case_name in leaf identity; do
+    for case_name in "${debug_cases[@]}"; do
         name=$case_name-$mode
-        entry=debug_answer
-        if [[ $case_name == identity ]]; then entry=forward_int; fi
+        entry=${debug_entry[$case_name]}
         clang "${flags[@]}" "${debug[@]}" "$(realpath "$tmp/$case_name.c")" -o "$tmp/ref-$name.obj"
         inspect_debug "ref-$name" "$entry" >"$tmp/debug-reference"
         inspect_debug "$name" "$entry" >"$tmp/debug-actual"
@@ -220,22 +224,31 @@ for mode in plain ms gnu; do
         if [[ $case_name == identity ]]; then
             grep -q 'DW_AT_location.*DW_OP_reg0 W0' "$tmp/debug-actual"
             test "$(grep -Fc '/identity.c:260:2' "$tmp/debug-actual")" = 1
-        else
+        elif [[ $case_name == leaf ]]; then
             test "$(grep -Fc '/leaf.c:132:5' "$tmp/debug-actual")" = 2
+        else
+            # Check the CU-relative ranges, expression lengths and terminator
+            # byte for byte as well as both relocated intervals above.
+            for obj in "$name" "ref-$name"; do
+                llvm-objcopy --dump-section ".debug_loc=$tmp/$obj.loc" "$tmp/$obj.obj" "$tmp/dump.obj"
+            done
+            cmp "$tmp/$name.loc" "$tmp/ref-$name.loc"
+            grep -q '): DW_OP_reg0 W0$' "$tmp/debug-actual"
+            grep -q 'DW_OP_GNU_entry_value(DW_OP_reg0 W0), DW_OP_stack_value' "$tmp/debug-actual"
         fi
     done
 done
 # Clang accepts all three C inputs rejected by the device writer. Even
-# identical instructions need not imply the same parameter type or scope.
-for name in convert positive ignore; do
+# identical instructions need not imply the same parameter type or source spelling.
+for name in convert positive octal; do
     clang --target=aarch64-windows "${debug[@]}" "$tmp/$name.c" -o "$tmp/ref-$name.obj"
     llvm-dwarfdump --verify "$tmp/ref-$name.obj" >"$tmp/ref-$name.verify"
     llvm-dwarfdump --debug-info "$tmp/ref-$name.obj" >"$tmp/ref-$name.dwarf"
 done
 grep -q 'DW_AT_type.*"unsigned int"' "$tmp/ref-convert.dwarf"
 grep -q 'DW_AT_location.*DW_OP_reg0 W0' "$tmp/ref-positive.dwarf"
-grep -q 'entry_value.*DW_OP_reg0' "$tmp/ref-ignore.dwarf"
-echo 'ARM64 COFF DWARF 4 parameter scope, types, relocations and linked statement locations passed'
+grep -q 'entry_value.*DW_OP_reg0' "$tmp/ref-octal.dwarf"
+echo 'ARM64 COFF DWARF 4 parameter scope, location lists, types, relocations and linked statements passed'
 
 if (( $# )); then
     gpucc=$1
@@ -257,16 +270,15 @@ if (( $# )); then
             exit 1
         fi
     }
-    for case_name in leaf identity; do
-        entry=debug_answer
-        if [[ $case_name == identity ]]; then entry=forward_int; fi
+    for case_name in "${debug_cases[@]}"; do
+        entry=${debug_entry[$case_name]}
         "$gpucc" --target=aarch64-windows -fasync-exceptions -ffunction-sections "${debug[@]}" \
             "$tmp/$case_name.c" -o "$tmp/$case_name-device.obj"
         inspect_debug "ref-$case_name-ms" "$entry" >"$tmp/debug-reference"
         inspect_debug "$case_name-device" "$entry" >"$tmp/debug-actual"
         diff -u "$tmp/debug-reference" "$tmp/debug-actual"
     done
-    for name in convert positive ignore; do
+    for name in convert positive octal; do
         reject --target=aarch64-windows "${debug[@]}" "$tmp/$name.c"
     done
     reject "${async[@]}" -g "$tmp/leaf.c"
