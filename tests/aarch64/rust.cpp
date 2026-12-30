@@ -39,7 +39,7 @@ struct Input {
         uint8_t state = S_CODE;
         for (unsigned i = 0; i < n; ++i) {
             if (!(i % LEX_CHUNK)) starts[i / LEX_CHUNK] = find_chunk_safe_start(src.data(), n, i, state, !rust);
-            state = dfa_apply(lex_transition(src[i], !rust), state);
+            state = dfa_apply(dfa_char_trans(src[i], !rust), state);
         }
         for (unsigned i = 0; i < chunks; ++i) {
             threadIdx.x = i;
