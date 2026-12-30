@@ -73,6 +73,13 @@ static bool lower(const std::string& source, const std::string& expected = "",
         if (kinds[i] == TK_INT && text == "(") {
             assert(i && kinds[i-1] == TK_LPAREN && kinds[i+1] == TK_RPAREN && values[i] <= 1);
         }
+        if (text == "enum" && kinds[i] == TK_TYPEDEF) {
+            unsigned j = i+1;
+            while (j < ts.total_tokens && kinds[j] != TK_SEMI) ++j;
+            assert(j >= i+3 && j < ts.total_tokens && kinds[j-1] == TK_IDENT);
+            assert(offsets[j-1] >= n && values[j-1] == fnv1a_hash(bytes.data()+offsets[j-1], lengths[j-1]));
+            if (j == i+3) assert(kinds[i+1] == TK_INT_KW);
+        }
         if (text == "using" && kinds[i] != TK_SEMI) {
             assert(i+4 < ts.total_tokens && kinds[i] == TK_TYPEDEF && kinds[i+1] == TK_EXTENSION);
             unsigned j = i+2;
@@ -970,6 +977,68 @@ namespace lookup { using ::find; }
         "extern \"C\" { extern inline __attribute__((__gnu_inline__)) int f() { return 2; } }",
         "char *f(char *) asm(\"x\"); namespace A { using ::f; } const char *f(const char *) asm(\"x\");"
         "extern \"C\" const char *g(const char *s) { return A::f(s); }"
+    }) assert(!lower(bad));
+    assert(lower(R"cpp(extern "C++" {
+namespace packet {
+    enum class Byte : unsigned char;
+    static_assert(sizeof(Byte) == 1);
+    enum class Byte : unsigned char {};
+    enum class Byte : unsigned char;
+}
+}
+namespace packet {
+    typedef unsigned long Word;
+    enum struct Id : Word {};
+}
+namespace other { enum class Byte : unsigned short {}; }
+enum class Status;
+enum struct Status : signed int {};
+static_assert(alignof(packet::Id) == 8);
+static_assert(sizeof(Status) == 4);
+typedef struct {
+    packet::Byte tag;
+    other::Byte code;
+    Status state;
+    packet::Id key;
+    char tail[2 * sizeof(packet::Byte)];
+} Frame;
+extern "C" unsigned frame_size() { return sizeof(Frame); }
+extern "C" unsigned byte_size() { return sizeof(packet::Byte); }
+extern "C" unsigned code_size() { return sizeof(other::Byte); }
+extern "C" unsigned word_align() { return alignof(packet::Id); }
+extern "C" unsigned state_size() { return sizeof(Status); }
+)cpp", "frame_size byte_size code_size word_align state_size"));
+    assert(lower("namespace S { typedef unsigned long Index; }"
+                 "enum class Code : S::Index; enum struct Code : unsigned long int {};"
+                 "static_assert(sizeof(Code) == 8); static_assert(alignof(Code) == 8);"));
+    assert(lower("enum class Key; enum class Key {}; enum class Key : int;"
+                 "static_assert(sizeof(Key) == 4);"));
+    assert(!lower("enum class Key : unsigned char {};", "", 8));
+    assert(lower("enum class Key : unsigned char {};", "", 9, false, true));
+    for (const char* bad : {
+        "enum class E : unsigned char {}; enum class E : unsigned char {};",
+        "enum class E : unsigned char; enum struct E : signed char {};",
+        "enum class E : unsigned char {}; enum class E;",
+        "enum class E; enum struct E : unsigned {};",
+        "enum class E : unsigned long {}; enum class E : unsigned long long;",
+        "enum class E : unsigned char { A };", "enum struct E : int {,};",
+        "enum class E : float {};", "enum class E : int * {};",
+        "enum class E : E {};", "enum class E : unsigned char {} value;",
+        "enum class E : unsigned char {}", "enum class : unsigned char {};",
+        "struct E; enum class E {};", "enum class E {}; union E;",
+        "enum E { V }; enum class E {};", "enum class E {}; enum E { V };",
+        "typedef int E; enum class E {};", "enum class E {}; typedef int E;",
+        "namespace N { enum class E : unsigned char; } namespace N { enum class E : int {}; }",
+        "enum class E : unsigned char {}; static_assert(sizeof(E) == 4);",
+        "enum class E {}; typedef struct S { E code; } S;"
+        "extern \"C\" int f(S *s) { return s->code; }",
+        "enum class E {}; int f() { return E(); }",
+        "enum class E {}; int f() { return E(1); }",
+        "enum class E {}; int f() { return E; }",
+        "enum class E {}; extern \"C\" int f(E e) { return e; }",
+        "enum class E {}; extern \"C\" E f(int i) { return i; }",
+        "enum class E {}; enum class F {}; extern \"C\" E f(F a) { return a; }",
+        "namespace N { enum class E {}; } int f() { return N::E(0); }"
     }) assert(!lower(bad));
     assert(lower(R"cpp(extern "C" {
 enum Direction { Left = -3, Down, Right = 7, East = Right, Up, };

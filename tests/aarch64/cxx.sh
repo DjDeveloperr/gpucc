@@ -738,6 +738,55 @@ grep -Eq ' T _Z10other_lockPViS0_$' "$tmp/modes.nm"
 aarch64-linux-gnu-g++ -static "$tmp/modes-main.cc" "$tmp/modes.o" -o "$tmp/modes"
 timeout 15 qemu-aarch64-static "$tmp/modes"
 
+cat >"$tmp/scoped.cc" <<'SRC'
+extern "C++" {
+namespace packet {
+    enum class Byte : unsigned char;
+    static_assert(sizeof(Byte) == 1);
+    enum class Byte : unsigned char {};
+    enum class Byte : unsigned char;
+}
+}
+namespace packet {
+    typedef unsigned long Word;
+    enum struct Id : Word {};
+}
+namespace other { enum class Byte : unsigned short {}; }
+enum class Status;
+enum struct Status : signed int {};
+static_assert(alignof(packet::Id) == 8);
+static_assert(sizeof(Status) == 4);
+typedef struct {
+    packet::Byte tag;
+    other::Byte code;
+    Status state;
+    packet::Id key;
+    char tail[2 * sizeof(packet::Byte)];
+} Frame;
+extern "C" unsigned frame_size() { return sizeof(Frame); }
+extern "C" unsigned byte_size() { return sizeof(packet::Byte); }
+extern "C" unsigned code_size() { return sizeof(other::Byte); }
+extern "C" unsigned word_align() { return alignof(packet::Id); }
+extern "C" unsigned state_size() { return sizeof(Status); }
+SRC
+cat >"$tmp/scoped-main.c" <<'SRC'
+typedef struct {
+    unsigned char tag;
+    unsigned short code;
+    int state;
+    unsigned long key;
+    char tail[2];
+} Frame;
+extern unsigned frame_size(void), byte_size(void), code_size(void), word_align(void), state_size(void);
+int main(void) {
+    return frame_size() != sizeof(Frame) || byte_size() != 1 || code_size() != 2 ||
+           word_align() != _Alignof(unsigned long) || state_size() != sizeof(int);
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -c "$tmp/scoped.cc" -o "$tmp/scoped.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/scoped.o" "$tmp/scoped-main.c" -o "$tmp/scoped"
+timeout 15 qemu-aarch64-static "$tmp/scoped"
+
 cat >"$tmp/imports.cc" <<'SRC'
 extern "C" {
     struct Channel;

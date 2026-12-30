@@ -12,11 +12,12 @@ namespace gpu_cxx {
 using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
-    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport, EnumType, UnaryOverload
+    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
+    EnumType, UnaryOverload, ScopedEnum
 };
 struct Scalar {
-    Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
-    Kind base;
+    Kind kind; // Invalid for a pointer.
+    Kind base; // Builtin pointee type or scoped enum underlying type.
     uint8_t const_mask;
     uint8_t pointers : 4; // zero to eight levels
     bool is_const : 1;
@@ -184,7 +185,8 @@ struct Parser {
         // Parameters and automatic locals are never namespace members.
         if (!member || (member->role != Alias && member->role != Opaque && member->role != Record &&
                         member->role != Function && member->role != Definition &&
-                        member->role != UnaryOverload && member->role != ConstantQuery)) return nullptr;
+                        member->role != UnaryOverload && member->role != ConstantQuery &&
+                        member->role != ScopedEnum)) return nullptr;
         return member;
     }
 
@@ -289,7 +291,7 @@ struct Parser {
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
     __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false,
-                         Symbol** callback_alias = nullptr) {
+                         Symbol** callback_alias = nullptr, bool scoped_layout = false) {
         bool prefix = take(TK_CONST);
         bool vol = take(TK_VOLATILE);
         if (vol && !prefix) prefix = take(TK_CONST);
@@ -337,6 +339,11 @@ struct Parser {
             opaque = true;
         } else if (kind() == TK_IDENT) {
             Symbol* sym = resolve();
+            if (scoped_layout && sym && sym->role == ScopedEnum && !prefix && !vol) {
+                out = sym->type;
+                use_name(pos++, sym->name);
+                return true;
+            }
             if (sym && sym->role == CallbackType && callback_alias && !prefix && !vol) {
                 *callback_alias = symbols + sym->start;
                 ++pos;
@@ -918,7 +925,8 @@ struct Parser {
                         ts.d_kind[pos+2] != TK_RPAREN) s = &symbols[s->nonempty-1];
                     if (!s || s->role == Namespace || s->role == InlineNamespace ||
                         s->role == Alias || s->role == Opaque || s->role == Record ||
-                        s->role == VaList || s->role == CallbackType || s->role == EnumType || s->type.by_value() ||
+                        s->role == VaList || s->role == CallbackType || s->role == EnumType ||
+                        s->role == ScopedEnum || s->type.by_value() ||
                         s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == ConstantQuery) {
@@ -1039,9 +1047,59 @@ struct Parser {
             ++pos;
             return true;
         }
-        if (tag_count == 64) return false;
+        Symbol* existing = lookup_in(0);
+        if ((existing && existing->role == ScopedEnum) || tag_count == 64) return false;
         tag_names[tag_count++] = pos++;
         last_tag = tag_count;
+        return true;
+    }
+
+    // A scoped enum with a fixed underlying type is complete even at
+    // its opaque declaration. Keep the scoped identity separate from the
+    // storage typedef. Only layout contexts may use it as a type.
+    __device__ bool scoped_enum() {
+        uint32_t start = pos - 1;
+        ++pos; // class or struct
+        uint32_t name = pos;
+        if (kind() != TK_IDENT) return false;
+        Symbol* sym = lookup_in(scope_id);
+        if (sym) {
+            if (sym->role != ScopedEnum) return false;
+            use_name(pos++, sym->name);
+        } else {
+            if (!scope_id) {
+                for (unsigned i = 0; i < tag_count; ++i)
+                    if (same(name, tag_names[i])) return false;
+            }
+            if (!add(ScopedEnum)) return false;
+            sym = &symbols[count-1];
+            if (!alias_name(*sym)) return false;
+            sym->type.kind = Kind::Named;
+            sym->type.record = uint16_t(count);
+        }
+        Scalar base{};
+        base.kind = Kind::Int;
+        bool explicit_base = take(TK_COLON);
+        if (explicit_base && (!type(base) || base.kind < Kind::Char || base.kind > Kind::ULongLong ||
+                              base.is_const)) return false;
+        if (sym->type.base != Kind::Invalid && sym->type.base != base.kind) return false;
+        sym->type.base = base.kind;
+        uint32_t end = pos;
+        if (take(TK_LBRACE)) {
+            if (sym->start || !take(TK_RBRACE)) return false;
+            sym->start = end;
+            ts.d_kind[end] = ts.d_kind[end+1] = TK_SEMI;
+        }
+        if (!take(TK_SEMI)) return false;
+        // Move only the name past the checked base specifiers. The C
+        // declaration pass sees the exact storage width and signedness.
+        ts.d_kind[start] = TK_TYPEDEF;
+        if (explicit_base) {
+            ts.d_kind[start+1] = ts.d_kind[name+1] = TK_EXTENSION;
+            reverse_header(name+1, end);
+            reverse_header(name, end);
+            if (sym->name == name) sym->name = end-1;
+        } else ts.d_kind[start+1] = TK_INT_KW;
         return true;
     }
 
@@ -1133,7 +1191,7 @@ struct Parser {
             ++pos;
             return true;
         }
-        return type(t, allow_record, true);
+        return type(t, allow_record, true, nullptr, true);
     }
 
     __device__ bool enum_value(const Scalar& t) {
@@ -1260,7 +1318,7 @@ struct Parser {
     // For the supported AAPCS64 scalar types, size equals alignment.
     __device__ unsigned scalar_layout(Scalar t) const {
         if (t.pointers) return 8;
-        switch (t.kind) {
+        switch (t.kind == Kind::Named && t.base != Kind::Invalid ? t.base : t.kind) {
         case Kind::Bool: case Kind::Char: case Kind::SChar: case Kind::UChar: return 1;
         case Kind::Short: case Kind::UShort: case Kind::Char16: case Kind::BFloat16: return 2;
         case Kind::WChar: return short_wchar ? 2 : 4;
@@ -1910,8 +1968,8 @@ struct Parser {
         return mangle(local, name, name, params);
     }
 
-    // Rotate validated declaration ranges before backend indexing. These
-    // ranges contain no literal tokens or previously bound identifiers.
+    // Rotate declaration ranges without literals before backend indexing.
+    // The caller updates any symbol whose canonical name moved.
     __device__ void reverse_header(uint32_t begin, uint32_t end) {
         while (begin < end && begin < --end) {
             uint8_t k = ts.d_kind[begin];
@@ -2566,6 +2624,14 @@ struct Parser {
             }
             if (take(TK_EXTENSION) && kind() != TK_EXTERN && kind() != TK_TYPEDEF &&
                 kind() != TK_STATIC && kind() != TK_ENUM) return false;
+            if (kind() == TK_ENUM && pos+1 < ts.total_tokens) {
+                ++pos;
+                if (kind() == TK_STRUCT || (kind() == TK_IDENT && spelling("class"))) {
+                    if (!scoped_enum()) return false;
+                    continue;
+                }
+                --pos;
+            }
             if (kind() == TK_ENUM && pos+2 < ts.total_tokens &&
                 (ts.d_kind[pos+1] == TK_LBRACE || ts.d_kind[pos+2] == TK_LBRACE)) {
                 ++pos;
