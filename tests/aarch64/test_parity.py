@@ -149,6 +149,90 @@ class ParityTest(TestCase):
         payload.unlink()
         self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
 
+    def test_assembly_records_ranges_and_complete_files_in_order(self):
+        build = self.root / 'build'
+        build.mkdir()
+        blob = build / 'payload one'
+        data = b'\xff' * ((1 << 20) - 2) + b'123456'
+        blob.write_bytes(data)
+        pp = (b'.incbin "payload one" ,\t1048574, 5\r\n'
+              b'.incbin "payload one"\n.incbin "payload one",1048580,0\n'
+              b'.incbin "payload one", 0, 1')
+        row = self.capture_assembly(pp)
+        self.assertEqual(row['status'], 'ready')
+        record = dict(name=blob.name, path=str(blob), sha256=parity.digest(data))
+        self.assertEqual(parity.incbin_paths(pp), [blob.name] * 4)
+        self.assertEqual(row['incbin_inputs'], [
+            dict(record, offset=1048574, length=5, slice_sha256=parity.digest(b'12345')),
+            record,
+            dict(record, offset=len(data), length=0, slice_sha256=parity.digest(b'')),
+            dict(record, offset=0, length=1, slice_sha256=parity.digest(b'\xff'))])
+        self.assertEqual(self.replay_assembly(row), ('exact', 2))
+
+    def test_assembly_rechecks_slice_and_backing_file(self):
+        build = self.root / 'build'
+        (build / 'user').mkdir(parents=True)
+        blob = build / 'user/blob'
+        blob.write_bytes(b'abcde')
+        row = self.capture_assembly(b'.incbin "blob", 1, 2', '-Iuser')
+        self.assertEqual(row['status'], 'ready')
+        item, = row['incbin_inputs']
+        for change in [dict(offset=0), dict(length=1), dict(offset=True), dict(length=2.0),
+                       dict(slice_sha256=parity.digest(b'cd')), dict(sha256=parity.digest(b'bc'))]:
+            with self.subTest(change=change):
+                changed = dict(row, incbin_inputs=[dict(item, **change)])
+                self.assertEqual(self.replay_assembly(changed), ('capture-changed', 0))
+        for key in ('offset', 'length', 'slice_sha256'):
+            bad = item.copy()
+            del bad[key]
+            self.assertEqual(self.replay_assembly(dict(row, incbin_inputs=[bad])), ('capture-changed', 0))
+        # A new search hit with identical content still changes the dependency.
+        (build / 'blob').write_bytes(b'abcde')
+        self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
+        (build / 'blob').unlink()
+        for mutated in (b'ab', b'aBCde', b'abcdf'):
+            blob.write_bytes(mutated)
+            self.assertEqual(self.replay_assembly(row), ('capture-changed', 0))
+        blob.write_bytes(b'abcde')
+        self.assertEqual(self.replay_assembly(row, lambda: blob.write_bytes(b'abcdf')),
+                         ('capture-changed', 1))
+
+    def test_assembly_rejects_invalid_slices(self):
+        build = self.root / 'build'
+        build.mkdir()
+        (build / 'blob').write_bytes(b'abc')
+        (build / 'link').symlink_to(build / 'blob')
+        with (build / 'big').open('wb') as stream:
+            stream.truncate((64 << 20) + 1)
+        for spec in [b'"blob",1', b'"blob",1,', b'"blob",,2', b'"blob",0,1,2',
+                     b'"blob",0x1,2', b'"blob",01,1', b'"blob",1,02', b'"blob",-1,1',
+                     b'"blob",0,-1', b'"blob",4,0', b'"blob",3,1', b'"blob",1,3',
+                     b'"blob",0,9999999999999999999', b'"blob",0,1 junk', b'"blob",0,1; nop',
+                     b'"link",0,1', b'"../gpucc",0,1', b'"big",0,1']:
+            with self.subTest(spec=spec):
+                row = self.capture_assembly(b'.incbin ' + spec)
+                self.assertEqual(row['status'], 'preprocessing-failed')
+        self.assertFalse((self.root / '1').exists())
+
+    def test_assembly_rejects_replacement_during_slice_read(self):
+        build = self.root / 'build'
+        build.mkdir()
+        blob = build / 'blob'
+        blob.write_bytes(b'abcd')
+        original = parity.locate_incbin
+
+        def replace(name, dirs):
+            if lookup.call_count == 2:
+                new = build / 'new'
+                new.write_bytes(b'abcd')
+                new.replace(blob)
+            return original(name, dirs)
+
+        with mock.patch.object(parity, 'locate_incbin', side_effect=replace) as lookup:
+            row = self.capture_assembly(b'.incbin "blob",1,2')
+        self.assertEqual(row['status'], 'preprocessing-failed')
+        self.assertIn('changed .incbin', row['error'])
+
     def test_assembly_checks_after_each_repeat(self):
         (self.root / 'build').mkdir()
         blob = self.root / 'build/payload one'

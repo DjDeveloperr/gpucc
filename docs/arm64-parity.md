@@ -34,7 +34,9 @@ row records `incbin_inputs` in directive order, including repeated files and
 an explicit empty list when there are no directives. Capture reads the
 reference preprocessor output so that includes, conditionals and macros
 select the paths. Each entry records the literal name, resolved path and
-SHA-256 of the entire file, including zero-byte files. No binary is copied.
+SHA-256 of the entire file, including zero-byte files. For a slice, the entry
+also records the byte offset and length as integers and the SHA-256 of the
+selected bytes in `slice_sha256`. No binary is copied.
 
 The checker derives the list again from the hash-checked preprocessed
 assembly and checks the files before compiling and after each successful
@@ -44,12 +46,15 @@ shadowing an earlier input, yields `capture-changed`. Keep the build tree
 fixed. This check does not rerun the reference preprocessor or detect
 changes to headers that would select a different path on a fresh run.
 
-Use one literal quoted UTF-8 path per directive on its own line. Capture
-rejects ambiguous forms such as escaped paths and byte ranges. Files must
+Use one literal quoted UTF-8 path per directive on its own line. For a slice,
+write both unsigned decimal operands, as in `.incbin "blob.bin", 4, 12`.
+Capture rejects escaped paths, omitted lengths, leading zeros in multi-digit
+numbers and ranges that extend past the file. Files must
 be regular files under the working directory or an explicit search directory,
 with no parent traversal or symlinks below that directory. Absolute paths
 must also fall under one of those roots. Capture limits binary inputs to
-16 directives and 64 MiB total. A missing or unsupported input yields
+16 directives and 64 MiB total, counting the whole file for each directive.
+A missing or unsupported input yields
 `preprocessing-failed`.
 
 For data, the GPU assembler accepts up to 16 distinct read-only PROGBITS

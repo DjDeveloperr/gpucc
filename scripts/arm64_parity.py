@@ -397,23 +397,31 @@ def relative_inputs(args, cwd, source, base):
     return result, source, [f'-fmacro-prefix-map={key}={maps[key]}' for key in sorted(maps, key=len)]
 
 
-def incbin_paths(assembly):
-    """Accept only gpucc's literal, one-statement-per-line data directives."""
-    names = []
+def incbin_directives(assembly):
+    """Accept one literal path and, optionally, both decimal slice operands."""
+    directives = []
+    pattern = re.compile(rb'\.incbin[ \t]+"([^"\\\x00-\x1f\x7f]{1,1023})"'
+                         rb'(?:[ \t]*,[ \t]*(0|[1-9][0-9]{0,7})'
+                         rb'[ \t]*,[ \t]*(0|[1-9][0-9]{0,7}))?')
     for number, line in enumerate(assembly.split(b'\n'), 1):
         line = line.strip(b' \t\r')
         if line.startswith((b'#', b'//')) or b'.incbin' not in line.lower():
             continue
-        match = re.fullmatch(rb'\.incbin[ \t]+"([^"\\\x00-\x1f\x7f]{1,1023})"', line)
+        match = pattern.fullmatch(line)
         if not match:
             raise ValueError(f'unsupported .incbin at preprocessed line {number}')
         name = match[1].decode('utf-8')
         if '..' in Path(name).parts or name.endswith(('/', '/.')):
             raise ValueError(f'unsafe .incbin path at preprocessed line {number}')
-        names.append(name)
-        if len(names) > 16:
+        offset, length = (None, None) if match[2] is None else (int(match[2]), int(match[3]))
+        directives.append((name, offset, length))
+        if len(directives) > 16:
             raise ValueError('too many .incbin inputs')
-    return names
+    return directives
+
+
+def incbin_paths(assembly):
+    return [name for name, _, _ in incbin_directives(assembly)]
 
 
 def incbin_dirs(cwd, args):
@@ -450,33 +458,51 @@ def locate_incbin(name, dirs):
 
 def incbin_inputs(assembly, cwd, args):
     """Resolve again on every check so a new, higher-priority file is visible."""
-    names = incbin_paths(assembly)
-    if not names:
+    directives = incbin_directives(assembly)
+    if not directives:
         return []
     dirs = incbin_dirs(cwd, args)
     remaining = 64 << 20
     inputs = []
-    for name in names:
+
+    def identity(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    for name, offset, length in directives:
         path, info = locate_incbin(name, dirs)
         if info.st_size > remaining:
             raise ValueError(f'oversized .incbin input {name!r}')
+        if offset is not None and (offset > info.st_size or length > info.st_size - offset):
+            raise ValueError(f'out-of-bounds .incbin slice {name!r}')
         # Bound the read even if a file is replaced between stat and open.
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
         with os.fdopen(fd, 'rb') as stream:
-            if not os.path.samestat(info, os.fstat(fd)):
+            if identity(info) != identity(os.fstat(fd)):
                 raise ValueError(f'replaced .incbin input {name!r}')
             h = hashlib.sha256()
-            left = info.st_size
-            while left:
-                block = stream.read(min(left, 1 << 20))
+            selected = hashlib.sha256() if offset is not None else None
+            pos = 0
+            while pos < info.st_size:
+                block = stream.read(min(info.st_size - pos, 1 << 20))
                 if not block:
                     raise ValueError(f'short .incbin input {name!r}')
                 h.update(block)
-                left -= len(block)
+                if selected is not None:
+                    lo, hi = max(pos, offset), min(pos + len(block), offset + length)
+                    if lo < hi:
+                        selected.update(memoryview(block)[lo - pos:hi - pos])
+                pos += len(block)
             if stream.read(1):
                 raise ValueError(f'.incbin input grew while reading {name!r}')
+            current, state = locate_incbin(name, dirs)
+            if (current != path or identity(state) != identity(info)
+                    or identity(os.fstat(fd)) != identity(info)):
+                raise ValueError(f'changed .incbin input {name!r}')
         remaining -= info.st_size
-        inputs.append(dict(name=name, path=str(path), sha256=h.hexdigest()))
+        record = dict(name=name, path=str(path), sha256=h.hexdigest())
+        if selected is not None:
+            record.update(offset=offset, length=length, slice_sha256=selected.hexdigest())
+        inputs.append(record)
     return inputs
 
 
@@ -680,8 +706,13 @@ def assembly_error(row, assembly, cwd, args):
     if 'incbin_inputs' not in row or 'captured_source_sha256' not in row:
         return 'recapture assembly with .incbin evidence'
     try:
-        if incbin_inputs(assembly, cwd, args) != row['incbin_inputs']:
+        recorded = row['incbin_inputs']
+        if incbin_inputs(assembly, cwd, args) != recorded:
             return '.incbin inputs changed'
+        # JSON booleans and floats can compare equal to integer offsets.
+        for item in recorded:
+            if 'offset' in item and (type(item['offset']) is not int or type(item['length']) is not int):
+                return 'invalid .incbin slice evidence'
     except (ValueError, OSError) as error:
         return f'cannot verify .incbin inputs: {error}'
     return None
