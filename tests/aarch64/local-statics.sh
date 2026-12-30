@@ -63,3 +63,20 @@ for i in {4..12}; do
     echo "int *value$i(void) { static int count = $i; return &count; }" >>sample.c
 done
 compare
+
+# One complete narrow literal belongs to a single split function.
+cat >sample.c <<'SRC'
+const char *message(void) { return "one " "literal\n"; }
+SRC
+compare
+
+# Embedded NULs, named function arrays and shared pools must stay intact.
+for code in 'const char *get(void) { return "ab\0cd"; }' \
+            'const char *get(void) { return __func__; }' \
+            'const char *a(void) { return "one"; } const char *b(void) { return "two"; }'; do
+    echo "$code" >sample.c
+    ./emit 0 "$ident" <sample.c >actual.o
+    readelf -SW actual.o >sections
+    grep -q ' \.rodata  *PROGBITS' sections
+    if grep -q '\.str1\.' sections; then exit 1; fi
+done

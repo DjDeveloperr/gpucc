@@ -4114,6 +4114,12 @@ __device__ inline uint32_t emit_string_to_rodata(TokCursor& cur, TuEnv& env, uin
     TokCursor probe = cur;
     out_str_len = decode_literal(probe, width);
     uint32_t off = tu_alloc_rodata(env, out_str_len, width);
+    if (!off && width==1 && (env.compile_flags & CF_A64_GNU)) {
+        // Allocation failure can also return zero. Such units fail before
+        // layout. Use a single atomic store for competing failed requests.
+        if (env.single_threaded) env.first_narrow_literal=out_str_len;
+        else atomicExch(&env.first_narrow_literal,out_str_len);
+    }
     decode_literal(cur, width, env.rodata + off, env.rodata_cap - off);
     return off;
 }

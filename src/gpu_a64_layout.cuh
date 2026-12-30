@@ -272,6 +272,57 @@ struct Writer {
     unsigned nsec, nsym;
     NameTable<max_names> names;
     char file[256];
+    char literal_section[256];
+
+    // GCC places a private string next to its function when both are
+    // split. Prove the whole pool is one narrow literal with exactly one
+    // page-address pair. Named arrays and __func__ cannot be merged.
+    __device__ __noinline__ bool function_literal(const uint8_t* src, const Section* in,
+            const Symbol* syms, unsigned ns, unsigned n, const char* strings,
+            const char* str, const TuEnv& env) {
+        constexpr uint64_t required=CF_FUNC_SECTIONS|CF_A64_GNU|CF_A64_OPT;
+        if ((env.compile_flags & required)!=required || env.num_top_asms || env.has_real_asm ||
+            env.num_data_relocs || env.storage_exhausted || !env.first_narrow_literal ||
+            in[2].sh_size!=env.first_narrow_literal || env.rodata_size!=in[2].sh_size ||
+            in[2].sh_flags!=2 || in[2].sh_type!=1 || ns<=2 || syms[2].st_info!=3 ||
+            syms[2].st_shndx!=2 || in[1].sh_size) return false;
+        unsigned code=0;
+        for (unsigned i=SEC_FIRST_CUSTOM; i<n; ++i) {
+            if (in[i].sh_type!=1 || !(in[i].sh_flags&4) || !in[i].sh_size) continue;
+            if (code || in[i].sh_flags!=6 || in[i].sh_size<8) return false;
+            code=i;
+        }
+        if (!code) return false;
+        unsigned fn=first_global[code] ? first_global[code] : first_local[code];
+        if (!fn || next_sym[fn] || (first_global[code] && first_local[code]) ||
+            (syms[fn].st_info&15)!=2 || syms[fn].st_value || syms[fn].st_size!=in[code].sh_size)
+            return false;
+        const char* text=strings+in[code].sh_name;
+        unsigned len=dev_strlen(text);
+        if (len<=6 || len+10>=sizeof(literal_section) || !dev_streq_cstr(text,6,".text.") ||
+            !dev_streq_cstr(text+6,len-6,str+syms[fn].st_name)) return false;
+        unsigned uses=0;
+        for (unsigned i=1; i<n; ++i) {
+            if (in[i].sh_type!=4) continue;
+            if (in[i].sh_size%sizeof(Rela)) return false;
+            const auto* r=(const Rela*)(src+in[i].sh_offset);
+            for (unsigned j=0; j<in[i].sh_size/sizeof(Rela); ++j) {
+                if ((r[j].r_info>>32)!=2) continue;
+                if (in[i].sh_info!=code || r[j].r_addend || r[j].r_offset>in[code].sh_size-4 ||
+                    (r[j].r_offset&3) || uses>=2 || unsigned(r[j].r_info)!=(uses ? 277u : 275u))
+                    return false;
+                ++uses;
+            }
+        }
+        if (uses!=2) return false;
+        const auto* data=src+in[2].sh_offset;
+        if (data[in[2].sh_size-1]) return false;
+        for (unsigned i=0; i+1<in[2].sh_size; ++i) if (!data[i]) return false;
+        memcpy(literal_section,".rodata.",8);
+        memcpy(literal_section+8,text+6,len-6);
+        memcpy(literal_section+len+2,".str1.8",8);
+        return true;
+    }
     char patch_label[max_sec/2][10];
 
     __device__ unsigned section(const char* name, Section header, unsigned old = 0) {
@@ -469,6 +520,8 @@ struct Writer {
             !(env.compile_flags & (CF_A64_PIC | CF_DATA_SECTIONS | CF_A64_DWARF4)) && named(3,".data"))
             data_window=DataWindow::plan(src,in,h.e_shnum,syms,ns);
         bool anonymous = !first_local[2] && !first_global[2] && named(2,".rodata");
+        bool split_literal=!llvm && anonymous && !custom_code &&
+            function_literal(src,in,syms,ns,h.e_shnum,strings,str,env);
         unsigned code_section=0, code_first=0;
         unsigned owner = llvm && anonymous ?
             pool.llvm_owner(src,in,h.e_shnum,env,syms,ns,code_section,code_first) : 0;
@@ -525,10 +578,10 @@ struct Writer {
                 (first_local[i] || first_global[i]) && !module_asm(i))
                 x.sh_flags |= 1;
             const char* name = strings + x.sh_name;
-            if (owner && i==2) {
-                name=".rodata.str1.1";
+            if ((owner || split_literal) && i==2) {
+                name=split_literal ? literal_section : ".rodata.str1.1";
                 x.sh_flags=0x32; // SHF_ALLOC | SHF_MERGE | SHF_STRINGS
-                x.sh_addralign=1;
+                x.sh_addralign=split_literal ? 8 : 1;
                 x.sh_entsize=1;
             }
             unsigned id = section(name, x, i);

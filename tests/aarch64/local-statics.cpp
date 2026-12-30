@@ -31,7 +31,8 @@ int main(int argc,char** argv) {
     env.types=types; env.max_types=128; env.single_threaded=1;
     env.compile_flags=CF_AARCH64|CF_A64_OPT|CF_A64_OPT3|CF_A64_GNU|CF_A64_PIC|
                       CF_A64_UNWIND|CF_DATA_SECTIONS|CF_FUNC_SECTIONS;
-    uint8_t data[1024]{};
+    uint8_t data[1024]{}, rodata[1024]{};
+    env.rodata=rodata; env.rodata_cap=sizeof(rodata);
     env.data=data; env.data_cap=sizeof(data);
     CustomDataItem items[16]{};
     env.cdata_items=items; env.max_cdata_items=16;
@@ -110,7 +111,9 @@ int main(int argc,char** argv) {
     unsigned table=5+env.num_custom_secs;
     A64Sections native{12288,1,table+2,src,(char*)src+8192,sh};
     sh[1]={native.name(".text"),1,6,0,0,0,0,0,16,0};
-    sh[2]={native.name(".rodata"),1,2,0,0,0,0,0,16,0};
+    sh[2]={native.name(".rodata"),1,2,0,9216,env.rodata_size,0,0,16,0};
+    assert(native.names<=1024 && env.rodata_size<=sizeof(rodata));
+    memcpy(src+9216,rodata,env.rodata_size);
     sh[3]={native.name(".data"),1,3,0,0,0,0,0,16,0};
     sh[4]={native.name(".bss"),8,3,0,0,0,0,0,16,0};
     for (unsigned i=1;i<table;++i) elf_write_sym_64(sym,i,0,3,0,i,0,0);
@@ -144,8 +147,11 @@ int main(int argc,char** argv) {
         sh[native.count++]={native.name((".rela"+name).c_str()),4,64,0,6144+24*used,24*nr,table,sec,8,24};
         for (unsigned i=0;i<nr;++i) {
             const auto& x=links[i];
-            assert(x.target_kind==REL_SYM && map[x.target_id]);
-            elf_write_rela_64(r,used++,x.offset,(uint64_t(map[x.target_id])<<32)|elf_reloc_type(x,CF_AARCH64),x.addend);
+            bool literal=x.target_kind==REL_RODATA;
+            assert(literal || (x.target_kind==REL_SYM && map[x.target_id]));
+            unsigned target=literal ? SEC_RODATA : map[x.target_id];
+            elf_write_rela_64(r,used++,x.offset,(uint64_t(target)<<32)|elf_reloc_type(x,CF_AARCH64),
+                              x.addend+(literal ? x.target_id : 0));
         }
     };
     for (unsigned i=0;i<tu.func_count;++i) {
@@ -166,6 +172,7 @@ int main(int argc,char** argv) {
         add(item.sym_id,item.size,data+off,links,nr);
     }
     native.unwind(env,tu,jobs,table);
+    assert(native.names<=1024);
     sh[table+1].sh_size=native.names;
     memcpy(h->e_ident,"\177ELF\2\1\1",7);
     h->e_type=1; h->e_machine=183; h->e_version=1; h->e_shoff=64; h->e_ehsize=64;

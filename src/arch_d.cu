@@ -251,6 +251,7 @@ __global__ void k_clone_pch_envs(
         dst.num_params      = np;
         dst.num_syms        = ns;
         dst.rodata_size     = rsz;
+        dst.first_narrow_literal = src.first_narrow_literal;
         dst.data_size       = dsz;
         dst.bss_size        = src.bss_size;
         dst.num_data_relocs = ndr;
