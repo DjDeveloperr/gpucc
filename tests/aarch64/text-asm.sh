@@ -180,6 +180,15 @@ after_prefix:
 ret
 SRC
 cat >macros.S <<'SRC'
+.macro op383 dst
+    mov \dst, #7
+.endm
+.macro op422
+    op383 x2
+    nop
+.endm
+op422
+op383 x0
 .macro dormant a:req b:req c:req d:req e:req f:req g:req h:req i:req j:req
     .rept 2
     unsupported \a, \j
@@ -1626,6 +1635,9 @@ for stmt in 'and x1,x2,#0'  'tst w1,#-1' 'orr x0,x1,#0xffffffffffffffff' \
     reject
 done
 printf 'mov x0,#%s1%s\n' "$(printf '(%.0s' {1..65})" "$(printf ')%.0s' {1..65})" >bad.S
+reject
+# op383 and op422 collide with nop in the macro index.
+printf '.macro op383; nop; .endm\n.macro op422; ret; .endm\n.macro op383; ret; .endm\n' >bad.S
 reject
 printf '.macro m%s; nop; .endm\n' {1..129} >bad.S
 echo ret >>bad.S

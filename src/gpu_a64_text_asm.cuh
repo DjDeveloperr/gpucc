@@ -303,6 +303,14 @@ struct Expansion : Conditional {
         return false;
     }
     __device__ bool substitute(Cursor stmt, Cursor& out) {
+        // Literal statements already reside in the immutable macro body.
+        // They outlive every nested call and need no expansion buffer.
+        const char* scan=stmt.p;
+        while (scan<stmt.end && *scan!='\\') ++scan;
+        if (scan==stmt.end) {
+            out=stmt;
+            return size_t(stmt.end-stmt.p)<=sizeof(expanded);
+        }
         unsigned n=0;
         bool quoted=false;
         while (stmt.p<stmt.end) {
@@ -418,6 +426,9 @@ struct Plan {
     Export exports[max_exports];
     unsigned nexport, export_size;
     Macro macros[max_macros];
+    static constexpr unsigned macro_buckets=256;
+    static_assert(max_macros<=UINT8_MAX);
+    uint8_t macro_heads[macro_buckets], macro_previous[max_macros];
     struct Alias { char name[64]; Reg reg; char vector_class; } aliases[96];
     Expansion frames[max_depth];
     bool crc, mops, memtag, crypto, sha2, sha3, lse;
@@ -2178,9 +2189,13 @@ struct Parser : Cursor {
         ++a.nexport;
         return true;
     }
+    __device__ unsigned macro_bucket(Token name) const {
+        return fnv1a_hash(name.s,name.n)%Plan::macro_buckets;
+    }
     __device__ Macro* lookup(Token name) {
-        for (unsigned i=0; i<a.nmacro; ++i) {
-            auto& m=a.macros[i];
+        if (!a.nmacro || !name.n || name.numeric() || *name.s=='.') return nullptr;
+        for (unsigned i=a.macro_heads[macro_bucket(name)]; i; i=a.macro_previous[i-1]) {
+            auto& m=a.macros[i-1];
             if (dev_streq(name.s,name.n,m.name.s,m.name.n)) return &m;
         }
         return nullptr;
@@ -2389,7 +2404,10 @@ struct Parser : Cursor {
         }
         if (!repeat) {
             if (a.nmacro==max_macros || lookup(name) || !a.frames[0].parameters(args)) return false;
+            auto& head=a.macro_heads[macro_bucket(name)];
+            a.macro_previous[a.nmacro]=head;
             a.macros[a.nmacro++]={name,args,body};
+            head=a.nmacro;
             return true;
         }
         // All .irp substitutions see the serial at the start of the
