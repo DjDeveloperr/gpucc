@@ -12,7 +12,7 @@ namespace gpu_cxx {
 using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
-    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType
+    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
@@ -140,12 +140,21 @@ struct Parser {
         return nullptr;
     }
 
+    // An imported function shares its original declaration, call state
+    // and ABI identity. A later overload must not enter an earlier using
+    // declaration's candidate set.
+    __device__ Symbol* imported(Symbol* s) {
+        if (!s || s->role != FunctionImport) return s;
+        Symbol* source = symbols + s->start;
+        return source->alternate == s->alternate ? source : nullptr;
+    }
+
     __device__ Symbol* lookup() {
         Symbol* s = lookup_in(scope_id);
         if ((!s || s->role == BlockFunction) && scope_id) s = lookup_in(0);
         // A block-scope prototype reserves an ABI identity but introduces
         // no name visible in the enclosing namespace.
-        return s && s->role != BlockFunction ? s : nullptr;
+        return s && s->role != BlockFunction ? imported(s) : nullptr;
     }
 
     __device__ Symbol* resolve() {
@@ -156,7 +165,7 @@ struct Parser {
             return nullptr;
         // Qualifiers are resolved before the C indexer sees the tokens.
         for (unsigned i = 0; i < 3; ++i) ts.d_kind[pos++] = TK_EXTENSION;
-        Symbol* member = lookup_in(uint16_t(s - symbols + 1));
+        Symbol* member = imported(lookup_in(uint16_t(s - symbols + 1)));
         // Parameters and automatic locals are never namespace members.
         if (!member || (member->role != Alias && member->role != Function &&
                         member->role != Definition && member->role != ConstantQuery)) return nullptr;
@@ -1721,15 +1730,31 @@ struct Parser {
         return true;
     }
 
-    // Import an existing global typedef. Keep a real backend typedef in
-    // the namespace's private spelling so qualified and unqualified uses
-    // resolve to the same type, including any original mode attributes.
-    __device__ bool using_alias() {
+    __device__ bool using_declaration() {
         uint32_t start = pos++;
         if (!take(TK_COLON) || !take(TK_COLON) || ts.d_off[start+1]+1 != ts.d_off[start+2])
             return false;
         Symbol* source = lookup_in(0);
-        if (!source || source->role != Alias) return false;
+        if (!source) return false;
+        if (source->role == Function || source->role == Definition) {
+            if (source->nonempty || spelling("main")) return false;
+            if (Symbol* prior = lookup_in(scope_id)) {
+                if (prior->role != FunctionImport || imported(prior) != source) return false;
+                ++pos;
+            } else {
+                if (!add(FunctionImport)) return false;
+                symbols[count-1].start = uint32_t(source - symbols);
+                symbols[count-1].alternate = source->alternate;
+            }
+            if (!take(TK_SEMI)) return false;
+            // Calls now bind to the original declaration. There is no
+            // additional backend function declaration or symbol to emit.
+            for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
+            return true;
+        }
+        // Keep a real backend typedef in the namespace's private spelling,
+        // including any mode attributes of the imported global type.
+        if (source->role != Alias) return false;
         if (Symbol* prior = lookup_in(scope_id)) {
             if (prior->role != Alias || !prior->type.same_as(source->type)) return false;
             use_name(pos++, prior->name);
@@ -1900,7 +1925,7 @@ struct Parser {
                 continue;
             }
             if (kind() == TK_IDENT && spelling("using")) {
-                if (!scope_id || blocks != namespace_blocks || !using_alias()) return false;
+                if (!scope_id || blocks != namespace_blocks || !using_declaration()) return false;
                 continue;
             }
             if (kind() == TK_INLINE && scope_id) {

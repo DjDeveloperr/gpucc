@@ -367,9 +367,15 @@ extern "C" {
   extern int read_code(int);
   extern int read_code(int) __asm__ ("" "code_at");
 }
+extern "C++" {
+namespace api __attribute__((__visibility__("default"))) {
+    using ::locate;
+    using ::read_code;
+}
+}
 extern "C" void *mutable_part(void *p, int v, Size n) { return locate(p, v, n); }
-extern "C" const void *const_part(const void *p, int v, Size n) { return locate(p, v, n); }
-extern "C" int indirect(int x) { return read_code(x); }
+extern "C" const void *const_part(const void *p, int v, Size n) { return api::locate(p, v, n); }
+extern "C" int indirect(int x) { return api::read_code(x); }
 SRC
 cat >"$tmp/check-alias.c" <<'SRC'
 extern void *mutable_part(void *, int, unsigned long);

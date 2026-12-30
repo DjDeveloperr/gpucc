@@ -761,6 +761,39 @@ integer::Word adjust(integer::Word n) { return integer::offset(n, 3); }
         "namespace A { using ::I; typedef long I; }", "namespace A { int I(); using ::I; }",
         "namespace A { using ::I; } namespace B { int f(B::I); }"
     }) assert(!lower(std::string("typedef int I;") + bad));
+    assert(lower(R"cpp(int shift(int);
+extern "C" int read_code(int);
+extern "C++" { namespace api __attribute__((__visibility__("default"))) {
+    using ::shift;
+    using ::read_code;
+    int relay(int x) { return shift(read_code(x)); }
+} }
+namespace api { using ::shift; }
+int shift(int x) { return x + 1; }
+extern "C" int run(int x) { return api::shift(api::read_code(x)); }
+)cpp", "_Z5shifti read_code _ZN3api5relayEi _Z5shifti read_code _Z5shifti run _Z5shifti read_code",
+                 gpu_cxx::source_tail, false, false, "\"default\""));
+    const std::string imported_search = R"cpp(char *find(char *,int) noexcept asm("entry");
+const char *find(const char *,int) noexcept asm("entry");
+namespace lookup { using ::find; }
+)cpp";
+    assert(lower(imported_search +
+                 "extern \"C\" const char *read(const char *s) { return lookup::find(s, 1); }"
+                 "extern \"C\" char *write(char *s) { return lookup::find(s, 2); }",
+                 "_Z4findPci _Z4findPKci read _Z4findPKci write _Z4findPci"));
+    assert(!lower(imported_search +
+                  "extern \"C\" char *read(const char *s) { return lookup::find(s, 1); }"));
+    for (const char* bad : {
+        "int f(int); namespace A { using ::f; int f(int); }",
+        "int f(int); namespace A { int f(int); using ::f; }",
+        "int f(int); namespace A { using ::f; } namespace B { int g() { return B::f(2); } }",
+        "int f(int); namespace A { using ::f; } int g() { return A::f(); }",
+        "int main(); namespace A { using ::main; }",
+        "extern \"C\" int f(); namespace A { using ::f; } int g() { return A::f(); }"
+        "extern \"C\" { extern inline __attribute__((__gnu_inline__)) int f() { return 2; } }",
+        "char *f(char *) asm(\"x\"); namespace A { using ::f; } const char *f(const char *) asm(\"x\");"
+        "extern \"C\" const char *g(const char *s) { return A::f(s); }"
+    }) assert(!lower(bad));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";
