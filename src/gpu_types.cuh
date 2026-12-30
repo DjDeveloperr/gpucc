@@ -165,6 +165,10 @@ struct CustomDataItem {
     uint8_t  pad[2];
 };
 
+// Inline classification reserves zero for unclassified functions. The
+// classifier only assigns modes 1..4, never this explicit prohibition.
+constexpr uint8_t INLINE_NEVER = 5;
+
 struct SymRec {
     uint64_t name_hash;
     uint32_t name_off;      // byte offset in d_src (or sym_name_buf if synthetic)

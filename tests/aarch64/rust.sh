@@ -5,6 +5,10 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 "${CXX:-c++}" -std=c++17 -O0 -Isrc -Itests/aarch64/coff tests/aarch64/rust.cpp -o "$tmp/unit"
 "$tmp/unit"
+"${CXX:-c++}" -std=c++20 -O0 -ffunction-sections -Wl,--gc-sections -Isrc -Itests/aarch64/coff \
+    tests/aarch64/rust-attributes.cpp -o "$tmp/attributes"
+"$tmp/attributes"
+echo 'Rust ARM64 cold placement and non-inlined calls passed'
 
 # Optional integration test for a CUDA host with the ARM64 test toolchain.
 if (( !$# )); then exit 0; fi
@@ -20,6 +24,12 @@ const fn slot_index(base: u32, slot: u32) -> usize { (base + slot * 8) as usize 
 const INDEX: usize = slot_index(7, 5);
 #[no_mangle]
 pub extern "C" fn position() -> usize { INDEX }
+#[inline(never)]
+#[cold]
+#[no_mangle]
+pub extern "C" fn isolated(x: u32) -> u32 { x + 7 }
+#[no_mangle]
+pub extern "C" fn invoke(y: u32) -> u32 { isolated(y) }
 #[no_mangle]
 pub extern "C" fn increment(n: Count) -> usize { 1usize+n }
 #[no_mangle]
@@ -44,6 +54,7 @@ pub extern "C" fn mode() -> u32 { 3 }
 RS
 cat >"$tmp/check.c" <<'C'
 extern unsigned long position(void);
+extern unsigned invoke(unsigned);
 extern unsigned long increment(unsigned long);
 extern long negate(long);
 extern int add(int, int);
@@ -52,13 +63,19 @@ extern unsigned answer(void);
 extern unsigned mode(void);
 int main(void) {
     unsigned long a = 0x100000001UL, b = 42;
-    return position() != 47 || increment(a) != a + 1 || increment(~0UL) != 0 || negate(-4294967297L) != 4294967297L ||
+    return invoke(9) != 16 || position() != 47 || increment(a) != a + 1 || increment(~0UL) != 0 || negate(-4294967297L) != 4294967297L ||
            add(-8, 3) != -5 || add(2147483647, 1) != (-2147483647-1) ||
            mix(a, b) != (~a ^ b) * 3UL || answer() != 42 || mode() != 2;
 }
 C
 printf '%s\n' '--cfg=CONFIG_FAST="y"' >"$tmp/cfg"
 "${cc[@]}" -O2 --cfg MODULE @"$tmp/cfg" -c "$tmp/api.rs" -o "$tmp/api.o"
+aarch64-linux-gnu-objdump -t "$tmp/api.o" >"$tmp/symbols"
+grep -E '[[:space:]]\.text\.unlikely\.[[:space:]].* isolated$' "$tmp/symbols"
+aarch64-linux-gnu-readelf -SW "$tmp/api.o" >"$tmp/sections"
+grep -E '[[:space:]]\.text\.unlikely\.[[:space:]].* AX .* 4$' "$tmp/sections"
+aarch64-linux-gnu-readelf -rW "$tmp/api.o" >"$tmp/relocations"
+grep -E 'R_AARCH64_(JUMP|CALL)26 .* isolated ' "$tmp/relocations"
 "${cc[@]}" -static "$tmp/check.c" "$tmp/api.o" -o "$tmp/check"
 timeout 15 qemu-aarch64-static "$tmp/check"
 cp "$tmp/api.rs" "$tmp/forced.c"

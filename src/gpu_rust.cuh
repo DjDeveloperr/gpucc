@@ -15,7 +15,8 @@ struct Parser {
     unsigned pos = 0, out = 0;
     // In-place lowering retains the exported identifier token. The original
     // Rust name can be different, so keep its immutable span as well.
-    struct Function { unsigned off, len, symbol; };
+    struct Function { unsigned off, len, symbol, arity; Scalar result; bool never; };
+    unsigned attributed = 0;
     Function functions[max_functions]{};
     unsigned params[max_params]{};
     unsigned nfunc = 0, nargs = 0;
@@ -660,7 +661,34 @@ struct Parser {
         return true;
     }
 
-    __device__ bool body() {
+    // One direct return to a previous non-inlinable export. Require the
+    // same source and ABI name, and every parameter in original order.
+    __device__ bool forward(unsigned previous) {
+        if (nlocal || contains(params, nargs)) return false;
+        for (unsigned i = 0; i < previous; ++i) {
+            const Function& f = functions[i];
+            if (!dev_streq(ts.d_src + f.off, f.len, ts.d_src + ts.d_off[pos], ts.d_len[pos])) continue;
+            if (!f.never || f.arity != nargs || f.result != type ||
+                !dev_streq(ts.d_src + f.off, f.len, ts.d_src + ts.d_off[f.symbol], ts.d_len[f.symbol]))
+                return false;
+            emit(TK_IDENT, pos++);
+            emit(TK_LPAREN, pos++);
+            for (unsigned j = 0; j < nargs; ++j) {
+                if (j) {
+                    if (!take(TK_COMMA)) return false;
+                    emit(TK_COMMA, pos-1);
+                }
+                if (kind() != TK_IDENT || find_name(params, nargs) != j) return false;
+                emit(TK_IDENT, pos++);
+            }
+            if (!take(TK_RPAREN)) return false;
+            emit(TK_RPAREN, pos-1);
+            return true;
+        }
+        return false;
+    }
+
+    __device__ bool body(unsigned previous, uint16_t& attrs) {
         Constraint groups[max_locals];
         nlocal = 0;
         while (word("let")) {
@@ -688,8 +716,11 @@ struct Parser {
         emit(TK_RETURN, pos);
         bool explicit_return = word("return");
         Constraint result{0, true};
-        if (!result_expression(result) || (explicit_return && !take(TK_SEMI)) ||
-            !take(TK_RBRACE)) return false;
+        if (kind() == TK_IDENT && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN) {
+            if (!forward(previous)) return false;
+            attrs |= TF_RUST_FORWARD;
+        } else if (!result_expression(result)) return false;
+        if ((explicit_return && !take(TK_SEMI)) || !take(TK_RBRACE)) return false;
         emit(TK_SEMI, pos-1);
         emit(TK_RBRACE, pos-1);
 
@@ -728,7 +759,7 @@ struct Parser {
         return true;
     }
 
-    __device__ bool register_function(unsigned fn, unsigned symbol) {
+    __device__ bool register_function(unsigned fn, unsigned symbol, uint16_t attrs) {
         if (nfunc == max_functions) return false;
         for (unsigned i = 0; i < nfunc; ++i) {
             const Function& prev = functions[i];
@@ -736,13 +767,14 @@ struct Parser {
                 dev_streq(ts.d_src + ts.d_off[prev.symbol], ts.d_len[prev.symbol],
                           ts.d_src + ts.d_off[symbol], ts.d_len[symbol])) return false;
         }
-        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out};
+        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out, nargs, type, bool(attrs & TF_RUST_NEVER)};
         return true;
     }
 
     __device__ bool function() {
         unsigned start = pos, previous_out = out, symbol = 0;
         bool enabled = true, exported = false;
+        uint16_t attrs = 0;
         while (take(TK_HASH)) {
             if (!take(TK_LBRACK)) return false;
             if (word("cfg")) {
@@ -751,6 +783,13 @@ struct Parser {
                 take(TK_COMMA);
                 if (!take(TK_RPAREN)) return false;
                 enabled &= value;
+            } else if (word("cold")) {
+                if (attrs & TF_RUST_COLD) return false;
+                attrs |= TF_RUST_COLD;
+            } else if (word("inline")) {
+                if ((attrs & TF_RUST_NEVER) || !take(TK_LPAREN) ||
+                    !word("never") || !take(TK_RPAREN)) return false;
+                attrs |= TF_RUST_NEVER;
             } else {
                 bool wrapped = word("unsafe");
                 if (exported || (wrapped && !take(TK_LPAREN))) return false;
@@ -788,7 +827,8 @@ struct Parser {
         type = result;
 
         emit_type(start);
-        if (enabled && !register_function(fn, symbol)) return false;
+        unsigned previous = nfunc;
+        if (enabled && !register_function(fn, symbol, attrs)) return false;
         emit(TK_IDENT, symbol);
         emit(TK_LPAREN, fn+1);
         if (!nargs) emit(TK_VOID, close);
@@ -800,8 +840,13 @@ struct Parser {
             emit(TK_IDENT, arg);
         }
         emit(TK_RPAREN, close);
+        unsigned brace = out;
         emit(TK_LBRACE, pos-1);
-        if (!body()) return false;
+        if (!body(previous, attrs)) return false;
+        if (enabled && attrs) {
+            ts.d_flags[brace] = attrs;
+            ++attributed;
+        }
         // Disabled items must still pass the complete grammar and type checks.
         if (!enabled) out = previous_out;
         return true;
@@ -822,6 +867,10 @@ struct Parser {
         while (kind() != TK_EOF) if (!function()) return false;
         if (!nfunc) return false;
         emit(TK_EOF, pos);
+        if (attributed) {
+            ts.d_flags[out-1] = TF_RUST_ATTRS;
+            ts.d_val[out-1] = (uint64_t(nfunc) << 32) | attributed;
+        }
         return true;
     }
 };

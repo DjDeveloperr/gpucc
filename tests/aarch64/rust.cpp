@@ -203,9 +203,24 @@ static void export_tests() {
     check(pre + "const local:u32=1;" + first);
     check(pre + attr + "pub fn local()->u32{0}");
     check(pre + attr + "pub const fn local()->u32{0}");
-    check(pre + "#[inline(never)]" + first);
+    for (auto bad : {"#[inline]", "#[inline(always)]", "#[inline()]", "#[inline(never,)]",
+                     "#[cold()]", "#[cold]#[cold]", "#[inline(never)]#[inline(never)]",
+                     "#[unsafe(cold)]", "#[unsafe(inline(never))]"})
+        check(pre + bad + first);
     check(pre + "#[track_caller]" + first);
-    check(pre + "#[cold]" + first);
+    check(pre + "#[cfg(any())]#[inline(always)]" + first + first);
+    check(pre + "#[inline(never)]#[no_mangle]" + api + "sum(a:i32,b:i32)->i32{a+b}"
+          "#[no_mangle]" + api + "swapped(x:i32,y:i32)->i32{sum(y,x)}");
+    check(pre + "#[cfg(any())]#[inline(never)]#[cold]" + first + first, abi);
+    const std::string target = "#[inline(never)]#[no_mangle]" + fn;
+    check(pre + "#[inline(never)]" + first + "#[no_mangle]" + api + "g(x:u32)->u32{local(x)}");
+    check(pre + "#[cfg(any())]" + target + "#[no_mangle]" + api + "g(x:u32)->u32{local(x)}");
+    check(pre + "#[no_mangle]" + fn + "#[no_mangle]" + api + "g(x:u32)->u32{local(x)}");
+    for (auto bad : {"g()->u32{local()}", "g(x:u64)->u64{local(x)}", "g(x:u32)->u32{local(1)}",
+                     "g(x:u32)->u32{local(x)+1}", "g(x:u32)->u32{local(x,x)}",
+                     "g(x:u32)->u32{other(x)}", "g(x:u32)->u32{let y=x; local(y)}",
+                     "g(local:u32)->u32{local(local)}", "g(x:u32)->u32{g(x)}"})
+        check(pre + target + "#[no_mangle]" + api + bad);
     check(pre + "#[no_mangle]" + first);
     check(pre + attr + "#[unsafe(no_mangle)]" + fn);
     check(pre + attr + attr + fn);

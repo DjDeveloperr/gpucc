@@ -5690,7 +5690,8 @@ static void run_arch_d_pipeline(
         ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_slow_structs, d_bumps + 19);
     // Slot 20 is still zero until the layout pass. Check on the existing
     // declaration sync, before initializers can use incomplete metadata.
-    if (arm64) k_a64_decl_capacity<<<(num_tus+127)/128,128>>>(d_envs,num_tus,d_bumps+20);
+    if (arm64) k_a64_decl_capacity<<<(num_tus+127)/128,128>>>(
+        d_envs,num_tus,d_bumps+20,ts,d_tus,d_raw_jobs,MAX_JOBS_TU);
     // Read [9]=n_def, [10]=n_def_structs, [17]=n_def_inits, [19]=n_slow_str in ONE tiny D2H!
     uint32_t h_3a_cnts[12] = {};
     CUDA_CHECK(cudaMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
@@ -5720,6 +5721,11 @@ static void run_arch_d_pipeline(
                 e.num_fields,e.max_fields,e.num_params,e.max_params);
     };
     if (arm64 && h_3a_cnts[11]) {
+        if (h_3a_cnts[11]==UINT32_MAX) {
+            out.failed = true;
+            fprintf(stderr,"gpucc: AArch64: unsupported Rust function attributes or section capacity\n");
+            return;
+        }
         unsigned bad = h_3a_cnts[11]-1;
         TuEnv e;
         CUDA_CHECK(cudaMemcpy(&e,d_envs+bad,sizeof(e),cudaMemcpyDeviceToHost));
@@ -6692,6 +6698,7 @@ static void run_arch_d_pipeline(
                                  job.error_code == -108 ? "invalid or missing return value [-Werror=return-type]" :
                                  job.error_code == -111 ? "implicit integer/pointer conversion [-Werror=int-conversion]" :
                                  job.error_code == -112 ? "incompatible pointer types [-Werror=incompatible-pointer-types]" :
+                                 job.error_code == -118 ? "Rust function or non-inlined call was not preserved" :
                                  job.error_code == -117 ? "expression nesting capacity exceeded" :
                                  job.error_code == -116 ? "call argument capacity exceeded" :
                                  job.error_code == -115 ? "control flow capacity exceeded" :

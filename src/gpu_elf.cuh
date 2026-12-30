@@ -690,7 +690,12 @@ static __global__ void k_elf_layout_tus(
                     if (sc == 0u) continue;
                     if (sc >= SEC_FIRST_CUSTOM) {
                         uint32_t cidx = (uint32_t)(sc - SEC_FIRST_CUSTOM);
-                        uint32_t al = (s_csec_align[cidx] >= func_align) ? s_csec_align[cidx] : func_align;
+                        uint32_t al = s_csec_align[cidx];
+                        if (al < func_align) {
+                            unsigned need = custom_function_alignment(env.compile_flags,
+                                d_jobs[fs_base + base + k].func_flags);
+                            if (need > al) al = need;
+                        }
                         uint32_t sz = (s_csec_size[cidx] + al - 1u) & ~(al - 1u);
                         s_fn_off[k]  = sz;
                         s_fn_roff[k] = s_csec_reloc[cidx];

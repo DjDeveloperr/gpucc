@@ -876,9 +876,77 @@ static __host__ __device__ bool a64_decl_overflow(const TuEnv& e) {
            e.num_fields > e.max_fields || e.num_params > e.max_params;
 }
 
-static __global__ void k_a64_decl_capacity(const TuEnv* envs, unsigned count, unsigned* bad) {
+// Run before inline classification and reachability, when the raw jobs
+// still correspond one-for-one to the Rust definitions in source order.
+static __device__ bool a64_rust_attributes(const TokenStreamSoA& ts, const TuDesc& tu,
+                                            TuEnv& env, FuncJob* jobs, unsigned capacity) {
+    if (!ts.total_tokens || !ts.d_kind || !ts.d_val || !ts.d_flags || !env.syms || !jobs) return false;
+    unsigned end = ts.total_tokens-1;
+    uint64_t expected = ts.d_val[end];
+    if (ts.d_kind[end]!=TK_EOF || tu.tok_start || tu.tok_count!=ts.total_tokens ||
+        !tu.func_count || tu.func_count>capacity || tu.func_count!=(expected>>32) ||
+        !(env.compile_flags & CF_AARCH64) || (env.compile_flags & (CF_A64_COFF|CF_FUNC_SECTIONS)))
+        return false;
+    unsigned marked = 0, cold = 0;
+    for (unsigned i=0; i<tu.func_count; ++i) {
+        FuncJob& job = jobs[i];
+        if (job.tu_id || job.sym_id>=env.num_syms || job.body_start>=job.body_end ||
+            job.body_end>=end || ts.d_kind[job.body_start]!=TK_LBRACE ||
+            (i && job.body_start<=jobs[i-1].body_end) || job.func_flags) return false;
+        SymRec& sym = env.syms[job.sym_id];
+        if (sym.kind!=SYM_FUNC || !sym.is_defined || sym.linkage!=LINK_GLOBAL ||
+            sym.section!=SEC_TEXT || sym.is_inline_asm || sym.is_alias || sym.is_weak) return false;
+        unsigned flags = ts.d_flags[job.body_start];
+        if (!flags) continue;
+        if (flags & ~(TF_RUST_NEVER|TF_RUST_COLD|TF_RUST_FORWARD)) return false;
+        ++marked;
+        if (flags & TF_RUST_NEVER) sym.is_inline_asm = INLINE_NEVER;
+        if (flags & TF_RUST_FORWARD) job.func_flags |= FJ_RUST_FORWARD;
+        if (flags & TF_RUST_COLD) {
+            if (!cold) {
+                constexpr char name[] = ".text.unlikely.";
+                unsigned off = tu_alloc_synth(env,sizeof(name));
+                if (off==UINT32_MAX) return false;
+                memcpy(env.synth_names+off,name,sizeof(name));
+                cold = tu_get_or_add_custom_sec(env,ts.d_src,off|0x80000000u,
+                                                sizeof(name)-1,true,false,false,4);
+                if (cold<SEC_FIRST_CUSTOM) return false;
+            }
+            job.func_flags |= FJ_RUST_COLD;
+            sym.section = cold;
+            sym.explicit_section = 1;
+        }
+    }
+    return marked && marked==uint32_t(expected);
+}
+
+static __global__ void k_a64_decl_capacity(TuEnv* envs, unsigned count, unsigned* bad,
+                                           TokenStreamSoA ts, const TuDesc* tus,
+                                           FuncJob* raw, unsigned capacity) {
     unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < count && a64_decl_overflow(envs[i])) atomicMax(bad,i+1);
+    if (i>=count) return;
+    if (a64_decl_overflow(envs[i])) atomicMax(bad,i+1);
+    else if (!i && count==1 && ts.total_tokens && ts.d_flags && ts.d_flags[ts.total_tokens-1]==TF_RUST_ATTRS &&
+             !a64_rust_attributes(ts,tus[i],envs[i],raw,capacity)) atomicMax(bad,UINT32_MAX);
+}
+
+// For a supported Rust forwarding body, prove the optimizer kept one
+// direct BL or tail B to the named non-inlinable definition.
+static __device__ bool a64_rust_forward(const TokenStreamSoA& ts, const TuEnv& env,
+                                         const FuncJob& job, const A64Emitter& a) {
+    if (a.nr!=1 || !a.rel || !a.code || job.body_end>=ts.total_tokens ||
+        job.body_start+3>=job.body_end) return false;
+    const RelocRec& r = a.rel[0];
+    if (r.target_kind!=REL_SYM || r.target_id>=env.num_syms || r.addend ||
+        (r.offset&3) || r.offset/4>=a.pos) return false;
+    unsigned type = (unsigned(r.type_hi)<<8) | r.type;
+    unsigned word = a.code[r.offset/4];
+    if (!(type==283 && word==0x94000000) && !(type==282 && word==0x14000000)) return false;
+    unsigned id = job.body_start+2;
+    const SymRec& target = env.syms[r.target_id];
+    return target.kind==SYM_FUNC && target.is_defined && target.is_inline_asm==INLINE_NEVER &&
+           ts.d_kind[id-1]==TK_RETURN && ts.d_kind[id]==TK_IDENT && ts.d_kind[id+1]==TK_LPAREN &&
+           dev_streq(ts.d_src+target.name_off,target.name_len,ts.d_src+ts.d_off[id],ts.d_len[id]);
 }
 
 // Test the emitted representation, including padding and floating sign bits.
@@ -1638,6 +1706,11 @@ static __global__ void k_arch_d_lower_a64(
     const TuEnv& env = envs[job.tu_id];
     if (job.func_flags & (16u|64u)) {
         job.warnings=0;
+        if (job.func_flags & (FJ_RUST_FORWARD | FJ_RUST_COLD)) {
+            job.error_code=-118;
+            atomicMin(bumps+40,j);
+            return;
+        }
         if ((env.warnings.enabled & AW_UNUSED_FUNCTION) && (job.func_flags & 16u) &&
             !(job.func_flags & (1u|32u|64u)) && job.sym_id<env.max_syms &&
             !env.syms[job.sym_id].is_referenced &&
@@ -1855,6 +1928,8 @@ static __global__ void k_arch_d_lower_a64(
                 if (a.optimize && ops[i].op == IR_JMP && ops[i].imm == i+1 && i+1 < fm.ir_len) continue;
                 a.lower(ops[i],fm.ir_len-i,fm,off);
             }
+            if (!a.error && (job.func_flags & FJ_RUST_FORWARD) &&
+                !a64_rust_forward(ts,env,job,a)) a.error=-118;
             job.code_off=co; job.code_len=bytes;
             job.reloc_off=ro; job.reloc_count=nr;
         }

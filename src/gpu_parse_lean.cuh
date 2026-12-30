@@ -764,7 +764,7 @@ struct LeanCompiler {
                     }
                     fail(10u); return {{TID_I32, 0}, false, 0};
                 }
-                if (sr.is_inline_asm != 0) { fail(10u); return {{TID_I32, 0}, false, 0}; }
+                if (sr.is_inline_asm != 0 && sr.is_inline_asm != INLINE_NEVER) { fail(10u); return {{TID_I32, 0}, false, 0}; }
                 if (kind() == TK_LPAREN) {
                     rt_ops++;
                     return gen_call_common(sr.type_id, (uint32_t)sid, depth + 1);

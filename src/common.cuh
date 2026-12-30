@@ -396,6 +396,12 @@ enum TokFlags : uint16_t {
     TF_LDOUBLE  = 1 << 4,
     TF_WIDE     = 1 << 5,
     TF_HEX      = 1 << 6,
+    // Post-lexer Rust metadata. Only the EOF token and function braces
+    // carry these bits. No source spelling or token position is synthesized.
+    TF_RUST_ATTRS = 1 << 7,
+    TF_RUST_COLD = 1 << 8,
+    TF_RUST_NEVER = 1 << 9,
+    TF_RUST_FORWARD = 1 << 10,
 };
 
 // ============================================================
@@ -614,6 +620,15 @@ struct A64InlineTrace {
     uint16_t symbols[8]; // at most 65536 symbols per TU
     uint8_t depth;
 };
+
+constexpr unsigned FJ_RUST_FORWARD = 1u << 12;
+constexpr unsigned FJ_RUST_COLD = 1u << 13;
+
+// Rust cold code needs only instruction alignment unless overridden.
+__host__ __device__ constexpr unsigned custom_function_alignment(uint64_t flags, unsigned job) {
+    return (job & FJ_RUST_COLD) && !(flags & (CF_ALIGN_8 | CF_ALIGN_16 | CF_ALIGN_32))
+        ? 4u : function_alignment(flags);
+}
 
 struct FuncJob {
     uint32_t tu_id;
