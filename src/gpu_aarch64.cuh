@@ -1431,17 +1431,21 @@ static __global__ void k_arch_d_lower_a64(
     A64Emitter a{};
     a.env = &env;
     a.error = job.error_code;
-    if (!a64_abi_type(env, ft.base)) a.error=-101;
+    const bool quad_abs = fm.ir_len==1 && ops[0].op==IR_A64_FABS128;
+    if (quad_abs) {
+        if (!a64_quad_unary(env,ft)) a.error=-101;
+        if (env.compile_flags & CF_NO_SSE) a.error=-105;
+    } else if (!a64_abi_type(env, ft.base)) a.error=-101;
     if ((env.compile_flags & CF_NO_SSE) && ty_is_half(env.types[ft.base])) a.error=-105;
     for (unsigned i=0; i<ft.members_count; ++i) {
         unsigned tid=env.params[ft.members_start+i].type_id;
-        if (!a64_abi_type(env,tid)) a.error=-101;
+        if (!quad_abs && !a64_abi_type(env,tid)) a.error=-101;
         if (env.warnings.enabled & AW_PSABI) {
             bool separator=false;
             if (a64_simd_count(env,env.types[tid],&separator) && separator) job.warnings |= AW_PSABI;
         }
     }
-    if (!fm.ir_len) a.error=-98;
+    if (!fm.ir_len && !a.error) a.error=-98;
     const SymRec& fn = env.syms[job.sym_id];
     if (fn.linkage==LINK_GLOBAL && !fn.prior_declaration &&
         ((env.compile_flags & CF_FREESTANDING) || fn.name_hash!=decl_fnv1a_cstr("main")))
@@ -1475,13 +1479,14 @@ static __global__ void k_arch_d_lower_a64(
     bool sibling = !a.error && (env.compile_flags & CF_A64_OPT3) &&
         !(env.compile_flags & (CF_NO_SSE | CF_A64_NO_TAIL)) && tail.match(env,ft,ops,fm.ir_len);
     A64Leaf leaf{};
-    bool simple = !a.error && (env.compile_flags & (CF_A64_OPT | CF_A64_COFF)) && !sibling &&
+    bool simple = !a.error && (quad_abs || (env.compile_flags & (CF_A64_OPT | CF_A64_COFF))) && !sibling &&
         leaf.match(env,ft,ops,fm.ir_len);
     // The shared IR does not track volatile qualifiers on stack spills.
     // Retain the ordinary frame if any explicit access might be volatile.
     // Subtraction summaries already checked both bodies for volatile
-    // accesses and proved the sole asm was an empty tied operand.
-    if (sibling || (simple && ops[0].op!=IR_A64_SUB_COUNT)) {
+    // accesses and proved the sole asm was an empty tied operand. The
+    // binary128 parser accepts only a direct nonvolatile parameter.
+    if (sibling || (simple && !quad_abs && ops[0].op!=IR_A64_SUB_COUNT)) {
         if ((job.func_flags & 256u) || job.body_end <= job.body_start+1) simple=sibling=false;
         else {
             if (kinds[job.body_start+1] != TK_RETURN) sibling=false;

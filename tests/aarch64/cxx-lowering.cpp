@@ -976,10 +976,45 @@ extern "C" double twice(double x) { return math::score(x); }
         "inline long f(long x) { return __builtin_labs(x++); }",
         "inline long f(long x) { return __builtin_labs(x); return 1; }",
         "inline float f(float x) { return __builtin_fabs(x); }",
-        "inline long double f(long double x) { return __builtin_fabsl(x); }",
+        "inline long double f(long double x) { return __builtin_fabs(x); }",
+        "inline double f(double x) { return __builtin_fabsl(x); }",
+        "inline long double f(double x) { return __builtin_fabsl(x); }",
+        "inline long double f(long double x) { return __builtin_fabsl(x + x); }",
+        "inline long double f(long double x) { return __builtin_fabsl(x, x); }",
+        "inline long double f(long double x) { return __builtin_fabsl(y); }",
+        "inline _Float128 f(_Float128 x) { return __builtin_fabsl(x); }",
+        "inline long double f(long double __builtin_fabsl) { return __builtin_fabsl(__builtin_fabsl); }",
         "inline long f(long __builtin_labs) { return __builtin_labs(__builtin_labs); }",
         "inline long f(volatile long x) { return __builtin_labs(x); }"
     }) assert(!lower(std::string("namespace N { ") + bad + " }"));
+    const std::string quad = R"cpp(extern "C" int abs(int);
+namespace std {
+    using ::abs;
+    inline constexpr double abs(double x) { return __builtin_fabs(x); }
+    inline constexpr long double abs(long double x) { return __builtin_fabsl(x); }
+}
+)cpp";
+    assert(lower(quad + R"cpp(
+extern "C" long double wide(long double x) { return std::abs(x); }
+long double direct(long double y) { return __builtin_fabsl(y); }
+double twice(double x) { return std::abs(x); }
+int word(int x) { return std::abs(x); }
+)cpp", "abs _ZStL3absd __builtin_fabs _ZStL3abse __builtin_fabsl "
+       "wide __builtin_fabsl _Z6directe __builtin_fabsl _Z5twiced _ZStL3absd _Z4wordi abs"));
+    for (const char* bad : {
+        "long double f(long double x) { return std::abs(x) + x; }",
+        "long double f(long double x) { return std::abs(x, x); }",
+        "long double f(long double x) { return std::__builtin_fabsl(x); }",
+        "long double f(long double x) { return __builtin_fabs(x); }",
+        "long double f(long double x) { return __builtin_fabsl(x); return x; }",
+        "long double f(long double x, ...) { return std::abs(x); }",
+        "long double f(volatile long double x) { return std::abs(x); }",
+        "long double f(long double *x) { return std::abs(x); }",
+        "long double f(double x) { return std::abs(x); }",
+        "double f(long double x) { return std::abs(x); }",
+        "long double f(long double x) { return x; }",
+        "namespace std { inline long double abs(long double y) { return __builtin_fabsl(y); } }"
+    }) assert(!lower(quad + bad));
     const std::string imported_search = R"cpp(char *find(char *,int) noexcept asm("entry");
 const char *find(const char *,int) noexcept asm("entry");
 namespace lookup { using ::find; }

@@ -175,6 +175,13 @@ struct A64Leaf {
                 return true;
             }
         }
+        if (n==1 && ops[0].op==IR_A64_FABS128) {
+            // Only bit 127 changes, even for subnormals and signaling NaNs.
+            code[count++]=0x9eae0009; // fmov x9,v0.d[1]
+            code[count++]=0x9240f929; // and x9,x9,#0x7fffffffffffffff
+            code[count++]=0x9eaf0120; // fmov v0.d[1],x9
+            return true;
+        }
         if (n==1 && ops[0].op==IR_A64_MEMBERSHIP) {
             count=a64_predicate::select(ops[0].imm,code);
             return true;

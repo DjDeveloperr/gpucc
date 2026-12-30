@@ -2419,6 +2419,24 @@ struct Parser {
         return true;
     }
 
+    // Binary128 has a dedicated unary ABI path. Keep generic expression
+    // parsing (including implicit conversions and arithmetic) out of it.
+    __device__ bool long_double_body(const Symbol& fn, uint32_t globals) {
+        if (fn.role == Definition || fn.arity != 1 || fn.variadic || fn.array_parameter ||
+            fn.type.is_const || !fn.first.same_as(fn.type) || count != globals+1 ||
+            !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        const uint32_t start = pos;
+        Symbol* callee = resolve();
+        uint32_t name = pos;
+        if (callee ? callee->role != UnaryOverload : (pos != start || !spelling("__builtin_fabsl")))
+            return false;
+        if (!take(TK_IDENT) || !take(TK_LPAREN) || lookup() != symbols+globals) return false;
+        if (callee) {
+            if (!unary_call(callee, name, fn.type)) return false;
+        } else if (!take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        return take(TK_RBRACE);
+    }
+
     enum Linkage { Inherit, C, Cxx };
     __device__ bool declaration(bool single, Linkage linkage, bool external, bool internal,
                                 bool terminal = false) {
@@ -2594,11 +2612,13 @@ struct Parser {
             }
         } else if (fn.cxx && !entry && !qualify_overload(fn, name, result, first, params)) return false;
         if (layout_only) {
-            // Do not generate volatile accesses or unsupported floating-point
-            // value ABIs. Only compare two pointers of the same base type.
-            // Keep the signatures unavailable to generic calls.
+            // Keep extended signatures unavailable to generic calls.
             fn.prototype_only = true;
-            if (!take(TK_SEMI)) {
+            if (kind() != TK_SEMI && result.kind == Kind::LongDouble) {
+                if (!long_double_body(fn, globals)) return false;
+                fn.role = Definition;
+            } else if (!take(TK_SEMI)) {
+                // Only compare two pointers of the same base type.
                 if (!fn.cxx || fn.role == Definition || result.layout_only() ||
                     arity != 2 || count != globals+2 ||
                     (result.kind != Kind::Int && result.kind != Kind::Bool) ||
@@ -2755,7 +2775,7 @@ struct Parser {
 
     __device__ bool unary_type(Kind k) const {
         return k == Kind::Int || k == Kind::Long || k == Kind::LongLong ||
-               k == Kind::Float || k == Kind::Double;
+               k == Kind::Float || k == Kind::Double || k == Kind::LongDouble;
     }
 
     // Namespace inline definitions of T f(T x) with a single matching
@@ -2764,7 +2784,7 @@ struct Parser {
         ts.d_kind[pos++] = TK_STATIC;
         if (spelling("constexpr") && take(TK_IDENT)) ts.d_kind[pos-1] = TK_EXTENSION;
         Scalar t, param;
-        if (!type(t) || t.is_const || !unary_type(t.kind)) return false;
+        if (!type(t, false, true) || t.is_const || t.volatile_base || !unary_type(t.kind)) return false;
         Symbol* prior = lookup_in(scope_id);
         for (Symbol* s = prior; s;) {
             if (s->role == FunctionImport) {
@@ -2777,7 +2797,7 @@ struct Parser {
             if (s->role != UnaryOverload || s->first.kind == t.kind) return false;
             s = s->start ? &symbols[s->start-1] : nullptr;
         }
-        if (!add(UnaryOverload, t, prior) || !take(TK_LPAREN) || !type(param) ||
+        if (!add(UnaryOverload, t, prior) || !take(TK_LPAREN) || !type(param, false, true) ||
             !param.same_as(t)) return false;
         Symbol& fn = symbols[count-1];
         fn.cxx = fn.internal = true;
@@ -2787,14 +2807,20 @@ struct Parser {
         if (!param.signature(sig) || !mangle(fn, fn.name, fn.name, &sig) ||
             !add(Value, param) || !take(TK_RPAREN) || !take(TK_LBRACE) ||
             !take(TK_RETURN) || lookup()) return false;
+        const uint32_t builtin_token = pos;
         const char* builtin = t.kind == Kind::Int ? "__builtin_abs" :
                               t.kind == Kind::Long ? "__builtin_labs" :
                               t.kind == Kind::LongLong ? "__builtin_llabs" :
-                              t.kind == Kind::Float ? "__builtin_fabsf" : "__builtin_fabs";
+                              t.kind == Kind::Float ? "__builtin_fabsf" :
+                              t.kind == Kind::Double ? "__builtin_fabs" : "__builtin_fabsl";
         if (!spelling(builtin) || !take(TK_IDENT) || !take(TK_LPAREN) ||
             lookup() != &symbols[count-1] || !take(TK_IDENT) || !take(TK_RPAREN)) return false;
         --count;
-        if (t.kind != Kind::Float && t.kind != Kind::Double) {
+        if (t.kind == Kind::LongDouble) {
+            // Forward exact matches to the verified builtin. Keep the private
+            // definition and its ABI name, as for the other overloads.
+            fn.inline_callee[0] = builtin_token;
+        } else if (t.kind != Kind::Float && t.kind != Kind::Double) {
             ts.d_flags[pos-1] = abs_marker << 8;
             ++integer_abs;
         }

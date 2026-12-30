@@ -86,7 +86,8 @@ enum IrOpcode : uint8_t {
     IR_A64_MEMORY, // r1 = a64_memory::Kind, imm = byte count (x8 for MoveRuntime), x0/x1 -> x8
     IR_A64_DIGIT_LOOP, // r1 accumulator shift, r2 bit stride, aux first input entering loop
     IR_A64_SUB_COUNT, // r1 divisor width, aux counter increment, imm initial count
-    IR_A64_MEMBERSHIP // whole-function unsigned word membership in imm64
+    IR_A64_MEMBERSHIP, // whole-function unsigned word membership in imm64
+    IR_A64_FABS128 // whole-function IEEE binary128 absolute value, q0 -> q0
 };
 
 struct alignas(16) IrOp {
@@ -198,6 +199,7 @@ struct X64IrRec {
     __device__ void a64_copy_param(unsigned size) {
         emit_ir(IR_A64_COPY_PARAM, R10, R11, size);
     }
+    __device__ void a64_fabs128() { emit_ir(IR_A64_FABS128); }
     __device__ void a64_fp(uint8_t op, bool single, bool wide = false) {
         emit_ir(IR_A64_FP, op, single, wide);
     }

@@ -3851,6 +3851,15 @@ struct FuncCompilerT {
                     a.asm_barrier();
                     return {get ? TID_U32 : TID_VOID, false, 0, 0};
                 }
+                // Only the typed binary128 return path can handle fabsl.
+                // Never synthesize an implicit external int-returning call.
+                if (h==decl_fnv1a_cstr("__builtin_fabsl")) {
+                    err_code=-101;
+                    cur.pos+=2;
+                    skip_dead_expr(TK_RPAREN,TK_EOF);
+                    cur.match(TK_RPAREN);
+                    return {TID_VOID,false,0,0};
+                }
                 A64Fp fn=A64Fp::find(h);
                 ExprVal result{};
                 if (fn.op && gen_a64_math(fn,depth,result)) return result;
@@ -10621,10 +10630,51 @@ struct FuncCompilerT {
         stmt_terminated = terminal;
     }
 
+#ifdef GPUCC_ARCH_D_ONLY
+    // Parse the complete unary return before generating any scalar spills.
+    // The shared declaration pass loses volatile parameter qualifiers and
+    // _Complex return types. Verify both scalar spellings before using q0.
+    __device__ bool gen_a64_fabs128(const TypeRec& ft) {
+        if (!a64_quad_unary(*env,ft)) return false;
+        unsigned end=cur.pos;
+        while (end && cur.kinds[end-1]==TK_EXTENSION) --end; // lowered noexcept
+        if (end<8) return false;
+        const uint8_t* k=cur.kinds+end;
+        const FuncParamRec& p=env->params[ft.members_start];
+        if (k[-8]!=TK_LONG || k[-7]!=TK_DOUBLE || k[-6]!=TK_IDENT || k[-5]!=TK_LPAREN ||
+            k[-4]!=TK_LONG || k[-3]!=TK_DOUBLE || k[-2]!=TK_IDENT || k[-1]!=TK_RPAREN ||
+            !p.name_len || cur.vals[end-2]!=p.name_hash) return false;
+        for (unsigned i=end-8;i;--i) {
+            unsigned prefix=cur.kinds[i-1];
+            if (prefix==TK_SEMI || prefix==TK_RBRACE || prefix==TK_EOF) break;
+            if (prefix==TK_COMPLEX) return false;
+        }
+        if (!cur.match(TK_LBRACE) || !cur.match(TK_RETURN)) return false;
+        cur.skip_extensions();
+        if (cur.kind()!=TK_IDENT || !dev_streq_cstr(cur.tok_str(),cur.tok_len(),"__builtin_fabsl") ||
+            p.name_hash==cur.tok_val() ||
+            tu_find_sym_ro(*env,cur.src,env->sym_hash,cur.tok_val(),cur.tok_str(),cur.tok_len())>=0)
+            return false;
+        ++cur.pos;
+        if (!cur.match(TK_LPAREN) || cur.kind()!=TK_IDENT || cur.tok_val()!=p.name_hash ||
+            !dev_streq(cur.tok_str(),cur.tok_len(),tu_str_ptr(*env,cur.src,p.name_off),p.name_len) ||
+            !cur.match(TK_IDENT) || !cur.match(TK_RPAREN) || !cur.match(TK_SEMI) ||
+            !cur.match(TK_RBRACE) || cur.pos!=cur.end) return false;
+        a.a64_fabs128();
+        return true;
+    }
+#endif
+
     // ---- Top-Level Function Compilation Entry ----
     __device__ __noinline__ void compile_function() {
         const TypeRec& ft = env->types[func_type_id];
         ret_tid = ft.base;
+#ifdef GPUCC_ARCH_D_ONLY
+        if ((env->compile_flags & CF_AARCH64) && ret_tid==TID_F80) {
+            if (!gen_a64_fabs128(ft)) err_code=-101;
+            return;
+        }
+#endif
         frame_used = 0;
         max_frame_used = 0;
         num_locals = num_ltypedefs = scope_depth = num_breaks = num_conts = num_cases = 0;

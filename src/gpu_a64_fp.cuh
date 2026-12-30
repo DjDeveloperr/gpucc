@@ -1,5 +1,15 @@
 #pragma once
 
+// AAPCS64 ELF passes one binary128 scalar in q0 and returns it there.
+// TID_F80 describes 16-byte long double storage on this target. It is
+// intentionally still rejected by the shared expression and call paths.
+__device__ inline bool a64_quad_unary(const TuEnv& env, const TypeRec& ft) {
+    return (env.compile_flags & CF_AARCH64) && !(env.compile_flags & CF_A64_COFF) &&
+           ft.kind==TY_FUNC && ft.base==TID_F80 && !ft.is_variadic && ft.members_count==1 &&
+           ft.members_start<env.num_params && ft.members_start<env.max_params &&
+           env.params[ft.members_start].type_id==TID_F80;
+}
+
 // Scalar operations on binary16/binary32/binary64. Earlier arguments are reloaded
 // in reverse order, leaving the final argument (and result) in h0/s0/d0.
 struct A64Fp {
