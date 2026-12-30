@@ -794,6 +794,43 @@ namespace lookup { using ::find; }
         "char *f(char *) asm(\"x\"); namespace A { using ::f; } const char *f(const char *) asm(\"x\");"
         "extern \"C\" const char *g(const char *s) { return A::f(s); }"
     }) assert(!lower(bad));
+    assert(lower(R"cpp(extern "C" {
+enum Direction { Left = -3, Down, Right = 7, East = Right, Up, };
+typedef enum Flags { First = 0x20, Second, Last = First } Flags;
+typedef enum { Empty = 0, Final = Second, Following } Label;
+enum { Alternate = Down, FollowingAlternate };
+int select_up() { return Up; }
+int select_next() { return Following; }
+int select_alias() { return Last; }
+int select_negative() { return FollowingAlternate; }
+}
+)cpp", "select_up select_next select_alias select_negative"));
+    assert(lower("enum Edge { Min = -2147483648, Max = 2147483647, Reset = 1, Next };"
+                 "int value() { return Next; }", "_Z5valuev"));
+    // A large enum must not consume a Symbol per value. Exercise chain
+    // collisions, aliases and exact scratch-space exhaustion.
+    std::string many = "enum Many {";
+    for (unsigned i = 0; i < gpu_cxx::max_enumerators-1; ++i)
+        many += "Item" + std::to_string(i) + ",";
+    const unsigned enum_bytes = gpu_cxx::enum_heads_bytes +
+                                gpu_cxx::max_enumerators * sizeof(gpu_cxx::Enumerator);
+    assert(lower(many + "End = Item0};", "", enum_bytes));
+    assert(!lower(many + "End = Item0};", "", enum_bytes-1));
+    assert(!lower(many + "End, Extra};"));
+    assert(!lower(many + "Item0};"));
+    for (const char* bad : {
+        "enum E {};", "enum class E { X };", "enum E : unsigned { X };",
+        "enum E { A, A };", "enum E { A = B, B };", "enum E { A = A };",
+        "enum E { A = 1,, B };", "enum E { A = 1 B };", "enum E { A = 1 + 2 };",
+        "enum E { A = 2147483647, B };", "enum E { A = -2147483649 };",
+        "enum E { A = -1U };", "enum E { A = -0x80000000 };",
+        "enum E { A = 18446744073709551617ULL };", "enum E { while };",
+        "enum E { A }; enum F { A };", "enum E { A }; enum E { B };",
+        "enum E { A }; struct E { int x; };", "struct E; enum E { A };",
+        "int A(); enum E { A };", "enum E { A }; int A();",
+        "enum E { A }; int f() { return E; }", "enum E { A }; int *f() { return A; }",
+        "typedef enum E { X };", "enum E { A } object;", "enum E { A }"
+    }) assert(!lower(bad));
     const std::string records =
         "typedef struct { int n; } X; typedef struct { int n; } Y; extern \"C\" { "
         "int use(X); X make(); typedef __builtin_va_list List; int read(List);";

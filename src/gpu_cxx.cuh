@@ -12,7 +12,7 @@ namespace gpu_cxx {
 using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
-    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport
+    Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport, EnumType
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer. base keeps the builtin pointee type.
@@ -90,7 +90,17 @@ constexpr unsigned name_bytes = scope_bytes + 3 + 3 + a64_mangle::detail::MaxId 
 // signatures are limited to three arguments each.
 constexpr unsigned paired_bytes = 4 * (scope_bytes + 3 + 3 + a64_mangle::detail::MaxId +
                                        3 * (a64_mangle::MaxLayers + 8) + 1);
-constexpr unsigned source_tail = (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
+// Large enums need only a spelling, an owner and a checked value per
+// enumerator. Store that index in the same per-unit device scratch space
+// as ABI names, outside the per-thread stack and shared Symbol table.
+struct Enumerator {
+    uint32_t name, owner, previous;
+    int32_t value;
+};
+constexpr unsigned enum_buckets = 512, max_enumerators = 4096;
+constexpr unsigned enum_heads_bytes = enum_buckets * sizeof(uint32_t);
+constexpr unsigned source_tail = enum_heads_bytes + max_enumerators * sizeof(Enumerator) +
+                                 (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
                                  3 * sizeof("__attribute__((visibility(\"protected\")))");
 
 struct Parser {
@@ -108,6 +118,7 @@ struct Parser {
     uint32_t tag_names[64] = {};
     unsigned tag_count = 0, last_tag = 0;
     uint64_t complete_tags = 0;
+    uint32_t enum_heads = 0, enum_count = 0;
     uint16_t va_list_id = 0, scope_id = 0;
 
     __device__ TokKind kind() const {
@@ -214,9 +225,28 @@ struct Parser {
         }
         return false;
     }
+
+    __device__ uint32_t enum_bucket(uint32_t name) const {
+        return enum_heads + (ts.d_val[name] & (enum_buckets - 1)) * sizeof(uint32_t);
+    }
+
+    __device__ bool enumerator(uint32_t name, Enumerator& found) const {
+        if (!enum_heads || ts.d_kind[name] != TK_IDENT) return false;
+        uint32_t offset;
+        memcpy(&offset, ts.d_src + enum_bucket(name), sizeof(offset));
+        while (offset) {
+            memcpy(&found, ts.d_src + offset, sizeof(found));
+            if (same(name, found.name)) return true;
+            offset = found.previous;
+        }
+        return false;
+    }
+
     __device__ bool add(Role role, Scalar type = {}, Symbol* overload = nullptr) {
         if (kind() != TK_IDENT || count == max_symbols || lookup_in(scope_id) != overload || reserved())
             return false;
+        Enumerator existing;
+        if (!scope_id && enumerator(pos, existing)) return false;
         Symbol& sym = symbols[count++];
         sym = {};
         sym.name = pos;
@@ -732,6 +762,14 @@ struct Parser {
                                bool runtime = true) {
         if (target.kind == Kind::NullPtr || (target.pointers && spelling("nullptr")))
             return null_literal() && take(TK_SEMI);
+        // An unscoped enumerator converts directly to an integer result.
+        // Retain its identifier so the backend resolves the actual value.
+        Enumerator item;
+        if (enum_heads && kind() == TK_IDENT && enumerator(pos, item) && !lookup()) {
+            if (use != NeedValue || target.kind < Kind::Bool || target.kind > Kind::ULongLong) return false;
+            ++pos;
+            return take(TK_SEMI);
+        }
         const uint32_t start = pos;
         bool void_call = false;
         int remaining[32]; // -1 grouping, -2 builtin_expect, positive call arity
@@ -810,7 +848,7 @@ struct Parser {
                         ts.d_kind[pos+2] != TK_RPAREN) s = &symbols[s->nonempty-1];
                     if (!s || s->role == Namespace || s->role == InlineNamespace ||
                         s->role == Alias || s->role == Opaque || s->role == Record ||
-                        s->role == VaList || s->role == CallbackType || s->type.by_value() ||
+                        s->role == VaList || s->role == CallbackType || s->role == EnumType || s->type.by_value() ||
                         s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
                     if (s->role == ConstantQuery) {
@@ -931,6 +969,70 @@ struct Parser {
         tag_names[tag_count++] = pos++;
         last_tag = tag_count;
         return true;
+    }
+
+    // Unscoped enums with 32-bit values. Keep the original declaration
+    // and all initializer references intact for the C declaration pass.
+    __device__ bool enumeration(bool alias) {
+        const uint32_t owner = pos - 1;
+        Symbol* named = nullptr;
+        if (kind() == TK_IDENT) {
+            if (!tag()) return false;
+            --pos;
+            if (!add(EnumType)) return false;
+            named = &symbols[count-1];
+            named->start = owner;
+        }
+        if (!take(TK_LBRACE) || kind() == TK_RBRACE) return false;
+        if (!enum_heads) {
+            if (next_name >= ts.src_cap || ts.src_cap - next_name < enum_heads_bytes) return false;
+            enum_heads = next_name;
+            memset(ts.d_src + enum_heads, 0, enum_heads_bytes);
+            next_name += enum_heads_bytes;
+        }
+        int64_t value = 0;
+        do {
+            Enumerator entry;
+            if (kind() != TK_IDENT || lookup_in(0) || reserved() || enumerator(pos, entry) ||
+                enum_count == max_enumerators || next_name >= ts.src_cap ||
+                ts.src_cap - next_name < sizeof(entry)) return false;
+            const uint32_t name = pos++;
+            if (take(TK_ASSIGN)) {
+                if (kind() == TK_IDENT) {
+                    if (!enumerator(pos, entry)) return false;
+                    value = entry.value;
+                    ++pos;
+                } else {
+                    bool negative = take(TK_MINUS);
+                    if (!integer() || ts.d_len[pos-1] > 16 || ts.d_val[pos-1] > 0x80000000ull ||
+                        (negative && (ts.d_flags[pos-1] & TF_UNSIGNED))) return false;
+                    value = int64_t(ts.d_val[pos-1]);
+                    // Unsuffixed hex and octal 0x80000000 are unsigned,
+                    // so unary minus does not produce INT_MIN.
+                    if (value == 0x80000000ll && ts.d_src[ts.d_off[pos-1]] == '0') return false;
+                    if (negative) value = -value;
+                }
+            }
+            if (value > 0x7fffffff) return false;
+            entry.name = name;
+            entry.owner = owner;
+            entry.value = int32_t(value++);
+            char* bucket = ts.d_src + enum_bucket(name);
+            memcpy(&entry.previous, bucket, sizeof(entry.previous));
+            memcpy(ts.d_src + next_name, &entry, sizeof(entry));
+            memcpy(bucket, &next_name, sizeof(next_name));
+            next_name += sizeof(entry);
+            ++enum_count;
+        } while (take(TK_COMMA) && kind() != TK_RBRACE);
+        if (!take(TK_RBRACE)) return false;
+        if (alias) {
+            if (named && named == lookup_in(0)) ++pos;
+            else {
+                if (!add(EnumType)) return false;
+                symbols[count-1].start = owner;
+            }
+        }
+        return take(TK_SEMI);
     }
 
     // For the supported AAPCS64 scalar types, size equals alignment.
@@ -1960,12 +2062,20 @@ struct Parser {
                 continue;
             }
             if (take(TK_EXTENSION) && kind() != TK_EXTERN && kind() != TK_TYPEDEF &&
-                kind() != TK_STATIC) return false;
+                kind() != TK_STATIC && kind() != TK_ENUM) return false;
+            if (take(TK_ENUM)) {
+                if (scope_id || !enumeration(false)) return false;
+                continue;
+            }
             if (take(TK_STRUCT) || take(TK_UNION)) {
                 if (scope_id || !record(false) || !take(TK_SEMI)) return false;
                 continue;
             }
             if (take(TK_TYPEDEF)) {
+                if (take(TK_ENUM)) {
+                    if (scope_id || !enumeration(true)) return false;
+                    continue;
+                }
                 if (scope_id && (kind() == TK_STRUCT || kind() == TK_UNION ||
                                  kind() == TK_BUILTIN_VA_LIST)) return false;
                 if (take(TK_STRUCT) || take(TK_UNION)) {

@@ -589,6 +589,16 @@ namespace integer {
 }
 namespace integer { using ::Word; }
 integer::Word adjust(integer::Word n) { return integer::offset(n, 3); }
+extern "C" {
+enum Direction { Left = -3, Down, Right = 7, East = Right, Up, };
+typedef enum Flags { First = 0x20, Second, Last = First } Flags;
+typedef enum { Empty = 0, Final = Second, Following } Label;
+enum { Alternate = Down, FollowingAlternate };
+int select_up() { return Up; }
+int select_next() { return Following; }
+int select_alias() { return Last; }
+int select_negative() { return FollowingAlternate; }
+}
 Word fold(Word x, Count n) { return x + n; }
 extern "C" int mode_size() { return sizeof(Word) + sizeof(Byte) + sizeof(Half) + sizeof(Unit); }
 SRC
@@ -606,6 +616,10 @@ extern "C" void *resize(void *p, unsigned long count, unsigned long size) noexce
     return std::realloc(p, count * size);
 }
 extern "C" void *request(unsigned long);
+extern "C" int select_up();
+extern "C" int select_next();
+extern "C" int select_alias();
+extern "C" int select_negative();
 long adjust(long);
 long fold(long, unsigned long);
 extern "C" int mode_size();
@@ -615,6 +629,7 @@ extern "C" int lock_size();
 int same_lock(const volatile int *, const volatile int *);
 int other_lock(volatile int *, volatile int *);
 int main() {
+    if (select_up() != 8 || select_next() != 34 || select_alias() != 32 || select_negative() != -1) return 5;
     if (adjust(0x100000000L) != 0x100000003L) return 4;
     void *p = request(32);
     if (!p || calls != 2) return 3;
