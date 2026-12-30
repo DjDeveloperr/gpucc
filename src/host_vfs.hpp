@@ -1898,12 +1898,17 @@ struct HostVfsBuilder {
                   "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
                   "#define __NO_INLINE__ 1\n";
         } else if ((compile_flags & CF_AARCH64) && !(compile_flags & CF_A64_COFF)) {
-            // GNU C compatibility level for system header selection. In
-            // particular glibc can use __builtin_isnan for float/double
-            // instead of generating a long double dispatch expression.
-            pd += "#define __GNUC__ 4\n"
-                  "#define __GNUC_MINOR__ 4\n"
-                  "#define __GNUC_PATCHLEVEL__ 0\n"
+            // glibc supplies fallback typedefs for older GNU C++ dialects.
+            // Since GCC 13, _Float128 and _Float64x are distinct native
+            // C++ types. An alias to long double would break ABI names.
+            // C still uses the earlier scalar math builtin selection.
+            if (cxx) {
+                pd += "#define __GNUC__ 13\n#define __GNUC_MINOR__ 0\n"
+                      "#define __GNUG__ 13\n";
+            } else {
+                pd += "#define __GNUC__ 4\n#define __GNUC_MINOR__ 4\n";
+            }
+            pd += "#define __GNUC_PATCHLEVEL__ 0\n"
                   "#define __GNUC_STDC_INLINE__ 1\n";
         }
         auto append_define = [](std::string& pd, const std::string& def) {

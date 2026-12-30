@@ -47,6 +47,10 @@ int main() {
     const auto cpp = predefs({"gpucc", elf, "-nostdinc", "-x", "c++", "-c", src});
     assert(c.find("#define _Float128 long double\n") != std::string::npos);
     assert(cpp.find("#define _Float128 ") == std::string::npos);
+    assert(c.find("#define __GNUC__ 4\n#define __GNUC_MINOR__ 4\n") != std::string::npos);
+    assert(c.find("#define __GNUG__ ") == std::string::npos);
+    assert(cpp.find("#define __GNUC__ 13\n#define __GNUC_MINOR__ 0\n") != std::string::npos);
+    assert(cpp.find("#define __GNUG__ 13\n") != std::string::npos);
     assert(cpp.find("#define static_assert ") == std::string::npos);
 
     const std::string win = "--target=aarch64-windows";

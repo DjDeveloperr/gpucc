@@ -89,6 +89,9 @@ aarch64-linux-gnu-gcc -static "$tmp/callee.cc.o" "$tmp/calls.cpp.o" -o "$tmp/cal
 timeout 15 qemu-aarch64-static "$tmp/calls"
 
 cat >"$tmp/extended.cc" <<'SRC'
+#if __GNUC__ < 13 || __GNUG__ != __GNUC__
+#error incompatible GNU C++ floating type selection
+#endif
 #ifdef _Float128
 #error _Float128 must retain its own C++ type identity
 #endif
