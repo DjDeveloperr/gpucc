@@ -1053,6 +1053,23 @@ struct Writer {
                 for (unsigned k=0; k<in[old].sh_size/sizeof(Rela); ++k)
                     if (!intern(rel[k].r_info>>32)) return 0;
             }
+            // Patch-site relocations only reference the section symbol,
+            // as checked in group(). Other uses can intern labels early.
+            if (in[1].sh_size && !first_rela[1] && first_global[1] && !custom_patch) {
+                bool labels=true;
+                for (unsigned k=2; k<h.e_shnum; ++k) {
+                    if (!in[k].sh_size) continue;
+                    if (in[k].sh_type==9 || (in[k].sh_type==4 &&
+                        (!patch || k!=old_sec[patch+1])) || module_asm(k)) {
+                        labels=false;
+                        break;
+                    }
+                }
+                if (labels && text_definitions(syms,ns,first_nonlocal,in[1].sh_size,
+                                               names.temp,names.offset))
+                    for (unsigned i=0; i<ns-first_nonlocal; ++i)
+                        if (!intern(names.temp[i])) return 0;
+            }
             // With a sole custom text section, its public function labels
             // precede the public objects even when declared after them.
             if (code_section && !in[1].sh_size)

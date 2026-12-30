@@ -3,6 +3,7 @@
 #include "gpu_a64_data_window.cuh"
 #include "gpu_a64_addrsig.cuh"
 #include <cassert>
+#include <initializer_list>
 
 static void address_order() {
     Elf64_Sym_Dev symbols[8]{};
@@ -29,7 +30,28 @@ static void address_order() {
     next[2]=8; assert(!valid());
 }
 
+static void text_order() {
+    Elf64_Sym_Dev sym[6]{};
+    sym[3]={1,18,0,1,56,16};
+    sym[4]={2,18,0,1,8,16};
+    sym[5]={3,18,0,1,32,16};
+    unsigned order[3], tmp[3];
+    auto valid=[&] { return a64_layout::text_definitions(sym,6,3,72,order,tmp); };
+    assert(valid() && order[0]==4 && order[1]==5 && order[2]==3);
+    for (auto offset : {8ull,20ull,44ull,57ull,~0ull}) {
+        sym[5].st_value=offset;
+        assert(!valid());
+    }
+    sym[5].st_value=32;
+    sym[3].st_info=34; assert(!valid());
+    sym[3].st_info=18;
+    sym[4].st_shndx=0; assert(!valid());
+    sym[4].st_shndx=1;
+    sym[5].st_size=0; assert(!valid());
+}
+
 int main() {
+    text_order();
     address_order();
     Elf64_Shdr_Dev sec[7]{};
     sec[3].sh_type=1;

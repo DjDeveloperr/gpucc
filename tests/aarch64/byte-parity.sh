@@ -12,6 +12,14 @@ int unavailable(void *a, void *b, const void *c, void *d, int *n) { return -95; 
 int lower_limit(void) { return -65536; }
 _Bool enabled(void *unused) { return 1; }
 SRC
+cat >"$tmp/prototypes.c" <<'SRC'
+int third(void);
+int second(void);
+int first(void);
+int first(void) { return 7; }
+int second(void) { return 2; }
+int third(void) { return 9; }
+SRC
 cat >"$tmp/retained-pairs.c" <<'SRC'
 int first, second, third;
 static int *a __attribute__((used,section(".anchors"))) = &first;
@@ -371,6 +379,9 @@ for stem, command in [
     ('export-count', ['clang', '--target=aarch64-linux-gnu', '-O2', '-falign-functions=8',
                       '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('leaf-constants', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
+                        '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
+                        '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('prototypes', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
                         '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
                         '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
     ('retained-pairs', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
