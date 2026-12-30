@@ -143,6 +143,45 @@ static void nested_arguments() {
     }
 }
 
+// Verify the shortcut against the full rescan predicate on the slices
+// actually returned by the argument collector and expansion probe.
+static void unexpanded_arguments() {
+    uint32_t bloom[PP_BLOOM_WORDS]{};
+    PpTuState st{};
+    VfsMacroDef m{};
+    m.num_params = 1;
+    enum Result { incomplete, needs_expansion, rescan, skip };
+    auto check = [&](std::string input, Result expected, bool variadic = false) {
+        m.is_variadic = variadic;
+        uint32_t k = 0, lines = 0, off[4], len[4];
+        int n = pp_collect_func_args(input.data(), input.size(), k, m, off, len, 4, lines);
+        if (expected == incomplete) { assert(n == 0); return; }
+        assert(n == (variadic ? 2 : 1));
+        const char* a = input.data() + off[n - 1];
+        unsigned al = len[n - 1];
+        pp_trim_arg(a, al);
+        bool expand = pp_slice_needs_expand_fast(a, al, st, bloom, nullptr, nullptr, 0);
+        assert(expand == (expected == needs_expansion));
+        if (!expand) {
+            bool clean = pp_clean_unexpanded_arg(a, al);
+            assert(clean == pp_is_clean_span(a, al) && clean == (expected == skip));
+        }
+    };
+    const std::string prefix(127, '+');
+    check(prefix + ")", rescan);
+    check(prefix + ";)", skip);
+    check(prefix + "x  )", rescan);
+    check(prefix + "0" + PP_PAD + ")", rescan);
+    check(" /*leading*/ " + prefix + R"(("),(", '\'', "/*"))" + " /*tail*/ )", skip);
+    check("one," + prefix + ", (two, three)\n)", skip, true);
+    check(prefix + " / 2;)", needs_expansion);
+    check(prefix + " /*inside*/ ;)", needs_expansion);
+    check(prefix + "\\\n;)", needs_expansion);
+    check(prefix + "__COUNTER__;)", needs_expansion);
+    check(prefix + "(x)", incomplete);
+    check(prefix + "\"unterminated)", incomplete);
+}
+
 static void macro_history() {
     char text[64] = "TAG\0" "13\0" "FN\0" "a\0" "b\0" "a+1";
     char next[64];
@@ -286,6 +325,7 @@ static void restore_and_replay() {
 }
 
 int main() {
+    unexpanded_arguments();
     nested_arguments();
     private_lookups();
     macro_history();

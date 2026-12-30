@@ -3148,6 +3148,17 @@ __device__ __forceinline__ bool pp_slice_needs_expand_fast(
     return pp_slice_needs_expand_ni(s, len, bloom, gbloom, deps);
 }
 
+// Only for trimmed arguments where pp_slice_needs_expand_fast returned false.
+// Both argument collectors stop at a delimiter at depth one, outside any
+// literal. Trimming preserves that balance. For these long slices the
+// expansion probe also ruled out every unquoted slash and backslash.
+// That leaves just the size and final-token tests from pp_is_clean_span.
+// An expanded argument can introduce unmatched delimiters and still needs
+// the full check in POP_SUBST_ARG.
+__device__ __forceinline__ bool pp_clean_unexpanded_arg(const char* a, uint32_t len) {
+    return len >= 128u && !is_ident_cont_ch((unsigned char)a[len - 1]);
+}
+
 // Outlined cold helper: dispatch function-like macro call from ITF_SCAN!
 // Split from object-like dispatch so neither path pays the other's register/spill footprint!
 __device__ __noinline__ bool pp_iter_dispatch_func_ni(
@@ -4075,7 +4086,7 @@ __device__ __forceinline__ void pp_expand_iter(
                                     if (pidx < 6 && !out.overflow && out.len <= out.cap) {
                                         uint32_t alen = out.len - s0;
                                         uint8_t mst = 1;
-                                        if (alen >= 32u && (was_pre || pp_is_clean_span(out.buf + s0, alen))) {
+                                        if (was_pre ? alen >= 32u : pp_clean_unexpanded_arg(a, al)) {
                                             mst = 2;
                                             uint32_t q = j;
                                             while (q < blen && (body[q] == ' ' || body[q] == '\t')) q++;
