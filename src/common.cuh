@@ -89,6 +89,7 @@ enum CompileFlags : uint64_t {
     CF_ERR_VLA       = 1ull << 47,
     CF_ERR_DATE_TIME = 1ull << 48,
     CF_A64_NO_ICF    = 1ull << 49,
+    CF_A64_COFF_ASYNC = 1ull << 50, // verify Windows unwind safety at every instruction
     CF_FREESTANDING = 1ull << 51,
     CF_ERR_POINTER_ARITH = 1ull << 52,
     CF_ERR_INT_CONVERSION = 1ull << 53,

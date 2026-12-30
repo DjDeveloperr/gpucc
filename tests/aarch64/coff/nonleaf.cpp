@@ -52,6 +52,7 @@ int main(int argc, char** argv) {
         return res.error;
     };
     assert(run()==ok && res.text==sizeof(code));
+    e.compile_flags|=CF_A64_COFF_ASYNC;
     unsigned bytes=res.bytes;
     assert(run(bytes)==ok);
     f=fopen(argv[2],"wb");
@@ -70,7 +71,9 @@ int main(int argc, char** argv) {
     jobs[1].code_len-=4; assert(run()==frame); jobs[1].code_len+=4;
     jobs[1].reloc_count=2; assert(run()==relocation);
     jobs[1].reloc_count=0; assert(run()==frame);
-    jobs[1].frame.frameless=1; assert(run()==frame);
+    jobs[1].frame.frameless=1; assert(run()==async_frame);
+    e.compile_flags&=~CF_A64_COFF_ASYNC;
+    assert(run()==frame);
     jobs[1].frame.frameless=0; jobs[1].reloc_count=1;
     calls[1].offset=UINT32_MAX; assert(run()==relocation); calls[1].offset=44;
     calls[1].type=26; assert(run()==relocation); calls[1].type=27;

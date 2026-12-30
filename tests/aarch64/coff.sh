@@ -57,6 +57,30 @@ inspect unit >"$tmp/actual"
 diff -u "$tmp/reference" "$tmp/actual"
 echo 'ARM64 COFF writer, negative cases and Clang/LLD comparison passed'
 
+# Wine passes an explicit MSVC-environment target to its MinGW compiler.
+# Check C defines, diagnostics and the difference between a plain call
+# frame and a function requiring an actual language handler.
+ms=(--target=aarch64-windows -O3 -ffreestanding -fno-addrsig)
+async=("${ms[@]}" -fasync-exceptions -c)
+clang "${ms[@]}" -dM -E -x c /dev/null >"$tmp/default.macros"
+clang "${ms[@]}" -fasync-exceptions -dM -E -x c /dev/null >"$tmp/async.macros"
+cmp "$tmp/default.macros" "$tmp/async.macros"
+clang "${async[@]}" -Werror=unused-command-line-argument "$src/fixture.c" -o "$tmp/async.obj"
+inspect async >"$tmp/async-reference"
+diff -u "$tmp/async-reference" "$tmp/actual"
+if clang "${opts[@]}" -Werror=unused-command-line-argument -fasync-exceptions "$src/fixture.c" \
+    -o "$tmp/gnu.obj" 2>"$tmp/unused.log"; then exit 1; fi
+grep -q 'fasync-exceptions.*unused-command-line-argument' "$tmp/unused.log"
+clang "${async[@]}" "$src/nonleaf.c" -o "$tmp/async-call.obj"
+llvm-readobj --unwind "$tmp/async-call.obj" >"$tmp/async-call.log"
+grep -q 'Function: increment' "$tmp/async-call.log"
+if grep -q 'ExceptionHandler' "$tmp/async-call.log"; then exit 1; fi
+echo 'int probe(int *p) { __try { return *p; } __except(1) { return -1; } }' >"$tmp/handler.c"
+clang "${async[@]}" "$tmp/handler.c" -o "$tmp/handler.obj"
+llvm-readobj --unwind "$tmp/handler.obj" >"$tmp/handler.log"
+grep -q '__C_specific_handler' "$tmp/handler.log"
+echo 'ARM64 Windows asynchronous exception controls passed'
+
 # Let LLVM encode .seh directives independently and compare the decoded
 # unwind records, all relocations and the final linked section contents.
 llvm-mc -triple=aarch64-windows-gnu -filetype=obj "$src/nonleaf.s" -o "$tmp/seh.obj"
@@ -99,6 +123,15 @@ if (( $# )); then
     reject -Werror "${opts[@]}" "$tmp/unused.c"
     reject --target=arm64ec-pc-windows-msvc -c "$src/fixture.c"
     reject -DTEST -target arm64ec-windows -c "$src/fixture.c"
+    "$gpucc" "${async[@]}" "$src/fixture.c" -o "$tmp/async-device.obj"
+    inspect async-device >"$tmp/actual"
+    diff -u "$tmp/async-reference" "$tmp/actual"
+    "$gpucc" "${async[@]}" "$src/nonleaf.c" -o "$tmp/async-frames.obj"
+    inspect async-frames >"$tmp/actual"
+    diff -u "$tmp/unwind-reference" "$tmp/actual"
+    reject "${async[@]}" "$tmp/handler.c"
+    echo 'int f(void) { TRY { return 1; } __finally { } }' >"$tmp/finally.c"
+    reject "${async[@]}" -DTRY=__try "$tmp/finally.c"
     reject -DTEST "${opts[@]}" -fasync-exceptions "$src/fixture.c"
     reject -DTEST "${opts[@]}" -UOTHER= "$src/fixture.c"
     reject '-DLABEL="bad"token' "${opts[@]}" "$src/fixture.c"

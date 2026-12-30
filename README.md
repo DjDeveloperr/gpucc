@@ -83,7 +83,9 @@ Arch D can write an ordinary ARM64 COFF object on the GPU for a single small C i
 llvm-readobj -h -r -s fixture.obj
 ```
 
-The device writer consumes lowered instructions, symbols, data and relocations. It accepts selected frameless integer leaves, simple floating-point tail calls at `-O3`, scalar globals and pointers. Only `BRANCH26` and `ADDR64` fixups are supported. The limits are 8,192 tokens, 64 functions, 256 symbols, 256 initializer relocations, 32 KiB per section and 128 KiB per object.
+The device writer consumes lowered instructions, symbols, data and relocations. It accepts selected frameless integer leaves, simple floating-point tail calls at `-O3`, scalar globals and pointers. It also supports an optimized direct `int(void)` call returning the result unchanged or adjusted by a small immediate. The writer verifies the entire call sequence and emits `.pdata` and `.xdata` for its frame. Fixups are limited to `BRANCH26`, `ADDR64` and `ADDR32NB` for unwind records. The limits are 8,192 tokens, 64 functions, 256 symbols, 256 initializer relocations, 32 KiB per section and 128 KiB per object.
+
+For `--target=aarch64-windows` and the explicit MSVC targets, `-fasync-exceptions` requires a verified unwind path at every instruction. A frameless function must end in a return or a direct tail branch, optionally preceded by one supported constant move. The verifier also recognizes a scalar `fabs` or `fneg` on `s0` or `d0` before a return. This does not extend the frontend or instruction selector. The direct call frames described above also qualify. Other instruction sequences fail compilation. This option leaves C predefines unchanged. SEH handlers (`__try`, `__except`, `__finally`, `__leave`) remain unsupported. GNU Windows targets reject the option.
 
 The COFF path uses the ARM64 warning checks, including `-Wall`, `-Wextra` and per-check severity controls such as `-Werror=unused-parameter`. Unknown warning names and blanket `-Werror` are rejected.
 
@@ -95,7 +97,7 @@ Expanded tokens still have to satisfy the COFF subset. The driver rejects octal 
 
 Use `-UNAME` or `-U NAME` to remove a predefined macro or an earlier definition. The driver applies `-D` and `-U` in command-line order after target defaults, even when options precede `--target`. For example, `-DLEVEL=1 -ULEVEL -DLEVEL=2` leaves `LEVEL` defined as 2. The 1,024-option limit counts both switches, including repeated names.
 
-This is a restricted C subset with no system include paths. ARM64EC, stack frames, aggregates, variadic functions, TLS, attributes, assembly, identifiers starting with an underscore and all `long` declarations are outside the subset. The shared frontend still uses LP64 internally. Unsupported options and object records fail compilation. There is no host compiler or assembler fallback.
+This is a restricted C subset with no system include paths. ARM64EC, other stack frames, aggregates, variadic functions, TLS, attributes, assembly, identifiers starting with an underscore and all `long` declarations are outside the subset. The shared frontend still uses LP64 internally. Unsupported options and object records fail compilation. There is no host compiler or assembler fallback.
 
 Run `tests/aarch64/coff.sh` to check synthetic compiler records on the CPU against Clang and LLD. Pass `./build/gpucc` as its argument to also exercise compilation and rejection cases on a CUDA machine.
 
@@ -248,7 +250,7 @@ preserves control dependencies and cancels an earlier `-fno-trapping-math`.
 The [exception tests](tests/aarch64/maytrap.sh) check the hardware status
 flags after both taken and skipped divisions. The driver accepts
 `--no-default-config` and reads no implicit configuration files.
-Windows exception handling and `-fasync-exceptions` remain unsupported.
+The Linux target rejects `-fasync-exceptions`. See [Windows ARM64 objects](#experimental-windows-arm64-objects) for the restricted COFF support.
 
 ## How It Works
 

@@ -9,11 +9,11 @@ namespace a64_coff {
 constexpr unsigned capacity = 128 * 1024, section_limit = 32768;
 constexpr unsigned max_symbols = 256, max_functions = 64, max_tokens = 8192;
 constexpr uint64_t required = CF_AARCH64 | CF_A64_COFF | CF_SHORT_WCHAR;
-constexpr uint64_t allowed = required | CF_A64_OPT | CF_A64_OPT3 | CF_FREESTANDING |
+constexpr uint64_t allowed = required | CF_A64_COFF_ASYNC | CF_A64_OPT | CF_A64_OPT3 | CF_FREESTANDING |
                              CF_NO_BUILTIN | CF_C17 | CF_STRICT_ANSI |
                              CF_ERR_VLA | CF_ERR_POINTER_ARITH;
 
-enum Error : unsigned { ok, limit, abi, frame, symbol, relocation };
+enum Error : unsigned { ok, limit, abi, frame, symbol, relocation, async_frame };
 struct Result { Error error; unsigned bytes=0, text=0; };
 
 __device__ inline bool range(unsigned off, unsigned size, unsigned cap) {
@@ -34,7 +34,8 @@ __device__ inline bool supported_tokens(const TokenStreamSoA& ts) {
             if (!n || !range(off,n,ts.src_size)) return false;
             const char* p=ts.d_src+off;
             // Reject unclassified extension keywords such as __declspec,
-            // __vectorcall and _Atomic, even if the parser ignored them.
+            // __vectorcall, _Atomic and SEH constructs (__try, __except,
+            // __finally, __leave), even in unreachable code.
             if (p[0]=='_') return false;
         }
     }
@@ -84,6 +85,24 @@ struct Section {
 
 __device__ inline unsigned instruction(const uint8_t* p) {
     return p[0] | (unsigned(p[1])<<8) | (unsigned(p[2])<<16) | (unsigned(p[3])<<24);
+}
+
+// Without a runtime function record Windows unwinds by returning through
+// LR. Prove that SP, LR and all nonvolatile registers still hold their
+// incoming values at every PC. Do not trust just the frameless marker or
+// the last instruction. The relocation pass also checks the tail target.
+__device__ inline bool async_leaf(const uint8_t* code, unsigned size, bool tail) {
+    if (size!=4 && size!=8) return false;
+    if (instruction(code+size-4)!=(tail ? 0x14000000u : 0xd65f03c0u)) return false;
+    if (size==4) return true;
+    unsigned op=instruction(code);
+    if (tail) return op==0xd2800001 || (op & ~0x001fffe0u)==0x52800000; // zero x1 or movz w0
+    if (op==0x2a1f03e0 || op==0xaa1f03e0) return true; // mov w0,wzr or x0,xzr
+    // Scalar sign operations touch only volatile v0. This proves the
+    // unwind property of lowered code, independent of frontend support.
+    if (op==0x1e20c000 || op==0x1e60c000 || op==0x1e214000 || op==0x1e614000) return true;
+    unsigned move=op & ~0x003fffe0u; // ignore only imm16 and the 32-bit shift selector
+    return move==0x52800000 || move==0x12800000; // movz/movn w0
 }
 
 // A64Emitter's optimized int(void) -> int(void) direct call. Only the
@@ -173,10 +192,14 @@ __device__ inline Result write(const TuEnv& e, const TokenStreamSoA& ts,
         if (j.reloc_count>1) return {relocation};
         const uint8_t* start=code+j.code_off;
         if (j.frame.frameless) {
+            if ((e.compile_flags & CF_A64_COFF_ASYNC) && !async_leaf(start,j.code_len,j.reloc_count!=0))
+                return {async_frame};
             // Only the sibling selector's final B can replace ret x30.
             if (instruction(start)==0xa9bf7bfd ||
                 (!j.reloc_count && instruction(start+j.code_len-4)!=0xd65f03c0)) return {frame};
         } else {
+            // call_frame verifies every PC covered by unwind(), including
+            // partial prologues and epilogues, in either exception mode.
             if (!j.reloc_count || !call_frame(start,j.code_len)) return {frame};
             ++frames;
         }

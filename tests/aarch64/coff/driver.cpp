@@ -90,6 +90,21 @@ int main() {
     assert(defaults.find("#define __OPTIMIZE__ 1\n") != std::string::npos);
     assert(defaults == predefs({"gpucc", "-UABSENT", win, "-O2", "-c", src}));
 
+    // MSVC C mode changes exception semantics but no predefines.
+    const std::string async = "-fasync-exceptions";
+    assert(defaults == predefs({"gpucc", async, win, "-O2", "-c", src}));
+    assert(defaults == predefs({"gpucc", win, "-O2", "-c", src, async}));
+    CliOpts checked, ordinary;
+    assert(parse({"gpucc", "-target", "aarch64-windows", "-O2", async, "-c", src}, checked));
+    assert(parse({"gpucc", win, "-O2", "-c", src}, ordinary));
+    assert(!(ordinary.compile_flags & CF_A64_COFF_ASYNC));
+    assert(checked.compile_flags == (ordinary.compile_flags | CF_A64_COFF_ASYNC));
+    for (auto target : {"--target=aarch64-w64-mingw32", "--target=aarch64-windows-gnu",
+                        "--target=arm64ec-windows", "--target=aarch64-linux-gnu", "--target=x86_64"})
+        reject({"gpucc", async, target, "-c", src});
+    reject({"gpucc", async, "-c", src});
+    reject({"gpucc", win, async, "-fno-unwind-tables", "-c", src});
+
     const auto defs = predefs({"gpucc", "-DOLD", "-DOLD=3", "-U_WIN32", "-U", "_M_ARM64",
                                "-U__OPTIMIZE__", "-target", "aarch64-windows", "-O2", "-c", src,
                                "-UOLD", "-DOLD=9", "-U", "OLD", "-DOLD_SUFFIX", "-UABSENT",
@@ -125,17 +140,17 @@ int main() {
     assert(strings.find("#define OLD \"old\"") == std::string::npos);
     reject({"gpucc", "-DBAD=\"open", "-UBAD", win, "-c", src});
     reject({"gpucc", win, "-D", "BAD=\"a\"\"b\"", "-c", src});
-    reject({"gpucc", "-DLABEL=\"ok\"", win, "-c", src, "-fasync-exceptions"});
+    reject({"gpucc", "-DLABEL=\"ok\"", win, "-c", src, async, "-fexceptions"});
 
     for (auto bad : {"-U", "-U=", "-UFOO=", "-UFOO=1", "-U1", "-UA-B", "-UF(x)",
                      "-UX\n#define Y", "-U__KERNEL__", "-Udefined", "-U__FILE__", "-U__LINE__",
-                     "-U__COUNTER__", "-U__has_include", "-U__has_attribute", "-fasync-exceptions",
+                     "-U__COUNTER__", "-U__has_include", "-U__has_attribute", "-fno-async-exceptions",
                      "-fexceptions", "-ffp-exception-behavior=maytrap", "-mabi=arm64ec"})
         reject({"gpucc", "-UOTHER", win, "-c", src, bad});
     reject({"gpucc", win, "-c", src, "-U", "-fasync-exceptions"});
     reject({"gpucc", "-DBAD=abc()", "-UBAD", win, "-c", src});
     reject({"gpucc", win, "-D", "BAD=abc=1", "-c", src});
-    reject({"gpucc", "-DLEVEL=_LEVEL_2", win, "-c", src, "-fasync-exceptions"});
+    reject({"gpucc", "-DLEVEL=_LEVEL_2", win, "-c", src, async, "-fasync-exceptions=1"});
     reject({"gpucc", "-UOTHER", "-target", "arm64ec-windows", "-c", src});
     reject({"gpucc", "-UOTHER", "--target=x86_64-windows", "-c", src});
     reject({"gpucc", "-UOTHER", "--target=aarch64-linux-gnu", "-c", src});

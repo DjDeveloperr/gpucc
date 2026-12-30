@@ -151,6 +151,7 @@ static void print_usage(FILE* fp) {
         "  --cfg KEY[=\"VALUE\"]   Rust configuration (also @file of --cfg=... lines)\n"
         "  -x c|c++|rust|none      Input language (ARM64 C++17 or no_std Rust subset, one input)\n"
         "  --target=aarch64-w64-mingw32  Experimental ARM64 COFF (-c, one small C input)\n"
+        "  -fasync-exceptions     Verify unwindable ARM64 Windows C subset (--target=aarch64-windows)\n"
         "  --elf-layout=llvm|gnu  Experimental AArch64 ELF layout for small objects\n"
         "  --elf-ident=<text>     Set .comment in an explicit ELF layout (default gpucc)\n"
         "  --arch=A|B|C|D         Select GPU backend architecture (default: D)\n"
@@ -538,7 +539,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         if (!warning && unsupported_coff.empty() && !a.empty() && (a[0]=='-' || a[0]=='@') &&
             a!="-c" && a!="-o" && a!="--arch=D" && a!="--profile" && a!="-pipe" &&
             a!="-O0" && a!="-O1" && a!="-O2" && a!="-O3" && a!="-g0" &&
-            a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" &&
+            a!="-ffreestanding" && a!="-fno-builtin" && a!="-fno-common" && a!="-fasync-exceptions" &&
             a!="-nostdinc" && a.rfind("-U",0)!=0 && a!="-fshort-wchar" && a!="-fsigned-char" &&
             a!="-std=c11" && a!="-std=c17" && a!="-std=gnu11" && a!="-std=gnu17" &&
             a!="-fno-addrsig" && a!="-march=armv8-a" && a!="-ffixed-x18" &&
@@ -637,6 +638,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-fno-builtin-memcpy") opt.compile_flags |= CF_NO_BUILTIN_MEMCPY;
         else if (a == "-fno-builtin-memmove") opt.compile_flags |= CF_NO_BUILTIN_MEMMOVE;
         else if (a == "-fno-builtin-memset") opt.compile_flags |= CF_NO_BUILTIN_MEMSET;
+        else if (a == "-fasync-exceptions") opt.compile_flags |= CF_A64_COFF_ASYNC;
         else if (a == "-fno-math-errno") opt.compile_flags |= CF_NO_MATH_ERRNO;
         else if (a == "-fmath-errno") opt.compile_flags &= ~CF_NO_MATH_ERRNO;
         // Arch D preserves control dependencies on scalar FP operations.
@@ -921,6 +923,12 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         return false;
     }
     if (!(opt.compile_flags & CF_AARCH64)) opt.data_asm = false;
+    // Clang enables asynchronous SEH for the MSVC environment. The GNU
+    // Windows driver diagnoses this option as unused, even on ARM64.
+    if ((opt.compile_flags & CF_A64_COFF_ASYNC) && (!windows || mingw)) {
+        fprintf(stderr, "gpucc: -fasync-exceptions requires an ARM64 Windows MSVC target\n");
+        return false;
+    }
     if (undef_count && !windows) {
         fprintf(stderr, "gpucc: -U requires an ARM64 COFF target\n");
         return false;

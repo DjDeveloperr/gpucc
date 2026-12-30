@@ -3,6 +3,7 @@
 #include "gpu_a64_coff.cuh"
 #include <cassert>
 #include <cstdio>
+#include <initializer_list>
 
 int main(int argc, char** argv) {
     assert(argc==2);
@@ -65,9 +66,42 @@ int main(int argc, char** argv) {
         return res.error;
     };
     assert(run()==ok && res.text==12);
+    e.compile_flags|=CF_A64_COFF_ASYNC;
+    assert(run()==ok && res.text==12);
     FILE* f=fopen(argv[1],"wb");
     assert(f && fwrite(out,1,res.bytes,f)==res.bytes && !fclose(f));
     assert(write(e,ts,jobs,2,code,sizeof(code),&branch,1,out,res.bytes-1).error==limit);
+
+    // Each bad prefix still ends in RET and is marked frameless. Check SP,
+    // LR, x19, d8, a hidden BL and an invalid MOVZ shift separately.
+    unsigned bad[]={0xd10043ff,0x5280001e,0x52800013,0x1e60c008,0x94000000,0x52c00000};
+    for (auto op : bad) {
+        put(code,op);
+        assert(run()==async_frame);
+    }
+    unsigned moves[]={0x52bfffe0,0x12800000,0x2a1f03e0,0xaa1f03e0};
+    for (auto op : moves) {
+        put(code,op);
+        assert(run()==ok);
+    }
+    put(code,0x52800540);
+    code[11]=0x94; assert(run()==async_frame); code[11]=0x14;
+    branch.offset=4; assert(run()==relocation); branch.offset=0;
+    uint8_t tail[12]{};
+    put(tail+4,0x14000000);
+    put(tail,0xd2800001); assert(async_leaf(tail,8,true));
+    put(tail,0x52800540); assert(async_leaf(tail,8,true));
+    put(tail,0xd280001e); assert(!async_leaf(tail,8,true));
+    put(tail+8,0xd65f03c0); assert(!async_leaf(tail,12,false));
+    assert(async_leaf(tail+8,4,false));
+    // Scalar FABS and FNEG are safe on s0/d0. Writing even the low
+    // 32 bits of v8 would change a nonvolatile register.
+    for (unsigned op : {0x1e20c000u,0x1e60c000u,0x1e214000u,0x1e614000u}) {
+        put(tail+4,op); assert(async_leaf(tail+4,8,false));
+        put(tail+4,op|8); assert(!async_leaf(tail+4,8,false));
+    }
+    e.compile_flags&=~CF_A64_COFF_ASYNC;
+    assert(run()==ok);
     jobs[1].frame.frameless=0; assert(run()==frame); jobs[1].frame.frameless=1;
     jobs[1].code_off=UINT32_MAX; assert(run()==limit); jobs[1].code_off=8;
     jobs[1].reloc_off=UINT32_MAX; assert(run()==limit); jobs[1].reloc_off=0;
@@ -105,8 +139,12 @@ int main(int argc, char** argv) {
     uint32_t off=syms[0].name_off, len=syms[0].name_len;
     ts.d_off=&off; ts.d_len=&len;
     assert(run()==ok);
-    off=ts.src_size; len=strlen("__stdcall");
-    memcpy(names+off,"__stdcall",len);
-    ts.src_size+=len;
-    assert(run()==abi);
+    off=ts.src_size;
+    e.compile_flags|=CF_A64_COFF_ASYNC;
+    for (auto name : {"__stdcall","__try","__except","__finally","__leave"}) {
+        len=strlen(name);
+        memcpy(names+off,name,len);
+        ts.src_size=off+len;
+        assert(run()==abi);
+    }
 }
