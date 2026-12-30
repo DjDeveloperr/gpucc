@@ -885,6 +885,75 @@ SRC
 aarch64-linux-gnu-gcc -O2 -static "$tmp/bitwise.o" "$tmp/bitwise-main.c" -o "$tmp/bitwise"
 timeout 15 qemu-aarch64-static "$tmp/bitwise"
 
+cat >"$tmp/convert.cc" <<'SRC'
+namespace numbers {
+    enum class Octet : unsigned char {};
+    template<class T> struct Allowed {};
+    template<> struct Allowed<bool> { using result = Octet; };
+    template<> struct Allowed<int> { using result = Octet; };
+    template<> struct Allowed<unsigned> { using result = Octet; };
+    template<> struct Allowed<signed char> { using result = Octet; };
+    template<> struct Allowed<char16_t> { using result = Octet; };
+    template<class T> struct Allowed<const T> : Allowed<T> {};
+    template<class T> using Input = typename Allowed<T>::result;
+    template<class K> [[nodiscard,__gnu__::__always_inline__]]
+    constexpr K unpack(Input<K> v) noexcept { return K(v); }
+}
+typedef unsigned Index;
+static_assert(numbers::unpack<const Index>((numbers::Octet)511) == 255);
+static_assert(numbers::unpack<bool>((numbers::Octet)256) == 0);
+static_assert(numbers::unpack<bool>((numbers::Octet)255) == 1);
+static_assert(numbers::unpack<char16_t>((numbers::Octet)127) == 127);
+extern "C" Index word(unsigned char x) { return numbers::unpack<const Index>((numbers::Octet)x); }
+extern "C" signed char narrow(unsigned char x) { return numbers::unpack<signed char>((numbers::Octet)x); }
+extern "C" char16_t unit(unsigned char x) { return numbers::unpack<char16_t>((numbers::Octet)x); }
+extern "C" bool nonzero(unsigned char x) { return numbers::unpack<bool>((numbers::Octet)x); }
+extern "C" int explicit_drop(unsigned char x) {
+    (void)numbers::unpack<int>((numbers::Octet)x);
+    static_cast<void>(numbers::unpack<bool>((numbers::Octet)x));
+    return numbers::unpack<int>((numbers::Octet)x);
+}
+SRC
+cat >"$tmp/convert-main.c" <<'SRC'
+extern unsigned word(unsigned char);
+extern signed char narrow(unsigned char);
+extern unsigned short unit(unsigned char);
+extern _Bool nonzero(unsigned char);
+extern int explicit_drop(unsigned char);
+int main(void) {
+    for (int i = 0; i < 256; ++i) {
+        if (word(i) != (unsigned)i || narrow(i) != (signed char)i ||
+            unit(i) != i || nonzero(i) != (i != 0) || explicit_drop(i) != i) return 1;
+    }
+    return 0;
+}
+SRC
+"${cc[@]}" -std=gnu++17 -O2 -Werror=unused-result -c "$tmp/convert.cc" -o "$tmp/convert.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/convert.o" "$tmp/convert-main.c" -o "$tmp/convert"
+timeout 15 qemu-aarch64-static "$tmp/convert"
+
+cp "$tmp/convert.cc" "$tmp/unused.cc"
+cat >>"$tmp/unused.cc" <<'SRC'
+extern "C" void drop(unsigned char x) {
+    numbers::unpack<int>((numbers::Octet)x);
+    numbers::unpack<bool>((numbers::Octet)x);
+}
+SRC
+# Change severity between requests for the same source, including when
+# the suite is run through a resident compiler client.
+unused=("${cc[@]}" -std=gnu++17 -O2 -c "$tmp/unused.cc")
+"${unused[@]}" -o "$tmp/unused.o" 2>"$tmp/unused.log"
+test "$(grep -Fc '[-Wunused-result]' "$tmp/unused.log")" = 2
+if "${unused[@]}" -Werror=unused-result -o "$tmp/promoted.o" 2>"$tmp/unused.log"; then exit 1; fi
+test ! -e "$tmp/promoted.o"
+grep -Fq '[-Werror=unused-result]' "$tmp/unused.log"
+"${unused[@]}" -Werror=unused-result -Wno-unused-result -o "$tmp/muted.o" 2>"$tmp/unused.log"
+if grep -q 'unused-result' "$tmp/unused.log"; then exit 1; fi
+"${unused[@]}" -Werror=unused-result -Wno-error=unused-result -o "$tmp/demoted.o" 2>"$tmp/unused.log"
+test "$(grep -Fc '[-Wunused-result]' "$tmp/unused.log")" = 2
+cmp "$tmp/unused.o" "$tmp/muted.o"
+cmp "$tmp/unused.o" "$tmp/demoted.o"
+
 cat >"$tmp/traits.cc" <<'SRC'
 extern "C++" {
 namespace packet {

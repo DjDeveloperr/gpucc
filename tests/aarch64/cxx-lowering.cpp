@@ -16,7 +16,8 @@ void __threadfence() { abort(); }
 static bool lower(const std::string& source, const std::string& expected = "",
                   unsigned tail = gpu_cxx::source_tail, bool short_wchar = false,
                   bool no_spare_tokens = false, const std::string& expected_visibility = "",
-                  unsigned expected_shifts = 0) {
+                  unsigned expected_shifts = 0, uint8_t severity = 1,
+                  const std::string& diagnostics = "") {
     const unsigned n = source.size() + 1;
     std::vector<char> bytes(n + tail);
     memcpy(bytes.data(), source.c_str(), n);
@@ -42,9 +43,24 @@ static bool lower(const std::string& source, const std::string& expected = "",
     ts.cap_tokens = no_spare_tokens ? ts.total_tokens : n;
     gpu_cxx::Parser parser{ts, symbols};
     parser.short_wchar = short_wchar;
+    parser.warn_unused_result = severity != 0;
     bool ok = parser.lower();
     assert(!memcmp(ts.d_src, source.c_str(), n));
-    if (!ok) return false;
+    if (!ok) { assert(diagnostics.empty()); return false; }
+    assert(ts.src_cap + parser.unused_results * sizeof(gpu_cxx::UnusedResult) == bytes.size());
+    if (parser.unused_results || !diagnostics.empty()) {
+        std::vector<gpu_cxx::UnusedResult> records(parser.unused_results);
+        assert(!records.empty());
+        memcpy(records.data(), bytes.data()+ts.src_cap, records.size()*sizeof(records[0]));
+        FILE* stream = tmpfile();
+        assert(stream);
+        ok = gpu_cxx::report_unused(stream, records.data(), parser.unused_results, severity, false);
+        rewind(stream);
+        char text[1024];
+        size_t size = fread(text, 1, sizeof(text), stream);
+        fclose(stream);
+        assert(std::string(text, size) == diagnostics);
+    }
 
     assert(ts.total_tokens <= ts.cap_tokens);
     assert(kinds[ts.total_tokens-1] == TK_EOF);
@@ -170,7 +186,7 @@ static bool lower(const std::string& source, const std::string& expected = "",
         fprintf(stderr, "source %s\nexpected %s\nactual %s\n", source.c_str(), expected.c_str(), names.c_str());
         abort();
     }
-    return true;
+    return ok;
 }
 
 int main() {
@@ -1208,6 +1224,89 @@ extern "C" unsigned sequence(unsigned char x, unsigned char y, int n, int m) {
                  edit_bitwise("x | (flags::Bits)y", "x | (other::Bits)y")));
     assert(!lower("namespace other { enum class Bits : unsigned char {}; }" +
                  edit_bitwise("v |= (flags::Bits)y", "v |= (other::Bits)y")));
+    const std::string enum_convert = R"cpp(namespace numbers {
+    enum class Octet : unsigned char {};
+    template<class T> struct Allowed {};
+    template<> struct Allowed<bool> { using result = Octet; };
+    template<> struct Allowed<int> { using result = Octet; };
+    template<> struct Allowed<unsigned> { using result = Octet; };
+    template<> struct Allowed<signed char> { using result = Octet; };
+    template<> struct Allowed<char16_t> { using result = Octet; };
+    template<class T> struct Allowed<const T> : Allowed<T> {};
+    template<class T> using Input = typename Allowed<T>::result;
+    template<class K> [[nodiscard,__gnu__::__always_inline__]]
+    constexpr K unpack(Input<K> v) noexcept { return K(v); }
+}
+)cpp";
+    const std::string runtime_conversions = R"cpp(typedef unsigned Index;
+static_assert(numbers::unpack<const Index>((numbers::Octet)511) == 255);
+static_assert(numbers::unpack<bool>((numbers::Octet)256) == 0);
+static_assert(numbers::unpack<bool>((numbers::Octet)255) == 1);
+static_assert(numbers::unpack<char16_t>((numbers::Octet)127) == 127);
+extern "C" Index word(unsigned char x) { return numbers::unpack<const Index>((numbers::Octet)x); }
+extern "C" signed char narrow(unsigned char x) { return numbers::unpack<signed char>((numbers::Octet)x); }
+extern "C" char16_t unit(unsigned char x) { return numbers::unpack<char16_t>((numbers::Octet)x); }
+extern "C" bool nonzero(unsigned char x) { return numbers::unpack<bool>((numbers::Octet)x); }
+extern "C" int explicit_drop(unsigned char x) {
+    (void)numbers::unpack<int>((numbers::Octet)x);
+    static_cast<void>(numbers::unpack<bool>((numbers::Octet)x));
+    return numbers::unpack<int>((numbers::Octet)x);
+}
+)cpp";
+    assert(lower(enum_convert + runtime_conversions, "word narrow unit nonzero explicit_drop"));
+    assert(!lower(enum_convert + "static_assert(numbers::unpack<bool>((numbers::Octet)2) == 2);"));
+    assert(!lower(enum_convert + "static_assert(numbers::unpack<int>((numbers::Octet)256) == 256);"));
+    assert(!lower(enum_convert + "static_assert(numbers::unpack<double>((numbers::Octet)1) == 1);"));
+    assert(!lower(enum_convert + "static_assert(numbers::unpack<volatile int>((numbers::Octet)1) == 1);"));
+    const std::string unused = enum_convert + R"cpp(extern "C" void drop(unsigned char x) {
+    numbers::unpack<int>((numbers::Octet)x);
+    numbers::unpack<bool>((numbers::Octet)x);
+}
+)cpp";
+    auto diagnostic = [](const std::string& severity, const std::string& flag) {
+        std::string expected;
+        for (int line : {15, 16})
+            expected += "gpucc: AArch64: " + severity + ": ignoring return value of 'unpack' declared with "
+                        "attribute 'nodiscard' at preprocessed line " + std::to_string(line) + " [-W" + flag + "]\n";
+        return expected;
+    };
+    assert(lower(unused, "drop", gpu_cxx::source_tail, false, false, "", 0, 1,
+                 diagnostic("warning", "unused-result")));
+    assert(!lower(unused, "drop", gpu_cxx::source_tail, false, false, "", 0, 2,
+                  diagnostic("error", "error=unused-result")));
+    assert(lower(unused, "drop", gpu_cxx::source_tail, false, false, "", 0, 0));
+    assert(!lower(unused, "", 9 + sizeof(gpu_cxx::UnusedResult)));
+    for (const char* bad : {
+        "numbers::unpack((numbers::Octet)x);",
+        "numbers::unpack<double>((numbers::Octet)x);",
+        "numbers::unpack<unsigned long>((numbers::Octet)x);",
+        "numbers::unpack<volatile int>((numbers::Octet)x);",
+        "numbers::unpack<int *>(x);",
+        "numbers::unpack<int>(x);",
+        "numbers::unpack<int>((Other)x);",
+        "numbers::unpack<int>((numbers::Octet)x++);",
+        "(void)numbers::unpack<double>((numbers::Octet)x);",
+        "static_cast<void>(numbers::unpack<int>(x));"
+    }) assert(!lower(enum_convert + "enum class Other : unsigned char {}; void f(unsigned char x) {" +
+                     bad + "}", "", gpu_cxx::source_tail, false, false, "", 0, 0));
+    assert(!lower(enum_convert + "int f(unsigned char x) { return numbers::unpack<unsigned>((numbers::Octet)x); }"));
+    auto edit_conversion = [&](const std::string& from, const std::string& to) {
+        auto program = enum_convert;
+        size_t i = program.find(from);
+        assert(i != std::string::npos);
+        return program.replace(i, from.size(), to);
+    };
+    for (const auto& bad : {
+        edit_conversion("nodiscard", "unknown"),
+        edit_conversion("nodiscard", "nodiscard,nodiscard"),
+        edit_conversion("Input<K>", "Input<int>"),
+        edit_conversion("Input<K>", "Octet"),
+        edit_conversion("constexpr K", "constexpr int"),
+        edit_conversion("return K(v)", "return K(0)"),
+        edit_conversion("return K(v)", "return unsigned(v)"),
+        edit_conversion("return K(v)", "return K(v); return K(v)"),
+        edit_conversion("noexcept", "noexcept(false)")
+    }) assert(!lower(bad));
     const std::string traits = R"cpp(extern "C++" {
 namespace packet {
     enum class Code : unsigned short {};

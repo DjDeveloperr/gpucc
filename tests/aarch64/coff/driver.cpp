@@ -43,6 +43,24 @@ static void reject(const Args& args) {
 int main() {
     const std::string src = "tests/aarch64/coff/fixture.c";
     const std::string elf = "--target=aarch64-linux-gnu";
+    for (bool client : {false, true}) {
+        auto severity = [&](Args options) {
+            Args args = {"gpucc", elf, "-Werror=unknown-warning-option", "-x", "c++", "-c", src};
+            if (client) args.push_back("--client");
+            args.insert(args.end(), options.begin(), options.end());
+            CliOpts request;
+            assert(parse(args, request));
+            return request.unused_result_severity;
+        };
+        assert(severity({"-Werror=unused-result"}) == 2);
+        assert(severity({"-Wno-unused-result"}) == 0);
+        assert(severity({}) == 1);
+        assert(severity({"-Werror=unused-result", "-Wno-error=unused-result"}) == 1);
+        assert(severity({"-Wno-unused-result", "-Wno-error=unused-result"}) == 0);
+        assert(severity({"-Werror=unused-result", "-Wno-unused-result", "-Wunused-result"}) == 2);
+        assert(severity({"-Wno-unused", "-Wno-all"}) == 1);
+    }
+    reject({"gpucc", elf, "-Werror=unused-result", "-c", src});
     const auto c = predefs({"gpucc", elf, "-nostdinc", "-c", src});
     const auto cpp = predefs({"gpucc", elf, "-nostdinc", "-x", "c++", "-c", src});
     assert(c.find("#define _Float128 long double\n") != std::string::npos);

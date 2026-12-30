@@ -13,7 +13,7 @@ using a64_mangle::Kind;
 enum Role : uint8_t {
     Alias, Opaque, Record, VaList, Function, Definition, Value, ThreadValue, Callback,
     Namespace, InlineNamespace, BlockFunction, ConstantQuery, CallbackType, FunctionImport,
-    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias
+    EnumType, UnaryOverload, ScopedEnum, TypeTrait, TraitAlias, EnumConversion
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -109,12 +109,32 @@ constexpr unsigned source_tail = abs_punctuation_bytes + enum_heads_bytes + max_
                                  (max_symbols + 1) * (paired_bytes > name_bytes ? paired_bytes : name_bytes) +
                                  3 * sizeof("__attribute__((visibility(\"protected\")))");
 
+// Records grow backwards from the end of the per-unit ABI scratch.
+struct UnusedResult {
+    uint32_t offset, line;
+    char name[64];
+};
+
+inline bool report_unused(FILE* stream, const UnusedResult* records, uint32_t count,
+                          uint8_t severity, bool color) {
+    if (!severity || !count) return true;
+    bool error = severity == 2;
+    while (count) {
+        const UnusedResult& r = records[--count];
+        fprintf(stream, "gpucc: AArch64: %s: ignoring return value of '%s' declared with "
+                "attribute 'nodiscard' at preprocessed line %u [-W%sunused-result]\n",
+                a64_severity(error, color), r.name, r.line, error ? "error=" : "");
+    }
+    return !error;
+}
+
 struct Parser {
     TokenStreamSoA& ts;
     Symbol* symbols;
     uint32_t pos = 0, count = 0;
     uint32_t next_name = ts.src_size;
-    bool short_wchar = false;
+    bool short_wchar = false, warn_unused_result = true;
+    uint32_t unused_results = 0;
     uint32_t wide = 0, narrow = 0;
     uint8_t visibility = 0;
     uint32_t attributes = 0, integer_abs = 0, enum_updates = 0;
@@ -187,7 +207,8 @@ struct Parser {
         if (!member || (member->role != Alias && member->role != Opaque && member->role != Record &&
                         member->role != Function && member->role != Definition &&
                         member->role != UnaryOverload && member->role != ConstantQuery &&
-                        member->role != ScopedEnum && member->role != TraitAlias)) return nullptr;
+                        member->role != ScopedEnum && member->role != TraitAlias &&
+                        member->role != EnumConversion)) return nullptr;
         return member;
     }
 
@@ -1003,6 +1024,74 @@ struct Parser {
         }
     }
 
+    // Keep the location and spelling before the call is rewritten. Scan
+    // each prefix just once even when several calls discard a result.
+    __device__ bool record_unused(uint32_t name) {
+        if (!warn_unused_result) return true;
+        UnusedResult record{};
+        if (next_name > ts.src_cap || ts.src_cap - next_name < sizeof(record)) return false;
+        record.line = 1;
+        if (unused_results) memcpy(&record, ts.d_src + ts.src_cap, sizeof(record));
+        uint32_t off = ts.d_off[name];
+        if (off < record.offset || off >= ts.src_size) return false;
+        while (record.offset < off) if (ts.d_src[record.offset++] == '\n') ++record.line;
+        uint32_t n = ts.d_len[name];
+        if (n > ts.src_size - off) return false;
+        if (n >= sizeof(record.name)) n = sizeof(record.name)-1;
+        memcpy(record.name, ts.d_src+off, n);
+        record.name[n] = 0;
+        ts.src_cap -= sizeof(record);
+        memcpy(ts.d_src + ts.src_cap, &record, sizeof(record));
+        ++unused_results;
+        return true;
+    }
+
+    // Instantiate a checked T(Enum) conversion. Keep the template argument
+    // as the actual cast type, including aliases and wide character types.
+    __device__ bool enum_conversion(const Symbol& fn, uint32_t callee, Kind target, bool discard,
+                                    uint32_t* constant = nullptr) {
+        Symbol& trait = symbols[fn.start];
+        uint32_t open = pos;
+        Scalar arg;
+        if (!take(TK_LT) || !type(arg, false, true, nullptr, TypeUse::TraitKey) ||
+            !take(TK_GT) || !select_trait(trait, arg) ||
+            (target != Kind::Void && arg.kind != target)) return false;
+        uint32_t close = pos-1;
+        Symbol* owner = &symbols[trait.type.record-1];
+        if (!take(TK_LPAREN) || !enum_operand(owner, constant, 0) || !take(TK_RPAREN)) return false;
+        if (constant) {
+            // The operand is at most 16 bits. Reject signed overflow and
+            // plain char values that depend on the signedness option.
+            if (arg.kind == Kind::Bool) *constant = *constant != 0;
+            if (arg.kind == Kind::UChar) *constant &= 255u;
+            if ((arg.kind == Kind::Char || arg.kind == Kind::SChar) && *constant > 127) return false;
+            return arg.kind != Kind::Short || *constant <= 32767;
+        }
+        if (discard && fn.must_use && !record_unused(callee)) return false;
+        ts.d_kind[callee] = TK_EXTENSION;
+        ts.d_kind[open] = TK_LPAREN;
+        ts.d_kind[close] = TK_RPAREN;
+        // Qualifiers participate in alias selection, then disappear
+        // from the integral prvalue in the call expression.
+        for (uint32_t i = open+1; i < close; ++i)
+            if (ts.d_kind[i] == TK_CONST || ts.d_kind[i] == TK_VOLATILE) ts.d_kind[i] = TK_EXTENSION;
+        return true;
+    }
+
+    __device__ bool explicit_conversion_discard(bool named) {
+        uint32_t cast = pos++;
+        if (named) {
+            if (!take(TK_LT) || !take(TK_VOID) || !take(TK_GT) || !take(TK_LPAREN)) return false;
+            ts.d_kind[cast] = TK_EXTENSION;
+            ts.d_kind[cast+1] = TK_LPAREN;
+            ts.d_kind[cast+3] = TK_RPAREN;
+        } else if (!take(TK_VOID) || !take(TK_RPAREN)) return false;
+        Symbol* fn = resolve();
+        if (!fn || fn->role != EnumConversion || !take(TK_IDENT) ||
+            !enum_conversion(*fn, pos-1, Kind::Void, false)) return false;
+        return (!named || take(TK_RPAREN)) && take(TK_SEMI);
+    }
+
     __device__ bool expression(Use use = NeedValue, Scalar target = {}, bool no_calls = false,
                                bool runtime = true) {
         if (kind() == TK_LPAREN && pos+2 < ts.total_tokens && ts.d_kind[pos+1] == TK_UNSIGNED &&
@@ -1101,6 +1190,10 @@ struct Parser {
                         s->role == ScopedEnum || s->role == TypeTrait || s->role == TraitAlias ||
                         s->type.by_value() || s->type.kind == Kind::NullPtr || s->prototype_only) return false;
                     ++pos;
+                    if (s->role == EnumConversion)
+                        return !no_calls && qualified_start == start && use != ReturnVoid &&
+                               enum_conversion(*s, pos-1, use == Discard ? Kind::Void : target.kind,
+                                               use == Discard) && take(TK_SEMI);
                     if (s->role == ConstantQuery) {
                         if ((!runtime && !s->start) || !evaluate_query(false, s)) return false;
                     } else if (s->role == Value || s->role == ThreadValue) {
@@ -1407,12 +1500,15 @@ struct Parser {
     // Value forms convert each enum operand to unsigned and the result
     // back to the underlying type. Reference forms must assign the
     // corresponding value operation to their first parameter and return it.
-    __device__ bool enum_operator(uint32_t param) {
-        if (!take(TK_LBRACK) || !take(TK_LBRACK) ||
-            !spelling("__gnu__") || !take(TK_IDENT) || !take(TK_COLON) || !take(TK_COLON) ||
+    __device__ bool attributed_enum_function(uint32_t param) {
+        if (!take(TK_LBRACK) || !take(TK_LBRACK)) return false;
+        bool nodiscard = spelling("nodiscard");
+        if (nodiscard && (!param || !take(TK_IDENT) || !take(TK_COMMA))) return false;
+        if (!spelling("__gnu__") || !take(TK_IDENT) || !take(TK_COLON) || !take(TK_COLON) ||
             ts.d_off[pos-2]+1 != ts.d_off[pos-1] || !spelling("__always_inline__") ||
             !take(TK_IDENT) || !take(TK_RBRACK) || !take(TK_RBRACK) ||
             !spelling("constexpr") || !take(TK_IDENT)) return false;
+        if (nodiscard) return conversion_template(param);
         Symbol* owner = lookup_in(scope_id);
         if (!owner || (param && trait_name(param)) || !take(TK_IDENT)) return false;
         uint32_t trait = 0;
@@ -1477,6 +1573,26 @@ struct Parser {
         return true;
     }
 
+    // The parameter alias is a non-deduced context. Bind only explicit
+    // template arguments, with the same T in the return type and cast.
+    __device__ bool conversion_template(uint32_t param) {
+        if (!trait_name(param) || !take(TK_IDENT) || trait_name(param) ||
+            !add(EnumConversion) || !take(TK_LPAREN) || trait_name(param)) return false;
+        Symbol& fn = symbols[count-1];
+        Symbol* alias = lookup_in(scope_id);
+        if (!alias || alias->role != TraitAlias || !take(TK_IDENT) || !take(TK_LT) ||
+            !trait_name(param) || !take(TK_IDENT) || !take(TK_GT)) return false;
+        uint32_t arg = pos;
+        if (kind() != TK_IDENT || reserved() || trait_name(param) || lookup() ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !spelling("noexcept") || !take(TK_IDENT) ||
+            !take(TK_LBRACE) || !take(TK_RETURN) || !trait_name(param) ||
+            !take(TK_IDENT) || !take(TK_LPAREN) || !trait_name(arg) || !take(TK_IDENT) ||
+            !take(TK_RPAREN) || !take(TK_SEMI) || !take(TK_RBRACE)) return false;
+        fn.start = alias->start;
+        fn.must_use = true;
+        return true;
+    }
+
     __device__ bool trait_declaration() {
         uint32_t start = pos++, param = 0;
         if (!take(TK_LT)) return false;
@@ -1487,9 +1603,9 @@ struct Parser {
             if (!take(TK_GT)) return false;
         }
         uint32_t old_wide = wide, old_narrow = narrow;
-        bool shift = param && kind() == TK_LBRACK;
-        if (shift) {
-            if (!enum_operator(param)) return false;
+        bool function = param && kind() == TK_LBRACK;
+        if (function) {
+            if (!attributed_enum_function(param)) return false;
         } else if (take(TK_STRUCT)) {
             if (param && trait_name(param)) return false;
             Symbol* trait = lookup_in(scope_id);
@@ -1511,7 +1627,7 @@ struct Parser {
                 !trait_name(trait->label) || !take(TK_IDENT)) return false;
             symbols[count-1].start = uint32_t(trait - symbols);
         }
-        if (!shift && !take(TK_SEMI)) return false;
+        if (!function && !take(TK_SEMI)) return false;
         // Template definitions require no separate emitted storage.
         // Character types here require no backend token expansion.
         wide = old_wide;
@@ -1523,6 +1639,16 @@ struct Parser {
         return true;
     }
 
+    __device__ bool select_trait(Symbol& trait, const Scalar& arg) {
+        if (!(trait.start & trait_argument(arg))) return false;
+        unsigned cv = unsigned(arg.is_const) | (unsigned(arg.volatile_base) << 1);
+        // For const volatile T the single-qualifier partials alone are
+        // ambiguous. Require the matching combined forwarding rule.
+        if (cv && !(trait.alternate & (1u << cv))) return false;
+        trait.called = true;
+        return true;
+    }
+
     __device__ bool trait_layout(Scalar& out) {
         Symbol* alias = resolve();
         if (!alias || alias->role != TraitAlias) return false;
@@ -1530,12 +1656,7 @@ struct Parser {
         uint32_t start = pos++, old_wide = wide, old_narrow = narrow;
         Scalar arg;
         if (!take(TK_LT) || !type(arg, false, true, nullptr, TypeUse::TraitKey) || !take(TK_GT) ||
-            !(trait.start & trait_argument(arg))) return false;
-        unsigned cv = unsigned(arg.is_const) | (unsigned(arg.volatile_base) << 1);
-        // For const volatile T the single-qualifier partials alone are
-        // ambiguous. Require the matching combined forwarding rule.
-        if (cv && !(trait.alternate & (1u << cv))) return false;
-        trait.called = true;
+            !select_trait(trait, arg)) return false;
         out = trait.type;
         wide = old_wide;
         narrow = old_narrow;
@@ -2655,6 +2776,11 @@ struct Parser {
                     returned = true;
                     break;
                 }
+                bool named_cast = kind() == TK_IDENT && spelling("static_cast");
+                if (named_cast || (kind() == TK_LPAREN && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_VOID)) {
+                    if (no_calls || !explicit_conversion_discard(named_cast)) return false;
+                    continue;
+                }
                 // Explicit discard of an integer constant. Keep the
                 // expression in the body and lower only the cast syntax.
                 if (take(TK_LPAREN)) {
@@ -2669,7 +2795,7 @@ struct Parser {
                 }
                 Symbol* s = lookup();
                 bool scoped_call = s && s->role == Namespace && pos+4 < ts.total_tokens &&
-                                   ts.d_kind[pos+4] == TK_LPAREN;
+                                   (ts.d_kind[pos+4] == TK_LPAREN || ts.d_kind[pos+4] == TK_LT);
                 Symbol* local_type = s;
                 if (s && s->role == Namespace && pos+4 < ts.total_tokens && ts.d_kind[pos+4] == TK_IDENT) {
                     pos += 3;
@@ -2681,7 +2807,8 @@ struct Parser {
                     returned = true;
                     break;
                 }
-                if (s && (scoped_call || s->role == Function || s->role == Definition || s->role == Callback)) {
+                if (s && (scoped_call || s->role == Function || s->role == Definition ||
+                          s->role == Callback || s->role == EnumConversion)) {
                     if (!expression(Discard)) return false;
                 } else if (s && s->role == ThreadValue) {
                     ++pos;
@@ -2949,10 +3076,20 @@ struct Parser {
             Symbol* helper = nullptr;
             if (!spelling("__builtin_is_constant_evaluated")) {
                 helper = resolve();
-                if (!helper || helper->role != ConstantQuery) return false;
+                if (!helper) return false;
             }
-            if (!take(TK_IDENT) || !evaluate_query(true, helper)) return false;
-            value = ts.d_val[pos-2] != 0;
+            if (!take(TK_IDENT)) return false;
+            if (helper && helper->role == EnumConversion) {
+                uint32_t result, expected, old_wide = wide, old_narrow = narrow;
+                if (negate || !enum_conversion(*helper, pos-1, Kind::Void, false, &result) ||
+                    !take(TK_EQ) || !shift_literal(expected)) return false;
+                wide = old_wide;
+                narrow = old_narrow;
+                value = result == expected;
+            } else {
+                if ((helper && helper->role != ConstantQuery) || !evaluate_query(true, helper)) return false;
+                value = ts.d_val[pos-2] != 0;
+            }
         }
         if (value == negate) { pos = start; return false; }
         if (take(TK_COMMA) && !take(TK_STR)) return false;
@@ -2998,7 +3135,7 @@ struct Parser {
             }
             if (kind() == TK_LBRACK) {
                 uint32_t start = pos;
-                if (!scope_id || blocks != namespace_blocks || !enum_operator(0)) return false;
+                if (!scope_id || blocks != namespace_blocks || !attributed_enum_function(0)) return false;
                 // Direct uses instantiate the checked operation in place.
                 for (uint32_t i = start; i < pos; ++i) ts.d_kind[i] = TK_SEMI;
                 continue;

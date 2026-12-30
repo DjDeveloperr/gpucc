@@ -434,6 +434,7 @@ struct GpuVfs {
     uint8_t        undef_severity; // 0 disabled, 1 warning, 2 error
     bool           macro_end_line; // Clang-style expansion locations for ARM64 kernel builds
     bool           cxx; // retain visibility pragmas for C++ lowering, including -E
+    uint8_t        unused_result_severity; // per-request C++ [[nodiscard]] setting
     char*          d_paths;         // all file paths
     uint32_t       paths_size;
     VfsFileEntry*  d_files;
@@ -473,7 +474,10 @@ struct TuDesc {
     uint32_t func_start;    // start index in global function job list
     uint32_t func_count;    // number of defined functions in this TU
     int32_t  error_code;    // 0 if ok
-    uint32_t error_line;
+    union {
+        uint32_t error_line;
+        uint32_t unused_result_count; // successful C++ lowering only
+    };
     char     error_msg[128];
 };
 
