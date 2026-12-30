@@ -8,7 +8,7 @@ trap 'rm -rf "$tmp"' EXIT
 "${CXX:-c++}" -std=c++20 -O0 -ffunction-sections -Wl,--gc-sections -Isrc -Itests/aarch64/coff \
     tests/aarch64/rust-attributes.cpp -o "$tmp/attributes"
 "$tmp/attributes"
-echo 'Rust ARM64 cold placement and non-inlined calls passed'
+echo 'Rust ARM64 cold placement, non-inlined calls and caller locations passed'
 
 # Optional integration test for a CUDA host with the ARM64 test toolchain.
 if (( !$# )); then exit 0; fi
@@ -30,6 +30,17 @@ pub extern "C" fn position() -> usize { INDEX }
 pub extern "C" fn isolated(x: u32) -> u32 { x + 7 }
 #[no_mangle]
 pub extern "C" fn invoke(y: u32) -> u32 { isolated(y) }
+#[inline(never)]
+#[cold]
+#[no_mangle]
+#[track_caller]
+pub const fn caller_line(x: u32, y: u32) -> u32 { core::panic::Location::caller().line() }
+#[track_caller]
+#[no_mangle]
+pub fn forward_line(a: u32, b: u32) -> u32 { caller_line(a, b) }
+#[track_caller]
+#[no_mangle]
+pub fn caller_column() -> u32 { core::panic::Location::caller().column() }
 #[no_mangle]
 pub extern "C" fn increment(n: Count) -> usize { 1usize+n }
 #[no_mangle]
@@ -53,6 +64,10 @@ pub extern "C" fn mode() -> u32 { if cfg!(CONFIG_FAST) { 1 } else { 2 } }
 pub extern "C" fn mode() -> u32 { 3 }
 RS
 cat >"$tmp/check.c" <<'C'
+// Exercise the trailing Rust ABI argument with an explicit AArch64 Location.
+struct location { const char *file; unsigned long length; unsigned line, column; };
+extern unsigned forward_line(unsigned, unsigned, const struct location *);
+extern unsigned caller_column(const struct location *);
 extern unsigned long position(void);
 extern unsigned invoke(unsigned);
 extern unsigned long increment(unsigned long);
@@ -63,6 +78,8 @@ extern unsigned answer(void);
 extern unsigned mode(void);
 int main(void) {
     unsigned long a = 0x100000001UL, b = 42;
+    static const struct location site = {"check.rs", 8, 127, 31};
+    if (forward_line(7, 9, &site) != site.line || caller_column(&site) != site.column) return 1;
     return invoke(9) != 16 || position() != 47 || increment(a) != a + 1 || increment(~0UL) != 0 || negate(-4294967297L) != 4294967297L ||
            add(-8, 3) != -5 || add(2147483647, 1) != (-2147483647-1) ||
            mix(a, b) != (~a ^ b) * 3UL || answer() != 42 || mode() != 2;

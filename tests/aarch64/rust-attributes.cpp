@@ -9,14 +9,21 @@
 template<class T> T atomicOr(T* p,T v) { return std::atomic_ref(*p).fetch_or(v); }
 template<class T> T atomicMax(T* p,T v) { return *p=std::max(*p,v); }
 
-static void run(uint64_t flags, bool capacity) {
+static void run(uint64_t flags, bool capacity, int tracked_job = -1) {
     std::string src = R"rs(#![no_std]
 #[cfg(any())] #[cold] #[no_mangle] pub extern "C" fn removed()->u32{1}
 #[inline(never)] #[cold] #[no_mangle] pub extern "C" fn isolated(x:u32)->u32{x+7}
 #[no_mangle] pub extern "C" fn invoke(y:u32)->u32{isolated(y)}
 #[cold] #[export_name="signal_error"] pub extern "C" fn signal(x:u32)->u32{x}
 )rs";
-    if (flags) src.replace(src.find("{isolated(y)}"),13,"{return isolated(y);}");
+    if (tracked_job >= 0) src = R"rs(#![no_std]
+#[inline(never)] #[cold] #[no_mangle] #[track_caller]
+pub const fn isolated(x:u32,y:u32)->u32{core::panic::Location::caller().line()}
+#[track_caller] #[no_mangle] pub const fn invoke(a:u32,b:u32)->u32{isolated(a,b)}
+#[cold] #[export_name="signal_error"] #[track_caller]
+pub const fn signal()->u32{return core::panic::Location::caller().column();}
+)rs";
+    else if (flags) src.replace(src.find("{isolated(y)}"),13,"{return isolated(y);}");
     unsigned n=src.size()+1;
     src.resize(n+128);
     std::vector<uint8_t> kinds(n);
@@ -71,7 +78,24 @@ static void run(uint64_t flags, bool capacity) {
     assert(syms[2].section==SEC_FIRST_CUSTOM && !syms[2].is_inline_asm);
     assert(std::string(ts.d_src+syms[2].name_off,syms[2].name_len)=="signal_error");
 
-    auto& job=jobs[1];
+    auto& job=jobs[tracked_job < 0 ? 1 : tracked_job];
+    if (tracked_job >= 0) {
+        const auto& fn=types[job.type_id];
+        unsigned explicit_args=tracked_job==2 ? 0 : 2;
+        assert(fn.members_count==explicit_args+1);
+        const auto& location=params[fn.members_start+explicit_args];
+        const auto& ptr=types[location.type_id];
+        assert(ptr.kind==TY_PTR && ptr.size==8 && ptr.base==TID_U32);
+        // { return isolated(a,b,ptr); } or { return ptr[index]; }
+        unsigned use=job.body_start+(tracked_job==1 ? 8 : 2);
+        assert(use+1<job.body_end);
+        assert(kinds[use]==TK_IDENT && val[use]==location.name_hash);
+        if (tracked_job==1) assert(kinds[use+1]==TK_RPAREN);
+        else {
+            assert(kinds[use+1]==TK_LBRACK && kinds[use+2]==TK_INT && kinds[use+3]==TK_RBRACK);
+            assert(val[use+2]==(tracked_job==0 ? 4 : 5));
+        }
+    }
     IrOp ops[128]{};
     scratch.dscr.init();
     std::fill_n(scratch.local_hash,256,-1);
@@ -89,7 +113,12 @@ static void run(uint64_t flags, bool capacity) {
                            bumps,sizeof(words),relocs,8,ts,&tu,nullptr);
     };
     lower();
-    assert(!job.error_code && job.code_len && job.reloc_count==1);
+    assert(!job.error_code && job.code_len);
+    if (tracked_job==0 || tracked_job==2) {
+        assert(!job.reloc_count);
+        return;
+    }
+    assert(job.reloc_count==1);
     assert(relocs[0].target_kind==REL_SYM && relocs[0].target_id==jobs[0].sym_id);
     unsigned at=0;
     while (at<fm.ir_len && ops[at].op!=IR_CALL_SYM) ++at;
@@ -114,4 +143,8 @@ int main() {
     run(0,false);
     run(0,true);
     run(CF_A64_OPT|CF_A64_OPT3,true);
+    for (int job=0; job<3; ++job) {
+        run(0,true,job);
+        run(CF_A64_OPT|CF_A64_OPT3,true,job);
+    }
 }

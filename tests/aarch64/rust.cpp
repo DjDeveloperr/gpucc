@@ -245,6 +245,52 @@ static void export_tests() {
     check(pre + first + "\n//// ordinary", abi);
 }
 
+static void caller_tests() {
+    const std::string pre = "#![no_std]\n", track = "#[track_caller]#[no_mangle]pub ";
+    const std::string line = "core::panic::Location::caller().line()";
+    const std::string leaf = "fn read(x:u32)->u32{" + line + "}";
+    const std::string target = "#[inline(never)]" + track + leaf;
+    const std::string call = "fn call(a:u32)->u32{read(a)}";
+    const std::string c = "#[no_mangle]pub extern \"C\" ";
+    check(pre + "#[track_caller]" + target);
+    check(pre + "#[track_caller()]#[no_mangle]pub " + leaf);
+    check(pre + "#[track_caller]" + c + leaf);
+    check(pre + c + leaf);
+    check(pre + "type core=u32;" + target);
+    check(pre + target + c + call);
+    check(pre + "#[inline(never)]" + c + "fn read(x:u32)->u32{x}" + track + call);
+    check(pre + target + track + "const " + call);
+    check(pre + track + leaf + track + call);
+    check(pre + "#[cfg(any())]" + target + track + call);
+    check(pre + target + track + "fn call(a:u32)->u32{read(a,a)}");
+    check(pre + "const L:u32=read(1);" + track + "const " + leaf);
+    check(pre + track + "fn wide()->u64{" + line + "}");
+    check(pre + track + "fn wide(a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,h:u32)->u32{" + line + "}");
+    for (auto bad : {"core: :panic::Location::caller().line()", "core::panic::Location::caller().file()",
+                     "std::panic::Location::caller().line()", "core::panic::Location::caller(x).line()",
+                     "core::panic::Location::caller().line(1)", "core::panic::Location::caller().line()+1",
+                     "Location::caller().line()", "panic!(\"{}\",x);", "x", "caller()"})
+        check(pre + "#[cfg(any())]" + track + "fn invalid(x:u32)->u32{" + bad + "}" + target);
+
+    // No explicit arguments and seven of them exercise both register bounds.
+    for (auto args : {"", "a:u32,b:u32,c:u32,d:u32,e:u32,f:u32,g:u32,"}) {
+        Input input(pre + "type Word=u32;" + track + "const fn coord(" + args + ")->Word{" + line + "}");
+        auto& ts = input.ts;
+        TuDesc tu{};
+        gpu_rust::k_lower(ts, &tu, nullptr);
+        assert(!tu.error_code && tu.tok_count && tu.tok_count <= ts.total_tokens);
+        for (unsigned i = 1; i < tu.tok_count; ++i) assert(ts.d_off[i-1] <= ts.d_off[i]);
+        // Two return tokens, name, '(', four tokens per explicit
+        // parameter (including comma), then 'unsigned int *'.
+        unsigned pointer = 6 + 4 * (*args ? 7 : 0);
+        assert(pointer+7 < tu.tok_count);
+        assert(ts.d_kind[pointer] == TK_STAR && ts.d_kind[pointer+1] == TK_IDENT);
+        assert(ts.d_kind[pointer+2] == TK_RPAREN && ts.d_kind[pointer+5] == TK_IDENT);
+        assert(ts.d_val[pointer+1] == ts.d_val[pointer+5]);
+        assert(ts.d_kind[pointer+7] == TK_INT && ts.d_val[pointer+7] == 4);
+    }
+}
+
 static void alias_tests() {
     const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
     const std::string types = "type __count = usize; pub type Count = __count; type Delta = isize;";
@@ -577,6 +623,7 @@ static void local_tests() {
 int main() {
     cfg_tests();
     export_tests();
+    caller_tests();
     alias_tests();
     constant_tests();
     constant_arithmetic_tests();

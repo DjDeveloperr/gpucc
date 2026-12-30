@@ -15,7 +15,8 @@ struct Parser {
     unsigned pos = 0, out = 0;
     // In-place lowering retains the exported identifier token. The original
     // Rust name can be different, so keep its immutable span as well.
-    struct Function { unsigned off, len, symbol, arity; Scalar result; bool never; };
+    enum Abi : uint8_t { CAbi, Tracked, TrackedConst };
+    struct Function { unsigned off, len, symbol, arity; Scalar result; bool never; Abi abi; };
     unsigned attributed = 0;
     Function functions[max_functions]{};
     unsigned params[max_params]{};
@@ -661,13 +662,48 @@ struct Parser {
         return true;
     }
 
+    // A closing paren supplies a one-byte name that cannot collide with a
+    // Rust identifier. Use the local occurrence at each use to keep offsets
+    // monotone and the same hash as the hidden parameter in the declaration.
+    __device__ void emit_caller(unsigned close) {
+        emit(TK_IDENT, close);
+        ts.d_val[out-1] = fnv1a_hash(")", 1);
+    }
+
+    __device__ bool path_separator() {
+        return take(TK_COLON) && !separated() && take(TK_COLON);
+    }
+
+    // On AArch64 the caller passes &Location after all explicit arguments.
+    // Its file &str occupies two LP64 words, followed by line and column
+    // as u32. Lower the accessor to an indexed load through that pointer.
+    __device__ bool caller_coordinate() {
+        if (type != U32 || lookup_scalar() || !word("core") || !path_separator() ||
+            !word("panic") || !path_separator() || !word("Location") || !path_separator() ||
+            !word("caller") || !take(TK_LPAREN) || !take(TK_RPAREN)) return false;
+        unsigned close = pos-1;
+        if (!take(TK_DOT)) return false;
+        bool column = word("column");
+        if ((!column && !word("line")) || !take(TK_LPAREN) || !take(TK_RPAREN)) return false;
+        emit_caller(close);
+        emit(TK_LBRACK, close+1);
+        emit(TK_INT, close+2);
+        ts.d_val[out-1] = column ? 5 : 4;
+        emit(TK_RBRACK, pos-1);
+        return true;
+    }
+
     // One direct return to a previous non-inlinable export. Require the
     // same source and ABI name, and every parameter in original order.
-    __device__ bool forward(unsigned previous) {
+    __device__ bool forward(unsigned previous, Abi abi) {
         if (nlocal || contains(params, nargs)) return false;
         for (unsigned i = 0; i < previous; ++i) {
             const Function& f = functions[i];
             if (!dev_streq(ts.d_src + f.off, f.len, ts.d_src + ts.d_off[pos], ts.d_len[pos])) continue;
+            // Untracked callers cannot synthesize a location. A const
+            // definition must be callable during constant evaluation too.
+            if ((abi == CAbi) != (f.abi == CAbi) ||
+                (abi == TrackedConst && f.abi != TrackedConst)) return false;
             if (!f.never || f.arity != nargs || f.result != type ||
                 !dev_streq(ts.d_src + f.off, f.len, ts.d_src + ts.d_off[f.symbol], ts.d_len[f.symbol]))
                 return false;
@@ -682,16 +718,20 @@ struct Parser {
                 emit(TK_IDENT, pos++);
             }
             if (!take(TK_RPAREN)) return false;
+            if (abi != CAbi) {
+                if (nargs) emit(TK_COMMA, pos-1);
+                emit_caller(pos-1);
+            }
             emit(TK_RPAREN, pos-1);
             return true;
         }
         return false;
     }
 
-    __device__ bool body(unsigned previous, uint16_t& attrs) {
+    __device__ bool body(unsigned previous, uint16_t& attrs, Abi abi) {
         Constraint groups[max_locals];
         nlocal = 0;
-        while (word("let")) {
+        while (abi == CAbi && word("let")) {
             unsigned start = pos-1;
             if (nlocal == max_locals || !name() || contains(params, nargs) ||
                 contains(locals, nlocal) || lookup_constant()) return false;
@@ -717,8 +757,10 @@ struct Parser {
         bool explicit_return = word("return");
         Constraint result{0, true};
         if (kind() == TK_IDENT && pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN) {
-            if (!forward(previous)) return false;
+            if (!forward(previous, abi)) return false;
             attrs |= TF_RUST_FORWARD;
+        } else if (abi != CAbi) {
+            if (!caller_coordinate()) return false;
         } else if (!result_expression(result)) return false;
         if ((explicit_return && !take(TK_SEMI)) || !take(TK_RBRACE)) return false;
         emit(TK_SEMI, pos-1);
@@ -759,7 +801,7 @@ struct Parser {
         return true;
     }
 
-    __device__ bool register_function(unsigned fn, unsigned symbol, uint16_t attrs) {
+    __device__ bool register_function(unsigned fn, unsigned symbol, uint16_t attrs, Abi abi) {
         if (nfunc == max_functions) return false;
         for (unsigned i = 0; i < nfunc; ++i) {
             const Function& prev = functions[i];
@@ -767,13 +809,14 @@ struct Parser {
                 dev_streq(ts.d_src + ts.d_off[prev.symbol], ts.d_len[prev.symbol],
                           ts.d_src + ts.d_off[symbol], ts.d_len[symbol])) return false;
         }
-        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out, nargs, type, bool(attrs & TF_RUST_NEVER)};
+        functions[nfunc++] = {ts.d_off[fn], ts.d_len[fn], out, nargs, type, bool(attrs & TF_RUST_NEVER), abi};
         return true;
     }
 
     __device__ bool function() {
         unsigned start = pos, previous_out = out, symbol = 0;
         bool enabled = true, exported = false;
+        Abi abi = CAbi;
         uint16_t attrs = 0;
         while (take(TK_HASH)) {
             if (!take(TK_LBRACK)) return false;
@@ -783,6 +826,9 @@ struct Parser {
                 take(TK_COMMA);
                 if (!take(TK_RPAREN)) return false;
                 enabled &= value;
+            } else if (word("track_caller")) {
+                if (abi != CAbi) return false;
+                abi = Tracked;
             } else if (word("cold")) {
                 if (attrs & TF_RUST_COLD) return false;
                 attrs |= TF_RUST_COLD;
@@ -802,8 +848,11 @@ struct Parser {
             }
             if (!take(TK_RBRACK)) return false;
         }
-        if (!exported || !word("pub") || !word("extern") || !separated() || !word("\"C\"") ||
-            !separated() || !word("fn") || !name() ||
+        if (!exported || !word("pub")) return false;
+        if (abi == CAbi) {
+            if (!word("extern") || !separated() || !word("\"C\"") || !separated()) return false;
+        } else if (word("const")) abi = TrackedConst;
+        if (!word("fn") || !name() ||
             (enabled && (lookup_constant() || lookup_helper()))) return false;
         unsigned fn = pos++;
         if (!symbol) symbol = fn;
@@ -820,6 +869,8 @@ struct Parser {
             type = arg;
             if (!take(TK_COMMA)) break;
         }
+        // Keep every argument, including the pointer, in x0..x7.
+        if (abi != CAbi && nargs == max_params) return false;
         unsigned close = pos;
         if (!take(TK_RPAREN) || !take(TK_ARROW)) return false;
         Scalar result = scalar();
@@ -828,10 +879,10 @@ struct Parser {
 
         emit_type(start);
         unsigned previous = nfunc;
-        if (enabled && !register_function(fn, symbol, attrs)) return false;
+        if (enabled && !register_function(fn, symbol, attrs, abi)) return false;
         emit(TK_IDENT, symbol);
         emit(TK_LPAREN, fn+1);
-        if (!nargs) emit(TK_VOID, close);
+        if (!nargs && abi == CAbi) emit(TK_VOID, close);
         for (unsigned i = 0; i < nargs; ++i) {
             unsigned arg = params[i];
             if (i) emit(TK_COMMA, arg-1);
@@ -839,10 +890,17 @@ struct Parser {
             params[i] = out;
             emit(TK_IDENT, arg);
         }
+        if (abi != CAbi) {
+            if (nargs) emit(TK_COMMA, close);
+            emit(TK_UNSIGNED, close);
+            emit(TK_INT_KW, close);
+            emit(TK_STAR, close);
+            emit_caller(close);
+        }
         emit(TK_RPAREN, close);
         unsigned brace = out;
         emit(TK_LBRACE, pos-1);
-        if (!body(previous, attrs)) return false;
+        if (!body(previous, attrs, abi)) return false;
         if (enabled && attrs) {
             ts.d_flags[brace] = attrs;
             ++attributed;
