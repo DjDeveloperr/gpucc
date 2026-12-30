@@ -6948,7 +6948,7 @@ static void run_arch_d_pipeline(
     }
     if (arm64) {
         CUDA_CHECK(cudaMemsetAsync(d_bumps + 40, 0xff, sizeof(uint32_t)));
-        k_a64_split_sections<<<num_tus, 1>>>(d_envs,ts.d_src,d_bumps+40,d_tus,d_jobs,d_reloc_arena);
+        k_a64_split_sections<<<num_tus, 1>>>(d_envs,ts.d_src,d_bumps+40,d_tus,d_jobs,d_reloc_arena,layout.kind==1);
         uint32_t bad;
         CUDA_CHECK(cudaMemcpy(&bad, d_bumps + 40, sizeof(bad), cudaMemcpyDeviceToHost));
         if (bad < num_tus) {

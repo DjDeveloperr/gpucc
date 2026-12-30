@@ -835,7 +835,7 @@ static __device__ inline bool a64_zero_data(const uint8_t* p, unsigned size) {
 // Assign final, live symbols to individual sections after the declaration
 // and function parsers have finished allocating their TU-local storage.
 static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsigned* failed,
-    const TuDesc* tus, const FuncJob* jobs, const RelocRec* relocs) {
+    const TuDesc* tus, const FuncJob* jobs, const RelocRec* relocs, bool llvm) {
     TuEnv& env = envs[blockIdx.x];
     if (threadIdx.x) return;
     auto fail = [&]() { atomicMin(failed, blockIdx.x); };
@@ -902,12 +902,22 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
         // from live and dead functions. Only drop an entirely unused pool.
         if (prune && !literals) env.rodata_size = 0;
     }
+    // Without -fdata-sections a static LLVM link shares one read-only
+    // section across named constants, including pointer initializers.
+    // Leave the fixed arena available for the anonymous string pool.
+    bool shared_rodata=false;
+    if (llvm && !split && (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & CF_A64_PIC))
+        for (unsigned r=0; r<env.num_data_relocs; ++r)
+            if (env.data_relocs[r].src_sec<SEC_FIRST_CUSTOM) { shared_rodata=true; break; }
+    unsigned rodata_sec=0;
     for (unsigned id = 0; id < env.num_syms; ++id) {
         SymRec& symbol = env.syms[id];
         if (symbol.is_tls && (symbol.is_alias || (symbol.is_defined &&
             symbol.section!=SEC_DATA && symbol.section!=SEC_BSS))) { fail(); return; }
         if (!symbol.is_defined || symbol.is_alias || symbol.linkage == LINK_LOCAL) continue;
         bool code = symbol.kind == SYM_FUNC;
+        bool grouped = shared_rodata && symbol.kind==SYM_VAR && symbol.read_only &&
+                       !symbol.is_tls && !symbol.explicit_section;
         bool bss = symbol.section == SEC_BSS;
         unsigned size = 0, begin = UINT32_MAX;
         bool relro = false, writable_reloc = false;
@@ -976,7 +986,7 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             }
             // The fixed .rodata section is 16-byte aligned and has no
             // relocation table. Use custom sections for the other cases.
-            if (!split && !symbol.is_tls && !reloc && align <= 16) {
+            if (!split && !grouped && !symbol.is_tls && !reloc && align <= 16) {
                 unsigned dest = (env.rodata_size + align - 1) & ~(align - 1);
                 if (dest > env.rodata_cap || size > env.rodata_cap-dest) { fail(); return; }
                 for (unsigned i=env.rodata_size; i<dest; ++i) env.rodata[i] = 0;
@@ -991,23 +1001,28 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             writable_reloc = gnu_split && !symbol.read_only && reloc &&
                              (env.compile_flags & CF_A64_PIC);
         }
-        const char* prefix = symbol.is_tls ?
+        const char* prefix = grouped ? ".rodata" : symbol.is_tls ?
                              (bss ? (split ? ".tbss." : ".tbss") : (split ? ".tdata." : ".tdata")) :
                              code ? ".text." : relro && local_relocs ? ".data.rel.ro.local." :
                              relro ? (split ? ".data.rel.ro." : ".data.rel.ro") :
                              writable_reloc ? (local_relocs ? ".data.rel.local." : ".data.rel.") :
                              symbol.read_only ? ".rodata." : bss ? ".bss." : ".data.";
         unsigned n = dev_strlen(prefix);
-        unsigned len = (relro || symbol.is_tls) && !split ? 0 : (symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len);
-        const char* nm = tu_str_ptr(env,src,symbol.asm_name_len ? symbol.asm_name_off : symbol.name_off);
-        unsigned off = tu_alloc_synth(env, n + len + 1);
-        if (off == UINT32_MAX) { fail(); return; }
-        char* dst = env.synth_names + off;
-        for (unsigned i=0; i<n; ++i) dst[i] = prefix[i];
-        for (unsigned i=0; i<len; ++i) dst[n+i] = nm[i];
-        dst[n+len] = 0;
-        unsigned sec = tu_get_or_add_custom_sec(env,src,off|0x80000000u,n+len,code,symbol.read_only,bss,align);
-        if (sec < SEC_FIRST_CUSTOM) { fail(); return; }
+        unsigned len = (grouped || relro || symbol.is_tls) && !split ? 0 : (symbol.asm_name_len ? symbol.asm_name_len : symbol.name_len);
+        unsigned sec = grouped ? rodata_sec : 0;
+        if (!sec) {
+            const char* nm = tu_str_ptr(env,src,symbol.asm_name_len ? symbol.asm_name_off : symbol.name_off);
+            unsigned off = tu_alloc_synth(env, n + len + 1);
+            if (off == UINT32_MAX) { fail(); return; }
+            char* dst = env.synth_names + off;
+            for (unsigned i=0; i<n; ++i) dst[i] = prefix[i];
+            for (unsigned i=0; i<len; ++i) dst[n+i] = nm[i];
+            dst[n+len] = 0;
+            sec = tu_get_or_add_custom_sec(env,src,off|0x80000000u,n+len,code,symbol.read_only,
+                                           bss,align,false,false,grouped);
+            if (sec < SEC_FIRST_CUSTOM) { fail(); return; }
+            if (grouped) rodata_sec=sec;
+        }
         CustomSecRec& cs = env.custom_secs[sec-SEC_FIRST_CUSTOM];
         if (symbol.is_tls) {
             cs.is_tls = cs.is_write = 1;

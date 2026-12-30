@@ -95,6 +95,41 @@ struct LiteralPool {
         return count && !expected && complete_strings(src+in[2].sh_offset,in) ? owner : 0;
     }
 
+    // The native relocation list follows initializer parsing order,
+    // which may differ from final placement after earlier declarations.
+    // Reorder only disjoint ABS64 slots. Repack the strings only when
+    // llvm_owner proved that this section owns every string reference.
+    __device__ bool order_initializers(const uint8_t* src, const Section* in, unsigned ri,
+                                       bool& strings) {
+        unsigned expected=count;
+        const Section& section=in[in[ri].sh_info];
+        if (in[ri].sh_size>limit*sizeof(Rela) || in[ri].sh_size%sizeof(Rela) ||
+            section.sh_size<8) return false;
+        count=in[ri].sh_size/sizeof(Rela);
+        unsigned literals=0;
+        const auto* reloc=(const Rela*)(src+in[ri].sh_offset);
+        for (unsigned i=0; i<count; ++i) {
+            if ((uint32_t)reloc[i].r_info!=257 || reloc[i].r_offset>section.sh_size-8) return false;
+            if ((reloc[i].r_info>>32)==2) ++literals;
+            order[i]=i;
+            group[i]=0;
+            refs[i]=reloc+i;
+        }
+        sort(slots,false);
+        for (unsigned i=1; i<count; ++i)
+            if (refs[order[i]]->r_offset<refs[order[i-1]]->r_offset+8) return false;
+        strings=strings && literals==expected;
+        if (strings) {
+            for (unsigned i=0; i<count; ++i) {
+                const auto& ref=*refs[order[i]];
+                if ((ref.r_info>>32)!=2) continue;
+                offset[i]=size;
+                size+=dev_strlen((const char*)src+in[2].sh_offset+ref.r_addend)+1;
+            }
+        }
+        return true;
+    }
+
     __device__ bool complete_strings(const uint8_t* data, const Section* in) {
         // Prove each interval is exactly one NUL-terminated string.
         // The hash table is unused until both merge sorts have finished.
@@ -300,6 +335,23 @@ struct Writer {
         bool anonymous = !first_local[2] && !first_global[2] && named(2,".rodata");
         unsigned owner = llvm && anonymous ? pool.llvm_owner(src,in,h.e_shnum,env,syms,ns) : 0;
         if (owner && (module_asm(owner) || named(owner,".note.GNU-stack"))) owner=0;
+        unsigned shared=0;
+        if (llvm && (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & CF_DATA_SECTIONS))
+            for (unsigned i=SEC_FIRST_CUSTOM; i<table; ++i)
+                if (in[i].sh_type==1 && in[i].sh_flags==2 && named(i,".rodata") && !module_asm(i))
+                    shared=i;
+        // LLVM MC resolves absolute pointers to ordinary local definitions
+        // through their section symbol. Keep the original symbol separately
+        // for address significance, including nonzero offsets and addends.
+        auto local_section = [&](unsigned i, const Rela& r) -> unsigned {
+            unsigned j=r.r_info>>32;
+            if (!shared || i!=shared || uint32_t(r.r_info)!=257 || !j || j>=first_nonlocal) return 0;
+            const auto& s=syms[j];
+            unsigned k=s.st_shndx;
+            if (!((s.st_info==1 && k==shared) || (s.st_info==2 && k==1)) ||
+                k>=ns || syms[k].st_info!=3 || syms[k].st_shndx!=k) return 0;
+            return k;
+        };
         auto append = [&](unsigned i) {
             Section x = in[i];
             if (i < 5 && (!x.sh_size || i != 1)) x.sh_addralign = (!llvm && !x.sh_size) ? 1 : align[i];
@@ -328,6 +380,8 @@ struct Writer {
                     unsigned target = r[k].r_info >> 32;
                     if (target < ns) {
                         needed[target] = true;
+                        unsigned local=local_section(i,r[k]);
+                        if (local) needed[local]=true;
                         // An assembler-only reference need not take the
                         // address in C. A separate addressable initializer
                         // will independently mark the same symbol.
@@ -517,8 +571,14 @@ struct Writer {
             x.sh_entsize=1;
             x.sh_size=pool.size;
         }
+        unsigned ordered=shared ? first_rela[shared] : 0;
+        bool repack=shared && owner==shared;
+        if (!ordered || next_rela[ordered] || !pool.order_initializers(src,in,ordered,repack)) {
+            ordered=0;
+            repack=false;
+        }
         auto relocation = [&](unsigned old, unsigned index) -> const Rela& {
-            if (pooled) return *pool.refs[pool.order[pool.begin[old]+index]];
+            if (pooled || (ordered && old==ordered)) return *pool.refs[pool.order[pool.begin[old]+index]];
             return ((const Rela*)(src+in[old].sh_offset))[index];
         };
         unsigned comment = section(".comment", {0, 1, 0x30, 0, 0, dev_strlen(opts.ident) + 2u, 0, 0, 1, 1});
@@ -646,7 +706,15 @@ struct Writer {
             };
             if (patch && old==1) {
                 const auto* rel=(const Rela*)(src+in[old_sec[patch+1]].sh_offset);
+                unsigned fn=first_local[old];
                 for (unsigned k=0; k<sites; ++k) {
+                    // A local function's label precedes its patch site.
+                    if (fn && syms[fn].st_info==2 && syms[fn].st_value==uint64_t(rel[k].r_addend)+8) {
+                        Symbol s=syms[fn];
+                        s.st_shndx=i;
+                        symbol(str+s.st_name,s,fn);
+                        fn=next_sym[fn];
+                    }
                     char* end=patch_label[k]+sizeof(patch_label[k]);
                     *--end=0;
                     unsigned value=k;
@@ -663,14 +731,36 @@ struct Writer {
                 for (unsigned j=table; j<table+2; ++j)
                     if (syms[j].st_shndx == old) section_sym = j;
             bool delayed_section=old>=2 && old<=4 && deferred[old];
+            // In shared data the label at offset zero comes before the
+            // section and mapping symbols. Further labels are interned at
+            // first use, even for forward references to later definitions.
+            if (shared && old==shared && first_local[old] && syms[first_local[old]].st_shndx==old &&
+                !syms[first_local[old]].st_value && !new_sym[first_local[old]]) {
+                unsigned j=first_local[old];
+                Symbol s=syms[j];
+                s.st_shndx=i;
+                symbol(str+s.st_name,s,j);
+            }
             if (!llvm || (!delayed_section && section_sym && needed[section_sym] && !new_sym[section_sym]))
                 symbol(nullptr, {0, 3, 0, (uint16_t)i, 0, 0}, section_sym);
             bool mapped = patch && old==1;
-            if (llvm && first_local[old] && syms[first_local[old]].st_shndx!=old && sec[i].sh_size) {
+            if (llvm && sec[i].sh_size && ((shared && old==shared) ||
+                (first_local[old] && syms[first_local[old]].st_shndx!=old))) {
                 symbol("$d", {0,0,0,(uint16_t)i,0,0});
                 mapped=true;
             }
+            unsigned use=0;
             for (unsigned j = first_local[old]; j; j = next_sym[j]) {
+                if (ordered && old==shared && syms[j].st_shndx==shared) {
+                    while (use<pool.count && relocation(ordered,use).r_offset<syms[j].st_value) {
+                        const auto& ref=relocation(ordered,use++);
+                        unsigned target=ref.r_info>>32;
+                        if (local_section(shared,ref)!=shared || new_sym[target]) continue;
+                        Symbol s=syms[target];
+                        s.st_shndx=i;
+                        symbol(str+s.st_name,s,target);
+                    }
+                }
                 if (new_sym[j]) continue;
                 Symbol s = syms[j];
                 s.st_shndx = new_sec[s.st_shndx];
@@ -769,11 +859,10 @@ struct Writer {
                     if (!intern(j)) return 0;
                     unsigned id=first_rela[k];
                     if (!id) continue;
-                    const auto* rel=(const Rela*)(src+in[id].sh_offset);
                     auto& pos=cursor[k];
                     while (pos<in[id].sh_size/sizeof(Rela) &&
-                           rel[pos].r_offset<syms[j].st_value+item.size) {
-                        if (!intern(rel[pos].r_info>>32)) return 0;
+                           relocation(id,pos).r_offset<syms[j].st_value+item.size) {
+                        if (!intern(relocation(id,pos).r_info>>32)) return 0;
                         ++pos;
                     }
                 }
@@ -831,7 +920,7 @@ struct Writer {
             if (i == comment) {
                 for (unsigned j = 1; j < x.sh_size; ++j)
                     out[j] = opts.ident[j - 1];
-            } else if (pooled && old_sec[i]==2) {
+            } else if ((pooled || repack) && old_sec[i]==2) {
                 pool.write(src,in,out);
             } else if (i == attr && !old_sec[i]) {
                 for (unsigned j = 0; j < sizeof(attrs); ++j)
@@ -865,11 +954,18 @@ struct Writer {
                 if (site) r+=(i-patch)/2;
                 auto out = (Rela*)(dst + sec[i].sh_offset);
                 for (unsigned j = 0; j < sec[i].sh_size / sizeof(Rela); ++j) {
-                    const auto& ref = pooled ? relocation(old_sec[i],j) : r[j];
+                    const auto& ref = (pooled || (ordered && old_sec[i]==ordered)) ? relocation(old_sec[i],j) : r[j];
                     unsigned old = ref.r_info >> 32;
                     if (old >= ns || !new_sym[old]) return 0;
                     out[j] = ref;
-                    if (pooled && old==2) out[j].r_addend=pool.offset[pool.begin[old_sec[i]]+j];
+                    if ((pooled || (repack && old_sec[i]==ordered)) && old==2)
+                        out[j].r_addend=pool.offset[pool.begin[old_sec[i]]+j];
+                    unsigned local=local_section(in[old_sec[i]].sh_info,ref);
+                    if (local) {
+                        if (!new_sym[local]) return 0;
+                        out[j].r_addend=uint64_t(ref.r_addend)+syms[old].st_value;
+                        old=local;
+                    }
                     if (site) out[j].r_offset=0;
                     unsigned page=page_section(ref);
                     if (page && new_sym[page]) {
@@ -931,6 +1027,14 @@ struct Writer {
                 }
             }
             for (unsigned i=sec[tab].sh_info; i<nsym; ++i) if (!address(i)) return 0;
+            // Address significance follows the definitions, independent
+            // of the order in which their names were first referenced.
+            if (shared) {
+                for (unsigned j=1; j<first_nonlocal; ++j)
+                    if (syms[j].st_info==2 && !address(new_sym[j])) return 0;
+                for (unsigned j=1; j<first_nonlocal; ++j)
+                    if (syms[j].st_shndx==shared && !address(new_sym[j])) return 0;
+            }
             for (unsigned i=1; i<sec[tab].sh_info; ++i) if (!address(i)) return 0;
             sec[sig].sh_size = pos - sec[sig].sh_offset;
         }

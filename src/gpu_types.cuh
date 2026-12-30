@@ -961,12 +961,14 @@ __device__ inline uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {
 __device__ inline uint16_t tu_get_or_add_custom_sec(
     TuEnv& env, const char* src, uint32_t name_off, uint32_t name_len,
     bool is_exec, bool is_const, bool is_nobits, uint32_t align,
-    bool asm_data = false, bool merge_strings = false)
+    bool asm_data = false, bool merge_strings = false, bool relocatable_rodata = false)
 {
     if (name_len == 0) return is_exec ? SEC_TEXT : (is_nobits ? SEC_BSS : SEC_DATA);
     const char* nm = tu_str_ptr(env, src, name_off);
     if (name_len == 5 && dev_streq_cstr(nm, 5, ".text")) return SEC_TEXT;
-    if (name_len == 7 && dev_streq_cstr(nm, 7, ".rodata")) return SEC_RODATA;
+    // The fixed literal arena has no relocation table. A target can
+    // request a separate, relocatable read-only data section.
+    if (!relocatable_rodata && name_len == 7 && dev_streq_cstr(nm, 7, ".rodata")) return SEC_RODATA;
     if (name_len == 5 && dev_streq_cstr(nm, 5, ".data")) return SEC_DATA;
     if (name_len == 4 && dev_streq_cstr(nm, 4, ".bss")) return SEC_BSS;
     if (!env.custom_secs || env.max_custom_secs == 0) return is_exec ? SEC_TEXT : SEC_DATA;

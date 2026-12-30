@@ -7,6 +7,27 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp tests/aarch64/{count,export-count}.c "$tmp/"
 cp "$tmp/export-count.c" "$tmp/patched.c"
+# Ordinary non-PIC readonly objects share a section and relocation
+# list. Keep a separate control with the same alignment and split data.
+cat >"$tmp/ro-pair.c" <<'SRC'
+struct part { const char *name; unsigned value; };
+const struct part first = {"one",1};
+const struct part second __attribute__((aligned(32))) = {"two",2};
+SRC
+cat >"$tmp/ro-forward.c" <<'SRC'
+struct row { const char *key; unsigned code; };
+struct group { const char *key; const struct row *rows; };
+extern const struct group group;
+static const struct row rows[] = {{"hello", 1}, {"world", 2}};
+const struct group group = {"group",rows};
+SRC
+cat >"$tmp/callback.c" <<'SRC'
+struct hook { int (*check)(void *); };
+static int available(void *data) { return 0; }
+const struct hook first = {available};
+const struct hook next = {available};
+SRC
+cp "$tmp/ro-pair.c" "$tmp/ro-split.c"
 # Two local tables share .rodata. The second needs a nonzero addend,
 # and two different reductions refer to it across patch sites.
 cat >"$tmp/parameters.c" <<'SRC'
@@ -216,7 +237,16 @@ for stem, command in [
     ('tables', ['aarch64-linux-gnu-gcc', '-O3', '-fdata-sections', '-fPIC', '-fvisibility=hidden']),
     ('strings', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
     ('mixed', ['aarch64-linux-gnu-gcc', '-O3', '-fPIC', '-fvisibility=hidden', '-fdata-sections']),
-    ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden'])
+    ('sibling', ['aarch64-linux-gnu-gcc', '-O3', '-ffunction-sections', '-fPIC', '-fvisibility=hidden']),
+    ('ro-pair', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                 '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('ro-split', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                  '-fdata-sections', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('ro-forward', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-mgeneral-regs-only',
+                    '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
+    ('callback', ['clang', '--target=aarch64-linux-gnu', '-O2', '-fno-PIE', '-falign-functions=8',
+                  '-mbranch-protection=pac-ret', '-fpatchable-function-entry=4,2',
+                  '-mgeneral-regs-only', '-fno-asynchronous-unwind-tables', '-fno-unwind-tables']),
 ]:
     source = stem + '.c'
     args = command + ['-c', source, '-o', stem + '.o']
