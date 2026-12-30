@@ -17,7 +17,8 @@ enum Role : uint8_t {
     EnumDispatch,
     EnumType, UnaryOverload, PairOverload, PairImport, ScopedEnum, TypeTrait, TraitAlias,
     EnumConversion, ClassTemplate, ClassAlias,
-    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice, InlineInteger, InlineWorker
+    OffsetClass, OffsetAlias, OffsetLocal, IncompleteClass, LayoutClass, ReturnsTwice,
+    InlineInteger, InlineWorker, InlineRedirect
 };
 struct Scalar {
     Kind kind; // Invalid for a pointer.
@@ -87,8 +88,8 @@ struct Symbol {
     // label also stores the one-based original symbol index for PairImport.
     uint32_t label, alternate; // assembler string and second overload's name token
     // C uses slot zero for a private inline definition and slot one for
-    // a unary constant query, a three-argument conditional body or the
-    // record identity of a fourth pointer parameter. C++ uses both
+    // a unary constant query, a binary equality operator, a three-argument
+    // conditional body or a fourth pointer parameter's record identity. C++ uses both
     // slots for forwarding targets, indexed by pointee const. Scoped
     // enums use them for the left and right shift trait indices instead.
     // Enum dispatch stores one-based callee indices by comparison result.
@@ -2253,6 +2254,9 @@ struct Parser {
                     if (s->role == EnumDispatch)
                         return !no_calls && qualified_start == start && use == NeedValue &&
                                enum_dispatch_call(*s, pos-1, target.kind);
+                    if (s->role == InlineRedirect)
+                        return runtime && !no_calls && qualified_start == start &&
+                               redirect_call(*s, pos-1, use, target);
                     if (s->role == InlineInteger) {
                         if (!runtime || use == ReturnVoid || target.pointers || !empty_args()) return false;
                         // Keep the call's parentheses. The result is a signed
@@ -5003,6 +5007,13 @@ struct Parser {
             if (fn.prototype_only || (!fn.cxx && array_parameter) || fn.label ||
                 fn.role == Definition || !take(TK_LBRACE)) return false;
             if (inlined && !c_inline_body(fn, name)) return false;
+            // Record the operator only for an exact two-parameter GNU
+            // inline equality body. The normal expression checks still run.
+            if (inlined && fn.arity == 2 && fn.type.kind == Kind::Int && inline_word(fn.first) &&
+                fn.first.same_as(fn.trailing[0]) && count == globals+2 && pos+5 < ts.total_tokens &&
+                kind() == TK_RETURN && same(pos+1, symbols[globals].name) && ts.d_kind[pos+2] == TK_EQ &&
+                same(pos+3, symbols[globals+1].name) && ts.d_kind[pos+4] == TK_SEMI &&
+                ts.d_kind[pos+5] == TK_RBRACE) fn.inline_callee[1] = pos+2;
             bool no_calls = inlined && (leaf || fn.nothrow);
             if (no_calls && kind() != TK_RETURN) return false;
             fn.role = Definition;
@@ -5085,7 +5096,7 @@ struct Parser {
                     break;
                 }
                 if (s && (scoped_call || s->role == Function || s->role == Definition ||
-                          s->role == Callback || s->role == EnumConversion)) {
+                          s->role == Callback || s->role == EnumConversion || s->role == InlineRedirect)) {
                     if (!expression(Discard)) return false;
                 } else if (s && s->role == ThreadValue) {
                     ++pos;
@@ -5446,7 +5457,7 @@ struct Parser {
     // are admitted for the three arguments forwarded by the caller.
     __device__ bool forced_worker(Symbol& fn) {
         unsigned globals = count;
-        if (!type(fn.first) || fn.first.pointers != 1 || fn.first.is_const || fn.first.const_mask ||
+        if (fn.type.kind != Kind::Int || fn.first.pointers != 1 || fn.first.is_const || fn.first.const_mask ||
             fn.first.restricted || fn.first.base < Kind::Int || fn.first.base > Kind::ULongLong ||
             !add(Value, fn.first) || !take(TK_COMMA) || !worker_parameters(true) ||
             !take(TK_LBRACE) || !take(TK_RETURN)) return false;
@@ -5487,28 +5498,90 @@ struct Parser {
         return true;
     }
 
+    __device__ bool inline_word(Scalar t) const {
+        return !t.is_const && t.kind >= Kind::Int && t.kind <= Kind::ULongLong;
+    }
+
+    // The wrapper can forward each named argument once in order, without
+    // an implicit conversion or any additional work at the call site.
+    __device__ bool forced_redirect(Symbol& fn, unsigned globals) {
+        Symbol* dest = lookup();
+        if (!dest || dest->cxx || dest->internal || dest->prototype_only ||
+            dest->array_parameter || dest->variadic || dest->no_return || dest->must_use ||
+            dest->deprecated || dest->arity != fn.arity || !dest->type.same_as(fn.type) ||
+            (dest->role != Function && !(dest->role == Definition && dest->arity == 2 &&
+             dest->inline_callee[0] && dest->inline_callee[1])) ||
+            !take(TK_IDENT) || !take(TK_LPAREN)) return false;
+        for (unsigned i = 0; i < fn.arity; ++i) {
+            Scalar expected = i ? dest->trailing[0] : dest->first;
+            if (!same_parameter(symbols[globals+i].type, expected) ||
+                (i && !take(TK_COMMA)) || lookup() != symbols+globals+i || !take(TK_IDENT)) return false;
+        }
+        if (!take(TK_RPAREN)) return false;
+        dest->called = true;
+        fn.start = uint32_t(dest - symbols);
+        fn.role = InlineRedirect;
+        return true;
+    }
+
+    __device__ bool forced_scalar(Symbol& fn) {
+        unsigned globals = count;
+        if (fn.first.kind != Kind::Invalid) {
+            if (!inline_word(fn.first) || !add(Value, fn.first)) return false;
+            fn.arity = 1;
+            if (take(TK_COMMA)) {
+                Scalar& second = fn.trailing[0];
+                if (!type(second) || (!inline_word(second) && !(second.base == Kind::Void &&
+                    second.pointers == 2 && !second.const_mask && !second.is_const && !second.restricted)) ||
+                    !add(Value, second)) return false;
+                fn.arity = 2;
+            }
+        } else take(TK_VOID);
+        if (!take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
+        if (kind() == TK_INT) {
+            if (fn.arity || fn.type.kind != Kind::Int || !integer() || ts.d_len[pos-1] > 10 ||
+                ts.d_val[pos-1] > 0x7fffffffu || ts.d_flags[pos-1] & (TF_LONG | TF_UNSIGNED)) return false;
+            fn.start = pos-1;
+        } else if (!forced_redirect(fn, globals)) return false;
+        pop_symbols(globals);
+        return take(TK_SEMI) && take(TK_RBRACE);
+    }
+
+    __device__ bool redirect_call(const Symbol& fn, uint32_t call, Use use, Scalar result) {
+        if (use == ReturnVoid || (use == NeedValue && !result.same_as(fn.type)) || !take(TK_LPAREN))
+            return false;
+        for (unsigned i = 0; i < fn.arity; ++i) {
+            if (i && !take(TK_COMMA)) return false;
+            Symbol* arg = lookup();
+            if (!arg || arg->role != Value || ts.d_kind[arg->name+1] == TK_LBRACK ||
+                !same_parameter(arg->type, i ? fn.trailing[0] : fn.first) || !take(TK_IDENT)) return false;
+        }
+        if (!take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        const Symbol& dest = symbols[fn.start];
+        if (dest.deprecated || dest.no_return || dest.must_use || dest.prototype_only) return false;
+        if (optimize && dest.inline_callee[0]) {
+            // The only accepted GNU inline body here is the checked
+            // integer comparison. Preserve the original parentheses.
+            if (dest.arity != 2 || !dest.inline_callee[1]) return false;
+            ts.d_kind[call] = TK_EXTENSION;
+            offset_token(call+3, TK_EQ, dest.inline_callee[1]);
+        } else use_name(call, dest.name);
+        return true;
+    }
+
     // A direct use of an always_inline definition needs no out-of-line
     // C++ symbol. Keep it distinct from a constexpr query: the call is
     // not a valid constant expression merely because its result is known.
     __device__ bool forced_inline() {
         uint32_t start = pos++;
         Scalar result{};
-        result.kind = Kind::Int;
         if (!take(TK_ATTRIBUTE) || !take(TK_LPAREN) || !take(TK_LPAREN) ||
             (!spelling("__always_inline__") && !spelling("always_inline")) || !take(TK_IDENT) ||
-            !take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_INT_KW) || spelling("main") ||
-            !add(InlineInteger, result) || !take(TK_LPAREN)) return false;
+            !take(TK_RPAREN) || !take(TK_RPAREN) || !type(result) || !inline_word(result) ||
+            spelling("main") || !add(InlineInteger, result) || !take(TK_LPAREN)) return false;
         Symbol& fn = symbols[count-1];
-        if (kind() != TK_VOID && kind() != TK_RPAREN) {
-            if (!forced_worker(fn)) return false;
-        } else {
-            take(TK_VOID);
-            if (!take(TK_RPAREN) || !take(TK_LBRACE) || !take(TK_RETURN)) return false;
-            fn.start = pos;
-            if (!integer() || ts.d_len[fn.start] > 10 || ts.d_val[fn.start] > 0x7fffffffu ||
-                ts.d_flags[fn.start] & (TF_LONG | TF_UNSIGNED) ||
-                !take(TK_SEMI) || !take(TK_RBRACE)) return false;
-        }
+        if (kind() != TK_VOID && kind() != TK_RPAREN && !type(fn.first)) return false;
+        if (fn.first.pointers ? !forced_worker(fn) : !forced_scalar(fn)) return false;
         for (uint32_t i = start; i < pos; ++i) {
             ts.d_kind[i] = TK_SEMI;
             ts.d_flags[i] = 0;

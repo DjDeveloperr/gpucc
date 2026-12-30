@@ -475,8 +475,41 @@ extern "C" int forward(char *const *a, char *const *b) { return choose(a, b); }
     std::ifstream forced_file("tests/aarch64/cxx-forced-inline.cc");
     assert(forced_file);
     const std::string forced_fixture((std::istreambuf_iterator<char>(forced_file)), {});
-    assert(lower(forced_fixture, "span offset", 0, false, true));
+    const std::string forced_names = "span offset lookup_slot retire_slot current_slot advance_slot same_slot "
+        "_Z_gnu_inline_same_slot find_item lookup_slot remove_item retire_slot item_key current_slot "
+        "skip_item advance_slot check_keys";
+    assert(lower(forced_fixture, forced_names + " same_slot", gpu_cxx::source_tail, false, true));
+    assert(lower(forced_fixture, forced_names, gpu_cxx::source_tail, false, true, "", 0, 1, "", true));
+    auto changed_forwarder = [&](const std::string& original, const std::string& replacement) {
+        std::string altered = forced_fixture;
+        auto at = altered.find(original);
+        assert(at != std::string::npos);
+        return altered.replace(at, original.size(), replacement);
+    };
+    for (const auto& bad : {
+        changed_forwarder("locate(Index", "locate(long"),
+        changed_forwarder("void **out", "void *out"),
+        changed_forwarder("lookup_slot(id, out)", "lookup_slot(out, id)"),
+        changed_forwarder("lookup_slot(id, out)", "lookup_slot(id, 0)"),
+        changed_forwarder("same_slot(a, b)", "same_slot(b, a)"),
+        changed_forwarder("same_slot(a, b)", "same_slot(a, a)"),
+        changed_forwarder("first == second", "first == first"),
+        changed_forwarder("first == second", "first != second"),
+        changed_forwarder("current_slot()", "current_slot(1)"),
+        changed_forwarder("Index current()", "int current()"),
+        changed_forwarder("retire_slot(id)", "retire_slot(id+1)"),
+        changed_forwarder("int retire_slot(Index) noexcept;", "int retire_slot(Index) __attribute__((returns_twice));"),
+        changed_forwarder("int retire_slot(Index) noexcept;", "int retire_slot(Index, ...);"),
+        changed_forwarder("int lookup_slot(Index, void **);", "int lookup_slot(Index, void **); int locate(Index, void **);"),
+        changed_forwarder("return locate(key, value);", "return locate(value, key);"),
+        changed_forwarder("return retire(key);", "return retire(1);"),
+        changed_forwarder("return retire(key);", "return retire(key) + 1;"),
+        changed_forwarder("return current();", "return current;"),
+        changed_forwarder("next_slot();", "next_slot(1);")
+    }) assert(!lower(bad));
+    assert(!lower("int target(int); inline __attribute__((always_inline)) int f(int x) { return target(x); }"));
     const std::string fixed_int = "inline __attribute__((always_inline)) int fixed(void) { return 5; }";
+    assert(lower(fixed_int + "extern \"C\" int value() { return fixed(); }", "value", 0, false, true));
     for (const char* bad : {
         "static_assert(fixed());", "int f() { return fixed(1); }", "int f() { return fixed; }",
         "int f() { return &fixed; }", "void f() { return fixed(); }", "int *f() { return fixed(); }",

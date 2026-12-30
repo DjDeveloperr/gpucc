@@ -1581,15 +1581,30 @@ test "$(grep -Fc '[-Wdeprecated-declarations]' "$tmp/deprecated.log")" = 6
 cmp "$tmp/deprecated.o" "$tmp/warn.o"
 
 cat >"$tmp/forced-check.c" <<'SRC'
-int span(int), offset(int);
+typedef unsigned long Index;
+int span(int), offset(int), find_item(Index, void **), remove_item(Index), check_keys(Index, Index);
+Index item_key(void);
+void skip_item(void);
+static int steps;
+static const Index key = 0x9abcdef012345678UL;
+int lookup_slot(Index id, void **out) { *out = &steps; return id == key ? 21 : -1; }
+int retire_slot(Index id) { return id == key ? 15 : -1; }
+Index current_slot(void) { return key; }
+int advance_slot(void) { return ++steps; }
 int main(void) {
+    void *out = 0;
     if (span(5) != 42 || span(-3) != -14) return 1;
     if (offset(3) || !offset(0)) return 2;
+    if (find_item(key, &out) != 21 || out != &steps) return 3;
+    if (remove_item(key) != 15 || remove_item(0) != -1 || item_key() != key) return 4;
+    if (!check_keys(key, key) || check_keys(key, 0x12345678UL)) return 5;
+    skip_item();
+    return steps != 1;
 }
 SRC
 "${cc[@]}" -std=gnu++17 -O2 -c "$(dirname "$0")/cxx-forced-inline.cc" -o "$tmp/forced.o"
 aarch64-linux-gnu-nm "$tmp/forced.o" >"$tmp/forced.nm"
-if grep -Eq 'lane_count|origin' "$tmp/forced.nm"; then exit 1; fi
+if grep -Eq 'lane_count|origin|locate|next_slot|matches| U same_slot$' "$tmp/forced.nm"; then exit 1; fi
 aarch64-linux-gnu-gcc -static "$tmp/forced-check.c" "$tmp/forced.o" -o "$tmp/forced-test"
 timeout 15 qemu-aarch64-static "$tmp/forced-test"
 
