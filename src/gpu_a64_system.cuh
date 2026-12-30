@@ -333,6 +333,35 @@ __device__ inline unsigned a64_barrier(const char* text, unsigned n, bool v85) {
     return a64_data_barrier(text,n);
 }
 
+// Recognize a complete run of newline-separated instruction barriers
+// optionally ending in one register read. Keep the last instruction in
+// the normal operand checker and emit every preceding ISB immediately
+// before it. Never accept a prefix of an unsupported assembly template.
+__device__ inline unsigned a64_isb_prefix(const char* text, unsigned n, A64SysInsn& last) {
+    unsigned count=0, pos=0;
+    while (pos<n) {
+        while (pos<n && text[pos]==' ') ++pos;
+        unsigned start=pos;
+        while (pos<n && text[pos]!='\n') ++pos;
+        unsigned end=pos;
+        while (end>start && text[end-1]==' ') --end;
+        if (a64_barrier(text+start,end-start,false)!=0xd5033fdf) {
+            if (!count || pos!=n || end==start || text[start]!='m') return 0;
+            auto read=A64SysReg{text+start,end-start,0}.parse();
+            if (read.operand!=A64SysInsn::Output) return 0;
+            last=read;
+            return count;
+        }
+        if (pos==n) {
+            last={0xd5033fdf,A64SysInsn::None};
+            return count;
+        }
+        ++count;
+        ++pos;
+    }
+    return 0;
+}
+
 // Parse a single BL to a bare identifier or assembler-local .L label.
 // The caller has normalized tabs to spaces and stripped one final newline.
 __device__ inline unsigned a64_bl_target(const char* s, unsigned n) {

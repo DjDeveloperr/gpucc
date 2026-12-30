@@ -67,6 +67,19 @@ int main() {
     assert(!parse(".inst 0xd5300001 | 0x4020"+suffix).word);
     assert(!parse(".inst 0xd5200000 | 65536"+suffix).word);
     assert(parse("mrs %0, ctr_el0").word==0xd53b0028);
+    auto barriers=[](const std::string& text,unsigned expected,unsigned word) {
+        A64SysInsn tail{};
+        assert(a64_isb_prefix(text.data(),unsigned(text.size()),tail)==expected);
+        assert(tail.word==word);
+        assert(tail.operand==(word && word!=0xd5033fdf ? A64SysInsn::Output : A64SysInsn::None));
+    };
+    barriers("isb",0,0xd5033fdf);
+    barriers("isb\n isb sy\n isb\n isb",3,0xd5033fdf);
+    barriers("isb\n mrs %0, cntvct_el0",1,0xd53be048);
+    barriers("isb sy\n isb\n mrs %x0, s3_3_c14_c0_6",2,0xd53be0c8);
+    for (auto suffix : {"", " ", "isb #5", "isb;ret", "isb\n ret", "mrs %1, cntvct_el0",
+                        "msr fpsr, %0", "mrs %0, cntvct_el0\nret", "mrs %0, cntvct_el0; nop"})
+        barriers("isb\n "+std::string(suffix),0,0);
     assert(operands({}));
     for (auto bad : {"r","+r","=&r","=m","=w","=rr"}) assert(!operands({},bad));
     for (auto bad : {"","x1","w0","x00","memory","cc"}) assert(!operands({},"=r",bad));

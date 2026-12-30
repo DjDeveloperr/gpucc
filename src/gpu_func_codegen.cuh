@@ -8383,18 +8383,20 @@ struct FuncCompilerT {
             unsigned target = !is_goto && complete_template ? a64_bl_target(tpl+first,tpl_len-first) : 0;
             bool svc = !is_goto && dev_streq_cstr(tpl+first, tpl_len-first, "svc #0");
             if (target || svc) {
+                bool read_write=false;
                 auto local_reg = [&](bool output) -> int {
                     char constraint[8];
                     unsigned n = decode_strs(constraint, sizeof(constraint));
-                    if (!dev_streq_cstr(constraint,n,output ? "=r" : "r") ||
-                        !cur.match(TK_LPAREN) || cur.kind() != TK_IDENT) return -1;
+                    if (output && dev_streq_cstr(constraint,n,"+r")) read_write=true;
+                    else if (!dev_streq_cstr(constraint,n,output ? "=r" : "r")) return -1;
+                    if (!cur.match(TK_LPAREN) || cur.kind() != TK_IDENT) return -1;
                     int id = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
                     ++cur.pos;
                     if (id < 0 || !cur.match(TK_RPAREN)) return -1;
                     const LocalVar& lv = sc->locals[id];
                     const TypeRec& t = env->types[lv.type_id];
                     if (lv.kind || lv.known_kind != 5 || (t.kind != TY_PTR && !ty_is_int(t)) ||
-                        (t.size != 4 && t.size != 8)) return -1;
+                        t.is_atomic || t.addr_space || (t.size != 4 && t.size != 8)) return -1;
                     return id;
                 };
                 if (target) {
@@ -8438,15 +8440,21 @@ struct FuncCompilerT {
                 bool ok = dst >= 0 && sc->locals[dst].known_sym_id == 0 && cur.match(TK_COLON);
                 unsigned mask = 0;
                 const uint8_t regs[] = {RDI, RSI, RDX, RCX, R8, R9, 16, 17, RAX};
-                while (ok) {
-                    int id = local_reg(false);
-                    if (id < 0) { ok = false; break; }
+                auto load_reg = [&](int id) {
+                    if (id<0) return false;
                     const LocalVar& lv = sc->locals[id];
                     unsigned reg = lv.known_sym_id;
-                    if (reg > 8 || (mask & (1u << reg))) { ok = false; break; }
+                    if (reg > 8 || (mask & (1u << reg))) return false;
                     mask |= 1u << reg;
                     if (env->types[lv.type_id].size == 4) a.mov_rm32(regs[reg], RBP, lv.rbp_off);
                     else a.mov_rm64(regs[reg], RBP, lv.rbp_off);
+                    return true;
+                };
+                // A +r constraint consumes x0 before SVC and replaces
+                // the same local afterwards. Reject conflicting inputs.
+                if (ok && read_write) ok=load_reg(dst);
+                while (ok) {
+                    ok=load_reg(local_reg(false));
                     if (!cur.match(TK_COMMA)) break;
                 }
                 char clobber[16];
@@ -8545,6 +8553,9 @@ struct FuncCompilerT {
             A64SysInsn sys{};
             if (!is_goto && first<tpl_len && (tpl[first]=='m' || tpl[first]=='.'))
                 sys=A64SysReg{tpl+first,tpl_len-first,0}.parse();
+            unsigned isbs=0;
+            if (!is_goto && first<tpl_len && tpl[first]=='i')
+                isbs=a64_isb_prefix(tpl+first,tpl_len-first,sys);
             if (sys.operand==A64SysInsn::OutputViaX0) {
                 int id=sys.x0_output(cur,decode_strs,[&]() {
                     return find_local(cur.tok_val(),cur.tok_str(),cur.tok_len());
@@ -8580,7 +8591,7 @@ struct FuncCompilerT {
                 if (ok) {
                     ExprVal value=read ? gen_addr(depth+1) : gen_assign(depth+1);
                     const TypeRec& t=env->types[value.type_id];
-                    ok=ty_is_int(t) && (t.size==8 || (read && t.size==4)) &&
+                    ok=ty_is_int(t) && (t.size==8 || (read && !isbs && t.size==4)) &&
                        (!read || (value.is_lval && !value.bit_width)) && cur.match(TK_RPAREN);
                     if (ok && cur.match(TK_COLON)) {
                         char clobber[16];
@@ -8590,6 +8601,7 @@ struct FuncCompilerT {
                     ok=ok && cur.pos==asm_end;
                     if (ok) {
                         if (read) a.mov_rr64(RCX,RAX);
+                        for (unsigned i=0; i<isbs; ++i) a.a64_system(0xd5033fdf);
                         a.a64_system(sys.word);
                         if (read) emit_store(value.type_id,RCX,0,value.addr_space);
                     }
@@ -8620,6 +8632,7 @@ struct FuncCompilerT {
                     ok = ok && dev_streq_cstr(clobber, n, "memory");
                 }
                 if (ok && cur.pos == asm_end) {
+                    for (unsigned i=0; i<isbs; ++i) a.a64_system(0xd5033fdf);
                     a.a64_system(sync ? barrier : prefetch ? prefetch : invalidate ? 0xd50b7e28 : 0xd50b7a28);
                     cur = saved_cur;
                     return;

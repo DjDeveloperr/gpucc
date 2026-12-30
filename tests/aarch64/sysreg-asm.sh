@@ -12,6 +12,28 @@ target=("${GPUCC:-./build/gpucc}" --target=aarch64-linux-gnu -O2 -mgeneral-regs-
 cat >"$tmp/sys.c" <<'SRC'
 typedef unsigned long word;
 
+// The syscall number and arguments are all fixed-register inputs.
+// The first argument is also the result, so it must be loaded before SVC.
+long invoke(long number, long fd, void *buffer, word length) {
+    register long io asm("x0") = fd;
+    register void *p asm("x1") = buffer;
+    register word size asm("x2") = length;
+    register long opt asm("x3") = 0;
+    register long fourth asm("x4") = 0;
+    register long fifth asm("x5") = 0;
+    register long nr asm("x8") = number;
+    asm volatile("svc #0" : "+r"(io)
+                 : "r"(p), "r"(size), "r"(opt), "r"(fourth), "r"(fifth), "r"(nr) : "memory");
+    return io;
+}
+
+word counter(void) {
+    word ticks;
+    asm volatile("isb\n\tisb\n\tisb\n\tisb");
+    asm volatile("isb\n\tmrs %0, cntvct_el0" : "=r"(ticks));
+    return ticks;
+}
+
 // The privileged instructions are checked in the object, never executed.
 void privileged(word value, word *out) {
     asm volatile("mrs %0, " "clidr_el1" : "=r"(out[0]));
@@ -64,16 +86,28 @@ word round_trip(word *values, word *out) {
 }
 SRC
 cat >"$tmp/check.c" <<'SRC'
+#include <errno.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 typedef unsigned long word;
+extern long invoke(long, long, void *, word);
 extern word round_trip(word *, word *);
 int main(void) {
+    int pair[2];
+    char in_byte='K', out_byte=0;
+    if (pipe(pair)) return 2;
+    if (invoke(SYS_write,pair[1],&in_byte,1)!=1) return 3;
+    if (invoke(SYS_read,pair[0],&out_byte,1)!=1 || out_byte!=in_byte) return 4;
+    if (invoke(SYS_read,-1,&out_byte,1)!=-EBADF) return 5;
+    close(pair[0]);
+    close(pair[1]);
     word in[]={1,0x8000010}, out[]={7,7,7,7};
     return round_trip(in,out)!=23 || out[0]!=in[0] || out[1]!=in[1] || out[2] || out[3]!=7;
 }
 SRC
 "${target[@]}" "$tmp/sys.c" -o "$tmp/sys.o"
 # Compare the ordered system instruction words, including Rt. Ignore padding.
-for function in privileged round_trip; do
+for function in privileged round_trip counter; do
     aarch64-linux-gnu-objdump -d --disassemble="$function" "$tmp/sys.o" |
         awk 'next_move { print $2; next_move=0; next }
              $2 ~ /^d5/ && $2 != "d503201f" { print $2; next_move=($2=="d5380400" || $2=="d53b4420") }'
@@ -105,11 +139,20 @@ d53b4420
 aa0003e8
 d51b443f
 d53b4428
+d5033fdf
+d5033fdf
+d5033fdf
+d5033fdf
+d5033fdf
+d53be048
 WORDS
 aarch64-linux-gnu-gcc -O2 -static "$tmp/check.c" "$tmp/sys.o" -o "$tmp/check"
 timeout 10 qemu-aarch64-static "$tmp/check"
 
-for change in 's/CPACR_EL1/midr_el1/' 's/pmevcntr30/pmevcntr31/' 's/S3_0_C2/S3_0_C16/' \
+for change in 's/"+r"(io)/"r"(io)/' 's/"r"(p)/"r"(io)/' 's/"r"(nr)/"r"(fourth)/' \
+              's/"r"(nr) : "memory"/"r"(nr) : "cc"/' 's/asm("x0") = fd/asm("x1") = fd/' \
+              's/cntvct_el0/cntvct_el0; nop/' 's/mrs %0, cntvct_el0/msr fpsr, %0/' \
+              's/CPACR_EL1/midr_el1/' 's/pmevcntr30/pmevcntr31/' 's/S3_0_C2/S3_0_C16/' \
               's/#0xf/#16/' 's/daifclr, #3/daifclr, #3; nop/' 's/oshld/oshx/' \
               's/"rZ"(value)/"i"(value)/' 's/"rZ"(value)/"rZ"((int)value)/' \
               's/"=r"(out\[0\])/"+r"(out[0])/' 's/"r"(value) : "memory"/"r"(value) : "cc"/' \
