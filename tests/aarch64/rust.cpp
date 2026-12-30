@@ -280,7 +280,7 @@ static void constant_tests() {
                      "const X:i32=-Y; const Y:i32=-2147483648;",
                      "const X:u32=1<<32;", "const X:u64=1<<64;", "const X:u32=1<<-1;",
                      "const X:u32=1<<2u32;", "const X:u32=1<<;", "const X:u32=1|;",
-                     "const X:u32=1+2;", "const X:u32=call();", "const X:u32=1.0;",
+                     "const X:u32=1/2;", "const X:u32=call();", "const X:u32=1.0;",
                      "const X=1;", "const X:u8=1;", "const _:u32=1;", "const X:u32=;",
                      "const X:u32=2", "#[cfg(any())] const X:u32=3;"})
         check(pre + bad + id);
@@ -296,6 +296,55 @@ static void constant_tests() {
     for (unsigned i = 2; i < gpu_rust::max_expr; i += 2) mask += "|1";
     check(mask + ";" + api + "f()->u32{X}", "unsigned int f(void){return 4294967295U;}");
     check(mask + "|1;" + id);
+}
+
+static void constant_arithmetic_tests() {
+    const std::string pre = "#![no_std]\n", api = "#[no_mangle] pub extern \"C\" fn ";
+    const std::string id = api + "id(x:u32)->u32{x}";
+
+    // Layouts and masks can depend on later declarations. Shift counts
+    // have their own type, independent of the value being shifted.
+    check(pre + "type Size=usize; const BYTES:Size=3*(1<<ORDER)+HEADER;"
+          "const MASK:u64=(1<<ORDER)-1; const HEADER:usize=8; const ORDER:u32=10;"
+          "const FLAGS:u32=1|6^3&1<<1;"
+          + api + "bytes()->usize{BYTES}" + api + "mask()->u64{MASK}"
+          + api + "flags()->u32{FLAGS}",
+          "unsigned long bytes(void){return 3080UL;}"
+          "unsigned long mask(void){return 1023UL;}"
+          "unsigned int flags(void){return 5U;}");
+    check(pre + "const X:u32=20-3-2*4; const Y:u32=2+1<<2|1; const Z:u32=1<<3<<2;"
+          "const M:u32=!0 & (15^3) | (7 & 1);"
+          + api + "values()->u32{X+Y+Z+M}",
+          "unsigned int values(void){return 9U+13U+32U+13U;}");
+    check(pre + "const A:i32=-32768*65536; const B:i32=-7 * -3 + A;"
+          "const C:isize=-9223372036854775808*1; const D:i64=-1- -9223372036854775808;"
+          "const E:u64=4294967295*4294967297; const F:i64=0*C64; const C64:i64=-9223372036854775808;"
+          + api + "a()->i32{B}" + api + "b()->isize{C}" + api + "c()->i64{D+F}"
+          + api + "d()->u64{E}",
+          "unsigned int a(void){return 2147483669U;}"
+          "unsigned long b(void){return 9223372036854775808UL;}"
+          "unsigned long c(void){return 9223372036854775807UL+0UL;}"
+          "unsigned long d(void){return 18446744073709551615UL;}");
+    check(pre + "const SHIFT:i64=31; const HI:u32=3<<SHIFT; const LO:u32=(HI<<1)+1;"
+          + api + "bits()->u32{HI|LO}",
+          "unsigned int bits(void){return 2147483648U|1U;}");
+
+    // Even unused declarations and intermediate results must be checked.
+    for (auto bad : {"u32=4294967295+1-1", "u32=0-1", "u32=65536*65536",
+                     "u64=18446744073709551615+1", "usize=0-1", "u64=4294967296*4294967296",
+                     "i32=2147483647+1", "i32=-2147483648-1", "i32=0- -2147483648",
+                     "i32=-2147483648+ -1", "i32=32768*65536", "i32=-32769*65536",
+                     "i64=-9223372036854775808 * -1", "isize=9223372036854775807+1",
+                     "i64=-9223372036854775808-1", "i64=3037000500*3037000500",
+                     "usize=3*2u64", "u32=(1+2", "u32=1+2)", "u32=()", "u32=2(3)",
+                     "u32=(1*)", "u32=1+", "u32=+1", "u32=1<<1+2", "u32=1<<MISSING", "u32=1<<X",
+                     "u32=1<<N; const N:u64=32", "u64=1<<N; const N:i32=-1",
+                     "u32=1<<N; const N:u64=4294967297", "u32=1<<N*2; const N:u32=1",
+                     "u32=(1+Y)*3; const Y:u32=X-1", "usize=1+N; const N:u64=2"})
+        check(pre + "const X:" + bad + ";" + id);
+    check(pre + "const X:u32=((((((((1))))))));" + api + "f()->u32{X}",
+          "unsigned int f(void){return 1U;}");
+    check(pre + "const X:u32=(((((((((1)))))))));" + id);
 }
 
 static void local_tests() {
@@ -350,6 +399,7 @@ int main() {
     cfg_tests();
     alias_tests();
     constant_tests();
+    constant_arithmetic_tests();
     local_tests();
     const std::string pre = "#![no_std]\n", api = "#[no_mangle]\npub extern \"C\" fn ";
     const std::string f = api + "f(x:i32)->i32{x}", body = pre + api + "f(x:i32)->i32{";

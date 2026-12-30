@@ -224,41 +224,115 @@ struct Parser {
         return true;
     }
 
-    // Fold a bit mask as a union of optionally shifted scalar operands.
-    // Leave init set when blocked on a forward reference. No result is
-    // committed until all terms have passed type and width checks.
+    __device__ unsigned precedence(TokKind op) const {
+        switch (op) {
+            case TK_PIPE: return 1;
+            case TK_CARET: return 2;
+            case TK_AMP: return 3;
+            case TK_SHL: return 4;
+            case TK_PLUS: case TK_MINUS: return 5;
+            case TK_STAR: return 6;
+            default: return 0;
+        }
+    }
+
+    // Keep operands as width-masked bits. Rust checks each arithmetic
+    // intermediate in a const item, even when runtime arithmetic wraps.
+    __device__ bool fold(TokKind op, uint64_t a, uint64_t& b, uint64_t mask) const {
+        uint64_t sign = (mask >> 1) + 1;
+        switch (op) {
+            case TK_PIPE: b |= a; return true;
+            case TK_CARET: b ^= a; return true;
+            case TK_AMP: b &= a; return true;
+            case TK_SHL:
+                if (b >= (wide() ? 64u : 32u)) return false;
+                b = (a << b) & mask;
+                return true;
+            case TK_PLUS: case TK_MINUS: {
+                bool add = op == TK_PLUS;
+                uint64_t result = (add ? a+b : a-b) & mask;
+                if (signed_type()) {
+                    // Overflow requires like signs for + and unlike signs
+                    // for -, with a result sign different from the left.
+                    bool same_sign = !((a ^ b) & sign);
+                    if (same_sign == add && ((a ^ result) & sign)) return false;
+                } else if (add ? a > mask-b : a < b) return false;
+                b = result;
+                return true;
+            }
+            case TK_STAR: {
+                // Unsigned magnitudes also represent abs(MIN) exactly.
+                bool neg_a = signed_type() && (a & sign);
+                bool neg_b = signed_type() && (b & sign);
+                uint64_t x = neg_a ? (0-a) & mask : a;
+                uint64_t y = neg_b ? (0-b) & mask : b;
+                uint64_t limit = signed_type() ? (sign-1) + (neg_a != neg_b) : mask;
+                if (y && x > limit/y) return false;
+                b = (a*b) & mask;
+                return true;
+            }
+            default: return false;
+        }
+    }
+
+    // A pending operator stores its left operand. Reduce ties left to
+    // right, stopping at parentheses. Leave init set on forward references
+    // so that no partial result can escape into another constant.
     __device__ bool initializer(Constant& c) {
         pos = c.init;
         type = c.type;
         uint64_t mask = wide() ? UINT64_MAX : UINT32_MAX;
-        uint64_t result = 0;
-        do {
-            bool negative = take(TK_MINUS);
+        struct Frame { TokKind op; uint64_t lhs; };
+        Frame stack[max_expr/2];
+        unsigned count = 0, depth = 0;
+        for (;;) {
+            bool shift = count && stack[count-1].op == TK_SHL;
+            while (!shift && take(TK_LPAREN)) {
+                if (++depth > max_depth || count == max_expr/2) return false;
+                stack[count++] = {TK_LPAREN, 0};
+            }
+            bool negative = !shift && take(TK_MINUS);
             if (negative && !signed_type()) return false;
-            bool invert = !negative && take(TK_BANG);
-            uint64_t term;
+            bool invert = !shift && !negative && take(TK_BANG);
+            uint64_t value;
             if (kind() == TK_IDENT) {
                 const Constant* ref = lookup_constant();
-                if (!ref || ref->type != type) return false;
+                if (!ref || (!shift && ref->type != type)) return false;
                 if (ref->init) return true;
-                term = ref->value;
-                if (negative && term == (mask >> 1) + 1) return false; // negating MIN
-            } else if (!literal(term, negative)) return false;
+                value = ref->value;
+                if (negative && value == (mask >> 1) + 1) return false;
+            } else if (!literal(value, negative, !shift)) return false;
             ++pos;
-            if (negative) term = 0 - term;
-            if (invert) term = ~term;
-            if (take(TK_SHL)) {
-                uint64_t shift;
-                if (!literal(shift, false, false) || shift >= (wide() ? 64u : 32u)) return false;
-                ++pos;
-                term <<= shift;
+            if (negative) value = (0-value) & mask;
+            if (invert) value = ~value & mask;
+            // A shift count is one independently typed atom. Do not
+            // misread x << n + 1 as (x << n) + 1.
+            if (shift && precedence(kind()) > precedence(TK_SHL)) return false;
+
+            for (;;) {
+                unsigned rank = precedence(kind());
+                while (count && stack[count-1].op != TK_LPAREN &&
+                       precedence(stack[count-1].op) >= rank) {
+                    Frame frame = stack[--count];
+                    if (!fold(frame.op, frame.lhs, value, mask)) return false;
+                }
+                if (take(TK_RPAREN)) {
+                    if (!depth) return false;
+                    --depth;
+                    --count;
+                } else if (take(TK_SEMI)) {
+                    if (depth) return false;
+                    c.value = value;
+                    c.init = 0;
+                    return true;
+                } else {
+                    if (!rank || count == max_expr/2) return false;
+                    stack[count++] = {kind(), value};
+                    ++pos;
+                    break;
+                }
             }
-            result |= term;
-        } while (take(TK_PIPE));
-        if (!take(TK_SEMI)) return false;
-        c.value = result & mask;
-        c.init = 0;
-        return true;
+        }
     }
     __device__ bool resolve_constants() {
         unsigned end = pos, pending = nconst;
