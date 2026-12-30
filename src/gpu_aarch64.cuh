@@ -969,6 +969,8 @@ static __device__ inline void a64_sort_table_items(CustomDataItem* items, unsign
     }
 }
 
+#include "gpu_a64_constant_rows.cuh"
+
 // A public constant descriptor can reference both a writable pointer
 // array and a read-only list of strings. The pointer array's targets are
 // deferred until after the descriptor. LLVM materializes zero aggregates
@@ -1392,9 +1394,11 @@ static __global__ void k_a64_split_sections(TuEnv* envs, const char* src, unsign
             else a64_order_nested_tables(env,rodata_sec);
         }
     }
-    else if (prune && llvm && !split && !live_code && !keep_data && !keep_bss && !env.rodata_size &&
-             (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_PIC | CF_A64_DWARF4)))
-        a64_order_custom_tables(env);
+    if (prune && llvm && !split && !live_code && !keep_data && !keep_bss &&
+        (env.compile_flags & CF_KERNEL_MODEL) && !(env.compile_flags & (CF_A64_PIC | CF_A64_DWARF4))) {
+        if (env.rodata_size) a64_order_constant_rows(env);
+        else if (!rodata_sec) a64_order_custom_tables(env);
+    }
     // Initializers use .data as staging storage, including custom sections.
     // Keep the backing buffer for the ELF writer but omit unused sections'
     // payloads. Anonymous compound literals have section-relative references.

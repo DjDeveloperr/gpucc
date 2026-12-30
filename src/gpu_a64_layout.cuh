@@ -388,6 +388,8 @@ struct Writer {
         bool pointer_tables=shared==SEC_FIRST_CUSTOM && env.num_custom_secs==1 &&
                             env.max_custom_secs && env.custom_secs[0].pointer_tables &&
                             owner==shared && data_window.object;
+        bool late_pool=pointer_tables || (ordered_tables && !env.num_compound_literals &&
+                                         shared && owner==shared);
         // LLVM MC resolves absolute pointers to ordinary local definitions
         // through their section symbol. Keep the original symbol separately
         // for address significance, including nonzero offsets and addends.
@@ -606,13 +608,13 @@ struct Writer {
                 }
             }
             if (i==retained || (owner>2 && i==2)) continue;
-            if (owner>2 && i==owner && !pointer_tables) append(2);
+            if (owner>2 && i==owner && !late_pool) append(2);
             if (!llvm && i > table && named(i, ".eh_frame")) { unwind = i; continue; }
             if (new_sec[i] || named(i, ".note.GNU-stack") || (i <= 4 && !in[i].sh_size)) continue;
             if ((in[i].sh_type == 1 || in[i].sh_type == 8) && !split_object(i)) append(i);
         }
         if (retained) append(retained);
-        if (pointer_tables) append(2);
+        if (late_pool) append(2);
         if (late_bss) append(4);
         if (reverse_data) {
             // An extern declaration reserves a symbol before its actual
@@ -1231,13 +1233,13 @@ struct Writer {
             // Address significance follows the definitions, independent
             // of the order in which their names were first referenced.
             if (retained && !address(new_sym[first_local[retained]])) return 0;
-            if (descriptor || pointer_tables) {
+            if (descriptor || pointer_tables || ordered_tables) {
                 if (pointer_tables && !address(new_sym[data_window.object])) return 0;
                 for (unsigned i=0; i<env.num_cdata_items; ++i) {
                     unsigned j=sym_map[env.cdata_items[i].sym_id];
                     if (j<first_nonlocal && !address(new_sym[j])) return 0;
                 }
-            } else if (shared && !ordered_tables) {
+            } else if (shared) {
                 for (unsigned j=1; j<first_nonlocal; ++j)
                     if (syms[j].st_info==2 && !address(new_sym[j])) return 0;
                 for (unsigned j=1; j<first_nonlocal; ++j)
