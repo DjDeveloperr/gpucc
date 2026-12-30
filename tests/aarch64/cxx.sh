@@ -783,6 +783,15 @@ extern "C" {
     __attribute__((__leaf__)) wide(const char *s) noexcept(true) {
         return parse(s, (char **)__null, 16);
     }
+    int samples(double data[], int n) noexcept __attribute__((__nonnull__(1)));
+    double decimal(const char *__restrict input, char **__restrict end)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    double real_value(const char *) noexcept(true);
+    extern inline __attribute__((__gnu_inline__)) double
+    __attribute__((__leaf__)) real_value(const char *s) noexcept(true) {
+        return decimal(s, (char **)__null);
+    }
+    double decode_real(const char *s) { return real_value(s); }
     int decode(const char *s) { return small(s); }
     long decode_wide(const char *s) { return wide(s); }
 }
@@ -790,16 +799,23 @@ SRC
 cat >"$tmp/parse-main.c" <<'SRC'
 int decode(const char *);
 long decode_wide(const char *);
+double decode_real(const char *);
+double decimal(const char *s, char **out) {
+    return out || !s || *s != 'x' ? 0.0 : -13.625;
+}
 long parse_backend(const char *s, char **out, int radix) {
     if (out || !s || *s != 'x') return 0;
     return radix == 10 ? 0x1fffffff9L : radix == 16 ? 0x123456789L : 0;
 }
-int main(void) { return decode("x") != -7 || decode_wide("x") != 0x123456789L; }
+int main(void) {
+    return decode("x") != -7 || decode_wide("x") != 0x123456789L || decode_real("x") != -13.625;
+}
 SRC
 "${cc[@]}" -std=gnu++17 -O2 -c "$tmp/parse.cc" -o "$tmp/parse.o"
 aarch64-linux-gnu-nm -g "$tmp/parse.o" >"$tmp/parse.nm"
 grep -Eq ' U parse_backend$' "$tmp/parse.nm"
-if grep -Eq ' (parse|small|wide|_Z_gnu_inline_.*)$' "$tmp/parse.nm"; then exit 1; fi
+grep -Eq ' U decimal$' "$tmp/parse.nm"
+if grep -Eq ' (parse|small|wide|real_value|_Z_gnu_inline_.*)$' "$tmp/parse.nm"; then exit 1; fi
 aarch64-linux-gnu-gcc -static "$tmp/parse-main.c" "$tmp/parse.o" -o "$tmp/parse"
 timeout 15 qemu-aarch64-static "$tmp/parse"
 

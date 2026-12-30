@@ -1735,27 +1735,27 @@ struct Parser {
         return take(TK_RETURN) && null_pointer() && take(TK_SEMI) && take(TK_RBRACE);
     }
 
-    // Validate a nonthrowing integer conversion wrapper. The only call
-    // forwards the input pointer unchanged, supplies a typed null pointer
-    // and an int literal. Leave the target (including any asm redirect),
-    // return cast, pointer cast and complete body for the C backend.
+    // Nonthrowing conversions forward the original input pointer and
+    // a typed null output pointer. Integer conversions also pass a radix.
+    // Keep the call, casts and any assembly redirect for the backend.
     __device__ bool conversion_call(Symbol& fn, uint32_t globals) {
+        bool real = fn.type.kind == Kind::Float || fn.type.kind == Kind::Double;
         if (!fn.nothrow || fn.arity != 1 || count != globals+1 ||
             fn.first.pointers != 1 || fn.first.base != Kind::Char || fn.first.const_mask != 1 ||
-            fn.type.kind < Kind::Int || fn.type.kind > Kind::ULongLong) return false;
+            (!real && (fn.type.kind < Kind::Int || fn.type.kind > Kind::ULongLong))) return false;
         const bool cast = take(TK_LPAREN);
         if (cast) {
             Scalar narrowed;
-            if (!type(narrowed) || !narrowed.same_as(fn.type) || !take(TK_RPAREN)) return false;
+            if (real || !type(narrowed) || !narrowed.same_as(fn.type) || !take(TK_RPAREN)) return false;
         }
         Symbol* target = lookup();
         if (!target || target == &fn || target->role != Function || target->cxx ||
-            target->internal || !target->nothrow || target->arity != 3 || target->variadic ||
+            target->internal || !target->nothrow || target->arity != (real ? 2 : 3) || target->variadic ||
             target->prototype_only || target->records || target->array_parameter ||
             target->requires_second || target->inner_restrict || target->inline_callee[0] ||
-            target->type.kind < Kind::Int || target->type.kind > Kind::ULongLong ||
-            (!cast && !target->type.same_as(fn.type)) || target->trailing[1].kind != Kind::Int)
-            return false;
+            (!cast && !target->type.same_as(fn.type))) return false;
+        if (!real && (target->type.kind < Kind::Int || target->type.kind > Kind::ULongLong ||
+                      target->trailing[1].kind != Kind::Int)) return false;
         Scalar input = target->first;
         Scalar output = target->trailing[0];
         // __restrict on the parameter itself does not change its type.
@@ -1767,9 +1767,10 @@ struct Parser {
         Scalar pointer;
         if (!type(pointer) || !pointer.same_as(output) || !take(TK_RPAREN)) return false;
         if (!null_pointer()) return false;
-        if (!take(TK_COMMA) || !integer() || ts.d_len[pos-1] > 10 || ts.d_val[pos-1] > 0x7fffffffu ||
-            (ts.d_flags[pos-1] & (TF_UNSIGNED | TF_LONG | TF_LLONG)) ||
-            !take(TK_RPAREN) || !take(TK_SEMI)) return false;
+        if (!real && (!take(TK_COMMA) || !integer() || ts.d_len[pos-1] > 10 ||
+                      ts.d_val[pos-1] > 0x7fffffffu ||
+                      (ts.d_flags[pos-1] & (TF_UNSIGNED | TF_LONG | TF_LLONG)))) return false;
+        if (!take(TK_RPAREN) || !take(TK_SEMI)) return false;
         target->called = target->null_forwarded = true;
         return true;
     }
@@ -2048,7 +2049,9 @@ struct Parser {
                 }
                 if (kind() == TK_IDENT && !add(Value, t)) return false;
                 if (take(TK_LBRACK)) {
-                    if (fn.cxx || prior || t.pointers || !field_bound()) return false;
+                    if (fn.cxx || prior || t.pointers) return false;
+                    if (take(TK_RBRACK)) fn.prototype_only = true;
+                    else if (!field_bound()) return false;
                     fn.array_parameter = array_parameter = true;
                 } else if (t.kind >= Kind::Bool && t.kind <= Kind::ULongLong) {
                     integral |= 1ull << arity;

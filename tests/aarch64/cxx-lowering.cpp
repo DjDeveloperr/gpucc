@@ -335,6 +335,33 @@ extern "C" bool direct() { return __builtin_is_constant_evaluated(); }
 )cpp";
     assert(lower(conversion, "parse parse small wide _Z_gnu_inline_small parse _Z_gnu_inline_wide parse "
                  "decode _Z_gnu_inline_small decode_wide _Z_gnu_inline_wide"));
+    assert(lower(R"cpp(extern "C" {
+    int samples(double data[], int n) noexcept __attribute__((__nonnull__(1)));
+    double decimal(const char *__restrict input, char **__restrict end)
+        noexcept(true) __attribute__((__nonnull__(1)));
+    double real_value(const char *) noexcept(true);
+    extern inline __attribute__((__gnu_inline__)) double
+    __attribute__((__leaf__)) real_value(const char *s) noexcept(true) {
+        return decimal(s, (char **)__null);
+    }
+    double decode_real(const char *s) { return real_value(s); }
+}
+)cpp", "samples decimal real_value _Z_gnu_inline_real_value decimal decode_real _Z_gnu_inline_real_value"));
+    const std::string floating_conversion =
+        "float f(const char *) noexcept; extern inline __attribute__((__gnu_inline__)) "
+        "float f(const char *s) noexcept { return decimal(s,(char **)nullptr); } }";
+    assert(lower("extern \"C\" { float decimal(const char *,char **) noexcept;" + floating_conversion,
+                 "decimal f _Z_gnu_inline_f decimal"));
+    for (const char* bad : {
+        "int decimal(const char *, char **) noexcept;", "double decimal(const char *, char **) noexcept;",
+        "float decimal(const char *, char **, int) noexcept;", "float decimal(const char *, char **);",
+        "float decimal(const char *, char **) noexcept __attribute__((__nonnull__(2)));",
+        "float decimal(const char *, const char **) noexcept;", "float decimal(const char *, char *[]) noexcept;"
+    }) assert(!lower(std::string("extern \"C\" {") + bad + floating_conversion));
+    for (const char* bad : {
+        "int get(double a[]) { return 0; }", "int get(double a[]); int work() { return get(3); }",
+        "int get(double a[][]);", "int get(double a[);", "int get(void a[]);", "struct S { int a[]; };"
+    }) assert(!lower(std::string("extern \"C\" {") + bad + "}"));
     const std::string parse = "extern \"C\" { long parse(const char *,char **,int) noexcept; ";
     const std::string convert =
         "int value(const char *) noexcept; extern inline __attribute__((__gnu_inline__)) int "
