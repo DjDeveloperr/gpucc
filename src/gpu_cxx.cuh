@@ -1602,7 +1602,7 @@ struct Parser {
 
     // A sentinel branch contains checked stores or guards a word
     // shift that must avoid using the entire word width as a count.
-    __device__ bool mask_guard(unsigned globals) {
+    __device__ bool mask_guard(unsigned globals, const Symbol& current) {
         if (!take(TK_IF) || !take(TK_LPAREN)) return false;
         Symbol* tested = lookup();
         Kind t = word_operand();
@@ -1613,7 +1613,8 @@ struct Parser {
         if ((grouped && !take(TK_RPAREN)) || !take(TK_RPAREN)) return false;
         if (take(TK_RETURN))
             return zero && tested && tested >= symbols+globals && t == Kind::UInt &&
-                   take(TK_SEMI) && word_shift_loop(globals, tested);
+                   take(TK_SEMI) && (kind() == TK_IF ? word_move_loop(globals, tested, current)
+                                                     : word_shift_loop(globals, tested));
         if (!take(TK_LBRACE) || kind() != TK_STAR) return false;
         do { if (!mask_update()) return false; } while (kind() == TK_STAR);
         return take(TK_RETURN) && take(TK_SEMI) && take(TK_RBRACE);
@@ -1736,6 +1737,82 @@ struct Parser {
         return word_access(array, edge, offset) && take(TK_ASSIGN) &&
                word_access(array, edge, offset) && take(shift) && lookup() == amount &&
                take(TK_IDENT) && take(TK_SEMI);
+    }
+
+    __device__ bool take_binding(const Symbol* expected) {
+        return expected && lookup() == expected && take(TK_IDENT);
+    }
+
+    // Move complete words before handling a residual bit count. Both
+    // loops use the same counter, so the zero fill begins exactly where
+    // the overlapping copy stopped. The descending loop needs a signed
+    // counter and a signed comparison with zero to exit at -1.
+    __device__ bool word_move_loop(unsigned globals, Symbol* amount, const Symbol& current) {
+        unsigned before = count;
+        if (amount->type.is_const || !take(TK_IF) || !take(TK_LPAREN)) return false;
+        Symbol* distance = lookup();
+        if (!distance || distance < symbols+globals || !distance->type.is_const ||
+            distance->type.volatile_base || distance->role != Value ||
+            !take(TK_IDENT) || !take(TK_RPAREN) || !take(TK_LBRACE)) return false;
+        Scalar t;
+        if (!type(t) || t.is_const || t.volatile_base || t.kind != distance->type.kind ||
+            (t.kind != Kind::Int && t.kind != Kind::UInt) || !add(Value, t) ||
+            !take(TK_SEMI) || !take(TK_FOR) || !take(TK_LPAREN)) return false;
+        Symbol* counter = symbols + before;
+        bool reverse = t.kind == Kind::Int;
+        TokKind step = reverse ? TK_DEC : TK_INC;
+        if (!take_binding(counter) || !take(TK_ASSIGN)) return false;
+        if (!reverse && (!word_constant(0) || !take(TK_SEMI) || !take_binding(counter) ||
+                         !take(TK_LT))) return false;
+        Symbol* limit = lookup();
+        if (!limit || limit < symbols+globals || limit >= counter || limit == amount ||
+            limit == distance || word_operand() != Kind::UInt || !take(TK_MINUS)) return false;
+        if (reverse && (!word_constant(1) || !take(TK_SEMI) || !take_binding(counter) ||
+                        !take(TK_GE))) return false;
+        if (!take_binding(distance) || !take(TK_SEMI) || !take_binding(counter) ||
+            !take(step) || !take(TK_RPAREN)) return false;
+
+        bool block = take(TK_LBRACE);
+        Symbol* array = lookup();
+        Kind element = indexed_word(globals, counter, true);
+        if (element == Kind::Invalid || !take(TK_ASSIGN) || !take_binding(array) ||
+            !take(TK_LBRACK) || !take_binding(counter) || !take(reverse ? TK_MINUS : TK_PLUS) ||
+            !take_binding(distance) || !take(TK_RBRACK) || !take(TK_SEMI) ||
+            (block && !take(TK_RBRACE))) return false;
+
+        if (!take(TK_WHILE) || !take(TK_LPAREN) || !take_binding(counter)) return false;
+        if (reverse) {
+            uint32_t zero;
+            if (!take(TK_GE) || !shift_literal(zero) || zero) return false;
+        } else if (!take(TK_LT) || !take_binding(limit)) return false;
+        if (!take(TK_RPAREN)) return false;
+        block = take(TK_LBRACE);
+        if (!take_binding(array) || !take(TK_LBRACK) ||
+            !take_binding(counter) || !take(step) || !take(TK_RBRACK) ||
+            !take(TK_ASSIGN) || !word_constant(0) || !take(TK_SEMI) ||
+            (block && !take(TK_RBRACE)) || !take_binding(amount) ||
+            !take(TK_MOD_ASSIGN) || !word_width(element) || !take(TK_SEMI) ||
+            !take(TK_RBRACE)) return false;
+        pop_symbols(before);
+
+        // Require the local quotient to use the same amount and word
+        // width as the remainder. The initializer stays in the stream.
+        uint32_t call = pos;
+        pos = distance->name+1;
+        if (!take(TK_ASSIGN) || !take_binding(amount) ||
+            !take(TK_SLASH) || !word_width(element) || !take(TK_SEMI)) return false;
+        pos = call;
+        Symbol* fn = lookup();
+        if (!fn || fn == &current || fn->role != Definition || fn->type.kind != Kind::Void ||
+            fn->arity != 3 || fn->prototype_only || fn->variadic || fn->alternate ||
+            fn->inline_callee[0] || fn->inline_callee[1] ||
+            !same_parameter(fn->first, array->type) || fn->trailing[0].kind != Kind::UInt ||
+            fn->trailing[1].kind != Kind::UInt || !take(TK_IDENT) || !take(TK_LPAREN) ||
+            !take_binding(array) || !take(TK_COMMA) || !take_binding(amount) ||
+            !take(TK_COMMA) || !take_binding(limit) || !take(TK_RPAREN) ||
+            !take(TK_SEMI) || !mark_called(*fn, call)) return false;
+        if (fn->cxx) use_name(call, fn->name);
+        return true;
     }
 
     __device__ bool counted_mask_loop(unsigned globals, Symbol* counter) {
@@ -4788,7 +4865,7 @@ struct Parser {
                     break;
                 }
                 if (kind() == TK_IF && returns_void) {
-                    if (no_calls || !mask_guard(globals)) return false;
+                    if (no_calls || !mask_guard(globals, fn)) return false;
                     continue;
                 }
                 if (kind() == TK_STAR) {

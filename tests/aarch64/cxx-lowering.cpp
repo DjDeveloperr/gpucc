@@ -970,14 +970,14 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         assert(!lower(invalid));
     }
     const std::string shift_words = R"cpp(typedef unsigned long Word;
-        extern "C" void down(Word *p, unsigned n, unsigned k) {
+        extern "C" void down(Word *p, unsigned k, unsigned n) {
             if (k == 0) return;
             for (unsigned j = 0; j < n - 1; j++) {
                 p[j] = (p[j] >> k) | (p[j+1] << (64 - k));
             }
             p[n-1] = p[n-1] >> k;
         }
-        extern "C" void up(Word *p, unsigned n, unsigned k) {
+        extern "C" void up(Word *p, unsigned k, unsigned n) {
             if (k == 0) return;
             for (int j = n - 1; j > 0; j--) {
                 p[j] = (p[j] << k) | (p[j-1] >> ((sizeof(Word)*8) - k));
@@ -998,6 +998,46 @@ extern "C" unsigned long combine(alpha::Size x, beta::Size y) {
         auto invalid = shift_words;
         invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
         assert(!lower(invalid));
+    }
+    const std::string move_words = R"cpp(
+        void discard_low(Word *p, unsigned k, unsigned n) {
+            const unsigned skip = k / 64;
+            if (k == 0) return;
+            if (skip) {
+                unsigned j;
+                for (j = 0; j < n - skip; j++) p[j] = p[j+skip];
+                while (j < n) p[j++] = 0;
+                k %= 64;
+            }
+            down(p, k, n);
+        }
+        void discard_high(Word *p, unsigned k, unsigned n) {
+            const int skip = k / (sizeof(Word)*8);
+            if (k == 0) return;
+            if (skip) {
+                int j;
+                for (j = n-1; j >= skip; j--) { p[j] = p[j-skip]; }
+                while (j >= 0) { p[j--] = 0; }
+                k %= (sizeof(Word)*8);
+            }
+            up(p, k, n);
+        }
+    )cpp";
+    assert(lower(shift_words + move_words,
+                 "down up _Z11discard_lowPmjj down _Z12discard_highPmjj up"));
+    for (auto edit : {std::pair<const char*, const char*>{"k / 64", "n / 64"},
+                      {"k / 64", "k / 32"}, {"k / 64", "k / 64 + 1"},
+                      {"const int skip", "const unsigned skip"}, {"unsigned j;", "int j;"},
+                      {"j < n - skip", "j < n"}, {"p[j+skip]", "p[j-skip]"},
+                      {"j >= skip", "j > skip"}, {"p[j-skip]", "p[j+skip]"},
+                      {"j >= 0", "j >= 0u"}, {"j >= 0", "j >= skip"},
+                      {"p[j++]", "p[j--]"}, {"p[j--]", "p[j++]"},
+                      {"k %= 64", "n %= 64"}, {"k %= 64", "k %= 32"},
+                      {"down(p, k, n)", "down(p, n, k)"}, {"down(p, k, n)", "down(p, k, j)"},
+                      {"down(p, k, n)", "discard_low(p, k, n)"}}) {
+        auto invalid = move_words;
+        invalid.replace(invalid.find(edit.first), strlen(edit.first), edit.second);
+        assert(!lower(shift_words + invalid));
     }
     std::string walk = "unsigned f(unsigned x) { unsigned out = 0; "
                        "for (unsigned w = x, n; n = __builtin_ffs(w), w; w &= w - 1) "

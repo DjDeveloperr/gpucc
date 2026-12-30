@@ -1779,19 +1779,41 @@ void blend(unsigned *out, const unsigned *x, const unsigned *y, unsigned n) {
 void toggle_words(Word *x, const Word *mask, unsigned n) {
     for (unsigned i = 0u; i < n; ++i) { x[i] = x[i] ^ mask[i]; }
 }
-void shift_down(Word *p, unsigned n, unsigned k) {
+void shift_down(Word *p, unsigned k, unsigned n) {
     if (k == 0) return;
     for (unsigned j = 0; j < n - 1; j++) {
         p[j] = (p[j] >> k) | (p[j+1] << (64 - k));
     }
     p[n-1] = p[n-1] >> k;
 }
-void shift_up(Word *p, unsigned n, unsigned k) {
+void shift_up(Word *p, unsigned k, unsigned n) {
     if (k == 0) return;
     for (int j = n - 1; j > 0; j--) {
         p[j] = (p[j] << k) | (p[j-1] >> ((sizeof(Word)*8) - k));
     }
     p[0] = p[0] << k;
+}
+void discard_low(Word *p, unsigned k, unsigned n) {
+    const unsigned skip = k / 64;
+    if (k == 0) return;
+    if (skip) {
+        unsigned j;
+        for (j = 0; j < n - skip; j++) p[j] = p[j+skip];
+        while (j < n) p[j++] = 0;
+        k %= 64;
+    }
+    shift_down(p, k, n);
+}
+void discard_high(Word *p, unsigned k, unsigned n) {
+    const int skip = k / (sizeof(Word)*8);
+    if (k == 0) return;
+    if (skip) {
+        int j;
+        for (j = n-1; j >= skip; j--) { p[j] = p[j-skip]; }
+        while (j >= 0) { p[j--] = 0; }
+        k %= (sizeof(Word)*8);
+    }
+    shift_up(p, k, n);
 }
 int low(unsigned x) { return x ? __builtin_ctz(x) : -1; }
 int low64(unsigned long x) { return x ? __builtin_ctzl(x) : -1; }
@@ -1811,16 +1833,17 @@ extern unsigned spread(unsigned, unsigned);
 extern unsigned long checksum(unsigned long);
 extern void blend(unsigned *, const unsigned *, const unsigned *, unsigned);
 extern void toggle_words(unsigned long *, const unsigned long *, unsigned);
-extern void shift_up(unsigned long *, unsigned, unsigned);
-extern void shift_down(unsigned long *, unsigned, unsigned);
+extern void discard_low(unsigned long *, unsigned, unsigned);
+extern void discard_high(unsigned long *, unsigned, unsigned);
 int main(void) {
-    for (unsigned k = 0; k < 64; ++k) {
+    for (unsigned k = 0; k < 192; ++k) {
         unsigned __int128 pair = ((unsigned __int128)0x123456789abcdef0UL << 64) | 0xfdb97531UL;
         unsigned long up[2] = {pair, pair >> 64}, down[2] = {pair, pair >> 64};
-        shift_up(up, 2, k);
-        shift_down(down, 2, k);
-        if (up[0] != (unsigned long)(pair << k) || up[1] != (pair << k) >> 64 ||
-            down[0] != (unsigned long)(pair >> k) || down[1] != (pair >> k) >> 64) return 10;
+        discard_high(up, k, 2);
+        discard_low(down, k, 2);
+        unsigned __int128 left = k < 128 ? pair << k : 0, right = k < 128 ? pair >> k : 0;
+        if (up[0] != (unsigned long)left || up[1] != left >> 64 ||
+            down[0] != (unsigned long)right || down[1] != right >> 64) return 10;
     }
     unsigned a[20], b[20], expected[20];
     unsigned long v[20], w[20];
