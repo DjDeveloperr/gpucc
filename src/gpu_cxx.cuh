@@ -29,6 +29,7 @@ struct Scalar {
     uint16_t record : 10; // one-based symbol index of a record typedef or named enum
     uint16_t tag_index : 6; // zero-based tag for an elaborated struct/union pointer
 
+    __device__ bool wide_integer() const { return kind == Kind::Int128 || kind == Kind::UInt128; }
     __device__ bool by_value() const { return record && !pointers && kind != Kind::Named; }
     // Extended formats are supported in layout queries and signatures,
     // never as values for the generic floating-point arithmetic path.
@@ -371,7 +372,7 @@ struct Parser {
 
     // Capture canonical C++ types before TypeRec collapses long/long long
     // and char/signed char/unsigned char to their machine representations.
-    enum class TypeUse : uint8_t { Ordinary, Layout, Query, TraitKey };
+    enum class TypeUse : uint8_t { Ordinary, Layout, Query, TraitKey, Typedef };
     __device__ bool type(Scalar& out, bool allow_record = false, bool allow_layout_only = false,
                          Symbol** callback_alias = nullptr, TypeUse use = TypeUse::Ordinary) {
         bool prefix = take(TK_CONST);
@@ -479,7 +480,11 @@ struct Parser {
                 else if (!character && !longs && !short_int && !has_int && take(TK_CHAR_KW)) character = true;
                 else break;
             }
-            if (character) out.kind = uns ? Kind::UChar : sig ? Kind::SChar : Kind::Char;
+            // TK_INT128 also covers builtin typedef spellings. Only the
+            // explicit integer specifier preserves signedness in the C pass.
+            if (!character && !short_int && !has_int && !longs && spelling("__int128") && take(TK_INT128))
+                out.kind = uns ? Kind::UInt128 : Kind::Int128;
+            else if (character) out.kind = uns ? Kind::UChar : sig ? Kind::SChar : Kind::Char;
             else if (short_int) out.kind = uns ? Kind::UShort : Kind::Short;
             else if (longs == 2) out.kind = uns ? Kind::ULongLong : Kind::LongLong;
             else if (longs == 1) out.kind = uns ? Kind::ULong : Kind::Long;
@@ -499,6 +504,10 @@ struct Parser {
                 return false;
             out.volatile_base = true;
         }
+        // Keep wide integers out of generic scalar expressions and ABIs,
+        // including indirect use via a typedef.
+        if (out.wide_integer() && (use == TypeUse::Ordinary || use == TypeUse::TraitKey ||
+            (use != TypeUse::Query && kind() == TK_STAR))) return false;
         if (!allow_layout_only && out.layout_only()) return false;
         if (out.kind == Kind::NullPtr && (prefix || suffix || kind() == TK_STAR)) return false;
         out.is_const = out.is_const || prefix || suffix;
@@ -2543,6 +2552,7 @@ struct Parser {
         case Kind::Char32: case Kind::Named: return 4;
         case Kind::Long: case Kind::ULong: case Kind::LongLong: case Kind::ULongLong:
         case Kind::Double: case Kind::Float64: case Kind::Float32x: case Kind::NullPtr: return 8;
+        case Kind::Int128: case Kind::UInt128:
         case Kind::LongDouble: case Kind::Float128: case Kind::Float64x: return 16;
         default: return 0;
         }
@@ -2638,7 +2648,9 @@ struct Parser {
             const uint32_t field_start = pos;
             Scalar field{};
             if (take(TK_RBRACE)) {
-                if (count == bases[depth-1]) return false;
+                // A nonzero unnamed bit-field also occupies storage, even
+                // when the record has no names in the local symbol table.
+                if (ts.d_kind[pos-2] != TK_SEMI) return false;
                 pair = pair && depth == 1 && count == bases[0]+2;
                 pop_symbols(bases[--depth]);
                 if (!depth) {
@@ -2676,7 +2688,9 @@ struct Parser {
             } else if (!layout_type(field, true, TypeUse::Layout) || field.kind == Kind::Void ||
                        (field.layout_only() && field.kind != Kind::LongDouble)) return false;
             const uint32_t field_end = pos;
-            if (!add(Value)) return false;
+            if (kind() == TK_COLON) {
+                if (field.is_const) return false;
+            } else if (!add(Value)) return false;
             if (pair) {
                 if (count == bases[0]+1) component = field;
                 pair = depth == 1 && kind() == TK_SEMI && !field.is_const && !field.volatile_base &&
@@ -2700,7 +2714,7 @@ struct Parser {
             }
             if (take(TK_COLON)) {
                 if ((field.kind != Kind::Int && field.kind != Kind::UInt) || !integer() ||
-                    !ts.d_val[pos-1] || ts.d_val[pos-1] > 32) return false;
+                    ts.d_len[pos-1] > 16 || !ts.d_val[pos-1] || ts.d_val[pos-1] > 32) return false;
             } else if (take(TK_LBRACK) && !field_bound()) return false;
             if (!take(TK_SEMI)) return false;
         }
@@ -3328,19 +3342,19 @@ struct Parser {
         return mangle(local, name, name, params);
     }
 
-    // Rotate declaration ranges without literals before backend indexing.
+    // Rotate declarations and retain integer arguments in attributes.
     // The caller updates any symbol whose canonical name moved.
     __device__ void reverse_header(uint32_t begin, uint32_t end) {
         while (begin < end && begin < --end) {
             uint8_t k = ts.d_kind[begin];
             uint16_t flags = ts.d_flags[begin];
             uint32_t off = ts.d_off[begin], len = ts.d_len[begin];
-            uint64_t val = k == TK_IDENT ? ts.d_val[begin] : 0;
+            uint64_t val = (k == TK_IDENT || k == TK_INT) ? ts.d_val[begin] : 0;
             ts.d_kind[begin] = ts.d_kind[end];
             ts.d_flags[begin] = ts.d_flags[end];
             ts.d_off[begin] = ts.d_off[end];
             ts.d_len[begin] = ts.d_len[end];
-            ts.d_val[begin] = ts.d_kind[end] == TK_IDENT ? ts.d_val[end] : 0;
+            ts.d_val[begin] = (ts.d_kind[end] == TK_IDENT || ts.d_kind[end] == TK_INT) ? ts.d_val[end] : 0;
             ts.d_kind[end] = k;
             ts.d_flags[end] = flags;
             ts.d_off[end] = off;
@@ -3848,6 +3862,26 @@ struct Parser {
         return true;
     }
 
+    // Retain the attribute for the declaration pass, accepting only a
+    // restatement of the AAPCS64 alignment used by layout queries.
+    __device__ bool natural_alignment(Scalar type) {
+        uint32_t name = pos;
+        if (!take(TK_IDENT) || !take(TK_ATTRIBUTE) || !take(TK_LPAREN) || !take(TK_LPAREN) ||
+            (!spelling("aligned") && !spelling("__aligned__")) || !take(TK_IDENT) ||
+            !take(TK_LPAREN) || !integer() || ts.d_len[pos-1] > 16 ||
+            ts.d_val[pos-1] != scalar_layout(type) || !take(TK_RPAREN) || !take(TK_RPAREN) ||
+            !take(TK_RPAREN) || kind() != TK_SEMI) return false;
+        return move_typedef_attribute(name);
+    }
+
+    // The declaration pass reads attributes in the type specifiers.
+    __device__ bool move_typedef_attribute(uint32_t name) {
+        reverse_header(name+1, pos);
+        reverse_header(name, pos);
+        --pos;
+        return true;
+    }
+
     // Mode attributes on an integer typedef select a canonical integer
     // type. In AArch64 LP64, word and DI both denote long, not long long.
     __device__ bool integer_mode(uint32_t start, Scalar& type) {
@@ -3869,12 +3903,7 @@ struct Parser {
         ++pos;
         if (!take(TK_RPAREN) || !take(TK_RPAREN) || !take(TK_RPAREN) || kind() != TK_SEMI)
             return false;
-        // The declaration pass applies mode_bytes in the type specifiers.
-        // Move the attribute before the name, preserving all its tokens.
-        reverse_header(name+1, pos);
-        reverse_header(name, pos);
-        --pos;
-        return true;
+        return move_typedef_attribute(name);
     }
 
     // A C compatibility header can re-export a namespace member that
@@ -4383,13 +4412,15 @@ struct Parser {
                     } else {
                         Scalar t;
                         uint32_t start = pos;
-                        if (!type(t, false, true)) return false;
+                        if (!type(t, false, true, nullptr, TypeUse::Typedef)) return false;
+                        if (t.wide_integer() && (kind() == TK_LPAREN ||
+                            (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_LPAREN))) return false;
                         if (kind() == TK_LPAREN) {
                             if (scope_id || !callback_pointer(t, true) || !take(TK_SEMI)) return false;
                             continue;
                         }
                         if (pos+1 < ts.total_tokens && ts.d_kind[pos+1] == TK_ATTRIBUTE &&
-                            !integer_mode(start, t)) return false;
+                            !(t.wide_integer() ? natural_alignment(t) : integer_mode(start, t))) return false;
                         Symbol* prior = lookup_in(scope_id);
                         if (prior) {
                             if (prior->role != Alias || t.kind == Kind::Invalid ||

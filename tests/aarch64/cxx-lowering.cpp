@@ -76,6 +76,11 @@ static bool lower(const std::string& source, const std::string& expected = "",
     for (unsigned i = 0; i+1 < ts.total_tokens; ++i) {
         auto text = std::string(bytes.data()+offsets[i], lengths[i]);
         assert(!(flags[i] >> 8));
+        if ((text == "aligned" || text == "__aligned__") && i+2 < ts.total_tokens &&
+            kinds[i+1] == TK_LPAREN && kinds[i+2] == TK_INT) {
+            auto literal = std::string(bytes.data()+offsets[i+2], lengths[i+2]);
+            assert(values[i+2] == std::stoull(literal, nullptr, 0));
+        }
         if (kinds[i] == TK_ATTRIBUTE && offsets[i] >= n) {
             const uint8_t expect[] = { TK_ATTRIBUTE, TK_LPAREN, TK_LPAREN, TK_IDENT, TK_LPAREN,
                                        TK_STR, TK_RPAREN, TK_RPAREN, TK_RPAREN };
@@ -1600,6 +1605,36 @@ extern "C" int explicit_drop(unsigned char x) {
         edit_conversion("return K(v)", "return K(v); return K(v)"),
         edit_conversion("noexcept", "noexcept(false)")
     }) assert(!lower(bad));
+    std::ifstream layout_file("tests/aarch64/cxx-layout.cc");
+    assert(layout_file);
+    const std::string layout_fixture((std::istreambuf_iterator<char>(layout_file)), {});
+    assert(lower(layout_fixture, "frame_size frame_alignment count_size wide_alignment pad_size flags_size hole_alignment",
+                 0, false, true));
+    assert(lower("typedef __int128 Wide; typedef signed __int128 Wide; static_assert(sizeof(Wide*) == 8);"));
+    assert(lower("namespace memory { typedef unsigned __int128 Counter __attribute__((aligned(16))); }"
+                 "typedef struct { memory::Counter slots[2]; } Memory; static_assert(alignof(memory::Counter) == 16);"));
+    for (const char* bad : {
+        "typedef signed __int128 X; typedef unsigned __int128 X;",
+        "typedef unsigned __int128 X __attribute__((aligned(8)));",
+        "typedef __int128 X __attribute__((__aligned__(32)));",
+        "typedef __int128 X __attribute__((aligned(16),packed));",
+        "typedef __int128 X __attribute__((aligned(16_ignore)));",
+        "typedef __int128 X __attribute__((mode(DI)));",
+        "typedef long __int128 X;", "typedef unsigned signed __int128 X;",
+        "typedef __uint128_t X;", "typedef __int128_t X;",
+        "typedef __int128 X; int value(X);", "typedef __int128 X; X result();",
+        "typedef unsigned __int128 X; int value(X*);",
+        "typedef unsigned __int128 X; typedef X Callback();",
+        "typedef __int128 X; typedef X (*Callback)(int);",
+        "typedef __int128 X; static_assert(sizeof(X)==8);",
+        "struct Broken { int :; };", "struct Broken { int :0; };",
+        "struct Broken { int :33; };", "struct Broken { int :18446744073709551617ULL; };",
+        "struct Broken { const int :3; };", "struct Broken { double :6; };",
+        "struct Broken { int :-1; };", "struct Broken { int :4 x; };",
+        "struct Broken { int :2; int n; int n; };",
+        "struct Broken { __int128 :32; };", "struct Broken {};"
+    }) assert(!lower(bad));
+
     std::ifstream cursor_file("tests/aarch64/cxx-cursor.cc");
     assert(cursor_file);
     const std::string cursor((std::istreambuf_iterator<char>(cursor_file)), {});

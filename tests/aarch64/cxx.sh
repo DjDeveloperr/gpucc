@@ -1689,6 +1689,19 @@ grep -Eq ' T _Z5widthDn$' "$tmp/null.nm"
 aarch64-linux-gnu-g++ -std=c++17 -static "$tmp/null-check.cpp" "$tmp/null.o" -o "$tmp/null-test"
 timeout 15 qemu-aarch64-static "$tmp/null-test"
 
+cat >"$tmp/layout-check.c" <<'SRC'
+unsigned long frame_size(void), frame_alignment(void), count_size(void), wide_alignment(void);
+unsigned long pad_size(void), flags_size(void), hole_alignment(void);
+int main(void) {
+    if (frame_size() != 80 || frame_alignment() != 16) return 1;
+    if (count_size() != 16 || wide_alignment() != 16) return 2;
+    if (pad_size() != 16 || flags_size() != 4 || hole_alignment() != 4) return 3;
+}
+SRC
+"${cc[@]}" -std=c++17 -O2 -c "$(dirname "$0")/cxx-layout.cc" -o "$tmp/layout.o"
+aarch64-linux-gnu-gcc -O2 -static "$tmp/layout-check.c" "$tmp/layout.o" -o "$tmp/layout-test"
+timeout 15 qemu-aarch64-static "$tmp/layout-test"
+
 cat >"$tmp/cursor-check.c" <<'SRC'
 unsigned long width(void), alignment(void);
 long origin(void), advance(long,long), retreat(long,long), add(long,long), sub(long,long), gap(long,long);
@@ -1745,6 +1758,8 @@ reject 'extern "C" { void drop(struct First *); struct Other *make() __attribute
 reject 'extern "C" { typedef struct X A; typedef struct X B; void drop(A *); B *make() __attribute__((__malloc__(drop,1))); void bad(char *p) { drop(p); } }'
 reject 'int f(); namespace A { using A::f; }'
 reject 'namespace A { int f(); } namespace B { typedef int A; using A::f; }'
+reject 'typedef unsigned __int128 Word __attribute__((aligned(8)));'
+reject 'struct Invalid { int :33; };'
 reject 'namespace A { class Item; } int bad() { return sizeof(A::Item); }'
 reject 'namespace A { class Item; template<class> class Item; }'
 reject 'namespace A { template<typename> class Pool; template<class, class> class Pool; }'
