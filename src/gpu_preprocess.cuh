@@ -6855,7 +6855,8 @@ __global__ void k_vfs_classify_macros(
     }
 }
 
-// Propagate heavy-macro Bloom 1 hop (catches wrappers like raw_cpu_inc -> raw_cpu_add -> percpu_add_op!)
+// Propagate both scheduling filters one hop from the same immutable snapshot.
+// A match in one filter must not stop the search for a hit in the other.
 __global__ void k_vfs_propagate_heavy_macros(
     const VfsMacroDef* __restrict__ d_defs, uint32_t num_defs,
     const char* __restrict__ d_text,
@@ -6867,7 +6868,10 @@ __global__ void k_vfs_propagate_heavy_macros(
     const VfsMacroDef& m = d_defs[id];
     if (m.body_len == 0 || (m.flags & (VMD_EMPTY | VMD_SIMPLE_LIT | VMD_FUNC_NO_RESCAN))) return;
     if (m.num_params < 0 && m.body_len < 48u) return;
-    if (bloom_test_ldg(d_hbloom_in, PP_HBLOOM_MASK, m.name_hash)) return;
+    const uint32_t* super_in = d_hbloom_in + PP_HBLOOM_WORDS;
+    bool need_heavy = !bloom_test_ldg(d_hbloom_in, PP_HBLOOM_MASK, m.name_hash);
+    bool need_super = !bloom_test_ldg(super_in, PP_HBLOOM_MASK, m.name_hash);
+    if (!need_heavy && !need_super) return;
     const char* b = d_text + m.body_off;
     uint32_t bl = m.body_len;
     uint32_t i = 0;
@@ -6885,10 +6889,15 @@ __global__ void k_vfs_propagate_heavy_macros(
             while (j < bl && is_ident_cont_ch((unsigned char)b[j])) {
                 h ^= (unsigned char)b[j++]; h *= 1099511628211ULL;
             }
-            if (bloom_test_ldg(d_hbloom_in, PP_HBLOOM_MASK, h)) {
+            if (need_heavy && bloom_test_ldg(d_hbloom_in, PP_HBLOOM_MASK, h)) {
                 bloom_set_atomic(d_hbloom_out, PP_HBLOOM_MASK, m.name_hash);
-                return;
+                need_heavy = false;
             }
+            if (need_super && bloom_test_ldg(super_in, PP_HBLOOM_MASK, h)) {
+                bloom_set_atomic(d_hbloom_out + PP_HBLOOM_WORDS, PP_HBLOOM_MASK, m.name_hash);
+                need_super = false;
+            }
+            if (!need_heavy && !need_super) return;
             i = j; continue;
         }
         i++;
@@ -8546,7 +8555,9 @@ __global__ void k_pp_clone_template(
     PpTuState* __restrict__ d_states,
     uint32_t num_tus,
     uint32_t once_words,
-    const uint32_t* __restrict__ d_tu_list = nullptr)
+    const uint32_t* __restrict__ d_tu_list = nullptr,
+    const uint32_t* __restrict__ tmpl_fids = nullptr,
+    uint32_t* __restrict__ included = nullptr)
 {
     uint32_t idx = blockIdx.x;
     if (idx >= num_tus) return;
@@ -8573,8 +8584,12 @@ __global__ void k_pp_clone_template(
     uint4*       bd = (uint4*)dst.bloom;
     for (uint32_t i = threadIdx.x; i < b4; i += blockDim.x) bd[i] = bs[i];
 
-    // Copy pragma_once bitset
-    for (uint32_t i = threadIdx.x; i < once_words; i += blockDim.x) dst.pragma_once[i] = src.pragma_once[i];
+    // Seed dependency tracking from the forced inputs on the initial clone.
+    // A retry reclones macro state only, preserving the existing include bits.
+    for (uint32_t i = threadIdx.x; i < once_words; i += blockDim.x) {
+        dst.pragma_once[i] = src.pragma_once[i];
+        if (included) included[(size_t)tu * once_words + i] = tmpl_fids[i];
+    }
 
     if (threadIdx.x == 0) {
         dst.num_macros = src.num_macros;
@@ -11900,7 +11915,7 @@ struct GpuPpCache {
     PpDevBuf dirs, fdir_s, fdir_e, fbase_nl, file_pure_guard, chunk_st, chunk_nl;
     PpDevBuf gap_sub_cnt, gap_sub_off, vfs_subchunks;
     PpDevBuf gtile_cnt, gtile_off, gtile_desc, gtile_scan, gtile_pbal, ggap_meta, gtile_ccnt, gtile_coff, gtile_cuts, gflat_cuts;
-    PpDevBuf vmd_defs, vmd_params, vmd_text, vmd_nr_segs, global_bloom, undef_bloom, mut_bloom, heavy_bloom, heavy_bloom2, sheavy_bloom, predef_ids, if_bc;
+    PpDevBuf vmd_defs, vmd_params, vmd_text, vmd_nr_segs, global_bloom, undef_bloom, mut_bloom, heavy_bloom, heavy_bloom2, predef_ids, if_bc;
     PpDevBuf tmpl_fids, dep_fids;
     PpDevBuf tmpl_hash, tmpl_macros, tmpl_bloom, tmpl_once, tmpl_state, tmpl_pp_buf;
     // Persistent ftlc-style Pass-1 per-header macro-batch replay cache
@@ -11949,7 +11964,7 @@ struct GpuPpCache {
         gtile_pbal.release(); ggap_meta.release(); gtile_ccnt.release(); gtile_coff.release();
         gtile_cuts.release(); gflat_cuts.release();
         vmd_defs.release(); vmd_params.release(); vmd_text.release(); vmd_nr_segs.release();
-        global_bloom.release(); undef_bloom.release(); mut_bloom.release(); heavy_bloom.release(); heavy_bloom2.release(); sheavy_bloom.release(); predef_ids.release(); if_bc.release();
+        global_bloom.release(); undef_bloom.release(); mut_bloom.release(); heavy_bloom.release(); heavy_bloom2.release(); predef_ids.release(); if_bc.release();
         tmpl_hash.release(); tmpl_macros.release(); tmpl_bloom.release();
         tmpl_fids.release(); dep_fids.release();
         tmpl_once.release(); tmpl_state.release(); tmpl_pp_buf.release();
@@ -12004,15 +12019,18 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t vchunks = (vn + VFS_DFA_CHUNK - 1) / VFS_DFA_CHUNK;
     if (vchunks < 1) vchunks = 1;
 
-    uint64_t *d_vdfa = nullptr, *d_vdfa_pre = nullptr;
-    uint32_t *d_vnl = nullptr, *d_vdcnt = nullptr, *d_vdoff = nullptr;
-    uint32_t *d_vnl_pre = C.chunk_nl.ensure<uint32_t>(vchunks + 1);
-    uint8_t  *d_chunk_st = C.chunk_st.ensure<uint8_t>(vchunks + 1);
-    CUDA_CHECK(cudaMalloc(&d_vdfa,     sizeof(uint64_t) * vchunks));
-    CUDA_CHECK(cudaMalloc(&d_vdfa_pre, sizeof(uint64_t) * vchunks));
-    CUDA_CHECK(cudaMalloc(&d_vnl,      sizeof(uint32_t) * (vchunks + 1)));
-    CUDA_CHECK(cudaMalloc(&d_vdcnt,    sizeof(uint32_t) * (vchunks + 1)));
-    CUDA_CHECK(cudaMalloc(&d_vdoff,    sizeof(uint32_t) * (vchunks + 1)));
+    // Borrow the expansion buffers until template folding finishes. The
+    // default stream orders all uses before template or wave expansion.
+    // Reserve each buffer once so no growth can invalidate a live slice.
+    // Keep rows warp-aligned and include the terminal scan element.
+    const size_t stride = (size_t(vchunks) + 1 + 31) & ~size_t(31);
+    uint64_t* d_vdfa     = C.exp_scr.ensure<uint64_t>(2 * stride);
+    uint64_t* d_vdfa_pre = d_vdfa + stride;
+    uint32_t* d_vnl      = C.worker_out.ensure<uint32_t>(3 * stride);
+    uint32_t* d_vdcnt    = d_vnl + stride;
+    uint32_t* d_vdoff    = d_vdcnt + stride;
+    uint32_t* d_vnl_pre  = C.chunk_nl.ensure<uint32_t>(vchunks + 1);
+    uint8_t*  d_chunk_st = C.chunk_st.ensure<uint8_t>(vchunks + 1);
     CUDA_CHECK(cudaMemset(d_vnl + vchunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_vdcnt + vchunks, 0, sizeof(uint32_t)));
 
@@ -12040,10 +12058,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t* d_fbase_nl = C.fbase_nl.ensure<uint32_t>(vfs.num_files + 1);
     uint8_t*  d_pure_g  = C.file_pure_guard.ensure<uint8_t>(vfs.num_files + 1);
 
-    uint32_t* d_dir_keys = nullptr;
-    int32_t*  d_owner_fid = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_dir_keys,  sizeof(uint32_t) * (total_dirs + 1)));
-    CUDA_CHECK(cudaMalloc(&d_owner_fid, sizeof(int32_t)  * (total_dirs + 1)));
+    const size_t dir_stride = (size_t(total_dirs) + 1 + 31) & ~size_t(31);
+    uint32_t* d_dir_keys = C.stage_buf.ensure<uint32_t>(2 * dir_stride);
+    int32_t* d_owner_fid = reinterpret_cast<int32_t*>(d_dir_keys + dir_stride);
     CUDA_CHECK(cudaMemset(d_owner_fid, 0xFF, sizeof(int32_t) * (total_dirs + 1)));
 
     k_vfs_dir_emit<<<vgrid, 256>>>(vfs.d_data, vn, d_vdfa_pre, d_vnl_pre, d_vdcnt, d_vdoff, vchunks, d_dirs, d_dir_keys);
@@ -12056,9 +12073,6 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     }
     if (tr0) cudaEventRecord(p0e[1]);
 
-    cudaFree(d_vdfa); cudaFree(d_vdfa_pre); cudaFree(d_vnl);
-    cudaFree(d_vdcnt); cudaFree(d_vdoff); cudaFree(d_dir_keys);
-
     // Build shared immutable VfsMacroDef pool + global Bloom filters!
     uint32_t max_defs   = total_dirs + 2048u;
     uint32_t max_params = max_defs * 2u + 4096u;
@@ -12070,14 +12084,14 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     char*          d_text   = C.vmd_text.ensure<char>(max_text + 16u);
     uint32_t*      d_gbloom = C.global_bloom.ensure<uint32_t>(PP_GBLOOM_WORDS);
     uint32_t*      d_ubloom = C.undef_bloom.ensure<uint32_t>(PP_UBLOOM_WORDS);
-    uint32_t*      d_hbloom  = C.heavy_bloom.ensure<uint32_t>(PP_HBLOOM_WORDS);
-    uint32_t*      d_shbloom = C.sheavy_bloom.ensure<uint32_t>(PP_HBLOOM_WORDS);
+    constexpr size_t filter_words = 2 * PP_HBLOOM_WORDS;
+    uint32_t*      d_hbloom  = C.heavy_bloom.ensure<uint32_t>(filter_words);
+    uint32_t*      d_shbloom = d_hbloom + PP_HBLOOM_WORDS;
     uint32_t*      d_pids    = C.predef_ids.ensure<uint32_t>(2048);
     uint32_t*      d_cnts    = C.counters.ensure<uint32_t>(16); // [0]=ndefs,[1]=nparams,[2]=txt,[3]=npdefs,[4]=tmpl_nc
     CUDA_CHECK(cudaMemset(d_gbloom,  0, PP_GBLOOM_WORDS * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_ubloom,  0, PP_UBLOOM_WORDS * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(d_hbloom,  0, PP_HBLOOM_WORDS * sizeof(uint32_t)));
-    CUDA_CHECK(cudaMemset(d_shbloom, 0, PP_HBLOOM_WORDS * sizeof(uint32_t)));
+    CUDA_CHECK(cudaMemset(d_hbloom, 0, filter_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_cnts,    0, 16 * sizeof(uint32_t)));
 
     if (total_dirs > 0) {
@@ -12109,25 +12123,15 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
         CUDA_CHECK(cudaMemset(d_cnts + 5, 0, sizeof(uint32_t)));
         k_vfs_classify_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_params, d_text, d_gbloom, d_hbloom,
                                               d_nr_segs, d_cnts + 5, max_nr_segs, d_shbloom);
-        // Propagate heavy-macro Bloom 4 hops + super-heavy Bloom 4 hops (catches percpu_add_op -> __IP6_ADD_STATS & ALTERNATIVE_2 -> cpu_feature_enabled!)
-        uint32_t* d_hbloom2 = C.heavy_bloom2.ensure<uint32_t>(PP_HBLOOM_WORDS);
-        CUDA_CHECK(cudaMemcpy(d_hbloom2, d_shbloom, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_shbloom, d_hbloom2);
-        CUDA_CHECK(cudaMemcpy(d_shbloom, d_hbloom2, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_hbloom2, d_shbloom);
-        CUDA_CHECK(cudaMemcpy(d_hbloom2, d_shbloom, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_shbloom, d_hbloom2);
-        CUDA_CHECK(cudaMemcpy(d_shbloom, d_hbloom2, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_hbloom2, d_shbloom);
-
-        CUDA_CHECK(cudaMemcpy(d_hbloom2, d_hbloom, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_hbloom, d_hbloom2);
-        CUDA_CHECK(cudaMemcpy(d_hbloom, d_hbloom2, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_hbloom2, d_hbloom);
-        CUDA_CHECK(cudaMemcpy(d_hbloom2, d_hbloom, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_hbloom, d_hbloom2);
-        CUDA_CHECK(cudaMemcpy(d_hbloom, d_hbloom2, PP_HBLOOM_WORDS * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-        k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, d_hbloom2, d_hbloom);
+        // Four hops, copying both filters together. Even hops return the
+        // result to d_hbloom for the gap classifier and the Pass 2 scheduler.
+        uint32_t* d_hbloom2 = C.heavy_bloom2.ensure<uint32_t>(filter_words);
+        for (unsigned hop = 0; hop < 4; ++hop) {
+            const uint32_t* src = (hop & 1) ? d_hbloom2 : d_hbloom;
+            uint32_t* dst = (hop & 1) ? d_hbloom : d_hbloom2;
+            CUDA_CHECK(cudaMemcpy(dst, src, filter_words * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
+            k_vfs_propagate_heavy_macros<<<mgrid, 256>>>(d_defs, C.num_vmd_defs, d_text, src, dst);
+        }
     }
     if (tr0) cudaEventRecord(p0c[0]);
     if (total_dirs > 0) {
@@ -12250,10 +12254,9 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     h_ts.pragma_once = d_tonce;
     CUDA_CHECK(cudaMemcpy(d_tstate, &h_ts, sizeof(PpTuState), cudaMemcpyHostToDevice));
 
-    uint32_t* d_tmpl_fids = nullptr;
-    uint32_t* d_reinc_tmpl = nullptr;
-    d_tmpl_fids = C.tmpl_fids.ensure<uint32_t>(once_words);
-    CUDA_CHECK(cudaMalloc(&d_reinc_tmpl, once_words * sizeof(uint32_t)));
+    uint32_t* d_tmpl_fids = C.tmpl_fids.ensure<uint32_t>(once_words);
+    // The first TU's pragma-once storage is idle until the wave clone.
+    uint32_t* d_reinc_tmpl = C.all_once.ensure<uint32_t>(once_words);
     CUDA_CHECK(cudaMemset(d_tmpl_fids,  0, once_words * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemset(d_reinc_tmpl, 0, once_words * sizeof(uint32_t)));
 
@@ -12303,8 +12306,6 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             CUDA_CHECK(cudaMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), cudaMemcpyDeviceToHost));
         }
     }
-    cudaFree(d_owner_fid);
-    cudaFree(d_reinc_tmpl);
 
     uint32_t tmpl_nc = 0;
     CUDA_CHECK(cudaMemcpy(&tmpl_nc, d_cnts + 4, sizeof(uint32_t), cudaMemcpyDeviceToHost));
@@ -12312,9 +12313,6 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     C.tmpl_counter = C.tmpl_failed = 0;
     if (tmpl_nc > 0) {
         // Expand template forced-header chunks ONCE into C.tmpl_pp_buf!
-        PpTile h_tile{0, 0, tmpl_nc};
-        PpTile* d_tile = C.tiles.ensure<PpTile>(1);
-        CUDA_CHECK(cudaMemcpy(d_tile, &h_tile, sizeof(PpTile), cudaMemcpyHostToDevice));
         uint32_t* d_clen = C.cout_len.ensure<uint32_t>(tmpl_nc + 1);
         uint32_t* d_coff = C.cout_off.ensure<uint32_t>(tmpl_nc + 1);
         uint64_t* d_soff = C.stage_off.ensure<uint64_t>(tmpl_nc + 1);
@@ -12517,9 +12515,11 @@ inline bool run_gpu_preprocessor(
     // Clone pre-expanded -D + -include template (or Multi-PCH snapshot!) into all TUs in wave (~0.3ms!)
     const PpTuState* d_pch_st = (!save_as_pchs && C.num_pch_states > 0 && d_tu_pch_id)
                                 ? (const PpTuState*)C.pch_states.ptr : nullptr;
+    uint32_t* included = (dependencies || vfs.trigraph_severity)
+        ? C.dep_fids.ensure<uint32_t>((size_t)num_tus * once_words) : nullptr;
     k_pp_clone_template<<<num_tus, 256>>>(
         (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
-        d_states, num_tus, once_words);
+        d_states, num_tus, once_words, nullptr, (const uint32_t*)C.tmpl_fids.ptr, included);
 
     PpVfsShared sh{
         (const VfsMacroDef*)C.vmd_defs.ptr,
@@ -12569,15 +12569,6 @@ inline bool run_gpu_preprocessor(
         CUDA_CHECK(cudaMemset((uint32_t*)C.p1_hdr_bumps.ptr + 2, 0, 2 * sizeof(uint32_t)));
     }
     // d_cnts[5]=next_tu_fast, d_cnts[16]=num_fb, d_cnts[17]=next_tu_slow
-    // Record only includes entered by the active preprocessor branches.
-    // All translation units inherit the forced includes from Pass 0.
-    uint32_t* included = nullptr;
-    if (dependencies || vfs.trigraph_severity) {
-        included = C.dep_fids.ensure<uint32_t>((size_t)num_tus * once_words);
-        for (uint32_t i = 0; i < num_tus; ++i)
-            CUDA_CHECK(cudaMemcpyAsync(included + (size_t)i * once_words, C.tmpl_fids.ptr,
-                                       once_words * sizeof(uint32_t), cudaMemcpyDeviceToDevice));
-    }
     k_pp_skeleton_fast<<<skel_workers, 32>>>(
         vfs, sh, d_tus, num_tus, d_cnts + 5, d_states, d_skel_scr, skel_scratch_sz,
         (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
@@ -12913,7 +12904,7 @@ inline bool run_gpu_preprocessor(
                 CUDA_CHECK(cudaMemset(d_cnts + 11, 0, 6 * sizeof(uint32_t))); // [11]=uniq,[12]=dup,[13]=rem,[14]=next2,[15]=heavy
 
                 k_pp_dedup_misses<<<(num_misses + 127u) / 128u, 128u>>>(
-                    vfs.d_data, (const uint32_t*)C.sheavy_bloom.ptr,
+                    vfs.d_data, (const uint32_t*)C.heavy_bloom.ptr + PP_HBLOOM_WORDS,
                     d_flat_chunks, d_miss_cids, num_misses, d_dht,
                     d_heavy, d_cnts + 15, d_uniq, d_cnts + 11, d_dup, d_cnts + 12);
                 uint32_t h_ud[5] = {};
