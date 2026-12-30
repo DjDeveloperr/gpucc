@@ -170,6 +170,9 @@ struct TokCursor {
         if (kind() == k) { pos++; return true; }
         return false;
     }
+    __device__ __forceinline__ void skip_extensions() {
+        while (kind() == TK_EXTENSION) ++pos;
+    }
     __device__ __forceinline__ void skip_balanced(uint8_t open_k, uint8_t close_k) {
         if (kind() != open_k) return;
         if (open_k == TK_LBRACE) {
@@ -593,14 +596,24 @@ __device__ inline void skip_gnu_attrs(
 }
 
 // Check if current token starts a type specifier / qualifier / storage class
-__device__ inline bool is_type_start(const TokCursor& cur, const TuEnv& env, const LocalTypedefTable* ltabs = nullptr) {
+__device__ inline bool is_type_start(TokCursor cur, const TuEnv& env, const LocalTypedefTable* ltabs = nullptr) {
+    // GNU __extension__ can prefix either a declaration or a unary expression.
+    // Probe past it without consuming the caller's tokens. Treating it as a
+    // type by itself lets the abstract declarator swallow an entire ({ ... }).
+    if (cur.kind() == TK_EXTENSION) {
+        cur.skip_extensions();
+        if (ltabs && cur.kind() == TK_IDENT) {
+            int32_t li = ltabs->find_local_var(cur.src, cur.tok_val(), cur.tok_str(), cur.tok_len());
+            if (li >= 0) return ltabs->locals[li].kind == 2; // may shadow a typedef
+        }
+    }
     uint8_t k = cur.kind();
     switch (k) {
         case TK_VOID: case TK_BOOL: case TK_CHAR_KW: case TK_SHORT: case TK_INT_KW:
         case TK_LONG: case TK_FLOAT_KW: case TK_DOUBLE: case TK_SIGNED: case TK_UNSIGNED:
         case TK_STRUCT: case TK_UNION: case TK_ENUM: case TK_CONST: case TK_VOLATILE:
         case TK_RESTRICT: case TK_STATIC: case TK_EXTERN: case TK_TYPEDEF: case TK_AUTO:
-        case TK_REGISTER: case TK_INLINE: case TK_ATTRIBUTE: case TK_EXTENSION:
+        case TK_REGISTER: case TK_INLINE: case TK_ATTRIBUTE:
         case TK_TYPEOF: case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
         case TK_BUILTIN_VA_LIST: case TK_INT128: case TK_FLOAT32: case TK_FLOAT64:
         case TK_FLOAT32X: case TK_FLOAT64X: case TK_COMPLEX:

@@ -614,32 +614,34 @@ struct FuncCompilerT {
     }
 
     __device__ inline bool is_local_or_global_type_start() const {
-        uint8_t k0 = cur.kind();
+        TokCursor probe = cur;
+        probe.skip_extensions();
+        uint8_t k0 = probe.kind();
         // O(1) fast-reject for statements that can NEVER start a local declaration!
         if (k0 == TK_IF || k0 == TK_WHILE || k0 == TK_FOR || k0 == TK_DO || k0 == TK_SWITCH ||
             k0 == TK_CASE || k0 == TK_DEFAULT || k0 == TK_RETURN || k0 == TK_GOTO || k0 == TK_BREAK ||
             k0 == TK_CONTINUE || k0 == TK_LBRACE || k0 == TK_SEMI || k0 == TK_ASM || k0 == TK_LPAREN ||
             k0 == TK_STAR || k0 == TK_INC || k0 == TK_DEC) return false;
         if (k0 == TK_IDENT) {
-            uint8_t k1 = cur.kind(1);
+            uint8_t k1 = probe.kind(1);
             if (k1 == TK_ARROW || k1 == TK_DOT || k1 == TK_LBRACK || k1 == TK_COLON ||
                 k1 == TK_INC || k1 == TK_DEC || (k1 >= TK_ASSIGN && k1 <= TK_OR_ASSIGN)) return false;
             if (k1 == TK_LPAREN) {
-                if ((env->compile_flags & CF_AARCH64) && cur.tok_val()==decl_fnv1a_cstr("_Atomic")) return true;
-                uint8_t k2 = cur.kind(2);
+                if ((env->compile_flags & CF_AARCH64) && probe.tok_val()==decl_fnv1a_cstr("_Atomic")) return true;
+                uint8_t k2 = probe.kind(2);
                 if (k2 != TK_STAR && k2 != TK_LPAREN && k2 != TK_ATTRIBUTE &&
-                    !(k2 == TK_IDENT && cur.kind(3) == TK_RPAREN)) return false;
+                    !(k2 == TK_IDENT && probe.kind(3) == TK_RPAREN)) return false;
             }
         }
         uint64_t pt0 = prof ? clock64() : 0ULL;
         bool res;
         if (k0 == TK_AUTO_TYPE) res = true;
         else if (k0 == TK_IDENT) {
-            int32_t li = find_local(cur.tok_val(), cur.tok_str(), cur.tok_len());
+            int32_t li = find_local(probe.tok_val(), probe.tok_str(), probe.tok_len());
             if (li >= 0) res = (sc->locals[li].kind == 2); // local typedef (shadows global!)
-            else res = is_type_start(cur, *env);
+            else res = is_type_start(probe, *env);
         } else {
-            res = is_type_start(cur, *env);
+            res = is_type_start(probe, *env);
         }
         if (prof) { prof->clk_type_probe += (clock64() - pt0); prof->cnt_type_probe++; }
         return res;
@@ -3061,6 +3063,7 @@ struct FuncCompilerT {
     // Evaluate lvalue address into RAX (does NOT dereference final object!)
     __device__ __noinline__ ExprVal gen_addr(int depth, bool taking_address = false) {
         if (expression_too_deep(depth)) return {TID_I32, true, 0, 0};
+        cur.skip_extensions();
         uint8_t k = cur.kind();
         if (k == TK_STAR) {
             cur.pos++;
@@ -3079,8 +3082,7 @@ struct FuncCompilerT {
             // Check compound literal `(Type){ ... }` or cast `(Type)expr` vs grouped expr `(expr)`
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
             LocalTypedefTable lt = get_ltabs();
-            bool probe_is_ty = is_type_start(probe, *env) ||
-                (probe.kind() == TK_IDENT && lt.find(cur.ts->d_src, probe.tok_val(), probe.tok_str(), probe.tok_len()) >= 0);
+            bool probe_is_ty = is_type_start(probe, *env, &lt);
             if (!probe_is_ty) {
                 uint32_t save_p = cur.pos + 1;
                 uint32_t save_c = a.pos;
@@ -3252,8 +3254,7 @@ struct FuncCompilerT {
         if (cur.kind() == TK_LPAREN) {
             TokCursor probe{cur.ts, cur.pos + 1, cur.end};
             LocalTypedefTable lt = get_ltabs();
-            bool probe_is_ty = is_type_start(probe, *env) ||
-                (probe.kind() == TK_IDENT && lt.find(cur.ts->d_src, probe.tok_val(), probe.tok_str(), probe.tok_len()) >= 0);
+            bool probe_is_ty = is_type_start(probe, *env, &lt);
             if (probe_is_ty) {
                 cur.pos++;
                 uint32_t tid = parse_type_name(cur, *env, 0, &lt);
@@ -7508,6 +7509,7 @@ struct FuncCompilerT {
             return;
         }
 #endif
+        cur.skip_extensions();
         // GNU `__auto_type x = expr;` (used in Linux 6.12.6 min()/max()/clamp()/swap()!)
         if (cur.kind() == TK_AUTO_TYPE || (cur.kind() == TK_CONST && cur.kind(1) == TK_AUTO_TYPE)) {
             if (cur.kind() == TK_CONST) cur.pos++;

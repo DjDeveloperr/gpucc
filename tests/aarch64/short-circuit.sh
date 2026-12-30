@@ -19,10 +19,37 @@ int mutate(int run) {
     if ((run && ++x) || !x) return x+1;
     return -1;
 }
+extern const int **lookup(void);
+int classified(const unsigned char *s) {
+    if ((__extension__ ({
+        int value;
+        if (sizeof(*s) > 1) value = -1;
+        else value = (*lookup())[(int)*s];
+        value;
+    })) == 17) return 1;
+    return 0;
+}
+int prefixed(int run) {
+    __extension__ typedef int number;
+    __extension__ number n = 0;
+    __extension__ ({ if (run) ++n; });
+    {
+        int number = n;
+        (__extension__ number) += 2;
+        return (__extension__ __extension__ number);
+    }
+}
 SRC
 cat >"$tmp/check.c" <<'SRC'
 extern unsigned read_or(unsigned), read_and(unsigned);
-extern int mutate(int);
+extern int mutate(int), classified(const unsigned char *), prefixed(int);
+static unsigned lookups;
+const int **lookup(void) {
+    static const int table[] = {17, 11, 17};
+    static const int *p = table;
+    ++lookups;
+    return &p;
+}
 static unsigned calls;
 int produce(unsigned char *p, unsigned n) {
     ++calls;
@@ -35,7 +62,10 @@ int main(void) {
         if (read_or(i)!=want || calls!=2*i+1) return 1;
         if (read_and(i)!=want || calls!=2*i+2) return 2;
     }
-    return mutate(0)!=1 || mutate(1)!=2;
+    if (mutate(0)!=1 || mutate(1)!=2) return 3;
+    for (unsigned char i=0; i<3; ++i)
+        if (classified(&i)!=(i!=1) || lookups!=i+1) return 4;
+    return prefixed(0)!=2 || prefixed(1)!=3;
 }
 SRC
 for model in -fPIC -fno-PIE; do
