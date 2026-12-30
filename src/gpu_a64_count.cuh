@@ -181,6 +181,18 @@ static __global__ void simplify(const TuDesc* tus, const TuEnv* envs, FuncJob* j
     }
     // Only non-inline callers change. Inline helpers remain read-only
     // for every lane until all call sequence candidates are finished.
+    if ((env.compile_flags&(CF_A64_GNU|CF_A64_OPT3))==(CF_A64_GNU|CF_A64_OPT3)) {
+        __syncwarp();
+        for (unsigned k=lane;k<tu.func_count;k+=32) {
+            unsigned j=tu.func_start+k;
+            unsigned n=meta[j].ir_len;
+            if (!jobs[j].error_code && !(jobs[j].func_flags&(1u|16u|64u|256u|512u|1024u)) &&
+                n>=17 && n<=44 &&
+                ir[meta[j].ir_off+n-6].op==IR_CALL_SYM)
+                a64_vararg_forward::fold(env,ts,tu,jobs,ir,meta,j);
+        }
+        __syncwarp();
+    }
     constexpr uint64_t calls=CF_KERNEL_MODEL|CF_A64_NO_TAIL|CF_STACK_SYSREG;
     if ((env.compile_flags&calls)==calls &&
         !(env.compile_flags&(CF_A64_COFF|CF_A64_PIC|CF_A64_UNWIND|CF_A64_DWARF4|CF_A64_GNU))) {

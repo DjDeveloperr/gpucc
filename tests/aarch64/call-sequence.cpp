@@ -128,6 +128,9 @@ int main(int argc,char** argv) {
     env.types=types; env.max_types=128; env.single_threaded=1;
     env.compile_flags=CF_AARCH64|CF_A64_OPT|CF_KERNEL_MODEL|CF_NO_SSE|CF_A64_PAC_RET|
         CF_A64_NO_TAIL|CF_A64_PATCH_4_2|CF_STACK_SYSREG|(512ull<<16)|CF_AUTO_ZERO|CF_ALIGN_8;
+    bool vararg=std::string(argv[1])=="vararg" || std::string(argv[1])=="reject-vararg";
+    if (vararg) env.compile_flags=CF_AARCH64|CF_A64_OPT|CF_A64_OPT3|CF_A64_GNU|
+        CF_A64_PIC|CF_A64_UNWIND|CF_FUNC_SECTIONS|CF_DATA_SECTIONS;
     tu_init_builtin_types(env);
     char synth[1024]{};
     env.synth_names=synth; env.synth_cap=1024;
@@ -184,7 +187,7 @@ int main(int argc,char** argv) {
     bool guarded=std::atoi(argv[1])==10;
     bool select=std::atoi(argv[1])==6;
     bool store=std::atoi(argv[1])==4 || store_void;
-    assert(tu.func_count==(pointer ? 2 : 1));
+    assert(tu.func_count==((pointer || vararg) ? 2 : 1));
     for (unsigned j=0;j<tu.func_count;++j) {
         auto& job=jobs[j];
         scratch.dscr.init();
@@ -207,6 +210,55 @@ int main(int argc,char** argv) {
         threadIdx.x=j;
         k_arch_d_lower_a64(jobs,tu.func_count,&env,ops,meta,positions,code,bumps,sizeof(code),rel,8,ts,&tu,nullptr);
     };
+    if (vararg) {
+        auto fold=[&] { return a64_vararg_forward::fold(env,ts,tu,jobs,ops,meta,j); };
+        auto reject=[&] {
+            IrOp before[384];
+            unsigned length=meta[j].ir_len;
+            memcpy(before,ops,sizeof(ops));
+            assert(!fold() && length==meta[j].ir_len && !memcmp(before,ops,sizeof(ops)));
+        };
+        if (std::string(argv[1])=="reject-vararg") { reject(); return 0; }
+        for (auto flag:{CF_A64_OPT,CF_A64_OPT3,CF_A64_GNU,CF_A64_PAC_RET,CF_A64_COFF,CF_A64_PATCH_4_2}) {
+            env.compile_flags^=flag; reject(); env.compile_flags^=flag;
+        }
+        for (unsigned k=0;k<=j;++k) {
+            for (unsigned i=0;i<meta[k].ir_len;++i) {
+                auto& op=ops[meta[k].ir_off+i];
+                auto saved=op;
+                op.op=IR_CALL_R64; reject(); op=saved;
+                op.flags=16; reject(); op=saved;
+                if (op.op==IR_MOV_RM64 || op.op==IR_MOVSXD_RM || op.op==IR_MOV_MR64 ||
+                    op.op==IR_MOV_MR32 || op.op==IR_JMP) { ++op.imm; reject(); op=saved; }
+            }
+        }
+        auto& helper=syms[jobs[0].sym_id];
+        helper.is_weak=1; reject(); helper.is_weak=0;
+        assert(fold() && ops[meta[j].ir_off].op==IR_A64_CALL_SEQUENCE);
+        lower();
+        const auto& f=jobs[j];
+        assert(!f.error_code && f.reloc_count==1 && f.frame_bytes==16 && f.frame.fixed_sp &&
+               !f.frame.frameless && (f.warnings&AW_FRAME));
+        auto& r=rel[f.reloc_off];
+        assert(r.target_kind==REL_SYM && r.target_id<env.num_syms && !r.addend &&
+               (r.type | r.type_hi<<8)==283);
+        const auto& callee=syms[r.target_id];
+        const auto& fn=syms[f.sym_id];
+        std::string name(ts.d_src+fn.name_off,fn.name_len);
+        std::cout<<".section .text."<<name<<",\"ax\"\n.global "<<name<<"\n"<<name<<":\n";
+        for (unsigned i=0;i<f.code_len/4;++i)
+            std::cout<<".inst "<<reinterpret_cast<uint32_t*>(code+f.code_off)[i]<<"\n";
+        std::cout<<".reloc "<<r.offset<<", R_AARCH64_CALL26,"
+                 <<std::string(ts.d_src+callee.name_off,callee.name_len)<<"\n";
+        tu.func_start=j; tu.func_count=1;
+        alignas(8) uint8_t data[256]{};
+        Elf64_Shdr_Dev headers[2]{};
+        A64Sections native{0,1,0,data,nullptr,headers};
+        native.unwind(env,tu,jobs,3);
+        auto* file=std::fopen(argv[2],"wb");
+        assert(file && std::fwrite(data,headers[0].sh_size,1,file)==1 && !std::fclose(file));
+        return 0;
+    }
     if (reverse) {
         auto fold=[&] { return a64_reverse_compare::fold(env,ts,tu,jobs[j],ops,meta[j]); };
         if (std::atoi(argv[1])==9) {

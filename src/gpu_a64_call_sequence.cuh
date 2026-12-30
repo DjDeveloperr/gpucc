@@ -1,4 +1,5 @@
 #pragma once
+#include "gpu_a64_vararg_forward.cuh"
 
 // AAPCS64 direct calls need only a frame record if no locals survive
 // a call. Match the complete recorder output before register allocation so
@@ -423,6 +424,7 @@ __device__ __noinline__ bool fold(const TuEnv& env, const TokenStreamSoA& ts, co
 }
 
 __device__ inline void emit(A64Emitter& a, const IrOp* ops, unsigned n) {
+    if (ops[0].r1==5) return a64_vararg_forward::emit(a,ops,n);
     if (ops[0].r1==4) {
         unsigned shift=ops[0].r2;
         a.emit(0xa9be7bfd); // stp x29,x30,[sp,#-32]!

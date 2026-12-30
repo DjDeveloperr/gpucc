@@ -537,6 +537,7 @@ struct A64FrameInfo {
     uint8_t save_pc[5];  // instruction index after saving x19 through x23
     uint8_t pac;
     uint8_t frameless;
+    uint8_t fixed_sp;    // only the frame record, restored at leave_pc
 };
 
 // Diagnostics with independent warning and error severity. Keep these

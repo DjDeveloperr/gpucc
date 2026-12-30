@@ -94,6 +94,7 @@ enum IrOpcode : uint8_t {
                           // r1=2 stores a pointer, imm=0 for void or a negative null status.
                           // r1=3 compares w0 with aux, selecting imm or zero by r2.
                           // r1=4 tests x0 shifted by r2, then optionally tests x0 unshifted.
+                          // r1=5 calls a variadic function with r2 incoming scalar arguments.
     IR_A64_FWRITE, // r1 = stream register, aux = byte count, then literal address and direct call
     IR_A64_RUST_PANIC_STR, // terminal body followed by Display and panic_fmt call records
     IR_A64_REVERSE_COMPARE, // r1 = log2 element size, r2 = ordering condition

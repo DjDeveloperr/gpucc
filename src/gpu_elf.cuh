@@ -434,6 +434,15 @@ struct A64Sections {
             advance(first+1); // stp x29,x30,[sp,#-16]!
             byte(0x0e); byte(16);
             byte(0x9d); byte(2); byte(0x9e); byte(1);
+            if (gnu && frame.fixed_sp) {
+                // SP is unchanged between the frame-record push and pop.
+                advance(frame.leave_pc);
+                byte(0xde); byte(0xdd); // restore x30, x29
+                byte(0x0e); byte(0);    // CFA offset 0
+                while (pos & (remaining ? 3 : 7)) byte(0);
+                if (out) *(uint32_t*)(out+fde) = pos-fde-4;
+                continue;
+            }
             advance(first+3); // mov x29,x15
             byte(0x0d); byte(29);
             int offset = frame.save_base;
