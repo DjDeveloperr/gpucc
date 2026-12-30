@@ -9,7 +9,9 @@ namespace a64_text_asm {
 constexpr unsigned max_words=4096, max_symbols=640, max_fixups=512, max_macros=128;
 constexpr unsigned max_exports=64, max_alternatives=160, max_exceptions=128;
 constexpr unsigned max_literals=64, max_literal_loads=128;
-constexpr unsigned capacity=128*1024;
+constexpr unsigned capacity=256*1024;
+constexpr unsigned max_section_symbols=2560, max_section_fixups=1536;
+constexpr unsigned max_section_alternatives=384;
 constexpr unsigned max_params=24, max_depth=8, max_expanded_statements=16384;
 
 struct Token {
@@ -290,8 +292,11 @@ struct Expansion : Conditional {
     }
     __device__ bool substitute(Cursor stmt, Cursor& out) {
         unsigned n=0;
+        bool quoted=false;
         while (stmt.p<stmt.end) {
-            if (*stmt.p!='\\') {
+            if (*stmt.p=='"') quoted=!quoted;
+            if (*stmt.p!='\\' || (quoted && stmt.p+1<stmt.end &&
+                (stmt.p[1]=='0' || stmt.p[1]=='x'))) {
                 if (n==sizeof(expanded)) return false;
                 expanded[n++]=*stmt.p++;
                 continue;
@@ -383,11 +388,14 @@ struct Expression {
     }
 };
 
+#include "gpu_a64_asm_sections.cuh"
+
 struct Plan {
+    Sections sections;
     Expression expression;
     unsigned code[max_words], count, alignment, nsym, nfix, nrel, nmacro, nalias, line;
-    Symbol symbols[max_symbols];
-    Fixup fix[max_fixups];
+    Symbol symbols[max_section_symbols];
+    Fixup fix[max_section_fixups];
     struct Literal { char name[128]; unsigned n; } literals[max_literals];
     struct LiteralLoad { unsigned pc, slot; } literal_loads[max_literal_loads];
     unsigned nliterals, nloads, pool_offset;
@@ -409,6 +417,7 @@ struct Plan {
     bool nested_referenced;
     char nested_name[133];
     __device__ unsigned* buffer(unsigned which) {
+        if (sections.count) return sections.buffer(which);
         return which==Nested ? nested.words : which==Resumed ? resumed.words : code;
     }
     __device__ void enter(unsigned which, Fragment& part) {
@@ -434,8 +443,8 @@ struct Plan {
     struct Difference { unsigned offset, left, right; } differences[128];
     __device__ bool data_only() const { return data_prefix || note; }
     unsigned invocations;
-    RelativePair alternatives[max_alternatives], exceptions[max_exceptions];
-    unsigned alt_end[max_alternatives][2];
+    RelativePair alternatives[max_section_alternatives], exceptions[max_exceptions];
+    unsigned alt_end[max_section_alternatives][2];
     unsigned nalt, nexcept, alt_field, except_field, nsecondary;
     unsigned alt_first, except_first;
     bool secondary, kvm_exceptions, bug_table;
@@ -446,6 +455,8 @@ struct Plan {
     struct Mapping { unsigned mark, offset; bool data; } mappings[64];
     unsigned nmapping;
     __device__ bool map_text(bool data) {
+        if (sections.count)
+            return secondary ? !data : sections.map(stream,nsym,count*4,data);
         if (stream || secondary) return !data;
         if (nmapping && mappings[nmapping-1].data==data) return true;
         if (nmapping==sizeof(mappings)/sizeof(mappings[0])) return false;
@@ -453,9 +464,15 @@ struct Plan {
         return true;
     }
     bool romapped, roreferenced, roactive, ro_before_text;
-    a64_layout::NameTable<max_symbols+16> names;
+    a64_layout::NameTable<max_section_symbols+32> names;
 
     __device__ bool emit(unsigned op) {
+        if (sections.count) {
+            if (sections.partial || count+nsecondary>=Sections::words) return false;
+            unsigned i=secondary ? Sections::words-1-nsecondary++ : count++;
+            buffer(stream)[i]=op;
+            return true;
+        }
         if (count+(stream ? 0 : nsecondary)>=max_words) return false;
         // Subsection 1 grows from the other end until .text is complete.
         if (secondary) code[max_words-1-nsecondary++]=op;
@@ -472,7 +489,7 @@ struct Plan {
             // Export labels reserve their names but are never text operands.
             if (name.is(s.name)) return s.export_label ? nullptr : &s;
         }
-        if (!create || nsym==max_symbols) return nullptr;
+        if (!create || nsym==(sections.count ? max_section_symbols : max_symbols)) return nullptr;
         Symbol& s=symbols[nsym++];
         for (unsigned i=0; i<name.n; ++i) s.name[i]=name.s[i];
         return &s;
@@ -507,7 +524,25 @@ struct Plan {
         leave(nested);
         return true;
     }
+    __device__ bool full_fixups() const {
+        return nfix==(sections.count ? max_section_fixups : max_fixups);
+    }
+    __device__ unsigned location() const {
+        return 4*(secondary ? nsecondary : count)+sections.partial;
+    }
+    __device__ void switch_section(unsigned id) {
+        auto& old=sections.items[stream];
+        old.size=count;
+        old.secondary=nsecondary;
+        old.alignment=alignment;
+        stream=id;
+        count=sections.items[id].size;
+        nsecondary=sections.items[id].secondary;
+        alignment=sections.items[id].alignment;
+    }
+    __device__ bool finish_sections();
     __device__ bool resolve() {
+        if (sections.count) return finish_sections();
         // LLVM finalizes the active section even without an explicit pop.
         if (stream==Nested && !close_nested()) return false;
         if (stream==Resumed) leave(resumed);
@@ -674,7 +709,8 @@ struct Parser : Cursor {
                     if (left.n>=2 && left.s[left.n-1]=='b' && probe.take('-') &&
                         !(left.n>2 && left.s[0]=='0' && (left.s[1]=='x' || left.s[1]=='X'))) {
                         auto* last=numeric_reference(left);
-                        auto* first=numeric_reference(probe.token());
+                        Token origin=probe.token();
+                        auto* first=origin.numeric() ? numeric_reference(origin) : a.symbol(origin,false);
                         if (!last || !first || !last->defined || !first->defined ||
                             last->metadata || last->rodata || first->metadata || first->rodata ||
                             last->section!=first->section || last->secondary!=first->secondary) return false;
@@ -743,11 +779,11 @@ struct Parser : Cursor {
         if (target.is("."))
             return (offset/4)<(1u<<(width-1)) && a.emit(op|(unsigned(offset/4)<<(width==26 ? 0 : 5)));
         auto* s=target.numeric() ? numeric_reference(target) : a.symbol(target,true);
-        if (!s || a.nfix==max_fixups) return false;
+        if (!s || a.full_fixups()) return false;
         if (!target.local() && !target.numeric() && !s->defined) s->global=true;
         // CALL26/JUMP26, CONDBR19, or TSTBR14 for global targets.
         unsigned type=width==26 ? (op>>31 ? 283 : 282) : width==19 ? 280 : 279;
-        if ((op&0x3f000000)==0x1c000000) type=273; // LD_PREL_LO19
+        if ((op&0x3b000000)==0x18000000) type=273; // LD_PREL_LO19
         if ((op&~31u)==0x10000000) type=274; // ADR_PREL_LO21, word-aligned local targets
         a.fix[a.nfix++]={a.secondary ? a.nsecondary : a.count,unsigned(s-a.symbols),
                          width,a.line,type,int(offset),a.secondary,a.stream};
@@ -758,7 +794,7 @@ struct Parser : Cursor {
     // resolve to a read-only section and byte addend in the second pass.
     __device__ bool relocated(unsigned op, unsigned type) {
         Token name=token();
-        if (name.numeric() || a.nfix==max_fixups) return false;
+        if (name.numeric() || a.full_fixups()) return false;
         auto* s=a.symbol(name,true);
         if (!s || s->constant || (s->defined && !s->global && !s->rodata)) return false;
         if (!name.local() && !s->rodata) s->global=true;
@@ -840,9 +876,13 @@ struct Parser : Cursor {
         Reg t,u{},base;
         if (!reg(t,pair_word ? 64 : 0) || !take(',')) return false;
         if (op.is("ldr") && take('=')) {
+            if (a.sections.count) {
+                if (a.nliterals && a.sections.pool!=a.stream) return false;
+                a.sections.pool=a.stream;
+            }
             Token name=token();
             if (!name.n || name.n>=sizeof(a.literals[0].name) || name.numeric() ||
-                *name.s=='.' || a.stream==Plan::Resumed || t.bits!=64 || a.secondary || a.nloads==max_literal_loads) return false;
+                *name.s=='.' || (!a.sections.count && a.stream==Plan::Resumed) || t.bits!=64 || a.secondary || a.nloads==max_literal_loads) return false;
             unsigned slot=0;
             while (slot<a.nliterals && !name.is(a.literals[slot].name)) ++slot;
             if (slot==a.nliterals) {
@@ -855,6 +895,8 @@ struct Parser : Cursor {
             a.literal_loads[a.nloads++]={a.count,slot};
             return a.emit(0x58000000|t.id);
         }
+        if (op.is("ldr") && !done() && *p!='[')
+            return branch((t.bits==64 ? 0x58000000 : 0x18000000)|t.id,19);
         if (pair && (!reg(u,t.bits) || !take(',') || (load && u.id==t.id))) return false;
         if (!take('[') || !reg(base,64,true) || base.zero()) return false;
 
@@ -1223,7 +1265,20 @@ struct Parser : Cursor {
                 p=relocation.p;
                 Token modifier=token();
                 uint64_t v;
-                if (!take(':') || !expression(v)) return false;
+                if (!take(':')) return false;
+                if (a.sections.count && d.bits==64 && !a.secondary) {
+                    Cursor rhs=*this;
+                    auto* value=a.symbol(rhs.token(),false);
+                    if (value && rhs.done() && a.sections.deferred(unsigned(value-a.symbols))) {
+                        unsigned type=op.is("movz") && modifier.is("abs_g2_s") ? 2 :
+                            op.is("movk") && modifier.is("abs_g1_nc") ? 1 :
+                            op.is("movk") && modifier.is("abs_g0_nc") ? 0 : 3;
+                        p=end;
+                        return type<3 && a.sections.mov(a.stream,a.count,unsigned(value-a.symbols),type) &&
+                               a.emit(d.id|(type==2 ? 0xd2c00000u : 0xf2800000u|(type<<21)));
+                    }
+                }
+                if (!expression(v)) return false;
                 if (op.is("movz") && modifier.is("abs_g0_nc"))
                     return a.emit(d.sf()|0x52800000|((unsigned(v)&65535)<<5)|d.id);
                 if (op.is("movk") && modifier.is("abs_g1"))
@@ -1411,7 +1466,7 @@ struct Parser : Cursor {
         }
         s->section=a.stream;
         s->secondary=a.secondary;
-        s->value=a.data_only() ? a.data_bytes : 4*(a.secondary ? a.nsecondary : a.count);
+        s->value=a.data_only() ? a.data_bytes : a.location();
         s->defined=true;
         return true;
     }
@@ -1672,7 +1727,7 @@ struct Parser : Cursor {
         }
         if (op.is(".reloc")) {
             unsigned offset, addend=0;
-            if (!integer(offset) || (offset&3) || offset>=a.data_bytes || a.nfix==max_fixups ||
+            if (!integer(offset) || (offset&3) || offset>=a.data_bytes || a.full_fixups() ||
                 !take(',') || !word("R_AARCH64_PREL32") || !take(',')) return false;
             auto* s=a.symbol(token(),false);
             if (!s || !s->global || (take('+') && (!integer(addend) || addend>0x7fffffff)))
@@ -1683,8 +1738,17 @@ struct Parser : Cursor {
         }
         return false;
     }
+    __device__ bool section_directive(Token op, bool& handled);
+    __device__ bool section_data(Token op);
+    __device__ bool assignment(Token name, bool& handled);
     __device__ bool directive(Token op) {
-        if (a.stream && (op.is(".data") || op.is(".section") || op.is(".pushsection") ||
+        if (a.sections.count || ((!a.count && !a.section_flags) &&
+            (op.is(".section") || op.is(".pushsection")))) {
+            bool handled;
+            if (!section_directive(op,handled)) return false;
+            if (handled) return true;
+        }
+        if (!a.sections.count && a.stream && (op.is(".data") || op.is(".section") || op.is(".pushsection") ||
                          op.is(".text") || op.is(".subsection"))) return false;
         if (op.is(".data")) {
             if (a.count || a.section_flags || a.nested_flags || a.data_prefix || a.alignment!=4 || a.nexport)
@@ -1775,6 +1839,8 @@ struct Parser : Cursor {
                 if (!a.count || a.roalign || a.nested_flags || a.nexcept==max_exceptions || a.nexport ||
                     (a.nexcept && (kvm!=a.kvm_exceptions || bug!=a.bug_table)) ||
                     !take(',') || !literal(bug ? "\"aw\"" : "\"a\"")) return false;
+                if (a.sections.count && !a.nexcept &&
+                    !a.sections.exception(a.nsym,bug,kvm)) return false;
                 a.bug_table=bug;
                 if (!a.nexcept) a.except_first=a.nsym;
                 a.kvm_exceptions=kvm;
@@ -1782,9 +1848,10 @@ struct Parser : Cursor {
                 return true;
             }
             if (word(".altinstructions")) {
-                if (!a.count || a.roalign || a.alignment<4 || a.nalt==max_alternatives ||
+                if (!a.count || a.roalign || a.alignment<4 || a.nalt==(a.sections.count ? max_section_alternatives : max_alternatives) ||
                     (!a.nalt && (a.nexcept || a.nested_flags)) || a.nexport ||
                     !take(',') || !literal("\"a\"")) return false;
+                if (!a.nalt && a.sections.count && !a.sections.alternative(a.nsym)) return false;
                 if (!a.nalt) a.alt_first=a.nsym;
                 a.alt_field=1;
                 return true;
@@ -1907,13 +1974,14 @@ struct Parser : Cursor {
             bool paren=take('(');
             if (!integer(align) || (paren && !take(')'))) return false;
             if (!op.is(".balign")) {
-                if (align>12) return false;
+                if (align>(a.sections.count ? 16u : 12u)) return false;
                 align=1u<<align;
             }
-            if (!align || align>4096 || (align&(align-1))) return false;
+            if (!align || align>(a.sections.count ? 65536u : 4096u) || (align&(align-1))) return false;
             if (align>a.alignment) a.alignment=align;
             unsigned flags=a.stream==Plan::Nested ? a.nested_flags :
                            a.stream==Plan::Resumed ? 6 : a.section_flags;
+            if (a.sections.count) flags=a.sections.items[a.stream].flags;
             unsigned fill=!flags || flags==6 ? 0xd503201f : 0;
             while ((4*a.count)&(align-1)) if (!a.emit(fill)) return false;
             return true;
@@ -1942,6 +2010,11 @@ struct Parser : Cursor {
             return true;
         }
         if (op.is(".set") || op.is(".equ")) {
+            if (a.sections.count && name.local()) {
+                bool handled;
+                if (!assignment(name,handled)) return false;
+                if (handled) return true;
+            }
             auto* s=a.symbol(name,name.local());
             if (!s || !take(',')) return false;
             if (!name.local()) {
@@ -2358,9 +2431,12 @@ struct Parser : Cursor {
     }
 };
 
+#include "gpu_a64_asm_multisection.cuh"
+
 // LLVM's AArch64 ET_REL layout. .L and numeric labels have already been
 // resolved. Global B/BL targets retain JUMP26/CALL26 relocations.
 __device__ inline unsigned layout(Plan& a, uint8_t* dst, unsigned cap) {
+    if (a.sections.count) return layout_sections(a,dst,cap);
     auto& names=a.names;
     unsigned str=names.add(".strtab"), text=names.add(".text"), sym=names.add(".symtab");
     unsigned data=a.data_prefix ? names.add(".data") : 0;

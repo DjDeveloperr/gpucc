@@ -613,6 +613,70 @@ named
 .endr
 named
 SRC
+cat >resume-text.S <<'SRC'
+.section ".only","ax"
+    nop
+.text
+    ret
+SRC
+cat >section-offsets.S <<'SRC'
+.pushsection ".routine","ax"
+    .align 4
+    .set .Laddr, -0x123400 + finish - .ending
+    movz x2,:abs_g2_s:.Laddr
+    movk x2,:abs_g1_nc:.Laddr
+    movk x2,:abs_g0_nc:.Laddr
+    bl other
+.popsection
+.pushsection ".ending","ax"
+other:
+    .space 16
+    ldr x2,.Laddress
+    .pushsection ".constants","a",%progbits
+    .align 3
+.Laddress:
+    .quad callback
+    .popsection
+finish:
+    ret
+.popsection
+.pushsection ".routine","ax"
+    b finish
+.popsection
+    bl other
+    ret
+SRC
+cat >section-fields.S <<'SRC'
+.macro fields
+    .short .Lend - .Lfields
+    .short .Litems
+    .byte 1
+    .byte 2
+    .short 3
+    .long symbol - .Lend
+    .long (.Lend - .) / 4
+    .ascii "abc\x64"
+    .ascii "z\0\0\0"
+    .set .Litems, (. - .Lstart) / 4
+.endm
+.section ".start","ax"
+.Lstart:
+    b branch
+.Lfields:
+    fields
+    .balign 65536
+.Lend:
+.section ".body","a"
+branch:
+    ldr x2, =target
+    ret
+.section ".more","ax"
+target:
+    nop
+    ret
+.section ".body","a"
+    b target
+SRC
 cat >secondary.S <<'SRC'
 .section ".secondary.test", "ax"
 .global walk
@@ -1177,7 +1241,7 @@ wakeup:
 .size wakeup, .-wakeup
 .popsection
 SRC
-for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
+for src in suffix.S padded-immediate.S vector-more.S vector-constants.S extensions.S literal-vectors.S inline-data.S inline-start.S inline-only.S table.S extended.S readonly.S replicate.S vector-alias.S vectors.S serials.S resume-text.S section-offsets.S section-fields.S secondary.S memtag.S expressions.S system.S exceptions.S max-exceptions.S kvm.S pool.S implicit-pool.S notes.S records.S traps.S suspend.S nested.S switch.S vector-entries.S combined.S alternatives.S mops.S address.S idle.S wakeup.S arith.S stack.S bits.S crc.S loop.S prefix.S macros.S logical.S masks-*.S "$root/tests/aarch64/text-asm-memory.S"; do
     clang "${flags[@]}" -c "$src" -o expected.o
     assemble "$src"
     cmp expected.o actual.o
@@ -1249,8 +1313,15 @@ for change in 's/\.word 13f/\.word 15f/' 's/\.byte 14f-13f/\.byte 14f-11f/' \
     sed "$change" alternatives.S >bad.S
     reject
 done
+for stmt in '.pushsection ".more","ax"; nop' '.section ".other","aw"; .text; .section ".other","a"' \
+            '.long .Lend - .Lmissing' '.byte 1; ret' '.balign 131072' '.ascii "bad\y"' \
+            '.set .Lalias, -32 + target - .other; target: ret' '.word .Lunknown' \
+            '.space 65536' '.short 0x10000' '.quad missing + 3'; do
+    printf '.section ".first","ax"\nnop\n%s\n' "$stmt" >bad.S
+    reject
+done
 # Reject conflicting sections, unfinished pushes and unsupported nesting.
-for stmt in '.section ".only","ax"; nop; .popsection' '.section ".only","ax"; nop; .text; ret' \
+for stmt in '.section ".only","ax"; nop; .popsection' '.section ".only","ax"; nop; .text; .popsection' \
             '.macro x; .ifc one; nop; .endif; .endm; x' '.macro x; .ifnc one,two; bad; .endif; .endm; x' \
             '.popsection' '.pushsection .x,"ax"; nop' '.pushsection .x,"az"; ret; .popsection' \
             '.pushsection .x,"ax"; ret; .popsection; nop' '.pushsection .x,"ax"; .text; nop; .popsection' \
